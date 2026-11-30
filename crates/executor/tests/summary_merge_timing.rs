@@ -24,7 +24,7 @@ const SAMPLES_PER_STATE: u32 = 20;
 const RUNS: usize = 7;
 
 /// One stored window of `SERIES` states of `algorithm`, keyed by a series
-/// identity of a typical length (about 90 bytes).
+/// identity of a typical length (about 80 bytes).
 fn stored_window(algorithm: SketchAlgorithm, params: SketchParams) -> (Arc<Schema>, Batch) {
     let family = FieldDataType::Sketch(algorithm);
     let schema = Arc::new(Schema {
