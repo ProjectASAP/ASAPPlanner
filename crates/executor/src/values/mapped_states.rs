@@ -277,8 +277,13 @@ impl MappedSketches {
 
     /// Sketch state `index` as an owned kernel object, an accumulator to
     /// merge further states into; a KLL accumulator's compaction coin is
-    /// seeded with `seed`, so a merge is reproducible.
-    pub(crate) fn accumulator(&self, index: usize, seed: u64) -> Arc<dyn AggregateCore> {
+    /// seeded with what `seed` computes, so a merge is reproducible. Other
+    /// families take no seed and never call it.
+    pub(crate) fn accumulator(
+        &self,
+        index: usize,
+        seed: impl FnOnce() -> u64,
+    ) -> Arc<dyn AggregateCore> {
         let bytes = self.state_bytes(index);
         match self.kernel {
             MappedSketchKernel::DDSketch => Arc::new(DDSketchAccumulator {
@@ -289,7 +294,7 @@ impl MappedSketches {
             MappedSketchKernel::Kll => Arc::new(DatasketchesKLLAccumulator {
                 inner: KllView::from_bytes(bytes)
                     .expect("a view `to_view_bytes` wrote")
-                    .to_owned_sketch(seed),
+                    .to_owned_sketch(seed()),
             }),
             MappedSketchKernel::CountMin => Arc::new(CountMinSketchAccumulator {
                 inner: CountMinF64View::from_bytes(bytes)
@@ -651,6 +656,18 @@ mod tests {
                 _ => unreachable!(),
             })
             .collect()
+    }
+
+    /// Only a KLL accumulator takes a seed: a DDSketch accumulator never
+    /// computes one.
+    #[test]
+    fn ddsketch_accumulator_does_not_compute_a_seed() {
+        let batch = sealed_window(1, 0);
+        let states = batch.state_column(0).unwrap();
+        let StateStorage::Mapped(mapped) = states.storage() else {
+            panic!("a sealed DDSketch window is in the view layout")
+        };
+        mapped.accumulator(0, || unreachable!("a DDSketch accumulator takes no seed"));
     }
 
     /// A filter keeping one row of a sealed 10,000-state window copies that

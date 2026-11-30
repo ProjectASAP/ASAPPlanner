@@ -462,7 +462,7 @@ impl StateColumn {
                 self.family.clone(),
                 states.get(index),
             )),
-            StateStorage::Mapped(states) => states.accumulator(index, 0),
+            StateStorage::Mapped(states) => states.accumulator(index, || 0),
         }
     }
 
