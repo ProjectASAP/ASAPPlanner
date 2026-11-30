@@ -1095,8 +1095,8 @@ impl ObjectMerger {
     }
 
     /// Merges state `index` of `states` into group `group` (of `group_count`
-    /// so far). `seed` is the group's seed for a KLL accumulator built from
-    /// a mapped state, so the merge is the same on every run.
+    /// so far). `seed` computes the group's seed for a KLL accumulator built
+    /// from a mapped state, so the merge is the same on every run.
     fn add(
         &mut self,
         states: &StateColumn,
@@ -1115,7 +1115,7 @@ impl ObjectMerger {
         if let StateStorage::Mapped(mapped) = states.storage() {
             let slot = &mut self.merged[group];
             let Some((existing, existing_held_outside_run)) = slot else {
-                let accumulator = mapped.accumulator(index, seed());
+                let accumulator = mapped.accumulator(index, seed);
                 self.retained = self
                     .retained
                     .checked_add(accumulator.approx_memory_bytes() + 64)
@@ -1385,15 +1385,16 @@ async fn merge_summary_streaming(
     grouped_states(&table, states, input_schema, output)
 }
 
-/// The seed of group `group`'s KLL accumulator: a hash of its key values,
-/// so the same group merges the same way on every run.
+/// The seed of group `group`'s KLL accumulator: the FNV-1a hash of its
+/// labels' [`Value::key`] bytes, so the same group merges the same way on
+/// every run and in every process.
 fn group_seed(table: &GroupTable, group: u32, key_columns: usize) -> u64 {
     (0..key_columns).fold(0xcbf2_9ce4_8422_2325u64, |hash, column| {
-        format!("{:?}", table.label(group, column))
-            .bytes()
-            .fold(hash, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-            })
+        // A label is a group value, never a summary state, so it has a key.
+        let key = table.label(group, column).key().unwrap_or_default();
+        key.iter().fold(hash, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
     })
 }
 
@@ -1652,7 +1653,7 @@ fn keyed_weight(value: &Value) -> Result<f64, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use planner_types::ir::schema::{Field, Schema};
+    use planner_types::ir::schema::{Field, FieldDataType, Schema};
 
     /// A group's KLL seed is the FNV-1a hash of its labels' `Value::key`
     /// bytes, a value pinned here so it stays the same across releases.
