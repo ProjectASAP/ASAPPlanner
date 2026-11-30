@@ -1648,3 +1648,31 @@ fn keyed_weight(value: &Value) -> Result<f64, Error> {
         _ => Err(Error::Operator("keyed summary weight type".into())),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use planner_types::ir::schema::{Field, Schema};
+
+    /// A group's KLL seed is the FNV-1a hash of its labels' `Value::key`
+    /// bytes, a value pinned here so it stays the same across releases.
+    #[test]
+    fn group_seed_is_the_fnv1a_hash_of_the_label_key_bytes() {
+        let schema = Arc::new(Schema {
+            fields: vec![Field {
+                name: "series".into(),
+                dtype: FieldDataType::Plain(DataType::Utf8),
+                nullable: false,
+            }],
+            time_index: None,
+            unique_keys: vec![],
+            closed: false,
+        });
+        let label = Value::Utf8(r#"data{region="us",service="api"}"#.into());
+        let batch = Batch::try_new(schema, vec![vec![label]]).unwrap();
+        let mut table = GroupTable::new(vec![0]);
+        assert_eq!(table.group_ids(&batch).unwrap(), vec![0]);
+        // FNV-1a over the key bytes: the Utf8 tag 4, then the text.
+        assert_eq!(group_seed(&table, 0, 1), 0x7666_bf58_1988_b434);
+    }
+}

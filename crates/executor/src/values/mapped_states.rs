@@ -653,6 +653,18 @@ mod tests {
             .collect()
     }
 
+    /// Only a KLL accumulator takes a seed: a DDSketch accumulator never
+    /// computes one.
+    #[test]
+    fn ddsketch_accumulator_does_not_compute_a_seed() {
+        let batch = sealed_window(1, 0);
+        let states = batch.state_column(0).unwrap();
+        let StateStorage::Mapped(mapped) = states.storage() else {
+            panic!("a sealed DDSketch window is in the view layout")
+        };
+        mapped.accumulator(0, || unreachable!("a DDSketch accumulator takes no seed"));
+    }
+
     /// A filter keeping one row of a sealed 10,000-state window copies that
     /// state into a buffer of its own: the batch holds and is charged that
     /// state's view, not the window's buffer.
