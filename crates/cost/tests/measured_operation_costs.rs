@@ -1,10 +1,10 @@
-//! The measured cost table: [`lookup`] (exact match, interpolation in log
+//! The measured cost table: [`lookup_at_scale`] (exact match, interpolation in log
 //! size, phase shadowing, no extrapolation), its JSON round trip and the
 //! formats the `asap_run` design deletes. Every expected price is
 //! computed by hand from the entries below.
 
 use asap_cost::{
-    lookup, CostInputs, MeasuredOperationCosts, OperatorCost, OperatorKind, StateFamily,
+    lookup_at_scale, CostInputs, MeasuredOperationCosts, OperatorCost, OperatorKind, StateFamily,
 };
 use asap_types::ir::properties::ExecutionTiming;
 use asap_types::summary_type::{ExactKind, SketchParams};
@@ -34,6 +34,10 @@ fn kll_entry(
         ns_per_unit,
         ns_per_invocation,
         memory_bytes_per_state,
+        stored_bytes_per_state: None,
+        ns_per_state_emitted: 0.0,
+        measured_series_count: None,
+        measures: Vec::new(),
     }
 }
 
@@ -59,12 +63,13 @@ struct Price {
 }
 
 fn kll_price_at(table: &MeasuredOperationCosts, phase: ExecutionTiming, k: u32) -> Option<Price> {
-    lookup(
+    lookup_at_scale(
         table,
         OperatorKind::SummaryAgg,
         phase,
         StateFamily::Sketch(&SketchParams::Kll { k }),
         size_of,
+        None,
     )
     .map(|price| Price {
         ns_per_unit: price.ns_per_unit,
@@ -151,12 +156,13 @@ fn lookup_memory_needs_both_neighbours() {
 /// KLL entries do not price a DDSketch node.
 #[test]
 fn lookup_other_algorithm_misses() {
-    let price = lookup(
+    let price = lookup_at_scale(
         &kll_table(),
         OperatorKind::SummaryAgg,
         ExecutionTiming::QueryTime,
         StateFamily::Sketch(&SketchParams::DDSketch { alpha: 0.01 }),
         size_of,
+        None,
     );
     assert!(price.is_none());
 }
@@ -181,6 +187,10 @@ fn full_table() -> MeasuredOperationCosts {
                 ns_per_unit: 3.75,
                 ns_per_invocation: 0.0,
                 memory_bytes_per_state: None,
+                stored_bytes_per_state: None,
+                ns_per_state_emitted: 0.0,
+                measured_series_count: None,
+                measures: Vec::new(),
             },
             OperatorCost {
                 operator: OperatorKind::Aggregate,
@@ -191,6 +201,10 @@ fn full_table() -> MeasuredOperationCosts {
                 ns_per_unit: 12.0,
                 ns_per_invocation: 250.0,
                 memory_bytes_per_state: None,
+                stored_bytes_per_state: None,
+                ns_per_state_emitted: 0.0,
+                measured_series_count: None,
+                measures: Vec::new(),
             },
             OperatorCost {
                 operator: OperatorKind::Scan,
@@ -201,9 +215,16 @@ fn full_table() -> MeasuredOperationCosts {
                 ns_per_unit: 20.0,
                 ns_per_invocation: 5_000.0,
                 memory_bytes_per_state: None,
+                stored_bytes_per_state: None,
+                ns_per_state_emitted: 0.0,
+                measured_series_count: None,
+                measures: Vec::new(),
             },
         ],
         ns_per_evaluation: 50_000.0,
+        ns_per_evaluation_step: 0.0,
+        ns_per_ingested_sample: 0.0,
+        refresh_io_wait: Default::default(),
     }
 }
 

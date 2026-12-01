@@ -4,17 +4,20 @@
 //!
 //! | Family | Variables | Constraints |
 //! |---|---|---|
-//! | baseline (section 3) over execution contexts (section 5) | $x_{\kappa,v}$ (with $x^{\mathrm{mat}}_v = x_{\mathrm{Materialized}(v),v}$), $y_{\kappa,u,c,i}$, $z_{q,v}$, $t$, $r_s$ ([`SelectionVariables`]) | (A) [`input_satisfaction_constraints`], (B) [`producer_selection_constraints`], (C)/(D) [`query_coverage_constraints`], (E) [`acyclicity_constraints`], (F) and one consumer per context of a query-time result that is not materialized [`use_constraints`], each source's raw data on disk once [`raw_data_disk_rows`]; (G), (H): $y$ exists only on admissible edges where the producer delivers on the consumer's context |
-//! | retention (section 5) | $h_v$ | (R) [`super::retention::retention_constraints`] |
+//! | baseline (section 3) over execution contexts (section 5) | $x_{\kappa,v}$ (with $x^{\mathrm{mat}}_v = x_{\mathrm{Materialized}(v),v}$), $y_{\kappa,u,c,i}$, $z_{q,v}$, $t$, $r_s$ ([`SelectionVariables`]) | (A) [`input_satisfaction_constraints`], (B) [`producer_selection_constraints`], (C)/(D) [`query_coverage_constraints`], (E) [`acyclicity_constraints`], (F) and one consumer per context of a query-time result that is not materialized [`use_constraints`], each source's raw data on disk once [`selection_cost_terms`]; (G), (H): $y$ exists only on admissible edges where the producer delivers on the consumer's context |
+//! | retention (section 5) | $h_v$, held as a share of its longest need ([`super::retention::RetentionShare`]) | (R) [`super::retention::retention_constraints`] |
+//! | result and answer caches (`cost-terms-from-calibration.md`, section 2) | $t$, $b$, $H$, $w_{q,e}$ | [`super::kept_results::kept_result_terms`] |
+//! | resident windows under a window cache (`cost-terms-from-calibration.md`, section 1) | $r_v$, held as a share of the most windows any kept read keeps | (W) [`super::retention::resident_window_terms`] |
 //! | exact-only reads per query | $a_{q,e}$ | (X) [`super::exact_only::exact_only_constraints`] |
 //! | accuracy (`accuracy-models.md`, constraint (K)), per execution | $E_{\kappa,c,m}$, $D_{\kappa,c}$ ([`AccuracyVariables`]); $F_{\kappa,c,i,m}$, $H_{\kappa,c,i}$ | (K) [`accuracy_constraints`], over [`ErrorModel`] |
 //!
 //! The strongly connected components (E) needs are in [`super::graph`]; the
 //! executions left out before scaling, those dearer than a feasible plan
-//! and those their `OneEvaluation` twin dominates, in
+//! and those their lifetime twin dominates (`None` by `OneEvaluation`, or
+//! a `OneEvaluation` read at most once by `None`), in
 //! [`super::upper_bound`] and [`super::dominance`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use good_lp::solvers::highs::highs;
@@ -22,22 +25,30 @@ use good_lp::{
     constraint, variable, Constraint, Expression, ProblemVariables, SolverModel, Variable,
 };
 
+use asap_cost::{AnswerCache, KeptQueryTimeResults};
 use asap_types::accuracy::FailureProbabilityBound;
 use asap_types::ir::operator::Source;
 use asap_types::stages::{PhysicalASAPMemoCandidates, PhysicalCandidateId, PhysicalEdgeId};
 use asap_types::workload::QueryWorkloadEntry;
 
 use super::accuracy::{accuracy_constraints, AccuracyRules, AccuracyVariables, ErrorModel};
-use super::dominance::dominated_by_one_evaluation_twin;
+use super::dominance::dominated_by_lifetime_twin;
 use super::equivalent_contexts::{copies_in_equivalent_contexts, SharedVariables};
 use super::exact_only::{exact_only_constraints, exact_only_variables};
 use super::graph::Components;
-use super::retention::{least_retention_ms, retention_constraints, retention_variables};
+use super::kept_results::{kept_result_terms, kept_results_quantity, KeptResultVariables};
+use super::retention::{
+    least_retention_ms, resident_window_terms, resident_windows_quantity, retention_constraints,
+    retention_variables, RetentionShare,
+};
 use super::upper_bound::dearer_than_a_feasible_plan;
 use crate::cost::ExecutionCosts;
 use crate::selectable::{Execution, QueryId, SelectableExecutions};
 
+pub(crate) mod cluster;
+
 /// What the MILP is built over.
+#[derive(Clone, Copy)]
 pub(crate) struct SelectionInputs<'a> {
     pub(crate) physical: &'a PhysicalASAPMemoCandidates,
     /// Each query's workload entry, for the retention needs of (R).
@@ -50,6 +61,14 @@ pub(crate) struct SelectionInputs<'a> {
     /// not cost, $y$ exists only on an edge it costs, $h_v$ only for a
     /// candidate with a retention cost.
     pub(crate) costs: &'a ExecutionCosts,
+    /// The data plane's result cache
+    /// (`DataPlaneExecution::kept_query_time_results`), charged as
+    /// `plan_cost` charges it (`super::kept_results`); `None` without one.
+    pub(crate) kept_query_time_results: Option<KeptQueryTimeResults>,
+    /// The data plane's answer cache (`DataPlaneExecution::answer_cache`):
+    /// what a query's request computes and the answers it keeps
+    /// (`super::kept_results`); `None` without one.
+    pub(crate) answer_cache: Option<AnswerCache>,
 }
 
 /// The variables (sections 3 and 5). Executions are by position in
@@ -57,7 +76,7 @@ pub(crate) struct SelectionInputs<'a> {
 /// `SelectableExecutions::edges`.
 pub(crate) struct SelectionVariables {
     /// $x_{\kappa,v}$, by execution.
-    x: Vec<Variable>,
+    pub(super) x: Vec<Variable>,
     /// $y_{\kappa,u,c,i}$, by edge, on the edges costed between executions
     /// kept, in edge order.
     pub(super) y: BTreeMap<usize, Variable>,
@@ -66,12 +85,13 @@ pub(crate) struct SelectionVariables {
     /// $t$, by execution: only for executions on a cycle of selectable
     /// edges (a strongly connected component); `None` elsewhere.
     t: Vec<Option<Variable>>,
-    /// $h_v$ in seconds retained, for a candidate with a retention cost and
+    /// $h_v$ in seconds, [`RetentionShare::seconds`]: its longest need
+    /// times a share in $[0, 1]$, for a candidate with a retention cost and
     /// an execution kept ([`retention_variables`]).
-    h: BTreeMap<PhysicalCandidateId, Variable>,
+    pub(super) h: BTreeMap<PhysicalCandidateId, RetentionShare>,
     /// Per raw-data source a query-time scan keeps on disk at a cost: the
     /// cost per second of keeping it, at least each selected scan's,
-    /// scaled by the objective's scale ([`raw_data_disk_rows`]).
+    /// scaled by the objective's scale ([`selection_cost_terms`]).
     raw_data_on_disk: BTreeMap<Source, Variable>,
     /// $a_{q,e}$: query $q$'s selected path reads execution $e$, where
     /// (X) needs it ([`exact_only_variables`]).
@@ -292,22 +312,57 @@ fn use_constraints(
         .collect()
 }
 
-/// The raw data of each source is kept on disk once, for the selected scan
-/// that keeps the most: $r_s \ge \pi_v h_v$ for each query-time `Scan` $v$
-/// of source $s$ with $h_v$, and $r_s \ge d_v x_{\kappa,v}$ for each kept
+/// One row that keeps a source's raw data on disk, unscaled: ($r_s$,
+/// coefficient, variable) for $r_s \ge$ coefficient × variable.
+pub(super) type RawDataRow = (Variable, f64, Variable);
+
+/// `costs` over the selection, unscaled: the terms (coefficient,
+/// variable) of each kept execution's share ($x$), each edge's ($y$) and
+/// each retention cost ($\pi_v h_v$, over [`RetentionShare::share`]) of a
+/// candidate that is not a query-time
+/// scan, and the rows ($r_s$, coefficient, variable) that keep each
+/// source's raw data on disk once, for the selected scan that keeps the
+/// most: $r_s \ge \pi_v h_v$ for each query-time `Scan` $v$ of source $s$
+/// with $h_v$ (and $\pi_v > 0$), $r_s \ge d_v x_{\kappa,v}$ for each kept
 /// execution of one without, $d_v$ its cost per second of the raw data it
-/// keeps retaining everything: each row as ($r_s$, its coefficient, the
-/// variable it multiplies), unscaled.
-fn raw_data_disk_rows(
-    inputs: &SelectionInputs<'_>,
+/// keeps retaining everything, and $r_s \ge d_e w_e$ for each read $e$
+/// (edge $y$ or output $z$) of a scan whose raw data is not linear in its
+/// retention ([`ExecutionCosts::raw_data_reads`]). `raw_data_on_disk_of`
+/// gives source $s$'s $r_s$: cost model 1's one objective holds it in
+/// [`SelectionVariables`]; cost model 3 adds one per quantity.
+pub(super) fn selection_cost_terms<'c>(
+    selectable: &SelectableExecutions,
+    costs: &'c ExecutionCosts,
     variables: &SelectionVariables,
     kept: &[bool],
-) -> Vec<(Variable, f64, Variable)> {
-    let costs = inputs.costs;
-    let mut scans: Vec<(&PhysicalCandidateId, &Source)> = costs.raw_data_source.iter().collect();
-    scans.sort_unstable_by_key(|(v, _)| **v);
+    mut raw_data_on_disk_of: impl FnMut(&'c Source) -> Variable,
+) -> (Vec<(f64, Variable)>, Vec<RawDataRow>) {
+    let mut terms: Vec<(f64, Variable)> = Vec::new();
+    for (index, &x) in variables.x.iter().enumerate() {
+        if kept[index] {
+            terms.push((
+                costs.per_execution[index].as_ref().copied().unwrap_or(0.0),
+                x,
+            ));
+        }
+    }
+    for (&position, &y) in &variables.y {
+        terms.push((costs.per_edge[position].unwrap_or(0.0), y));
+    }
+    let cost_per_retained_second = |v: &PhysicalCandidateId| {
+        costs
+            .retention_cost_per_retained_second
+            .get(v)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    for (v, h) in &variables.h {
+        if !costs.raw_data_source.contains_key(v) {
+            terms.push((cost_per_retained_second(v) * h.longest_need_s, h.share));
+        }
+    }
     let mut executions_of: HashMap<PhysicalCandidateId, Vec<usize>> = HashMap::new();
-    for (index, execution) in inputs.selectable.executions().iter().enumerate() {
+    for (index, execution) in selectable.executions().iter().enumerate() {
         if kept[index] {
             executions_of
                 .entry(execution.candidate)
@@ -315,18 +370,181 @@ fn raw_data_disk_rows(
                 .push(index);
         }
     }
-    let mut rows = Vec::new();
+    let mut raw_data_rows = Vec::new();
+    let mut scans: Vec<(&PhysicalCandidateId, &Source)> = costs.raw_data_source.iter().collect();
+    scans.sort_unstable_by_key(|(v, _)| **v);
     for (v, source) in scans {
-        let r = variables.raw_data_on_disk[source];
-        if let Some(&h) = variables.h.get(v) {
-            rows.push((r, costs.retention_cost_per_retained_second[v], h));
+        let r = raw_data_on_disk_of(source);
+        if let Some(h) = variables.h.get(v) {
+            let per_retained_second = cost_per_retained_second(v);
+            if per_retained_second > 0.0 {
+                raw_data_rows.push((r, per_retained_second * h.longest_need_s, h.share));
+            }
         } else if let Some(&d) = costs.unbounded_raw_data_on_disk_cost_per_second.get(v) {
             for &index in executions_of.get(v).into_iter().flatten() {
-                rows.push((r, d, variables.x[index]));
+                raw_data_rows.push((r, d, variables.x[index]));
             }
         }
     }
-    rows
+    for read in &costs.raw_data_reads {
+        if let (Some(reader), true) = (
+            read.reader
+                .variable(read.execution, &variables.y, &variables.z),
+            read.raw_data_kept > 0.0,
+        ) {
+            raw_data_rows.push((
+                raw_data_on_disk_of(&read.source),
+                read.raw_data_kept,
+                reader,
+            ));
+        }
+    }
+    (terms, raw_data_rows)
+}
+
+/// What every solve of the selection MILP builds first: the variables
+/// ([`selection_variables`]) and, when some query has an accuracy target,
+/// (K)'s variables and rows, added to `problem`.
+pub(super) struct SelectionModel {
+    pub(super) variables: SelectionVariables,
+    /// The strongly connected components of the selectable edges, for (E).
+    pub(super) components: Components,
+    /// (K)'s rows; empty without accuracy targets.
+    pub(super) accuracy_rows: Vec<Constraint>,
+    /// How many variables `problem` held before (K)'s were added.
+    pub(super) selection_variable_count: usize,
+}
+
+/// [`SelectionModel`] over the executions `kept`, with (K) under `rules`.
+pub(super) fn selection_model(
+    inputs: &SelectionInputs<'_>,
+    kept: &[bool],
+    rules: Option<&AccuracyRules>,
+    problem: &mut ProblemVariables,
+) -> SelectionModel {
+    let components = Components::of(inputs);
+    let shared = copies_in_equivalent_contexts(inputs, kept, rules);
+    let variables = selection_variables(inputs, kept, &shared, &components, problem);
+    let selection_variable_count = problem.len();
+    let accuracy_rows = rules
+        .map(|rules| {
+            let error_model = ErrorModel::new(inputs, rules, &variables.y, &shared);
+            let accuracy = AccuracyVariables::new(&error_model, problem);
+            accuracy_constraints(
+                inputs,
+                &error_model,
+                &accuracy,
+                &variables.y,
+                &variables.z,
+                &shared,
+                problem,
+            )
+        })
+        .unwrap_or_default();
+    SelectionModel {
+        variables,
+        components,
+        accuracy_rows,
+        selection_variable_count,
+    }
+}
+
+/// The rows of the selection's structure, in order: (A), (B), (C)/(D),
+/// (E), (F), (R) and (X).
+pub(super) fn structure_constraints(
+    inputs: &SelectionInputs<'_>,
+    variables: &SelectionVariables,
+    components: &Components,
+) -> Vec<Constraint> {
+    [
+        input_satisfaction_constraints(inputs, variables),
+        producer_selection_constraints(inputs, variables),
+        query_coverage_constraints(inputs, variables),
+        acyclicity_constraints(inputs, variables, components),
+        use_constraints(inputs, variables),
+        retention_constraints(
+            inputs,
+            &variables.h,
+            &variables.x,
+            &variables.y,
+            &variables.z,
+        ),
+        exact_only_constraints(inputs, &variables.read_by_query, &variables.y, &variables.z),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// HiGHS's column of each variable of `problem`: the variables in the
+/// order they were added.
+pub(super) fn column_of(problem: &ProblemVariables) -> HashMap<Variable, usize> {
+    problem
+        .iter_variables_with_def()
+        .enumerate()
+        .map(|(column, (variable, _))| (variable, column))
+        .collect()
+}
+
+/// The column values of a solved MILP of `variable_count` variables: all 0
+/// for an empty model (no constraint: no query reads an operator, as with
+/// literal-only scalar roots, so nothing is selected), and the solution of
+/// a feasible plan at an optimum or at a node limit; otherwise HiGHS's
+/// status, for the caller's error.
+pub(super) fn solution_columns(
+    solved: &highs::SolvedModel,
+    variable_count: usize,
+) -> Result<Vec<f64>, highs::HighsModelStatus> {
+    use highs::{HighsModelStatus, HighsSolutionStatus};
+    match solved.status() {
+        HighsModelStatus::ModelEmpty => Ok(vec![0.0; variable_count]),
+        HighsModelStatus::Optimal | HighsModelStatus::ReachedSolutionLimit
+            if solved.primal_solution_status() == HighsSolutionStatus::Feasible =>
+        {
+            Ok(solved.get_solution().columns().to_vec())
+        }
+        other => Err(other),
+    }
+}
+
+/// The executions ($x$) and edges ($y$) a solution selects, by position,
+/// ascending; `chosen` says whether a variable is 1 in it.
+pub(super) fn selected_executions_and_edges(
+    variables: &SelectionVariables,
+    chosen: impl Fn(Variable) -> bool,
+) -> (Vec<usize>, Vec<usize>) {
+    let selected: Vec<usize> = (0..variables.x.len())
+        .filter(|&index| chosen(variables.x[index]))
+        .collect();
+    let edges: Vec<usize> = variables
+        .y
+        .iter()
+        .filter(|&(_, &y)| chosen(y))
+        .map(|(&position, _)| position)
+        .collect();
+    (selected, edges)
+}
+
+/// The execution answering each query output of
+/// `SelectableExecutions::answering` in a solution, in its order;
+/// `chosen` says whether a variable is 1 in it.
+pub(super) fn answering_executions(
+    selectable: &SelectableExecutions,
+    variables: &SelectionVariables,
+    chosen: impl Fn(Variable) -> bool,
+) -> Vec<(QueryId, usize)> {
+    selectable
+        .answering()
+        .iter()
+        .map(|(query, answering)| {
+            let execution = answering
+                .iter()
+                .copied()
+                .find(|&execution| chosen(variables.z[&(*query, execution)]))
+                .expect("(C): one output per query output reference");
+            (*query, execution)
+        })
+        .collect()
 }
 
 /// Per execution, its selected edges to consumers and query outputs:
@@ -361,6 +579,20 @@ pub(crate) struct SolvedSelection {
     /// The optimum, unscaled: the selected plan's cost per second, less
     /// the request overhead every plan pays.
     pub(crate) cost_per_second_without_request_overhead: f64,
+    /// The MILP's own optimum, unscaled, less the request overhead, under
+    /// cost model 1: in debug builds `crate::select_plan` checks it against
+    /// `asap_cost::plan_cost` of the selected plan. `None` under cost model
+    /// 3, whose objective is latency.
+    pub(crate) milp_optimum_per_second: Option<f64>,
+    /// The greedy feasible plan's cost per second, less the request
+    /// overhead, under cost model 1 ([`dearer_than_a_feasible_plan`]): an
+    /// upper bound on the optimum; `None` without a feasible plan found
+    /// that way, and under cost model 3.
+    pub(crate) upper_bound_per_second: Option<f64>,
+    /// The LP relaxation's optimum, less the request overhead, under cost
+    /// model 1 when asked for: a lower bound on the optimum; `None`
+    /// otherwise.
+    pub(crate) lp_bound_per_second: Option<f64>,
     /// The MILP's variables and constraint rows.
     pub(crate) variable_count: usize,
     pub(crate) constraint_count: usize,
@@ -425,15 +657,26 @@ const LEAST_HIGHS_FEASIBILITY_TOLERANCE: f64 = 1e-10;
 /// returned different plans; at 1e6 every row order returns the cheapest.
 const LARGEST_SCALED_OBJECTIVE_COEFFICIENT: f64 = 1e6;
 
+/// The factor that scales an objective whose largest absolute coefficient
+/// is `largest` to [`LARGEST_SCALED_OBJECTIVE_COEFFICIENT`]; 1 when
+/// `largest` is 0 or not finite.
+pub(super) fn objective_scale(largest: f64) -> f64 {
+    match largest > 0.0 && largest.is_finite() {
+        true => LARGEST_SCALED_OBJECTIVE_COEFFICIENT / largest,
+        false => 1.0,
+    }
+}
+
 /// Builds and solves the MILP: minimize
 /// $\sum_v W^{\mathrm{mat}}_v x^{\mathrm{mat}}_v + \sum_{\kappa,v}
 /// \rho_\kappa c_{\kappa,v} x_{\kappa,v} + \sum \rho_\kappa c_{\kappa,u,c,i}
 /// y_{\kappa,u,c,i} + \sum_v \pi_v h_v + \sum_s r_s$ ($\pi_v h_v$ of a
-/// query-time scan is in $r_s$) under (A)–(F), [`use_constraints`],
-/// [`raw_data_disk_rows`], (R), (X) and (K), with HiGHS at gap 0 on one
+/// query-time scan is in $r_s$; $h_v$ in seconds, held as a share of its
+/// longest need, [`RetentionShare`]) under (A)–(F), [`use_constraints`],
+/// the raw-data rows of [`selection_cost_terms`], (R), (X) and (K), with HiGHS at gap 0 on one
 /// thread. The executions dearer than a feasible plan
-/// ([`dearer_than_a_feasible_plan`]) or dominated by their `OneEvaluation`
-/// twin ([`dominated_by_one_evaluation_twin`]) are left out first (and a
+/// ([`dearer_than_a_feasible_plan`]) or dominated by their lifetime twin
+/// ([`dominated_by_lifetime_twin`]) are left out first (and a
 /// copy of an equivalent context shares its original's variables,
 /// [`copies_in_equivalent_contexts`]), with
 /// the $h_v$ of a candidate whose
@@ -448,96 +691,104 @@ const LARGEST_SCALED_OBJECTIVE_COEFFICIENT: f64 = 1e6;
 pub(crate) fn solve_selection(
     inputs: &SelectionInputs<'_>,
 ) -> Result<SolvedSelection, SelectionMilpError> {
+    solve_selection_reporting_lp_bound(inputs, false)
+}
+
+/// [`solve_selection`], first solving the LP relaxation of the same model
+/// when `report_lp_bound` (`LatencySelectionChecks::report_root_lp_bound`),
+/// for [`SolvedSelection::lp_bound_per_second`].
+pub(crate) fn solve_selection_reporting_lp_bound(
+    inputs: &SelectionInputs<'_>,
+    report_lp_bound: bool,
+) -> Result<SolvedSelection, SelectionMilpError> {
     let started = Instant::now();
     let costs = inputs.costs;
     let rules = AccuracyRules::of(inputs);
-    let kept: Vec<bool> = dearer_than_a_feasible_plan(inputs, rules.as_ref())
+    let (upper_bound_per_second, dearer) = dearer_than_a_feasible_plan(inputs, rules.as_ref());
+    let kept: Vec<bool> = dearer
         .iter()
-        .zip(dominated_by_one_evaluation_twin(inputs))
+        .zip(dominated_by_lifetime_twin(inputs))
         .zip(&costs.per_execution)
         .map(|((&dearer, dominated), cost)| cost.is_ok() && !dearer && !dominated)
         .collect();
-    let components = Components::of(inputs);
-    let shared = copies_in_equivalent_contexts(inputs, &kept, rules.as_ref());
     let mut problem = ProblemVariables::new();
-    let variables = selection_variables(inputs, &kept, &shared, &components, &mut problem);
     // (K), only when some query has an accuracy target.
-    let accuracy_rows = rules
-        .as_ref()
-        .map(|rules| {
-            let error_model = ErrorModel::new(inputs, rules, &variables.y, &shared);
-            let accuracy = AccuracyVariables::new(&error_model, &mut problem);
-            accuracy_constraints(
-                inputs,
-                &error_model,
-                &accuracy,
-                &variables.y,
-                &variables.z,
-                &shared,
-                &mut problem,
-            )
-        })
-        .unwrap_or_default();
+    let SelectionModel {
+        variables,
+        components,
+        accuracy_rows,
+        ..
+    } = selection_model(inputs, &kept, rules.as_ref(), &mut problem);
+    // The windows cached views keep resident in memory, $r_v$ and (W).
+    let mut resident_rows = Vec::new();
+    let resident_terms = resident_window_terms(
+        costs,
+        inputs.selectable,
+        &variables.y,
+        &variables.z,
+        &mut problem,
+        &mut resident_rows,
+    );
+    // The data plane's result and answer caches.
+    let kept_terms = kept_result_terms(
+        inputs,
+        costs,
+        &KeptResultVariables {
+            x: &variables.x,
+            z: &variables.z,
+            h: &variables.h,
+        },
+        &kept,
+        &mut problem,
+        &mut resident_rows,
+    );
+    // Cost model 1's objective is `costs` itself: every y is on a costed
+    // edge and every h_v has a retention cost (`selection_cost_terms`
+    // reads a missing one as 0, which only cost model 3's quantities have).
+    assert!(
+        variables
+            .y
+            .keys()
+            .all(|&position| costs.per_edge[position].is_some()),
+        "a costed edge"
+    );
+    assert!(
+        variables
+            .h
+            .keys()
+            .all(|v| costs.retention_cost_per_retained_second.contains_key(v)),
+        "a retention cost for each h_v"
+    );
     // The objective's terms per second, unscaled: (cost, variable). A
     // query-time scan's retention is in its source's r_s.
-    let terms: Vec<(f64, Variable)> = costs
-        .per_execution
-        .iter()
-        .zip(&variables.x)
-        .zip(&kept)
-        .filter(|(_, &kept)| kept)
-        .filter_map(|((cost, &x), _)| Some((*cost.as_ref().ok()?, x)))
-        .chain(
-            variables
-                .y
-                .iter()
-                .map(|(&position, &y)| (costs.per_edge[position].expect("a costed edge"), y)),
-        )
-        .chain(
-            variables
-                .h
-                .iter()
-                .filter(|(v, _)| !costs.raw_data_source.contains_key(v))
-                .map(|(v, &h)| (costs.retention_cost_per_retained_second[v], h)),
-        )
-        .collect();
+    let (mut terms, raw_data_rows) =
+        selection_cost_terms(inputs.selectable, costs, &variables, &kept, |source| {
+            variables.raw_data_on_disk[source]
+        });
+    terms.extend(resident_terms);
+    terms.extend(kept_terms);
     // Scaled by the largest coefficient kept, the raw-data rows' included.
-    let raw_data_rows = raw_data_disk_rows(inputs, &variables, &kept);
     let largest = terms
         .iter()
         .map(|(cost, _)| *cost)
         .chain(raw_data_rows.iter().map(|&(_, coefficient, _)| coefficient))
         .fold(0.0_f64, |largest, cost| largest.max(cost.abs()));
-    let scale = match largest > 0.0 && largest.is_finite() {
-        true => LARGEST_SCALED_OBJECTIVE_COEFFICIENT / largest,
-        false => 1.0,
-    };
+    let scale = objective_scale(largest);
     let constraints: Vec<Constraint> = [
-        input_satisfaction_constraints(inputs, &variables),
-        producer_selection_constraints(inputs, &variables),
-        query_coverage_constraints(inputs, &variables),
-        acyclicity_constraints(inputs, &variables, &components),
-        use_constraints(inputs, &variables),
+        structure_constraints(inputs, &variables, &components),
         // The objective's scale is in the raw-data rows, so $r_s$ is the
         // scaled cost and its objective coefficient is 1.
         raw_data_rows
             .iter()
             .map(|&(r, coefficient, variable)| constraint!(r >= coefficient * scale * variable))
             .collect(),
-        retention_constraints(
-            inputs,
-            &variables.h,
-            &variables.x,
-            &variables.y,
-            &variables.z,
-        ),
-        exact_only_constraints(inputs, &variables.read_by_query, &variables.y, &variables.z),
+        resident_rows,
         accuracy_rows,
     ]
     .into_iter()
     .flatten()
     .collect();
-    // The raw data on disk is scaled by its rows ([`raw_data_disk_rows`]).
+    // The raw data on disk is scaled by its rows ([`selection_cost_terms`]).
     let objective: Expression = terms
         .iter()
         .map(|&(cost, v)| cost * scale * v)
@@ -549,12 +800,7 @@ pub(crate) fn solve_selection(
         )
         .sum();
     let variable_count = problem.len();
-    // HiGHS's columns are the variables in the order they were added.
-    let column_of: HashMap<Variable, usize> = problem
-        .iter_variables_with_def()
-        .enumerate()
-        .map(|(column, (variable, _))| (variable, column))
-        .collect();
+    let column_of = column_of(&problem);
     let constraint_count = constraints.len();
     let mut model = problem
         .minimise(objective)
@@ -567,6 +813,9 @@ pub(crate) fn solve_selection(
     model.set_option("output_flag", false);
     model.set_option("threads", 1);
     let construction_ms = started.elapsed().as_millis() as u64;
+    // The LP relaxation's optimum, unscaled, when asked for: solved after
+    // the MILP, on its model, so the measurement cannot change the plan.
+    let mut lp_bound_per_second = None;
     let selectable = inputs.selectable;
     let executions = selectable.executions();
     let mut solve_ms = 0;
@@ -581,6 +830,8 @@ pub(crate) fn solve_selection(
             .logical_candidates
             .failure_probability_bound(query.0),
     };
+    // The MILP's optimum, unscaled, to check against `plan_cost`.
+    let mut optimum_per_second = 0.0;
     let (selected, selected_edges, answering) = loop {
         let started = Instant::now();
         let solved = model
@@ -588,49 +839,28 @@ pub(crate) fn solve_selection(
             .map_err(|status| SelectionMilpError::Solver(format!("{status:?}")))?;
         solve_ms += started.elapsed().as_millis() as u64;
         solve_count += 1;
-        use highs::{HighsModelStatus, HighsSolutionStatus};
-        let columns: Vec<f64> = match solved.status() {
-            // No constraint: no query reads an operator (literal-only scalar
-            // roots), so nothing is selected.
-            HighsModelStatus::ModelEmpty => vec![0.0; variable_count],
-            HighsModelStatus::Optimal
-                if solved.primal_solution_status() == HighsSolutionStatus::Feasible =>
-            {
-                solved.get_solution().columns().to_vec()
-            }
+        use highs::HighsModelStatus;
+        // No node or solution limit is set, so a feasible plan is an
+        // optimum.
+        let columns: Vec<f64> = match solution_columns(&solved, variable_count) {
+            Ok(columns) => columns,
             // At LEAST_HIGHS_FEASIBILITY_TOLERANCE no plan meets every
             // target at the tighter tolerance; the first selection missed
             // this query by less than 1e-7.
-            HighsModelStatus::Infeasible | HighsModelStatus::UnboundedOrInfeasible => {
+            Err(HighsModelStatus::Infeasible | HighsModelStatus::UnboundedOrInfeasible) => {
                 return Err(match missed_at_default_tolerance {
                     Some(query) => below_solver_precision(query),
                     None => SelectionMilpError::Infeasible,
                 })
             }
-            other => return Err(SelectionMilpError::Solver(format!("{other:?}"))),
+            Err(other) => return Err(SelectionMilpError::Solver(format!("{other:?}"))),
         };
+        if solved.status() != HighsModelStatus::ModelEmpty {
+            optimum_per_second = solved.objective_value() / scale;
+        }
         let chosen = |variable: Variable| columns[column_of[&variable]] > 0.5;
-        let selected: Vec<usize> = (0..variables.x.len())
-            .filter(|&index| chosen(variables.x[index]))
-            .collect();
-        let selected_edges: Vec<usize> = variables
-            .y
-            .iter()
-            .filter(|&(_, &y)| chosen(y))
-            .map(|(&position, _)| position)
-            .collect();
-        let answering: Vec<(QueryId, usize)> = selectable
-            .answering()
-            .iter()
-            .map(|(query, answering)| {
-                let execution = answering
-                    .iter()
-                    .copied()
-                    .find(|&execution| chosen(variables.z[&(*query, execution)]))
-                    .expect("(C): one output per query output reference");
-                (*query, execution)
-            })
-            .collect();
+        let (selected, selected_edges) = selected_executions_and_edges(&variables, chosen);
+        let answering = answering_executions(selectable, &variables, chosen);
         // (K) holds only to the solver's tolerance: at the default 1e-7, a
         // per-value δ of 1e-6 may be missed by a tenth, and at 1e-10 a δ
         // near or below 1e-10 by orders of magnitude. The exact check sends
@@ -641,6 +871,9 @@ pub(crate) fn solve_selection(
             .as_ref()
             .map(|rules| rules.selection_meets_targets(inputs, &selected_edges, &answering))
         else {
+            if report_lp_bound {
+                lp_bound_per_second = lp_relaxation_objective(solved.into()).map(|lp| lp / scale);
+            }
             break (selected, selected_edges, answering);
         };
         if solve_count == 2 {
@@ -682,12 +915,26 @@ pub(crate) fn solve_selection(
             .collect(),
         retention_ms,
         cost_per_second_without_request_overhead,
+        milp_optimum_per_second: Some(optimum_per_second),
+        upper_bound_per_second,
+        lp_bound_per_second,
         variable_count,
         constraint_count,
         construction_ms,
         solve_ms,
         solve_count,
     })
+}
+
+/// The LP relaxation's objective of `model` (scaled as the model is), a
+/// measurement: `None` when HiGHS fails or does not reach the optimum.
+/// The executions left out before the model was built are left out
+/// exactly ([`dearer_than_a_feasible_plan`], [`dominated_by_lifetime_twin`]),
+/// so it still bounds the MILP's optimum from below.
+fn lp_relaxation_objective(mut model: highs::Model) -> Option<f64> {
+    model.set_option("solve_relaxation", true);
+    let relaxed = model.try_solve().ok()?;
+    (relaxed.status() == highs::HighsModelStatus::Optimal).then(|| relaxed.objective_value())
 }
 
 /// The cost per second of a selection, less the request overhead every
@@ -727,6 +974,17 @@ pub(crate) fn selection_cost_per_second(
             *kept = kept.max(cost);
         }
     }
+    let selected_edges: HashSet<usize> = edges.iter().copied().collect();
+    let selected_outputs: HashSet<(QueryId, usize)> = answering.iter().copied().collect();
+    for read in &costs.raw_data_reads {
+        if read
+            .reader
+            .is_selected(read.execution, &selected_edges, &selected_outputs)
+        {
+            let kept = raw_data_on_disk.entry(&read.source).or_default();
+            *kept = kept.max(read.raw_data_kept);
+        }
+    }
     let cost = selected
         .iter()
         .filter_map(|&index| costs.per_execution[index].as_ref().ok())
@@ -736,7 +994,9 @@ pub(crate) fn selection_cost_per_second(
             .filter_map(|&position| costs.per_edge[position])
             .sum::<f64>()
         + retention_cost_per_second
-        + raw_data_on_disk.values().sum::<f64>();
+        + raw_data_on_disk.values().sum::<f64>()
+        + resident_windows_quantity(costs, inputs.selectable, edges, answering)
+        + kept_results_quantity(inputs, costs, selected, answering, &retention_ms);
     (cost, retention_ms)
 }
 

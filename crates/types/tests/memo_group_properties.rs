@@ -24,7 +24,7 @@ use asap_types::ir::{
     ScalarExpr, TimeRangeKind,
 };
 use asap_types::stages::{Memo, MemoGroupId, ValueSign};
-use asap_types::summary_type::{SketchAlgorithm, SketchStatistic};
+use asap_types::summary_type::{CounterReadout, SketchAlgorithm, SketchStatistic};
 use asap_types::test_support::memo_fixtures::{
     aggregate, filter, range, readout, scan, shift, state,
 };
@@ -317,13 +317,13 @@ fn states_record_their_input_sign_and_readouts_read_it() {
     let g2 = add(&mut memo, range(MINUTE_MS, g1));
     let g3 = add(
         &mut memo,
-        state(FieldDataType::Sketch(SketchAlgorithm::Kll), g2),
+        state(FieldDataType::Sketch(SketchAlgorithm::KLL), g2),
     );
     let g4 = add(&mut memo, shift(MINUTE_MS, None, g1));
     let g5 = add(&mut memo, range(MINUTE_MS, g4));
     let g6 = add(
         &mut memo,
-        state(FieldDataType::Sketch(SketchAlgorithm::Kll), g5),
+        state(FieldDataType::Sketch(SketchAlgorithm::KLL), g5),
     );
     let g7 = add(
         &mut memo,
@@ -340,7 +340,7 @@ fn states_record_their_input_sign_and_readouts_read_it() {
     let g10 = add(&mut memo, range(MINUTE_MS, g9));
     let g11 = add(
         &mut memo,
-        state(FieldDataType::Sketch(SketchAlgorithm::Hll), g10),
+        state(FieldDataType::Sketch(SketchAlgorithm::HLL), g10),
     );
     let g12 = add(&mut memo, readout(SketchStatistic::Cardinality, g11));
     // [ts, state, host]
@@ -437,7 +437,7 @@ fn a_result_depends_on_the_evaluation_time_under_a_time_range_or_now() {
     let g3 = add(&mut memo, range(MINUTE_MS, g1));
     let g4 = add(
         &mut memo,
-        state(FieldDataType::Sketch(SketchAlgorithm::Kll), g3),
+        state(FieldDataType::Sketch(SketchAlgorithm::KLL), g3),
     );
     let g5 = add(
         &mut memo,
@@ -449,7 +449,7 @@ fn a_result_depends_on_the_evaluation_time_under_a_time_range_or_now() {
     );
     let g6 = add(
         &mut memo,
-        state(FieldDataType::Sketch(SketchAlgorithm::Kll), g5),
+        state(FieldDataType::Sketch(SketchAlgorithm::KLL), g5),
     );
     let g7 = add(&mut memo, shift(MINUTE_MS, Some(AtModifier::End), g3));
     let g8 = add(
@@ -644,7 +644,7 @@ fn group_properties_come_from_input_groups() {
     let g3 = add(&mut memo, range(MINUTE_MS, g2));
     let g4 = add(
         &mut memo,
-        state(FieldDataType::Sketch(SketchAlgorithm::Kll), g3),
+        state(FieldDataType::Sketch(SketchAlgorithm::KLL), g3),
     );
     let readout = memo
         .find_or_add_group(Operator::ASAP(ASAPOp::SummaryEstimate {
@@ -698,7 +698,7 @@ fn a_count_sketch_point_count_has_no_sign_a_count_min_one_keeps_it() {
         )
     };
     let count_sketch = point_count(&mut memo, SketchAlgorithm::CountSketch);
-    let count_min = point_count(&mut memo, SketchAlgorithm::Cms);
+    let count_min = point_count(&mut memo, SketchAlgorithm::CountMinSketch);
     // [ts, count, host]: the count is the state's column.
     let value = |group: MemoGroupId| {
         let schema = &memo.groups()[group.0 as usize].group_properties.schema;
@@ -733,7 +733,7 @@ fn a_quantile_outside_the_unit_interval_has_no_sign() {
     let g2 = add(&mut memo, range(MINUTE_MS, g1));
     let kll = add(
         &mut memo,
-        state(FieldDataType::Sketch(SketchAlgorithm::Kll), g2),
+        state(FieldDataType::Sketch(SketchAlgorithm::KLL), g2),
     );
     let read = add(
         &mut memo,
@@ -905,13 +905,12 @@ fn scalar_arithmetic_follows_its_operands_signs() {
 ///
 /// | Group | Expression | value sign |
 /// |---|---|---|
-/// | G4 | `Finalize(SummaryAgg[Rate](neg[1m]))` | `Unknown` (was the weight's `NonPositive`) |
-/// | G4 | `Finalize(SummaryAgg[Increase](neg[1m]))` | `Unknown` |
+/// | G4 | `Finalize[rate](SummaryAgg[Counter](neg[1m]))` | `Unknown` (was the weight's `NonPositive`) |
 /// | G4 | `Finalize(SummaryAgg[IRate](neg[1m]))` | `Unknown` |
 /// | G4 | `Finalize(SummaryAgg[Sum](neg[1m]))` | `NonPositive` |
 /// | G4 | `Finalize(SummaryAgg[Min](neg[1m]))` | `NonPositive` |
 /// | G4 | `Finalize(SummaryAgg[Count](neg[1m]))` | `NonNegative` |
-/// | G4 | `Finalize(SummaryAgg[Rate](latency[1m]))` | `NonNegative` |
+/// | G4 | `Finalize[rate](SummaryAgg[Counter](latency[1m]))` | `NonNegative` |
 #[test]
 fn a_finalized_exact_accumulator_has_its_aggregates_sign() {
     use asap_types::summary_type::ExactKind;
@@ -938,27 +937,168 @@ fn a_finalized_exact_accumulator_has_its_aggregates_sign() {
         let g1 = add(&mut memo, series(metric));
         let g2 = add(&mut memo, range(MINUTE_MS, g1));
         let g3 = add(&mut memo, state(FieldDataType::exact(kind), g2));
+        let counter_readout = (kind == ExactKind::Counter).then_some(CounterReadout::Rate);
         let g4 = add(
             &mut memo,
-            Operator::ASAP(ASAPOp::FinalizeExactAccumulator { child: g3 }),
+            Operator::ASAP(ASAPOp::FinalizeExactAccumulator {
+                child: g3,
+                counter_readout,
+            }),
         );
         signs(&memo, g4)[VALUE]
     };
     for (metric, kind, expected) in [
-        ("neg", ExactKind::Rate, Unknown),
-        ("neg", ExactKind::Increase, Unknown),
+        ("neg", ExactKind::Counter, Unknown),
         ("neg", ExactKind::IRate, Unknown),
         ("neg", ExactKind::Sum, NonPositive),
         ("neg", ExactKind::Min, NonPositive),
         ("neg", ExactKind::Max, NonPositive),
         ("neg", ExactKind::Count, NonNegative),
-        ("latency", ExactKind::Rate, NonNegative),
+        ("latency", ExactKind::Counter, NonNegative),
         ("latency", ExactKind::Sum, NonNegative),
     ] {
         assert_eq!(
             finalized_value_sign(metric, kind),
             expected,
             "{kind:?} over {metric}"
+        );
+    }
+}
+
+/// The value column a `FinalizeExactAccumulator` outputs over an exact
+/// state of `latency[1m]` (`[ts, value Float64, host]`) or `counts[1m]`
+/// (`value` Int64): the aggregate it finalizes to names and types it,
+/// whatever the state's input. A constant input (`SummaryAgg[Max](1.0)`)
+/// and the sample value both finalize so: a grouped `max` over Int64
+/// values is Int64; a per-series one outputs a Float64 `value`.
+#[test]
+fn a_finalized_exact_state_outputs_its_aggregates_value_column() {
+    use asap_types::ir::operator::arguments::Source;
+    use asap_types::summary_type::{ExactKind, SummaryInputExpr, SummaryUpdate};
+    let mut memo = memo();
+    let latency = add(&mut memo, series("latency"));
+    let counts = add(
+        &mut memo,
+        Operator::NonASAP(NonASAPOp::Scan {
+            source: Source::TimeSeries {
+                metric: "counts".into(),
+            },
+            predicates: vec![],
+            schema: Schema::with_time_index(
+                vec![
+                    Field::plain("ts", DataType::Timestamp, false),
+                    Field::plain("value", DataType::Int64, false),
+                    Field::plain("host", DataType::Utf8, false),
+                ],
+                0,
+                vec![],
+            ),
+        }),
+    );
+    let latency = add(&mut memo, range(MINUTE_MS, latency));
+    let counts = add(&mut memo, range(MINUTE_MS, counts));
+    let mut finalized = |rows, kind: ExactKind, weight: SummaryInputExpr, reduction: Reduction| {
+        let state = add(
+            &mut memo,
+            Operator::ASAP(ASAPOp::SummaryAgg {
+                child: rows,
+                summary_type: FieldDataType::exact(kind),
+                input: SummaryUpdate { item: None, weight },
+                reduction,
+                filter: None,
+            }),
+        );
+        let finalize = add(
+            &mut memo,
+            Operator::ASAP(ASAPOp::FinalizeExactAccumulator {
+                child: state,
+                counter_readout: None,
+            }),
+        );
+        memo.groups()[finalize.0 as usize]
+            .group_properties
+            .schema
+            .fields
+            .clone()
+    };
+    let constant = || SummaryInputExpr::Constant(1.0);
+    let sample_value = || SummaryInputExpr::Column(ColumnRef::SampleValue);
+    let everything = || Reduction::by(vec![]);
+    let (float, int) = (DataType::Float64, DataType::Int64);
+    // (rows, kind, input, grouping, the value column: name, type, nullable)
+    for (rows, kind, weight, reduction, (name, dtype, nullable)) in [
+        (
+            latency,
+            ExactKind::Sum,
+            constant(),
+            Reduction::PerEntity,
+            ("value", &float, false),
+        ),
+        (
+            latency,
+            ExactKind::Max,
+            sample_value(),
+            Reduction::PerEntity,
+            ("value", &float, false),
+        ),
+        (
+            latency,
+            ExactKind::Sum,
+            constant(),
+            by_host(),
+            ("sum", &float, false),
+        ),
+        (
+            latency,
+            ExactKind::Max,
+            sample_value(),
+            by_host(),
+            ("max", &float, false),
+        ),
+        // A global extremum is NULL over no rows.
+        (
+            latency,
+            ExactKind::Max,
+            constant(),
+            everything(),
+            ("max", &float, true),
+        ),
+        (
+            latency,
+            ExactKind::Max,
+            sample_value(),
+            everything(),
+            ("max", &float, true),
+        ),
+        (
+            counts,
+            ExactKind::Max,
+            constant(),
+            Reduction::PerEntity,
+            ("value", &float, false),
+        ),
+        (
+            counts,
+            ExactKind::Max,
+            sample_value(),
+            Reduction::PerEntity,
+            ("value", &float, false),
+        ),
+        (
+            counts,
+            ExactKind::Max,
+            constant(),
+            everything(),
+            ("max", &int, true),
+        ),
+    ] {
+        let fields = finalized(rows, kind, weight.clone(), reduction.clone());
+        let value = fields.last().filter(|_| reduction != Reduction::PerEntity);
+        let value = value.or(fields.get(VALUE)).unwrap();
+        assert_eq!(
+            (value.name.as_str(), &value.dtype, value.nullable),
+            (name, &FieldDataType::Plain(dtype.clone()), nullable),
+            "{kind:?} of {weight:?} by {reduction:?} over group {rows:?}"
         );
     }
 }

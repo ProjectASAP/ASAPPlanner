@@ -121,6 +121,7 @@ fn chain_plan(
     }));
     let root = node(Operator::ASAP(ASAPOp::FinalizeExactAccumulator {
         child: merged,
+        counter_readout: None,
     }));
     let (mut dag, nodes) =
         asap_types::test_support::forwarders::physical_asap_dag_at_query_time_with_node_ids(&[
@@ -320,7 +321,7 @@ fn unrestricted_summaries_default_to_the_executors_families() {
         }));
     let kll_only = DeploymentCapabilities {
         supported_summaries: Some(vec![SupportedSummary {
-            summary_type: SketchAlgorithm::Kll,
+            summary_type: SketchAlgorithm::KLL,
             readouts: vec![StatisticKind::Quantile],
         }]),
         ..DeploymentCapabilities::default()

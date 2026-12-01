@@ -59,8 +59,8 @@ fn kll_group(
 /// and a retention cost per ms inflated by those rows).
 #[test]
 fn no_execution_reading_a_producer_costs_less_than_nothing() {
-    let kll = &parameter_list(SketchAlgorithm::Kll)[6];
-    let summary_type = FieldDataType::Sketch(SketchAlgorithm::Kll);
+    let kll = &parameter_list(SketchAlgorithm::KLL)[6];
+    let summary_type = FieldDataType::Sketch(SketchAlgorithm::KLL);
     let mut memo = Memo::new(&DataWorkload::default());
     let scan = scan_group(&mut memo, "m", &[], vec![]);
     let chain = kll_group(
@@ -178,6 +178,7 @@ fn no_execution_reading_a_producer_costs_less_than_nothing() {
         &physical,
         &entries,
         &[(QueryId(0), state), (QueryId(1), newest_day)],
+        asap_types::deployment_capabilities::FinalResultsCache::NotCached,
     );
     let costs = execution_costs(
         &physical,
@@ -193,7 +194,9 @@ fn no_execution_reading_a_producer_costs_less_than_nothing() {
             .edges()
             .iter()
             .filter(|edge| selectable.executions()[edge.producer].candidate == v)
-            .filter_map(|edge| edge_retention_need_ms(&physical, &entries, edge.edge))
+            .filter_map(|edge| {
+                edge_retention_need_ms(&physical, selectable.retained_span_ms_of_query(), edge.edge)
+            })
             .min()
             .unwrap_or(0);
         costs.retention_cost_per_second(v, least_need_ms)

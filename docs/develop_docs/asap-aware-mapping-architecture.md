@@ -28,7 +28,8 @@ in `asap-integration-tests` (`crate_graph`) checks these edges with
 | `asap-stage3-plan-selection` (`crates/stage3-plan-selection`) | Stage 3: `select_plan` over Stage 2's output; costs each candidate and selectable edge with `asap-cost`, selects with the baseline MILP and builds the plan (`PhysicalASAPDAG`) |
 | `asap-planner` (`crates/planner`) | The facade: `e2e_plan` runs Stage 0, then the optimization pass (`Stage1ToStage3Pass` by default), which orchestrates Stages 1–3 (`run_planning`); the planning models (`PlanningModels`) and the `OptimizationPass` trait |
 | `asap-executor` (`crates/executor`) | Stage 4, the reference executor: operators and summary kernels over `asap_sketchlib`; it runs a `PhysicalASAPDAG` |
-| `asap-devtools` | `asap_planner` and the other inspection tools and the candidate labels |
+| `asap-planner-cli` (`crates/planner-cli`) | `asap_planner` and its output: the stage text, the JSON document and the candidate labels |
+| `asap-devtools` | The inspection tools: corpus coverage, the planner fuzzer, the benchmark lane |
 
 ```text
 asap-types ◄── frontends (Stage 0)
@@ -64,8 +65,10 @@ PhysicalASAPMemoCandidates (operator nodes per timing/materialization + pruned_c
 pruned_candidates and the selection MILP's size and time
 ```
 
-`asap_planner::run_planning` runs all of it over lowered roots: Pass 1, then
-Pass 2, Stage 2 and Stage 3, which builds the selected plan.
+`asap_planner::run_planning` runs all of it over lowered roots: Stage 0's
+hash-consing, Pass 1, Pass 2, Stage 2 and Stage 3, which builds the selected
+plan. The [design overview](../design_docs/architecture/README.md#key-types-through-the-stages)
+continues the chain to `installable_plan_of` and the executor.
 It returns every stage's output (`PlanningRun`); `Stage1ToStage3Pass` is the
 same pipeline behind the `OptimizationPass` trait.
 
@@ -130,6 +133,6 @@ No stage caps the candidates it plans, and neither does `asap_planner`.
   the design document's examples through every stage;
   `reuse_rules.rs`, `deployment_exclusions.rs`, `physical_properties_e2e.rs`
   and `pass1_candidates.rs` cover single rules end to end.
-- `crates/devtools/tests/asap_planner.rs` checks the stage document and the
+- `crates/planner-cli/tests/asap_planner.rs` checks the stage document and the
   committed viewer examples; `asap_planner_acceptance.rs` checks
   `--run-until` and the refused flags.

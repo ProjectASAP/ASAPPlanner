@@ -16,6 +16,7 @@ members = [
     "crates/metricsql-common-parser-support",
     "crates/frontend-sql",
     "crates/planner",
+    "crates/planner-cli",
     "crates/devtools",
     "crates/integration-tests",
 ]
@@ -27,13 +28,14 @@ resolver = "2"
 arrow = { version = "58.4", default-features = false }
 # The hasher Arrow already uses, for the executor's hot interning maps.
 ahash = { version = "0.8", default-features = false, features = ["std", "runtime-rng"] }
-# main after release 0.4.0 (eb04e7f): #245 (checked f64 updates, heap
-# rescoring), #246 (KLL lazy-buffer follow-ups), #247 (Count Sketch stack
-# medians), #248 (`DdSketch::quantile_interpolated`), #249 (`memory_bytes` and
-# `estimated_memory_bytes`; KMV without `experimental`), #251 (the public
-# capability table) and #254 (Planner names in that table). Moves to 0.4.1
-# once that is released.
-asap_sketchlib = { git = "https://github.com/ProjectASAP/asap_sketchlib", rev = "21b63578c2e612e153f5aaa4d3848f1035a13c60" }
+# main at c5f7866 (through #272): sketch analytics (#262), the full-name
+# `SketchAlgorithm` variants (#260), the DDSketch, Bloom, Space-Saving and
+# HLL-HIP states without exact side fields (#252, #256-#259), and what the
+# executor needs: `Kll::shrink_to_fit` (#267), `DdSketch::shrink_to_fit`
+# (#270), the zero-copy sketch views its mapped state columns read (#271),
+# DDSketch indexable bounds computed once (#273), and sealed DDSketch stores
+# with `u32` counts (#272).
+asap_sketchlib = { git = "https://github.com/ProjectASAP/asap_sketchlib", rev = "c5f786637766461532d5ee310436cae8bb61d152" }
 
 [profile.dev]
 # Backtraces and profilers keep file:line; full variable info is opt-in via

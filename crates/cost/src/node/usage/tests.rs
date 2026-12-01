@@ -51,28 +51,43 @@ fn a_merge_over_a_chain_s_windows_outputs_one_state_per_group() {
     let chain_output = ProducerOutput {
         payload: &chain.payload,
         output_schema: &chain.output_schema,
-        output: EdgeStatistics {
-            rows: 1_000,
-            bytes: 16_000,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 1_000,
+                bytes: 16_000,
+            },
+            sources: BTreeSet::new(),
+            family: StateFamily::Exact(&ExactKind::Sum),
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: Some(60_000),
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: BTreeSet::new(),
-        family: StateFamily::Exact(&ExactKind::Sum),
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: Some(60_000),
-        raw_rows_span_ms: None,
-        state_input_rows: None,
     };
     let windows = node(Payload::NonASAP(NonASAPOp::TimeRange {
         range: Duration::from_secs(300),
         kind: TimeRangeKind::Range,
         child: 0,
     }));
-    let windows_usage =
-        node_resource_usage_and_cost(&windows, &[chain_output], (1, 1.0), None, &data, &settings)
-            .unwrap();
-    assert_eq!(windows_usage.output.rows, 5_000);
-    assert_eq!(windows_usage.tumbling_windows, 5);
+    let windows_usage = node_resource_usage_and_cost(
+        &windows,
+        &[chain_output],
+        (1, 1.0),
+        None,
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(windows_usage.output_facts.statistics.rows, 5_000);
+    assert_eq!(windows_usage.output_facts.tumbling_windows, 5.0);
     let merge = node(Payload::ASAP(ASAPOp::SummaryMerge {
         children: vec![0],
         group_by: None,
@@ -82,12 +97,13 @@ fn a_merge_over_a_chain_s_windows_outputs_one_state_per_group() {
         &[produced(&windows, &windows_usage)],
         (1, 1.0),
         None,
+        None,
         &data,
         &settings,
     )
     .unwrap();
-    assert_eq!(merge_usage.output.rows, 1_000);
-    assert_eq!(merge_usage.output.bytes, 16_000);
+    assert_eq!(merge_usage.output_facts.statistics.rows, 1_000);
+    assert_eq!(merge_usage.output_facts.statistics.bytes, 16_000);
     assert!(
         merge_usage
             .cost
@@ -152,28 +168,43 @@ fn an_operator_keeping_its_input_window_over_a_chain_or_its_windows_selects_what
         let mut below = ProducerOutput {
             payload: &chain.payload,
             output_schema: &chain.output_schema,
-            output: EdgeStatistics {
-                rows: 1_000,
-                bytes: 16_000,
+            output_facts: OutputFacts {
+                statistics: EdgeStatistics {
+                    rows: 1_000,
+                    bytes: 16_000,
+                },
+                sources: BTreeSet::new(),
+                family: StateFamily::Exact(&ExactKind::Sum),
+                unchanged_columns: BTreeSet::new(),
+                tumbling_windows: 1.0,
+                chain_tumbling_window_width_ms: Some(60_000),
+                raw_rows_span_ms: None,
+                raw_rows_per_ms: None,
+                folded_per_row: None,
+                raw_rows_short_of_range: None,
+                state_data_span_ms: None,
+                raw_rows_shifted_back_ms: 0,
+                states_last_merged: false,
+                state_input_rows: None,
             },
-            sources: BTreeSet::new(),
-            family: StateFamily::Exact(&ExactKind::Sum),
-            unchanged_columns: BTreeSet::new(),
-            tumbling_windows: 1,
-            chain_tumbling_window_width_ms: Some(60_000),
-            raw_rows_span_ms: None,
-            state_input_rows: None,
         };
         for &step in path {
-            let usage =
-                node_resource_usage_and_cost(step, &[below], (1, 1.0), None, &data, &settings)
-                    .unwrap();
+            let usage = node_resource_usage_and_cost(
+                step,
+                &[below],
+                (1, 1.0),
+                None,
+                None,
+                &data,
+                &settings,
+            )
+            .unwrap();
             below = produced(step, &usage);
         }
         let usage =
-            node_resource_usage_and_cost(&merge, &[below], (1, 1.0), None, &data, &settings)
+            node_resource_usage_and_cost(&merge, &[below], (1, 1.0), None, None, &data, &settings)
                 .unwrap();
-        (usage.cost.detail, usage.output)
+        (usage.cost.detail, usage.output_facts.statistics)
     };
     let direct = merge_over(&[&range]);
     assert!(
@@ -204,39 +235,156 @@ fn a_merge_over_a_chain_s_windows_is_costed_by_the_chain_s_family() {
     let windows_output = ProducerOutput {
         payload: &windows.payload,
         output_schema: &windows.output_schema,
-        output: EdgeStatistics {
-            rows: 5_000,
-            bytes: 5_000 * 4_096,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 5_000,
+                bytes: 5_000 * 4_096,
+            },
+            sources: BTreeSet::new(),
+            family: StateFamily::None,
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 5.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: BTreeSet::new(),
-        family: StateFamily::None,
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 5,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: None,
     };
     let mut merge = node(Payload::ASAP(ASAPOp::SummaryMerge {
         children: vec![0],
         group_by: None,
     }));
     merge.parameters = Some(SketchParams::DDSketch { alpha: 0.01 });
-    let merge_usage =
-        node_resource_usage_and_cost(&merge, &[windows_output], (1, 1.0), None, &data, &settings)
-            .unwrap();
+    let merge_usage = node_resource_usage_and_cost(
+        &merge,
+        &[windows_output],
+        (1, 1.0),
+        None,
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
     assert!(matches!(
-        merge_usage.family,
+        merge_usage.output_facts.family,
         StateFamily::Sketch(SketchParams::DDSketch { .. })
     ));
     assert_eq!(
         merge_usage.cpu_ops_per_second,
         5_000.0 * crate::node::operations_per_unit::DDSKETCH_MERGE_OPERATIONS_PER_STATE
-            + crate::node::operations_per_unit::merge_output_terms(merge_usage.family, 1_000)
-                .operations()
+            + crate::node::operations_per_unit::merge_output_terms(
+                merge_usage.output_facts.family,
+                1_000
+            )
+            .operations()
     );
 }
 
-/// A merge over a time range of a Rate chain's windows reads Rate
+/// A `Project` or `Filter` over merged KLL states passes them on
+/// unchanged: its states keep the KLL family and stay merged, so an
+/// estimate reading them is costed as a KLL quantile over sorted levels,
+/// as over the merge itself, and each row holds only the columns it keeps
+/// beside its state (a `Project` dropping `job` drops its 16 bytes).
+#[test]
+fn a_project_or_filter_over_states_passes_their_family_on() {
+    let settings = CostInputs::default();
+    let data = DataWorkload::default();
+    let kll = SketchParams::Kll { k: 547 };
+    let state_field = Field {
+        name: "state".into(),
+        dtype: FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::KLL),
+        nullable: false,
+    };
+    let states = PhysicalASAPDAGNode {
+        output_schema: Schema {
+            fields: vec![
+                state_field.clone(),
+                Field::plain("job", asap_types::ir::schema::DataType::Utf8, false),
+            ],
+            ..Schema::default()
+        },
+        ..node(Payload::ASAP(ASAPOp::SummaryMerge {
+            children: vec![0],
+            group_by: None,
+        }))
+    };
+    let states_output = ProducerOutput {
+        payload: &states.payload,
+        output_schema: &states.output_schema,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 1_000,
+                bytes: 1_000 * 4_844,
+            },
+            sources: BTreeSet::new(),
+            family: StateFamily::Sketch(&kll),
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: true,
+            state_input_rows: None,
+        },
+    };
+    for passing in [
+        Payload::NonASAP(NonASAPOp::Project {
+            cols: Vec::new(),
+            child: 0,
+        }),
+        Payload::NonASAP(NonASAPOp::Filter {
+            pred: asap_types::ir::scalar::Predicate(asap_types::ir::ScalarExpr::Literal(
+                asap_types::ir::scalar::ScalarValue::Boolean(true),
+            )),
+            child: 0,
+        }),
+    ] {
+        let mut passing = node(passing);
+        // Without `job`, as a `Project` keeping only the state.
+        passing.output_schema = Schema {
+            fields: vec![state_field.clone()],
+            ..Schema::default()
+        };
+        let usage = node_resource_usage_and_cost(
+            &passing,
+            std::slice::from_ref(&states_output),
+            (1, 1.0),
+            None,
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap();
+        let name = passing.payload.kind_name();
+        assert!(
+            matches!(
+                usage.output_facts.family,
+                StateFamily::Sketch(SketchParams::Kll { .. })
+            ),
+            "{name}"
+        );
+        // Merged states stay merged: an estimate over them reads sorted
+        // levels.
+        assert!(usage.output_facts.states_last_merged, "{name}");
+        // The same 4,828-byte states, without `job`'s 16 bytes a row.
+        assert_eq!(
+            usage.output_facts.statistics.bytes,
+            1_000 * (4_844 - 16),
+            "{name}"
+        );
+    }
+}
+
+/// A merge over a time range of a counter chain's windows reads counter
 /// accumulator states, though the time range has no family and the merge
 /// no θ: its output's state column names the family, so each of the 5,000
 /// states read costs a counter-increase merge (350 operations), not a
@@ -253,17 +401,25 @@ fn a_merge_over_a_rate_chain_s_windows_is_costed_by_the_rate_accumulator() {
     let windows_output = ProducerOutput {
         payload: &windows.payload,
         output_schema: &windows.output_schema,
-        output: EdgeStatistics {
-            rows: 5_000,
-            bytes: 5_000 * asap_types::summary_type::EXACT_ACCUMULATOR_STATE_BYTES,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 5_000,
+                bytes: 5_000 * asap_types::summary_type::ExactKind::Counter.sealed_state_bytes(),
+            },
+            sources: BTreeSet::new(),
+            family: StateFamily::None,
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 5.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: BTreeSet::new(),
-        family: StateFamily::None,
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 5,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: None,
     };
     let mut merge = node(Payload::ASAP(ASAPOp::SummaryMerge {
         children: vec![0],
@@ -271,18 +427,31 @@ fn a_merge_over_a_rate_chain_s_windows_is_costed_by_the_rate_accumulator() {
     }));
     merge.output_schema = Schema::new(vec![Field::new(
         "state",
-        FieldDataType::ExactAggregate(ExactKind::Rate, ExactParams::Rate),
+        FieldDataType::ExactAggregate(ExactKind::Counter, ExactParams::Counter),
         false,
     )]);
-    let merge_usage =
-        node_resource_usage_and_cost(&merge, &[windows_output], (1, 1.0), None, &data, &settings)
-            .unwrap();
-    assert_eq!(merge_usage.family, StateFamily::Exact(&ExactKind::Rate));
+    let merge_usage = node_resource_usage_and_cost(
+        &merge,
+        &[windows_output],
+        (1, 1.0),
+        None,
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(
+        merge_usage.output_facts.family,
+        StateFamily::Exact(&ExactKind::Counter)
+    );
     assert_eq!(
         merge_usage.cpu_ops_per_second,
         5_000.0 * crate::node::operations_per_unit::COUNTER_MERGE_OPERATIONS_PER_STATE
-            + crate::node::operations_per_unit::merge_output_terms(merge_usage.family, 1_000)
-                .operations()
+            + crate::node::operations_per_unit::merge_output_terms(
+                merge_usage.output_facts.family,
+                1_000
+            )
+            .operations()
     );
 }
 
@@ -312,17 +481,25 @@ fn raw_rows<'a>(
     ProducerOutput {
         payload: &producer.payload,
         output_schema: &producer.output_schema,
-        output: EdgeStatistics {
-            rows,
-            bytes: rows * 48,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows,
+                bytes: rows * 48,
+            },
+            sources: BTreeSet::from([metric]),
+            family: StateFamily::None,
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: Some(span_ms),
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: BTreeSet::from([metric]),
-        family: StateFamily::None,
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: Some(span_ms),
-        state_input_rows: None,
     }
 }
 
@@ -344,7 +521,7 @@ fn per_series_carrying_job(state_type: Option<FieldDataType>) -> Schema {
     Schema::new(fields)
 }
 
-/// A per-series Rate chain carrying `job` in 300 s windows at ingestion
+/// A per-series counter chain carrying `job` in 300 s windows at ingestion
 /// time over 1,000 series of `requests_total`: measured 106.3 ns per
 /// arriving row at 1 Hz and 87.6 at 10 Hz (a stored-only plan's ingestion
 /// CPU over its rows), 1.21x; an earlier run measured 125.6 and 85.7, as 1 Hz
@@ -356,7 +533,7 @@ fn per_series_carrying_job(state_type: Option<FieldDataType>) -> Schema {
 #[test]
 fn an_ingestion_time_chain_costs_more_per_row_at_a_lower_sample_rate() {
     let settings = CostInputs::default();
-    let rate = FieldDataType::ExactAggregate(ExactKind::Rate, ExactParams::Rate);
+    let rate = FieldDataType::ExactAggregate(ExactKind::Counter, ExactParams::Counter);
     let scan = node(metric_scan("requests_total"));
     let chain = PhysicalASAPDAGNode {
         retention_ms: Some(300_000),
@@ -378,6 +555,7 @@ fn an_ingestion_time_chain_costs_more_per_row_at_a_lower_sample_rate() {
             &chain,
             &[raw_rows(&scan, "requests_total", rows_per_second, 1_000)],
             (1, 1.0),
+            None,
             None,
             &thousand_series_sampled_every(sample_interval_ms),
             &settings,
@@ -442,6 +620,7 @@ fn a_per_series_aggregate_costs_more_per_row_at_a_lower_sample_rate() {
             &[raw_rows(&range, "latency", rows, 300_000)],
             (1, 1.0),
             None,
+            None,
             &thousand_series_sampled_every(sample_interval_ms),
             &settings,
         )
@@ -487,6 +666,7 @@ fn a_grouping_visits_each_group_once_per_raw_batch_of_the_declared_width() {
             &[raw_rows(&range, "latency", 300_000, 300_000)],
             (1, 1.0),
             None,
+            None,
             &thousand_series_sampled_every(1_000),
             &settings,
         )
@@ -500,7 +680,7 @@ fn a_grouping_visits_each_group_once_per_raw_batch_of_the_declared_width() {
     );
 }
 
-/// A per-series exact Rate carrying `job`, built at query time from 5 min
+/// A per-series exact counter carrying `job`, built at query time from 5 min
 /// of 1,000 series of `requests_total`, measures 85.9 ns per row at 1 Hz
 /// and 68.8 at 10 Hz (1.25x): its update is the same per row, and it visits
 /// each series' state once per 10 s raw batch. Charged per row alone, both
@@ -508,7 +688,7 @@ fn a_grouping_visits_each_group_once_per_raw_batch_of_the_declared_width() {
 #[test]
 fn a_query_time_rate_build_costs_more_per_row_at_a_lower_sample_rate() {
     let settings = CostInputs::default();
-    let rate = FieldDataType::ExactAggregate(ExactKind::Rate, ExactParams::Rate);
+    let rate = FieldDataType::ExactAggregate(ExactKind::Counter, ExactParams::Counter);
     let range = node(Payload::NonASAP(NonASAPOp::TimeRange {
         range: Duration::from_secs(300),
         kind: TimeRangeKind::Range,
@@ -530,6 +710,7 @@ fn a_query_time_rate_build_costs_more_per_row_at_a_lower_sample_rate() {
             &build,
             &[raw_rows(&range, "requests_total", rows, 300_000)],
             (1, 1.0),
+            None,
             None,
             &thousand_series_sampled_every(sample_interval_ms),
             &settings,
@@ -575,17 +756,25 @@ fn a_query_time_chain_pays_the_time_range_over_the_rows_it_reads() {
     let rows = ProducerOutput {
         payload: &scan.payload,
         output_schema: &scan.output_schema,
-        output: EdgeStatistics {
-            rows: 36_000,
-            bytes: 36_000 * 16,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 36_000,
+                bytes: 36_000 * 16,
+            },
+            sources: BTreeSet::new(),
+            family: StateFamily::None,
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: BTreeSet::new(),
-        family: StateFamily::None,
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: None,
     };
     let chain = PhysicalASAPDAGNode {
         retention_ms: Some(300_000),
@@ -599,7 +788,8 @@ fn a_query_time_chain_pays_the_time_range_over_the_rows_it_reads() {
         }))
     };
     let usage =
-        node_resource_usage_and_cost(&chain, &[rows], (1, 1.0), None, &data, &settings).unwrap();
+        node_resource_usage_and_cost(&chain, &[rows], (1, 1.0), None, None, &data, &settings)
+            .unwrap();
     assert_eq!(
         usage.cpu_ops_per_second,
         36_000.0 * (EXACT_UPDATE_OPERATIONS_PER_ROW + TIME_RANGE_OPERATIONS_PER_ROW)
@@ -624,9 +814,9 @@ fn a_grouping_counts_raw_batches_from_the_time_its_input_spans() {
     let data = thousand_series_sampled_every(1_000);
     let scan = node(metric_scan("latency"));
     let scan_usage =
-        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(300_000), &data, &settings)
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(300_000), None, &data, &settings)
             .unwrap();
-    assert_eq!(scan_usage.output.rows, 300_000);
+    assert_eq!(scan_usage.output_facts.statistics.rows, 300_000);
     let filter = node(Payload::NonASAP(NonASAPOp::Filter {
         pred: Predicate(ScalarExpr::Literal(ScalarValue::Boolean(true))),
         child: 0,
@@ -636,6 +826,7 @@ fn a_grouping_counts_raw_batches_from_the_time_its_input_spans() {
         &[produced(&scan, &scan_usage)],
         (1, 1.0),
         None,
+        None,
         &data,
         &settings,
     )
@@ -643,8 +834,8 @@ fn a_grouping_counts_raw_batches_from_the_time_its_input_spans() {
     // The filter keeps a tenth of the rows; the cost model passes every
     // row on, so the test sets what it keeps.
     let mut kept = produced(&filter, &filter_usage);
-    kept.output.rows = 30_000;
-    kept.output.bytes /= 10;
+    kept.output_facts.statistics.rows = 30_000;
+    kept.output_facts.statistics.bytes /= 10;
     let aggregate = node(Payload::NonASAP(NonASAPOp::Aggregate {
         reduction: Reduction::PerEntity,
         measures: vec![AggIntent::Max { col: None }],
@@ -653,8 +844,9 @@ fn a_grouping_counts_raw_batches_from_the_time_its_input_spans() {
         having: None,
         child: 0,
     }));
-    let usage = node_resource_usage_and_cost(&aggregate, &[kept], (1, 1.0), None, &data, &settings)
-        .unwrap();
+    let usage =
+        node_resource_usage_and_cost(&aggregate, &[kept], (1, 1.0), None, None, &data, &settings)
+            .unwrap();
     assert!(
         usage.cost.detail.contains(", 30000 group visits"),
         "{}",
@@ -676,14 +868,24 @@ fn a_sort_limit_dedup_and_concat_pass_on_the_time_their_raw_rows_span() {
     let data = thousand_series_sampled_every(1_000);
     let scan = node(metric_scan("latency"));
     let scan_usage =
-        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(300_000), &data, &settings)
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(300_000), None, &data, &settings)
             .unwrap();
     let short_scan_usage =
-        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(60_000), &data, &settings).unwrap();
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(60_000), None, &data, &settings)
+            .unwrap();
     let span_of = |payload: Payload, producers: Vec<ProducerOutput<'_>>| {
-        node_resource_usage_and_cost(&node(payload), &producers, (1, 1.0), None, &data, &settings)
-            .unwrap()
-            .raw_rows_span_ms
+        node_resource_usage_and_cost(
+            &node(payload),
+            &producers,
+            (1, 1.0),
+            None,
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap()
+        .output_facts
+        .raw_rows_span_ms
     };
     let raw = || produced(&scan, &scan_usage);
     for payload in [
@@ -732,7 +934,7 @@ fn a_sort_limit_dedup_and_concat_pass_on_the_time_their_raw_rows_span() {
         child: 0,
     }));
     let aggregate_usage =
-        node_resource_usage_and_cost(&aggregate, &[raw()], (1, 1.0), None, &data, &settings)
+        node_resource_usage_and_cost(&aggregate, &[raw()], (1, 1.0), None, None, &data, &settings)
             .unwrap();
     assert_eq!(
         span_of(
@@ -753,16 +955,16 @@ fn a_query_time_chain_sizes_its_windows_from_the_time_its_input_spans() {
     let data = thousand_series_sampled_every(1_000);
     let scan = node(metric_scan("latency"));
     let scan_usage =
-        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(300_000), &data, &settings)
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(300_000), None, &data, &settings)
             .unwrap();
     let mut kept = produced(&scan, &scan_usage);
-    kept.output.rows = 30_000;
-    kept.output.bytes /= 10;
+    kept.output_facts.statistics.rows = 30_000;
+    kept.output_facts.statistics.bytes /= 10;
     let chain = PhysicalASAPDAGNode {
         retention_ms: Some(300_000),
         ..node(Payload::ASAP(ASAPOp::SummaryTumblingWindowChain {
             child: 0,
-            summary_type: FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::Kll),
+            summary_type: FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::KLL),
             input: SummaryUpdate::column(ColumnRef::SampleValue),
             reduction: Reduction::PerEntity,
             filter: None,
@@ -774,9 +976,13 @@ fn a_query_time_chain_sizes_its_windows_from_the_time_its_input_spans() {
         ..chain
     };
     let usage =
-        node_resource_usage_and_cost(&chain, &[kept], (1, 1.0), None, &data, &settings).unwrap();
+        node_resource_usage_and_cost(&chain, &[kept], (1, 1.0), None, None, &data, &settings)
+            .unwrap();
     assert_eq!(
-        usage.state_input_rows.and_then(|rows| rows.rows_per_state),
+        usage
+            .output_facts
+            .state_input_rows
+            .and_then(|rows| rows.rows_per_state()),
         Some(6)
     );
 }
@@ -803,7 +1009,7 @@ fn a_merge_reading_one_state_per_group_passes_it_through() {
         let state_bytes = crate::node::state_bytes::sketch_state_bytes(
             &parameters,
             StateInputRows {
-                rows_per_state: Some(100),
+                folded_rows_per_state: Some((100) as f64),
                 non_negative: true,
                 value_magnitude_range: None,
                 distinct_values: None,
@@ -812,22 +1018,30 @@ fn a_merge_reading_one_state_per_group_passes_it_through() {
         let one_window = ProducerOutput {
             payload: &window.payload,
             output_schema: &window.output_schema,
-            output: EdgeStatistics {
-                rows: 1_000,
-                bytes: 1_000 * state_bytes,
+            output_facts: OutputFacts {
+                statistics: EdgeStatistics {
+                    rows: 1_000,
+                    bytes: 1_000 * state_bytes,
+                },
+                sources: BTreeSet::new(),
+                family: StateFamily::None,
+                unchanged_columns: BTreeSet::new(),
+                tumbling_windows: 1.0,
+                chain_tumbling_window_width_ms: None,
+                raw_rows_span_ms: None,
+                raw_rows_per_ms: None,
+                folded_per_row: None,
+                raw_rows_short_of_range: None,
+                state_data_span_ms: None,
+                raw_rows_shifted_back_ms: 0,
+                states_last_merged: false,
+                state_input_rows: Some(StateInputRows {
+                    folded_rows_per_state: Some((100) as f64),
+                    non_negative: true,
+                    value_magnitude_range: None,
+                    distinct_values: None,
+                }),
             },
-            sources: BTreeSet::new(),
-            family: StateFamily::None,
-            unchanged_columns: BTreeSet::new(),
-            tumbling_windows: 1,
-            chain_tumbling_window_width_ms: None,
-            raw_rows_span_ms: None,
-            state_input_rows: Some(StateInputRows {
-                rows_per_state: Some(100),
-                non_negative: true,
-                value_magnitude_range: None,
-                distinct_values: None,
-            }),
         };
         let merge = PhysicalASAPDAGNode {
             parameters: Some(parameters.clone()),
@@ -836,9 +1050,16 @@ fn a_merge_reading_one_state_per_group_passes_it_through() {
                 group_by: None,
             }))
         };
-        let usage =
-            node_resource_usage_and_cost(&merge, &[one_window], (1, 1.0), None, &data, &settings)
-                .unwrap();
+        let usage = node_resource_usage_and_cost(
+            &merge,
+            &[one_window],
+            (1, 1.0),
+            None,
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap();
         let charged_ms = usage.work_ms_per_execution;
         assert!(
             (0.8..=1.25).contains(&(measured_ms / charged_ms)),
@@ -891,7 +1112,7 @@ fn sql_aggregate_operations_per_row(
     };
     let mut rows = raw_rows(&range, "t", 300_000, 300_000);
     rows.output_schema = &range.output_schema;
-    rows.unchanged_columns = ["job", "region", "instance", "user_id", "value"].into();
+    rows.output_facts.unchanged_columns = ["job", "region", "instance", "user_id", "value"].into();
     let names = measures.iter().map(|_| String::new()).collect();
     let aggregate = node(Payload::NonASAP(NonASAPOp::Aggregate {
         reduction: Reduction::by(keys),
@@ -901,8 +1122,9 @@ fn sql_aggregate_operations_per_row(
         having: None,
         child: 0,
     }));
-    let usage = node_resource_usage_and_cost(&aggregate, &[rows], (1, 1.0), None, &data, &settings)
-        .unwrap();
+    let usage =
+        node_resource_usage_and_cost(&aggregate, &[rows], (1, 1.0), None, None, &data, &settings)
+            .unwrap();
     usage.cpu_ops_per_second / 300_000.0
 }
 
@@ -1053,7 +1275,7 @@ fn http_distinct_count_operations_per_row(
     };
     let mut input = raw_rows(&range, "http", rows, rows / 10);
     input.output_schema = &range.output_schema;
-    input.unchanged_columns = ["region", "service", "instance", "user_id"].into();
+    input.output_facts.unchanged_columns = ["region", "service", "instance", "user_id"].into();
     let aggregate = node(Payload::NonASAP(NonASAPOp::Aggregate {
         reduction: Reduction::by(keys),
         measures: vec![AggIntent::Cardinality { cols: vec![4] }],
@@ -1063,7 +1285,7 @@ fn http_distinct_count_operations_per_row(
         child: 0,
     }));
     let usage =
-        node_resource_usage_and_cost(&aggregate, &[input], (1, 1.0), None, &data, &settings)
+        node_resource_usage_and_cost(&aggregate, &[input], (1, 1.0), None, None, &data, &settings)
             .unwrap();
     usage.cpu_ops_per_second / rows as f64
 }
@@ -1152,19 +1374,21 @@ fn a_kmv_build_costs_per_retained_hash_it_compares() {
     for (keys, k, measured) in [(vec![], 4_323, 329.0), (vec![2], 26_656, 8_357.0)] {
         let mut rows = raw_rows(&range, "t", 300_000, 300_000);
         rows.output_schema = &range.output_schema;
-        rows.unchanged_columns = ["job", "region", "instance", "user_id", "value"].into();
+        rows.output_facts.unchanged_columns =
+            ["job", "region", "instance", "user_id", "value"].into();
         let build = PhysicalASAPDAGNode {
             parameters: Some(SketchParams::Kmv { k }),
             ..node(Payload::ASAP(ASAPOp::SummaryAgg {
                 child: 0,
-                summary_type: FieldDataType::Sketch(SketchAlgorithm::Kmv),
+                summary_type: FieldDataType::Sketch(SketchAlgorithm::KMV),
                 input: SummaryUpdate::column(ColumnRef::Named("user_id".into())),
                 reduction: Reduction::by(keys.clone()),
                 filter: None,
             }))
         };
-        let usage = node_resource_usage_and_cost(&build, &[rows], (1, 1.0), None, &data, &settings)
-            .unwrap();
+        let usage =
+            node_resource_usage_and_cost(&build, &[rows], (1, 1.0), None, None, &data, &settings)
+                .unwrap();
         let charged = usage.cpu_ops_per_second / 300_000.0;
         assert!(
             (0.75..=1.33).contains(&(charged / measured)),
@@ -1193,7 +1417,7 @@ fn user_id_sketch_detail(
     };
     let mut rows = raw_rows(&range, "t", 300_000, 300_000);
     rows.output_schema = &range.output_schema;
-    rows.unchanged_columns = ["job", "region", "instance", "user_id", "value"].into();
+    rows.output_facts.unchanged_columns = ["job", "region", "instance", "user_id", "value"].into();
     let summary_type = FieldDataType::Sketch(algorithm);
     let input = SummaryUpdate::column(ColumnRef::Named("user_id".into()));
     let reduction = Reduction::by(vec![]);
@@ -1218,7 +1442,7 @@ fn user_id_sketch_detail(
             }
         }))
     };
-    node_resource_usage_and_cost(&build, &[rows], (1, 1.0), None, &data, &settings)
+    node_resource_usage_and_cost(&build, &[rows], (1, 1.0), None, None, &data, &settings)
         .unwrap()
         .cost
         .detail
@@ -1241,7 +1465,7 @@ fn an_operation_count_prints_to_three_decimals() {
 #[test]
 fn a_build_detail_prints_its_operations_per_row_to_three_decimals() {
     use asap_types::summary_type::SketchAlgorithm;
-    let detail = user_id_sketch_detail(SketchParams::Kmv { k: 4_323 }, SketchAlgorithm::Kmv, false);
+    let detail = user_id_sketch_detail(SketchParams::Kmv { k: 4_323 }, SketchAlgorithm::KMV, false);
     assert!(detail.contains("300000 rows x 304.926 ops"), "{detail}");
 }
 
@@ -1250,7 +1474,7 @@ fn a_build_detail_prints_its_operations_per_row_to_three_decimals() {
 #[test]
 fn a_chain_detail_prints_its_operations_per_row_to_three_decimals() {
     use asap_types::summary_type::SketchAlgorithm;
-    let detail = user_id_sketch_detail(SketchParams::Kmv { k: 4_323 }, SketchAlgorithm::Kmv, true);
+    let detail = user_id_sketch_detail(SketchParams::Kmv { k: 4_323 }, SketchAlgorithm::KMV, true);
     assert!(detail.contains("300000 rows x 714.976 ops"), "{detail}");
 }
 
@@ -1261,7 +1485,7 @@ fn a_state_allocation_prints_to_three_decimals() {
     use asap_types::summary_type::SketchAlgorithm;
     let detail = user_id_sketch_detail(
         SketchParams::Cms { width: 7, depth: 1 },
-        SketchAlgorithm::Cms,
+        SketchAlgorithm::CountMinSketch,
         false,
     );
     assert!(
@@ -1301,19 +1525,20 @@ fn a_kmv_build_charges_its_measured_time_per_row() {
     ] {
         let mut input = raw_rows(&range, "t", rows, 300_000);
         input.output_schema = &range.output_schema;
-        input.unchanged_columns = ["job", "region", "instance", "user_id", "value"].into();
+        input.output_facts.unchanged_columns =
+            ["job", "region", "instance", "user_id", "value"].into();
         let build = PhysicalASAPDAGNode {
             parameters: Some(SketchParams::Kmv { k }),
             ..node(Payload::ASAP(ASAPOp::SummaryAgg {
                 child: 0,
-                summary_type: FieldDataType::Sketch(SketchAlgorithm::Kmv),
+                summary_type: FieldDataType::Sketch(SketchAlgorithm::KMV),
                 input: SummaryUpdate::column(ColumnRef::Named("user_id".into())),
                 reduction: Reduction::by(keys.clone()),
                 filter: None,
             }))
         };
         let usage =
-            node_resource_usage_and_cost(&build, &[input], (1, 1.0), None, &data, &settings)
+            node_resource_usage_and_cost(&build, &[input], (1, 1.0), None, None, &data, &settings)
                 .unwrap();
         let charged = usage.cpu_ops_per_second / rows as f64;
         assert!(
@@ -1349,7 +1574,7 @@ fn a_kmv_merge_charges_its_measured_time_per_state() {
     ] {
         let parameters = SketchParams::Kmv { k };
         let input_rows = StateInputRows {
-            rows_per_state: Some(rows),
+            folded_rows_per_state: Some((rows) as f64),
             distinct_values: Some(users),
             ..StateInputRows::UNKNOWN
         };
@@ -1377,13 +1602,13 @@ fn a_kmv_merge_charges_its_measured_time_per_state() {
 fn a_kmv_merge_of_states_with_unknown_rows_retains_at_most_the_column_s_values() {
     use crate::node::operations_per_unit::merge_terms_per_state;
     let parameters = SketchParams::Kmv { k: 4_323 };
-    let charge = |rows_per_state, distinct_values| {
+    let charge = |rows_per_state: Option<u64>, distinct_values| {
         merge_terms_per_state(
             StateFamily::Sketch(&parameters),
             0,
             0,
             Some(StateInputRows {
-                rows_per_state,
+                folded_rows_per_state: rows_per_state.map(|rows: u64| rows as f64),
                 distinct_values,
                 ..StateInputRows::UNKNOWN
             }),
@@ -1419,7 +1644,7 @@ fn a_kmv_rollup_merge_costs_per_hash_it_inserts() {
     .unwrap();
     let parameters = SketchParams::Kmv { k: 106_263 };
     let rows = StateInputRows {
-        rows_per_state: Some(12_000),
+        folded_rows_per_state: Some((12_000) as f64),
         non_negative: false,
         value_magnitude_range: None,
         distinct_values: Some(1_000_000),
@@ -1430,11 +1655,11 @@ fn a_kmv_rollup_merge_costs_per_hash_it_inserts() {
         output_schema: Schema::new(vec![
             Field::new("region", FieldDataType::Plain(DataType::Utf8), false),
             Field::new("service", FieldDataType::Plain(DataType::Utf8), false),
-            Field::new("state", FieldDataType::Sketch(SketchAlgorithm::Kmv), false),
+            Field::new("state", FieldDataType::Sketch(SketchAlgorithm::KMV), false),
         ]),
         ..node(Payload::ASAP(ASAPOp::SummaryAgg {
             child: 0,
-            summary_type: FieldDataType::Sketch(SketchAlgorithm::Kmv),
+            summary_type: FieldDataType::Sketch(SketchAlgorithm::KMV),
             input: SummaryUpdate::column(ColumnRef::Named("user_id".into())),
             reduction: Reduction::by(vec![0, 1]),
             filter: None,
@@ -1443,17 +1668,25 @@ fn a_kmv_rollup_merge_costs_per_hash_it_inserts() {
     let states = ProducerOutput {
         payload: &build.payload,
         output_schema: &build.output_schema,
-        output: EdgeStatistics {
-            rows: 1_000,
-            bytes: 1_000 * (state_bytes + 32),
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 1_000,
+                bytes: 1_000 * (state_bytes + 32),
+            },
+            sources: BTreeSet::from(["http"]),
+            family: StateFamily::Sketch(&parameters),
+            unchanged_columns: ["region", "service"].into(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: Some(rows),
         },
-        sources: BTreeSet::from(["http"]),
-        family: StateFamily::Sketch(&parameters),
-        unchanged_columns: ["region", "service"].into(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: Some(rows),
     };
     let rollup = PhysicalASAPDAGNode {
         parameters: Some(parameters.clone()),
@@ -1463,8 +1696,9 @@ fn a_kmv_rollup_merge_costs_per_hash_it_inserts() {
         }))
     };
     let usage =
-        node_resource_usage_and_cost(&rollup, &[states], (1, 1.0), None, &data, &settings).unwrap();
-    assert_eq!(usage.output.rows, 100);
+        node_resource_usage_and_cost(&rollup, &[states], (1, 1.0), None, None, &data, &settings)
+            .unwrap();
+    assert_eq!(usage.output_facts.statistics.rows, 100);
     let charged_s = usage.work_ms_per_execution / 1_000.0;
     assert!(
         (0.8..=1.25).contains(&(299.0 / charged_s)),
@@ -1490,7 +1724,7 @@ fn a_rollup_merges_its_states_when_its_group_estimate_ties_its_input() {
     .unwrap();
     let parameters = SketchParams::Kmv { k: 26_656 };
     let rows = StateInputRows {
-        rows_per_state: Some(12_000),
+        folded_rows_per_state: Some((12_000) as f64),
         non_negative: false,
         value_magnitude_range: None,
         distinct_values: None,
@@ -1501,11 +1735,11 @@ fn a_rollup_merges_its_states_when_its_group_estimate_ties_its_input() {
         output_schema: Schema::new(vec![
             Field::new("region", FieldDataType::Plain(DataType::Utf8), false),
             Field::new("service", FieldDataType::Plain(DataType::Utf8), false),
-            Field::new("state", FieldDataType::Sketch(SketchAlgorithm::Kmv), false),
+            Field::new("state", FieldDataType::Sketch(SketchAlgorithm::KMV), false),
         ]),
         ..node(Payload::ASAP(ASAPOp::SummaryAgg {
             child: 0,
-            summary_type: FieldDataType::Sketch(SketchAlgorithm::Kmv),
+            summary_type: FieldDataType::Sketch(SketchAlgorithm::KMV),
             input: SummaryUpdate::column(ColumnRef::Named("user_id".into())),
             reduction: Reduction::by(vec![0, 1]),
             filter: None,
@@ -1514,17 +1748,25 @@ fn a_rollup_merges_its_states_when_its_group_estimate_ties_its_input() {
     let states = ProducerOutput {
         payload: &build.payload,
         output_schema: &build.output_schema,
-        output: EdgeStatistics {
-            rows: 1_000,
-            bytes: 1_000 * (state_bytes + 32),
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 1_000,
+                bytes: 1_000 * (state_bytes + 32),
+            },
+            sources: BTreeSet::from(["http"]),
+            family: StateFamily::Sketch(&parameters),
+            unchanged_columns: ["region", "service"].into(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: Some(rows),
         },
-        sources: BTreeSet::from(["http"]),
-        family: StateFamily::Sketch(&parameters),
-        unchanged_columns: ["region", "service"].into(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: Some(rows),
     };
     let merge_ms = |group_by: Option<Vec<usize>>| {
         let merge = PhysicalASAPDAGNode {
@@ -1539,11 +1781,16 @@ fn a_rollup_merges_its_states_when_its_group_estimate_ties_its_input() {
             std::slice::from_ref(&states),
             (1, 1.0),
             None,
+            None,
             &data,
             &settings,
         )
         .unwrap();
-        assert_eq!(usage.output.rows, 1_000, "{}", usage.cost.detail);
+        assert_eq!(
+            usage.output_facts.statistics.rows, 1_000,
+            "{}",
+            usage.cost.detail
+        );
         usage.work_ms_per_execution
     };
     let kept_groups_ms = merge_ms(None);
@@ -1574,17 +1821,25 @@ fn query_time_memory_is_held_only_while_the_node_computes() {
     let states = ProducerOutput {
         payload: &input.payload,
         output_schema: &input.output_schema,
-        output: EdgeStatistics {
-            rows: 5_000,
-            bytes: 80_000,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 5_000,
+                bytes: 80_000,
+            },
+            sources: BTreeSet::new(),
+            family: StateFamily::Exact(&ExactKind::Sum),
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: BTreeSet::new(),
-        family: StateFamily::Exact(&ExactKind::Sum),
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: None,
     };
     let merge = PhysicalASAPDAGNode {
         lifetime: Lifetime::OneEvaluation(StorageMedium::Memory),
@@ -1594,7 +1849,8 @@ fn query_time_memory_is_held_only_while_the_node_computes() {
         }))
     };
     let usage =
-        node_resource_usage_and_cost(&merge, &[states], (1, 0.1), None, &data, &settings).unwrap();
+        node_resource_usage_and_cost(&merge, &[states], (1, 0.1), None, None, &data, &settings)
+            .unwrap();
     let held: u64 = usage
         .cost
         .detail
@@ -1606,9 +1862,9 @@ fn query_time_memory_is_held_only_while_the_node_computes() {
     assert!(held > 0);
     let expected = held as f64 * usage.work_ms_per_execution / 1_000.0 * 0.1;
     assert!(
-        (usage.average_memory_bytes - expected).abs() <= 1e-9 * expected,
+        (usage.cost.memory_and_disk.average_memory_bytes - expected).abs() <= 1e-9 * expected,
         "{} vs {expected}",
-        usage.average_memory_bytes
+        usage.cost.memory_and_disk.average_memory_bytes
     );
 }
 
@@ -1676,11 +1932,14 @@ fn a_query_time_scan_reads_what_its_consumers_read_and_keeps_its_retention() {
     }
     let read_ms = read_back_ms(&ScanReadByRange([&scan, &instant]), 0, |_| 0);
     assert_eq!(read_ms, Some(1_000));
-    let usage =
-        node_resource_usage_and_cost(&scan, &[], (1, 1.0), read_ms, &data, &settings).unwrap();
-    assert_eq!(usage.output.rows, 1_000);
+    let usage = node_resource_usage_and_cost(&scan, &[], (1, 1.0), read_ms, None, &data, &settings)
+        .unwrap();
+    assert_eq!(usage.output_facts.statistics.rows, 1_000);
     let (_, kept_bytes) = usage.raw_scan.expect("a query-time scan keeps raw data");
-    assert_eq!(kept_bytes, usage.output.bytes * 3_601);
+    assert_eq!(
+        kept_bytes,
+        (usage.output_facts.statistics.bytes * 3_601) as f64
+    );
 }
 
 /// Raw rows materialized at ingestion time behind an offset (a
@@ -1706,17 +1965,25 @@ fn an_ingestion_time_view_of_raw_rows_keeps_the_rows_its_retention_covers() {
     let one_second_of_rows = ProducerOutput {
         payload: &scan.payload,
         output_schema: &scan.output_schema,
-        output: EdgeStatistics {
-            rows: 1_000,
-            bytes: 64_000,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 1_000,
+                bytes: 64_000,
+            },
+            sources: ["m"].into(),
+            family: StateFamily::None,
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: ["m"].into(),
-        family: StateFamily::None,
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: None,
     };
     let row_schema = Schema::new(vec![
         Field::plain("ts", DataType::Timestamp, false),
@@ -1741,10 +2008,13 @@ fn an_ingestion_time_view_of_raw_rows_keeps_the_rows_its_retention_covers() {
             std::slice::from_ref(&one_second_of_rows),
             (1, 1.0),
             None,
+            None,
             &data,
             &settings,
         )
         .unwrap()
+        .cost
+        .memory_and_disk
         .peak_memory_bytes
     };
     let row_width_bytes = row_bytes(&row_schema);
@@ -1770,17 +2040,25 @@ fn a_view_without_retention_is_not_costed() {
     let one_second_of_rows = ProducerOutput {
         payload: &scan.payload,
         output_schema: &scan.output_schema,
-        output: EdgeStatistics {
-            rows: 1_000,
-            bytes: 64_000,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 1_000,
+                bytes: 64_000,
+            },
+            sources: BTreeSet::new(),
+            family: StateFamily::None,
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: BTreeSet::new(),
-        family: StateFamily::None,
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: None,
     };
     let shift = PhysicalASAPDAGNode {
         output_state: ExecutionDataState::INGESTION_ROWS,
@@ -1798,6 +2076,7 @@ fn a_view_without_retention_is_not_costed() {
         &shift,
         std::slice::from_ref(&one_second_of_rows),
         (1, 1.0),
+        None,
         None,
         &data,
         &settings,
@@ -1844,28 +2123,37 @@ fn a_view_over_an_ingestion_time_chain_keeps_one_output_per_chain_window() {
     let one_window_of_states = ProducerOutput {
         payload: &chain.payload,
         output_schema: &chain.output_schema,
-        output: EdgeStatistics {
-            rows: 1_000,
-            bytes: 16_000,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 1_000,
+                bytes: 16_000,
+            },
+            sources: BTreeSet::new(),
+            family: StateFamily::Exact(&ExactKind::Sum),
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: Some(60_000),
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: BTreeSet::new(),
-        family: StateFamily::Exact(&ExactKind::Sum),
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: Some(60_000),
-        raw_rows_span_ms: None,
-        state_input_rows: None,
     };
     let usage = node_resource_usage_and_cost(
         &shift,
         &[one_window_of_states],
         (1, 1.0),
         window_ms,
+        None,
         &data,
         &settings,
     )
     .unwrap();
-    assert_eq!(usage.peak_memory_bytes, 16_000 * 66);
+    assert_eq!(usage.cost.memory_and_disk.peak_memory_bytes, 16_000 * 66);
 }
 
 /// The bytes of a DDSketch state at α = 0.01 built over `column` of the
@@ -1911,23 +2199,38 @@ fn ddsketch_build_cost(
     let producer_output = ProducerOutput {
         payload: &producer.payload,
         output_schema: &producer.output_schema,
-        output: EdgeStatistics {
-            rows: 600,
-            bytes: 9_600,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 600,
+                bytes: 9_600,
+            },
+            sources: BTreeSet::from([source]),
+            family: StateFamily::None,
+            unchanged_columns,
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: BTreeSet::from([source]),
-        family: StateFamily::None,
-        unchanged_columns,
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: None,
     };
     let settings = CostInputs::default();
-    let usage =
-        node_resource_usage_and_cost(&build, &[producer_output], (1, 1.0), None, data, &settings)
-            .unwrap();
-    (usage.output.bytes, usage.cost)
+    let usage = node_resource_usage_and_cost(
+        &build,
+        &[producer_output],
+        (1, 1.0),
+        None,
+        None,
+        data,
+        &settings,
+    )
+    .unwrap();
+    (usage.output_facts.statistics.bytes, usage.cost)
 }
 
 /// The bytes `sketch_state_bytes` gives a DDSketch state at α = 0.01 over 600
@@ -1940,7 +2243,7 @@ fn ddsketch_costed_bytes(
     sketch_state_bytes(
         &SketchParams::DDSketch { alpha: 0.01 },
         StateInputRows {
-            rows_per_state: Some(600),
+            folded_rows_per_state: Some((600) as f64),
             non_negative,
             value_magnitude_range,
             distinct_values: None,
@@ -1967,11 +2270,10 @@ fn declaring(source: &str, facts: asap_types::workload::SourceFacts) -> DataWork
     }
 }
 
-/// A DDSketch built over a scan's `value` is costed at the bins its
-/// source's declared `column_magnitudes` span: 807 at α = 0.01 for
-/// [0.001, 10000], against 1,037 for the assumed [1, 1e9]. Undeclared, or
-/// a column its producer does not pass on unchanged, keeps the assumed
-/// range.
+/// A DDSketch built over a scan's `value` is costed within its source's
+/// declared `column_magnitudes` ([0.001, 10000] here), which cap and floor
+/// the spread its rows are charged; undeclared, or a column its producer
+/// does not pass on unchanged, within the assumed range.
 #[test]
 fn a_ddsketch_over_a_scan_is_costed_at_its_declared_value_magnitude_range() {
     use asap_types::workload::{SourceFacts, ValueMagnitudeRange};
@@ -2013,9 +2315,10 @@ fn a_ddsketch_over_a_scan_is_costed_at_its_declared_value_magnitude_range() {
         state_bytes(&data(Some(latency)), BTreeSet::from(["ts"])),
         ddsketch_costed_bytes(false, None)
     );
-    // 600 rows span less than the declared seven decades, so the declared
-    // range does not lower their bytes; it never raises them.
-    assert!(ddsketch_costed_bytes(false, Some(latency)) <= ddsketch_costed_bytes(false, None));
+    // A stored state is charged at most the buckets its column's range
+    // spans: 600 rows within a declared seven decades are charged less
+    // than within the assumed nine.
+    assert!(ddsketch_costed_bytes(false, Some(latency)) < ddsketch_costed_bytes(false, None));
 }
 
 /// A DDSketch over a scan of `latency` whose `value` declares no
@@ -2128,23 +2431,39 @@ fn ddsketch_assumed_facts_over_sources(
     let producer_output = ProducerOutput {
         payload: &producer.payload,
         output_schema: &producer.output_schema,
-        output: EdgeStatistics {
-            rows: 600,
-            bytes: 9_600,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 600,
+                bytes: 9_600,
+            },
+            sources: sources.iter().copied().collect(),
+            family: StateFamily::None,
+            unchanged_columns: BTreeSet::from(["ts", "value"]),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            state_input_rows: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
         },
-        sources: sources.iter().copied().collect(),
-        family: StateFamily::None,
-        unchanged_columns: BTreeSet::from(["ts", "value"]),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        state_input_rows: None,
-        raw_rows_span_ms: None,
     };
     let settings = CostInputs::default();
-    node_resource_usage_and_cost(&build, &[producer_output], (1, 1.0), None, data, &settings)
-        .unwrap()
-        .cost
-        .assumed_data_facts
+    node_resource_usage_and_cost(
+        &build,
+        &[producer_output],
+        (1, 1.0),
+        None,
+        None,
+        data,
+        &settings,
+    )
+    .unwrap()
+    .cost
+    .assumed_data_facts
 }
 
 /// A DDSketch over a SQL table's `latency` column that the table declares
@@ -2312,21 +2631,29 @@ fn kll_merge_cpu_ops_over(k: u32, window_ms: u64, range_s: u64) -> f64 {
     let scan_output = ProducerOutput {
         payload: &scan.payload,
         output_schema: &scan.output_schema,
-        output: EdgeStatistics {
-            rows: 1_000,
-            bytes: 48_000,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 1_000,
+                bytes: 48_000,
+            },
+            sources: ["latency"].into(),
+            family: StateFamily::None,
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: ["latency"].into(),
-        family: StateFamily::None,
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: None,
     };
     let mut chain = node(Payload::ASAP(ASAPOp::SummaryTumblingWindowChain {
         child: 0,
-        summary_type: FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::Kll),
+        summary_type: FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::KLL),
         input: SummaryUpdate::column(ColumnRef::SampleValue),
         reduction: Reduction::PerEntity,
         filter: None,
@@ -2337,7 +2664,7 @@ fn kll_merge_cpu_ops_over(k: u32, window_ms: u64, range_s: u64) -> f64 {
     chain.retention_ms = Some(range_s * 1_000);
     chain.parameters = Some(SketchParams::Kll { k });
     chain.output_schema = state_schema(
-        FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::Kll),
+        FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::KLL),
         &[asap_types::ir::schema::PROMQL_SERIES_IDENTITY],
     );
     let chain_usage = node_resource_usage_and_cost(
@@ -2345,6 +2672,7 @@ fn kll_merge_cpu_ops_over(k: u32, window_ms: u64, range_s: u64) -> f64 {
         &[scan_output],
         (1, 1.0),
         Some(window_ms),
+        None,
         &data,
         &settings,
     )
@@ -2360,12 +2688,13 @@ fn kll_merge_cpu_ops_over(k: u32, window_ms: u64, range_s: u64) -> f64 {
         &[produced(&chain, &chain_usage)],
         (1, 0.1),
         None,
+        None,
         &data,
         &settings,
     )
     .unwrap();
     assert_eq!(
-        windows_usage.output.rows,
+        windows_usage.output_facts.statistics.rows,
         1_000 * range_s * 1_000 / window_ms
     );
     let mut merge = node(Payload::ASAP(ASAPOp::SummaryMerge {
@@ -2379,11 +2708,12 @@ fn kll_merge_cpu_ops_over(k: u32, window_ms: u64, range_s: u64) -> f64 {
         &[produced(&windows, &windows_usage)],
         (1, 0.1),
         None,
+        None,
         &data,
         &settings,
     )
     .unwrap();
-    assert_eq!(merge_usage.output.rows, 1_000);
+    assert_eq!(merge_usage.output_facts.statistics.rows, 1_000);
     merge_usage.cpu_ops_per_second
 }
 
@@ -2430,23 +2760,35 @@ fn a_finalize_charges_each_group_its_measured_time() {
     let merged_output = ProducerOutput {
         payload: &merged.payload,
         output_schema: &merged.output_schema,
-        output: EdgeStatistics {
-            rows: 1_000,
-            bytes: 56_000,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 1_000,
+                bytes: 56_000,
+            },
+            sources: BTreeSet::new(),
+            family: StateFamily::Exact(&ExactKind::Sum),
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: BTreeSet::new(),
-        family: StateFamily::Exact(&ExactKind::Sum),
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: None,
     };
-    let finalize = node(Payload::ASAP(ASAPOp::FinalizeExactAccumulator { child: 0 }));
+    let finalize = node(Payload::ASAP(ASAPOp::FinalizeExactAccumulator {
+        child: 0,
+        counter_readout: None,
+    }));
     let usage = node_resource_usage_and_cost(
         &finalize,
         &[merged_output],
         (1, 1.0),
+        None,
         None,
         &data,
         &settings,
@@ -2477,17 +2819,25 @@ fn a_per_series_aggregate_charges_the_labels_it_carries() {
     let rows_output = ProducerOutput {
         payload: &rows.payload,
         output_schema: &rows.output_schema,
-        output: EdgeStatistics {
-            rows: 300_000,
-            bytes: 300_000 * 48,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 300_000,
+                bytes: 300_000 * 48,
+            },
+            sources: BTreeSet::new(),
+            family: StateFamily::None,
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: BTreeSet::new(),
-        family: StateFamily::None,
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: None,
     };
     let ms_per_row = |labels: &[&str]| {
         let mut aggregate = node(Payload::NonASAP(NonASAPOp::Aggregate {
@@ -2512,6 +2862,7 @@ fn a_per_series_aggregate_charges_the_labels_it_carries() {
             &aggregate,
             std::slice::from_ref(&rows_output),
             (1, 1.0),
+            None,
             None,
             &data,
             &settings,
@@ -2575,7 +2926,7 @@ fn a_merge_over_several_inputs_sizes_its_state_for_all_of_them() {
     let k = 4_000;
     let windows = PhysicalASAPDAGNode {
         output_schema: state_schema(
-            FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::Kll),
+            FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::KLL),
             &[asap_types::ir::schema::PROMQL_SERIES_IDENTITY],
         ),
         ..node(Payload::NonASAP(NonASAPOp::TimeRange {
@@ -2585,7 +2936,7 @@ fn a_merge_over_several_inputs_sizes_its_state_for_all_of_them() {
         }))
     };
     let rows = StateInputRows {
-        rows_per_state: Some(10),
+        folded_rows_per_state: Some((10) as f64),
         non_negative: true,
         value_magnitude_range: None,
         distinct_values: None,
@@ -2593,30 +2944,47 @@ fn a_merge_over_several_inputs_sizes_its_state_for_all_of_them() {
     let input = ProducerOutput {
         payload: &windows.payload,
         output_schema: &windows.output_schema,
-        output: EdgeStatistics {
-            rows: 360_000,
-            bytes: 360_000 * 944,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 360_000,
+                bytes: 360_000 * 944,
+            },
+            sources: BTreeSet::new(),
+            family: StateFamily::Sketch(&SketchParams::Kll { k }),
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 360.0,
+            chain_tumbling_window_width_ms: Some(10_000),
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: Some(rows),
         },
-        sources: BTreeSet::new(),
-        family: StateFamily::Sketch(&SketchParams::Kll { k }),
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 360,
-        chain_tumbling_window_width_ms: Some(10_000),
-        raw_rows_span_ms: None,
-        state_input_rows: Some(rows),
     };
     let wider = ProducerOutput {
-        output: EdgeStatistics {
-            rows: 60_000,
-            bytes: 60_000 * 1_328,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 60_000,
+                bytes: 60_000 * 1_328,
+            },
+            tumbling_windows: 60.0,
+            chain_tumbling_window_width_ms: Some(60_000),
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: Some(StateInputRows {
+                folded_rows_per_state: Some((100) as f64),
+                ..rows
+            }),
+            ..input.output_facts.clone()
         },
-        tumbling_windows: 60,
-        chain_tumbling_window_width_ms: Some(60_000),
-        raw_rows_span_ms: None,
-        state_input_rows: Some(StateInputRows {
-            rows_per_state: Some(100),
-            ..rows
-        }),
         ..input.clone()
     };
     let mut merge = node(Payload::ASAP(ASAPOp::SummaryMerge {
@@ -2625,20 +2993,30 @@ fn a_merge_over_several_inputs_sizes_its_state_for_all_of_them() {
     }));
     merge.parameters = Some(SketchParams::Kll { k });
     merge.output_schema = windows.output_schema.clone();
-    let usage =
-        node_resource_usage_and_cost(&merge, &[input, wider], (1, 0.1), None, &data, &settings)
-            .unwrap();
-    assert_eq!(usage.output.rows, 1_000);
+    let usage = node_resource_usage_and_cost(
+        &merge,
+        &[input, wider],
+        (1, 0.1),
+        None,
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(usage.output_facts.statistics.rows, 1_000);
     let merged = StateInputRows {
-        rows_per_state: Some(9_600),
+        folded_rows_per_state: Some((9_600) as f64),
         ..rows
     };
     assert_eq!(
-        usage.state_input_rows.and_then(|rows| rows.rows_per_state),
+        usage
+            .output_facts
+            .state_input_rows
+            .and_then(|rows| rows.rows_per_state()),
         Some(9_600)
     );
     let from_first_alone = StateInputRows {
-        rows_per_state: Some(4_200),
+        folded_rows_per_state: Some((4_200) as f64),
         ..rows
     };
     assert!(
@@ -2646,7 +3024,8 @@ fn a_merge_over_several_inputs_sizes_its_state_for_all_of_them() {
             > sketch_state_bytes(&SketchParams::Kll { k }, from_first_alone)
     );
     assert!(
-        usage.output.bytes_per_row() > sketch_state_bytes(&SketchParams::Kll { k }, merged),
+        usage.output_facts.statistics.bytes_per_row()
+            > sketch_state_bytes(&SketchParams::Kll { k }, merged),
         "merged state sized for 9,600 rows"
     );
 }
@@ -2663,30 +3042,49 @@ fn kll_estimate_us_per_group(producer: Payload, rows_per_state: u64, state_bytes
     let state_output = ProducerOutput {
         payload: &states.payload,
         output_schema: &states.output_schema,
-        output: EdgeStatistics {
-            rows: 1_000,
-            bytes: 1_000 * state_bytes,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 1_000,
+                bytes: 1_000 * state_bytes,
+            },
+            sources: BTreeSet::new(),
+            family: StateFamily::Sketch(&kll),
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            // A merge leaves its states merged.
+            states_last_merged: matches!(
+                states.payload,
+                Payload::ASAP(ASAPOp::SummaryMerge { .. })
+            ),
+            state_input_rows: Some(StateInputRows {
+                folded_rows_per_state: Some((rows_per_state) as f64),
+                non_negative: true,
+                value_magnitude_range: None,
+                distinct_values: None,
+            }),
         },
-        sources: BTreeSet::new(),
-        family: StateFamily::Sketch(&kll),
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: Some(StateInputRows {
-            rows_per_state: Some(rows_per_state),
-            non_negative: true,
-            value_magnitude_range: None,
-            distinct_values: None,
-        }),
     };
     let estimate = node(Payload::ASAP(ASAPOp::SummaryEstimate {
         summary_input: 0,
         query: SketchStatistic::Quantile { q: 0.99 },
     }));
-    let usage =
-        node_resource_usage_and_cost(&estimate, &[state_output], (1, 1.0), None, &data, &settings)
-            .unwrap();
+    let usage = node_resource_usage_and_cost(
+        &estimate,
+        &[state_output],
+        (1, 1.0),
+        None,
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
     usage.work_ms_per_execution * 1e3 / 1_000.0
 }
 
@@ -2716,7 +3114,7 @@ fn a_kll_estimate_over_a_state_built_by_updates_charges_its_measured_time() {
         kll_estimate_us_per_group(
             Payload::ASAP(ASAPOp::SummaryAgg {
                 child: 0,
-                summary_type: FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::Kll),
+                summary_type: FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::KLL),
                 input: SummaryUpdate::column(ColumnRef::SampleValue),
                 reduction: Reduction::PerEntity,
                 filter: None,
@@ -2752,7 +3150,7 @@ fn formula_cpu_per_execution<'a>(
     data: &DataWorkload,
     settings: &'a CostInputs,
 ) -> f64 {
-    node_resource_usage_and_cost(node, producers, (1, 1.0), window_ms, data, settings)
+    node_resource_usage_and_cost(node, producers, (1, 1.0), window_ms, None, data, settings)
         .unwrap()
         .cpu_ops_per_second
 }
@@ -2843,7 +3241,7 @@ fn an_ingestion_time_kll_chain_is_updates_routing_visits_emits_and_a_carried_lab
     use asap_types::summary_type::SketchAlgorithm;
     let settings = CostInputs::default();
     let data = thousand_series_sampled_every(1_000);
-    let kll = FieldDataType::Sketch(SketchAlgorithm::Kll);
+    let kll = FieldDataType::Sketch(SketchAlgorithm::KLL);
     let scan = node(metric_scan("latency"));
     let chain = PhysicalASAPDAGNode {
         retention_ms: Some(300_000),
@@ -2990,8 +3388,8 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
     let gauge = thousand_series_sampled_every(1_000);
     let none = DataWorkload::default();
 
-    // Rate chains, at ingestion time and at query time.
-    let rate = FieldDataType::ExactAggregate(ExactKind::Rate, ExactParams::Rate);
+    // Counter chains, at ingestion time and at query time.
+    let rate = FieldDataType::ExactAggregate(ExactKind::Counter, ExactParams::Counter);
     let counter_scan = node(metric_scan("requests_total"));
     let rate_chain = |output_state| PhysicalASAPDAGNode {
         retention_ms: Some(300_000),
@@ -3008,13 +3406,13 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
     };
     for (what, output_state, rows, span_ms) in [
         (
-            "ingestion-time Rate chain",
+            "ingestion-time Counter chain",
             ExecutionDataState::INGESTION_SUMMARY,
             1_000,
             1_000,
         ),
         (
-            "query-time Rate chain",
+            "query-time Counter chain",
             ExecutionDataState::QUERY_ROWS,
             300_000,
             300_000,
@@ -3078,7 +3476,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
         (
             "Rate",
             rate.clone(),
-            StateFamily::Exact(&ExactKind::Rate),
+            StateFamily::Exact(&ExactKind::Counter),
             None,
         ),
         (
@@ -3089,13 +3487,13 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
         ),
         (
             "KLL k = 547",
-            FieldDataType::Sketch(SketchAlgorithm::Kll),
+            FieldDataType::Sketch(SketchAlgorithm::KLL),
             StateFamily::Sketch(&kll_547),
             Some(kll_547.clone()),
         ),
         (
             "KLL k = 1,404",
-            FieldDataType::Sketch(SketchAlgorithm::Kll),
+            FieldDataType::Sketch(SketchAlgorithm::KLL),
             StateFamily::Sketch(&kll_1404),
             Some(kll_1404.clone()),
         ),
@@ -3114,7 +3512,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
             }))
         };
         let rows_per_state = StateInputRows {
-            rows_per_state: Some(60),
+            folded_rows_per_state: Some((60) as f64),
             non_negative: true,
             value_magnitude_range: None,
             distinct_values: None,
@@ -3126,17 +3524,25 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
         let chain_output = ProducerOutput {
             payload: &chain.payload,
             output_schema: &chain.output_schema,
-            output: EdgeStatistics {
-                rows: 1_000,
-                bytes: 1_000 * state_bytes,
+            output_facts: OutputFacts {
+                statistics: EdgeStatistics {
+                    rows: 1_000,
+                    bytes: 1_000 * state_bytes,
+                },
+                sources: BTreeSet::from(["latency"]),
+                family,
+                unchanged_columns: BTreeSet::new(),
+                tumbling_windows: 1.0,
+                chain_tumbling_window_width_ms: Some(60_000),
+                raw_rows_span_ms: None,
+                raw_rows_per_ms: None,
+                folded_per_row: None,
+                raw_rows_short_of_range: None,
+                state_data_span_ms: None,
+                raw_rows_shifted_back_ms: 0,
+                states_last_merged: false,
+                state_input_rows: Some(rows_per_state),
             },
-            sources: BTreeSet::from(["latency"]),
-            family,
-            unchanged_columns: BTreeSet::new(),
-            tumbling_windows: 1,
-            chain_tumbling_window_width_ms: Some(60_000),
-            raw_rows_span_ms: None,
-            state_input_rows: Some(rows_per_state),
         };
         let windows = PhysicalASAPDAGNode {
             output_schema: chain.output_schema.clone(),
@@ -3153,6 +3559,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
             &windows,
             &[chain_output],
             (1, 1.0),
+            None,
             None,
             &gauge,
             &settings,
@@ -3185,7 +3592,8 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
     let sql_rows = || {
         let mut rows = raw_rows(&sql_range, "t", 300_000, 300_000);
         rows.output_schema = &sql_range.output_schema;
-        rows.unchanged_columns = ["job", "region", "instance", "user_id", "value"].into();
+        rows.output_facts.unchanged_columns =
+            ["job", "region", "instance", "user_id", "value"].into();
         rows
     };
     for (keys, k) in [(vec![], 4_323), (vec![2], 26_656)] {
@@ -3193,7 +3601,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
             parameters: Some(SketchParams::Kmv { k }),
             ..node(Payload::ASAP(ASAPOp::SummaryAgg {
                 child: 0,
-                summary_type: FieldDataType::Sketch(SketchAlgorithm::Kmv),
+                summary_type: FieldDataType::Sketch(SketchAlgorithm::KMV),
                 input: SummaryUpdate::column(ColumnRef::Named("user_id".into())),
                 reduction: Reduction::by(keys.clone()),
                 filter: None,
@@ -3233,7 +3641,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
     .unwrap();
     let kmv = SketchParams::Kmv { k: 106_263 };
     let kmv_rows = StateInputRows {
-        rows_per_state: Some(12_000),
+        folded_rows_per_state: Some((12_000) as f64),
         non_negative: false,
         value_magnitude_range: None,
         distinct_values: None,
@@ -3243,11 +3651,11 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
         output_schema: Schema::new(vec![
             Field::new("region", FieldDataType::Plain(DataType::Utf8), false),
             Field::new("service", FieldDataType::Plain(DataType::Utf8), false),
-            Field::new("state", FieldDataType::Sketch(SketchAlgorithm::Kmv), false),
+            Field::new("state", FieldDataType::Sketch(SketchAlgorithm::KMV), false),
         ]),
         ..node(Payload::ASAP(ASAPOp::SummaryAgg {
             child: 0,
-            summary_type: FieldDataType::Sketch(SketchAlgorithm::Kmv),
+            summary_type: FieldDataType::Sketch(SketchAlgorithm::KMV),
             input: SummaryUpdate::column(ColumnRef::Named("user_id".into())),
             reduction: Reduction::by(vec![0, 1]),
             filter: None,
@@ -3267,17 +3675,25 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
         &[ProducerOutput {
             payload: &kmv_build.payload,
             output_schema: &kmv_build.output_schema,
-            output: EdgeStatistics {
-                rows: 1_000,
-                bytes: 1_000 * (kmv_state_bytes + 32),
+            output_facts: OutputFacts {
+                statistics: EdgeStatistics {
+                    rows: 1_000,
+                    bytes: 1_000 * (kmv_state_bytes + 32),
+                },
+                sources: BTreeSet::from(["http"]),
+                family: StateFamily::Sketch(&kmv),
+                unchanged_columns: ["region", "service"].into(),
+                tumbling_windows: 1.0,
+                chain_tumbling_window_width_ms: None,
+                raw_rows_span_ms: None,
+                raw_rows_per_ms: None,
+                folded_per_row: None,
+                raw_rows_short_of_range: None,
+                state_data_span_ms: None,
+                raw_rows_shifted_back_ms: 0,
+                states_last_merged: false,
+                state_input_rows: Some(kmv_rows),
             },
-            sources: BTreeSet::from(["http"]),
-            family: StateFamily::Sketch(&kmv),
-            unchanged_columns: ["region", "service"].into(),
-            tumbling_windows: 1,
-            chain_tumbling_window_width_ms: None,
-            raw_rows_span_ms: None,
-            state_input_rows: Some(kmv_rows),
         }],
         None,
         &rollup_data,
@@ -3302,7 +3718,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
         }))
     };
     let mut six_hundred_rows = raw_rows(&latency_scan, "latency", 600, 60_000);
-    six_hundred_rows.raw_rows_span_ms = None;
+    six_hundred_rows.output_facts.raw_rows_span_ms = None;
     check(
         "DDSketch build",
         &ddsketch_build,
@@ -3318,7 +3734,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
     }));
     let kll_updates = node(Payload::ASAP(ASAPOp::SummaryAgg {
         child: 0,
-        summary_type: FieldDataType::Sketch(SketchAlgorithm::Kll),
+        summary_type: FieldDataType::Sketch(SketchAlgorithm::KLL),
         input: SummaryUpdate::column(ColumnRef::SampleValue),
         reduction: Reduction::PerEntity,
         filter: None,
@@ -3337,22 +3753,30 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
             &[ProducerOutput {
                 payload: &states.payload,
                 output_schema: &states.output_schema,
-                output: EdgeStatistics {
-                    rows: 1_000,
-                    bytes: 1_000 * state_bytes,
+                output_facts: OutputFacts {
+                    statistics: EdgeStatistics {
+                        rows: 1_000,
+                        bytes: 1_000 * state_bytes,
+                    },
+                    sources: BTreeSet::new(),
+                    family: StateFamily::Sketch(&kll_547),
+                    unchanged_columns: BTreeSet::new(),
+                    tumbling_windows: 1.0,
+                    chain_tumbling_window_width_ms: None,
+                    raw_rows_span_ms: None,
+                    raw_rows_per_ms: None,
+                    folded_per_row: None,
+                    raw_rows_short_of_range: None,
+                    state_data_span_ms: None,
+                    raw_rows_shifted_back_ms: 0,
+                    states_last_merged: false,
+                    state_input_rows: Some(StateInputRows {
+                        folded_rows_per_state: Some((rows_per_state) as f64),
+                        non_negative: true,
+                        value_magnitude_range: None,
+                        distinct_values: None,
+                    }),
                 },
-                sources: BTreeSet::new(),
-                family: StateFamily::Sketch(&kll_547),
-                unchanged_columns: BTreeSet::new(),
-                tumbling_windows: 1,
-                chain_tumbling_window_width_ms: None,
-                raw_rows_span_ms: None,
-                state_input_rows: Some(StateInputRows {
-                    rows_per_state: Some(rows_per_state),
-                    non_negative: true,
-                    value_magnitude_range: None,
-                    distinct_values: None,
-                }),
             }],
             None,
             &none,
@@ -3360,24 +3784,35 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
     }
 
     // `FinalizeExactAccumulator` of 1,000 merged Sum states.
-    let finalize = node(Payload::ASAP(ASAPOp::FinalizeExactAccumulator { child: 0 }));
+    let finalize = node(Payload::ASAP(ASAPOp::FinalizeExactAccumulator {
+        child: 0,
+        counter_readout: None,
+    }));
     check(
         "FinalizeExactAccumulator",
         &finalize,
         &[ProducerOutput {
             payload: &kll_merge.payload,
             output_schema: &kll_merge.output_schema,
-            output: EdgeStatistics {
-                rows: 1_000,
-                bytes: 56_000,
+            output_facts: OutputFacts {
+                statistics: EdgeStatistics {
+                    rows: 1_000,
+                    bytes: 56_000,
+                },
+                sources: BTreeSet::new(),
+                family: StateFamily::Exact(&ExactKind::Sum),
+                unchanged_columns: BTreeSet::new(),
+                tumbling_windows: 1.0,
+                chain_tumbling_window_width_ms: None,
+                raw_rows_span_ms: None,
+                raw_rows_per_ms: None,
+                folded_per_row: None,
+                raw_rows_short_of_range: None,
+                state_data_span_ms: None,
+                raw_rows_shifted_back_ms: 0,
+                states_last_merged: false,
+                state_input_rows: None,
             },
-            sources: BTreeSet::new(),
-            family: StateFamily::Exact(&ExactKind::Sum),
-            unchanged_columns: BTreeSet::new(),
-            tumbling_windows: 1,
-            chain_tumbling_window_width_ms: None,
-            raw_rows_span_ms: None,
-            state_input_rows: None,
         }],
         None,
         &none,
@@ -3386,7 +3821,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
     // `Sort`, `Limit`, `Dedup` and `Concat` over a 5 min scan.
     let scan = node(metric_scan("latency"));
     let scan_usage =
-        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(300_000), &gauge, &settings)
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(300_000), None, &gauge, &settings)
             .unwrap();
     for payload in [
         Payload::NonASAP(NonASAPOp::Sort {
@@ -3453,8 +3888,8 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
         }))
     };
     let mut one_second_of_rows = raw_rows(&m_scan, "m", 1_000, 1_000);
-    one_second_of_rows.output.bytes = 64_000;
-    one_second_of_rows.raw_rows_span_ms = None;
+    one_second_of_rows.output_facts.statistics.bytes = 64_000;
+    one_second_of_rows.output_facts.raw_rows_span_ms = None;
     check(
         "ingestion-time view of raw rows",
         &view,
@@ -3508,7 +3943,7 @@ fn terms_ignore_the_measured_table_and_the_calibration_factor() {
         parameters: Some(SketchParams::Kll { k: 547 }),
         ..node(Payload::ASAP(ASAPOp::SummaryAgg {
             child: 0,
-            summary_type: FieldDataType::Sketch(SketchAlgorithm::Kll),
+            summary_type: FieldDataType::Sketch(SketchAlgorithm::KLL),
             input: SummaryUpdate::column(ColumnRef::SampleValue),
             reduction: Reduction::PerEntity,
             filter: None,
@@ -3527,6 +3962,10 @@ fn terms_ignore_the_measured_table_and_the_calibration_factor() {
                 ns_per_unit: 10.0,
                 ns_per_invocation: 0.0,
                 memory_bytes_per_state: None,
+                stored_bytes_per_state: None,
+                ns_per_state_emitted: 0.0,
+                measured_series_count: None,
+                measures: Vec::new(),
             }],
             ..MeasuredOperationCosts::default()
         },
@@ -3534,7 +3973,8 @@ fn terms_ignore_the_measured_table_and_the_calibration_factor() {
         ..CostInputs::default()
     };
     let usage =
-        node_resource_usage_and_cost(&build, &rows(), (1, 1.0), None, &data, &measured).unwrap();
+        node_resource_usage_and_cost(&build, &rows(), (1, 1.0), None, None, &data, &measured)
+            .unwrap();
     assert_eq!(usage.cost.cost_source, NodeCostSource::Measured);
     assert_eq!(
         crate::node_cost_terms(&build, &rows(), None, &data, &measured).unwrap(),
@@ -3551,9 +3991,9 @@ fn terms_fail_where_the_node_cannot_be_costed() {
     let data = DataWorkload::default();
     let scan = node(metric_scan("m"));
     let mut one_second_of_rows = raw_rows(&scan, "m", 1_000, 1_000);
-    one_second_of_rows.output.bytes = 64_000;
-    one_second_of_rows.sources = BTreeSet::new();
-    one_second_of_rows.raw_rows_span_ms = None;
+    one_second_of_rows.output_facts.statistics.bytes = 64_000;
+    one_second_of_rows.output_facts.sources = BTreeSet::new();
+    one_second_of_rows.output_facts.raw_rows_span_ms = None;
     let view = PhysicalASAPDAGNode {
         output_state: ExecutionDataState::INGESTION_ROWS,
         lifetime: Lifetime::AcrossEvaluations(StorageMedium::Memory),
@@ -3607,17 +4047,25 @@ fn rows_of<'a>(producer: &'a PhysicalASAPDAGNode, rows: u64) -> ProducerOutput<'
     ProducerOutput {
         payload: &producer.payload,
         output_schema: &producer.output_schema,
-        output: EdgeStatistics {
-            rows,
-            bytes: rows * 16,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows,
+                bytes: rows * 16,
+            },
+            sources: BTreeSet::new(),
+            family: StateFamily::None,
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            state_input_rows: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
         },
-        sources: BTreeSet::new(),
-        family: StateFamily::None,
-        unchanged_columns: BTreeSet::new(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        state_input_rows: None,
-        raw_rows_span_ms: None,
     }
 }
 
@@ -3650,6 +4098,10 @@ fn node_priced_by_hand() {
             ns_per_unit: 10.0,
             ns_per_invocation: 500.0,
             memory_bytes_per_state: None,
+            stored_bytes_per_state: None,
+            ns_per_state_emitted: 0.0,
+            measured_series_count: None,
+            measures: Vec::new(),
         });
     let data = DataWorkload::default();
     let range = one_minute_range();
@@ -3664,6 +4116,7 @@ fn node_priced_by_hand() {
         &build,
         &[rows_of(&range, 600)],
         (1, 1.0),
+        None,
         None,
         &data,
         &settings,
@@ -3702,6 +4155,10 @@ fn aggregate_needs_every_measure() {
             ns_per_unit: 10.0,
             ns_per_invocation: 0.0,
             memory_bytes_per_state: None,
+            stored_bytes_per_state: None,
+            ns_per_state_emitted: 0.0,
+            measured_series_count: None,
+            measures: Vec::new(),
         });
     let data = DataWorkload::default();
     let range = one_minute_range();
@@ -3724,6 +4181,7 @@ fn aggregate_needs_every_measure() {
         &[rows_of(&range, 600)],
         (1, 1.0),
         None,
+        None,
         &data,
         &settings,
     )
@@ -3734,6 +4192,7 @@ fn aggregate_needs_every_measure() {
         &sum,
         &[rows_of(&range, 600)],
         (1, 1.0),
+        None,
         None,
         &data,
         &settings,
@@ -3791,7 +4250,11 @@ fn counter_sketch_charges_ms(shape: &CounterSketchShape) -> CounterSketchCharges
             keyed(SummaryInputExpr::Constant(1.0)),
             SketchStatistic::FrequencyL2,
         ),
-        SketchParams::CmsWithHeap { .. } => (SketchAlgorithm::CmsWithHeap, keyed(value()), top_10),
+        SketchParams::CmsWithHeap { .. } => (
+            SketchAlgorithm::CountMinSketchWithHeap,
+            keyed(value()),
+            top_10,
+        ),
         SketchParams::CountSketchWithHeap { .. } => {
             (SketchAlgorithm::CountSketchWithHeap, keyed(value()), top_10)
         }
@@ -3819,17 +4282,25 @@ fn counter_sketch_charges_ms(shape: &CounterSketchShape) -> CounterSketchCharges
     let rows = |count: u64| ProducerOutput {
         payload: &rows_node.payload,
         output_schema: &rows_node.output_schema,
-        output: EdgeStatistics {
-            rows: count,
-            bytes: count * 48,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: count,
+                bytes: count * 48,
+            },
+            sources: BTreeSet::from(["t"]),
+            family: StateFamily::None,
+            unchanged_columns: ["g", "key", "value"].into(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
         },
-        sources: BTreeSet::from(["t"]),
-        family: StateFamily::None,
-        unchanged_columns: ["g", "key", "value"].into(),
-        tumbling_windows: 1,
-        chain_tumbling_window_width_ms: None,
-        raw_rows_span_ms: None,
-        state_input_rows: None,
     };
     let family = FieldDataType::Sketch(algorithm);
     let states_schema = Schema::new(vec![
@@ -3848,10 +4319,17 @@ fn counter_sketch_charges_ms(shape: &CounterSketchShape) -> CounterSketchCharges
         }))
     };
     let all_rows = shape.groups * shape.rows_per_state;
-    let build_usage =
-        node_resource_usage_and_cost(&build, &[rows(all_rows)], (1, 1.0), None, &data, &settings)
-            .unwrap();
-    assert_eq!(build_usage.output.rows, shape.groups);
+    let build_usage = node_resource_usage_and_cost(
+        &build,
+        &[rows(all_rows)],
+        (1, 1.0),
+        None,
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(build_usage.output_facts.statistics.rows, shape.groups);
     let readout = node(Payload::ASAP(ASAPOp::SummaryEstimate {
         summary_input: 0,
         query: statistic,
@@ -3860,6 +4338,7 @@ fn counter_sketch_charges_ms(shape: &CounterSketchShape) -> CounterSketchCharges
         &readout,
         &[produced(&build, &build_usage)],
         (1, 1.0),
+        None,
         None,
         &data,
         &settings,
@@ -3877,11 +4356,12 @@ fn counter_sketch_charges_ms(shape: &CounterSketchShape) -> CounterSketchCharges
         &[produced(&build, &build_usage)],
         (1, 1.0),
         None,
+        None,
         &data,
         &settings,
     )
     .unwrap();
-    assert_eq!(merge_usage.output.rows, 1);
+    assert_eq!(merge_usage.output_facts.statistics.rows, 1);
     // At ingestion time, one second of a 60 s window's rows.
     let mut chain = PhysicalASAPDAGNode {
         parameters: Some(shape.parameters.clone()),
@@ -3903,6 +4383,7 @@ fn counter_sketch_charges_ms(shape: &CounterSketchShape) -> CounterSketchCharges
         &[rows(all_rows.div_ceil(60))],
         (1, 1.0),
         Some(60_000),
+        None,
         &data,
         &settings,
     )
@@ -4068,4 +4549,404 @@ fn a_heap_over_few_distinct_items_is_read_and_merged_for_the_items_it_holds() {
         few.merge_ms,
         many.merge_ms
     );
+}
+
+/// A DDSketch build holds its states open while it runs and passes them on
+/// sealed: a query-time build over 600 rows of unknown sign into one group
+/// holds the open state (a 1 KiB first block per store beyond the sealed
+/// one), and its output
+/// edge carries the sealed state.
+#[test]
+fn a_ddsketch_build_holds_open_states_and_keeps_sealed_ones() {
+    use crate::node::state_bytes::{open_sketch_state_bytes, sketch_state_bytes, StateInputRows};
+    use asap_types::ir::schema::{DataType, Field};
+    use asap_types::summary_type::SketchAlgorithm;
+    let settings = CostInputs::default();
+    let data = DataWorkload::default();
+    let params = SketchParams::DDSketch { alpha: 0.01 };
+    let producer = PhysicalASAPDAGNode {
+        output_schema: Schema::new(vec![
+            Field::plain("ts", DataType::Timestamp, false),
+            Field::plain("value", DataType::Float64, false),
+        ]),
+        ..node(metric_scan("a"))
+    };
+    let producer_output = |rows| ProducerOutput {
+        payload: &producer.payload,
+        output_schema: &producer.output_schema,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows,
+                bytes: rows * 16,
+            },
+            sources: BTreeSet::from(["a"]),
+            family: StateFamily::None,
+            unchanged_columns: BTreeSet::from(["ts", "value"]),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            state_input_rows: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+        },
+    };
+    let rows = StateInputRows {
+        folded_rows_per_state: Some((600) as f64),
+        // The scan's values are of unknown sign: two stores.
+        non_negative: false,
+        value_magnitude_range: None,
+        distinct_values: None,
+    };
+    let (sealed, open) = (
+        sketch_state_bytes(&params, rows),
+        open_sketch_state_bytes(&params, rows),
+    );
+    assert!(open > sealed + 1_000, "{open} open, {sealed} sealed");
+    let build = PhysicalASAPDAGNode {
+        parameters: Some(params.clone()),
+        ..node(Payload::ASAP(ASAPOp::SummaryAgg {
+            child: 0,
+            summary_type: FieldDataType::Sketch(SketchAlgorithm::DDSketch),
+            input: SummaryUpdate::column(ColumnRef::Named("value".to_string())),
+            reduction: Reduction::Reduce(GroupKeys::default()),
+            filter: None,
+        }))
+    };
+    let usage = node_resource_usage_and_cost(
+        &build,
+        &[producer_output(600)],
+        (1, 1.0),
+        None,
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(
+        usage.output_facts.statistics.bytes, sealed,
+        "{}",
+        usage.cost.detail
+    );
+    assert_eq!(
+        usage.cost.memory_and_disk.peak_memory_bytes, open,
+        "{}",
+        usage.cost.detail
+    );
+}
+
+/// A measured table's bytes per state replace the DDSketch estimate: a
+/// deployment fits them from its own sealed states (e.g. a data plane's
+/// stored window bytes per state on its workload) where the estimate is far
+/// from them. Here a `SummaryAgg` DDSketch entry of 900 bytes per state
+/// prices the build's output at 900 bytes per state, open or sealed.
+#[test]
+fn a_measured_ddsketch_state_size_replaces_the_estimate() {
+    use crate::measured::{MeasuredOperationCosts, OperatorCost, OperatorKind};
+    use asap_types::ir::schema::{DataType, Field};
+    use asap_types::summary_type::SketchAlgorithm;
+    let data = DataWorkload::default();
+    let params = SketchParams::DDSketch { alpha: 0.01 };
+    let producer = PhysicalASAPDAGNode {
+        output_schema: Schema::new(vec![
+            Field::plain("ts", DataType::Timestamp, false),
+            Field::plain("value", DataType::Float64, false),
+        ]),
+        ..node(metric_scan("a"))
+    };
+    let producer_output = ProducerOutput {
+        payload: &producer.payload,
+        output_schema: &producer.output_schema,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 600,
+                bytes: 9_600,
+            },
+            sources: BTreeSet::from(["a"]),
+            family: StateFamily::None,
+            unchanged_columns: BTreeSet::from(["ts", "value"]),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            state_input_rows: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+        },
+    };
+    let build = PhysicalASAPDAGNode {
+        parameters: Some(params.clone()),
+        ..node(Payload::ASAP(ASAPOp::SummaryAgg {
+            child: 0,
+            summary_type: FieldDataType::Sketch(SketchAlgorithm::DDSketch),
+            input: SummaryUpdate::column(ColumnRef::Named("value".to_string())),
+            reduction: Reduction::Reduce(GroupKeys::default()),
+            filter: None,
+        }))
+    };
+    let analytical = CostInputs::default();
+    let estimated = node_resource_usage_and_cost(
+        &build,
+        std::slice::from_ref(&producer_output),
+        (1, 1.0),
+        None,
+        None,
+        &data,
+        &analytical,
+    )
+    .unwrap();
+    let measured = CostInputs {
+        measured_operation_costs: MeasuredOperationCosts {
+            operators: vec![OperatorCost {
+                operator: OperatorKind::SummaryAgg,
+                phase: None,
+                sketch: Some(params.clone()),
+                exact: None,
+                measure: None,
+                ns_per_unit: 100.0,
+                ns_per_invocation: 0.0,
+                memory_bytes_per_state: Some(900.0),
+                stored_bytes_per_state: None,
+                ns_per_state_emitted: 0.0,
+                measured_series_count: None,
+                measures: Vec::new(),
+            }],
+            ns_per_evaluation: 0.0,
+            ..MeasuredOperationCosts::default()
+        },
+        ..CostInputs::default()
+    };
+    let usage = node_resource_usage_and_cost(
+        &build,
+        &[producer_output],
+        (1, 1.0),
+        None,
+        None,
+        &data,
+        &measured,
+    )
+    .unwrap();
+    assert_ne!(
+        estimated.output_facts.statistics.bytes, 900,
+        "{}",
+        estimated.cost.detail
+    );
+    assert_eq!(
+        usage.output_facts.statistics.bytes, 900,
+        "{}",
+        usage.cost.detail
+    );
+    assert_eq!(
+        usage.cost.memory_and_disk.peak_memory_bytes, 900,
+        "{}",
+        usage.cost.detail
+    );
+}
+
+/// A chain folds the same rows per window whether it is built at
+/// ingestion time (one second of rows) or at query time (a range of
+/// them), at a fractional arrival rate and over a share of it, as a filter
+/// keeping a third of the series would pass on: 10,000 series every 15 s
+/// (666.67 rows a second, which one second's rows rounds to 667) in 60 s
+/// windows hold 40,000 rows, not 40,020; a third of them 13,333.33, not
+/// 13,320 (222 rows a second). Without the rate the rounded rows are all
+/// there is, and the two timings differ. In 10 s windows a window holds
+/// 6,666.67 rows, not rounded, so 30 of them merged are the 200,000 a
+/// 300 s build folds.
+#[test]
+fn a_chain_folds_the_same_rows_at_ingestion_and_at_query_time() {
+    let width_ms = 60_000;
+    let rows_over =
+        |rows_per_ms: f64, span_ms: u64| ((rows_per_ms * span_ms as f64).round() as u64).max(1);
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+    for (rows_per_ms, expected) in [
+        (10_000.0 / 15_000.0, 40_000.0),
+        (10_000.0 / 15_000.0 / 3.0, 40_000.0 / 3.0),
+    ] {
+        let input = |span_ms: u64, rate: Option<f64>| SourceRowsInput {
+            rows: rows_over(rows_per_ms, span_ms),
+            raw_rows_span_ms: Some(span_ms),
+            raw_rows_per_ms: rate,
+            source_rows_per_row: 1.0,
+        };
+        let at_ingestion =
+            source_rows_in_window(input(1_000, Some(rows_per_ms)), width_ms, true, 5);
+        let at_query_time =
+            source_rows_in_window(input(300_000, Some(rows_per_ms)), width_ms, false, 5);
+        assert!(
+            close(at_ingestion, expected) && close(at_query_time, expected),
+            "{rows_per_ms} rows per ms: {at_ingestion} and {at_query_time}, not {expected}"
+        );
+        // The rounded rows alone: 667 x 60 and 222 x 60.
+        let rounded = source_rows_in_window(input(1_000, None), width_ms, true, 5);
+        assert!(!close(rounded, expected), "{rows_per_ms} rows per ms");
+        // Thirty 10 s windows hold what 300 s do.
+        let ten_seconds =
+            source_rows_in_window(input(300_000, Some(rows_per_ms)), 10_000, false, 30);
+        assert!(close(30.0 * ten_seconds, rows_per_ms * 300_000.0));
+    }
+    // A rate its rows do not match (they were narrowed after it) is not
+    // used: the rows over the window's share of their span.
+    let narrowed = SourceRowsInput {
+        rows: 30_000,
+        raw_rows_span_ms: Some(300_000),
+        raw_rows_per_ms: Some(1.0),
+        source_rows_per_row: 1.0,
+    };
+    assert!(close(
+        source_rows_in_window(narrowed, width_ms, false, 5),
+        6_000.0
+    ));
+    // Rows an `Aggregate` built count the source rows behind them: 1,000
+    // per-series sums of 300 samples each over 300 s hold 60,000 source
+    // rows a 60 s window.
+    let sums = SourceRowsInput {
+        rows: 1_000,
+        raw_rows_span_ms: Some(300_000),
+        raw_rows_per_ms: None,
+        source_rows_per_row: 300.0,
+    };
+    assert!(close(
+        source_rows_in_window(sums, width_ms, false, 5),
+        60_000.0
+    ));
+}
+
+/// End to end: an ingestion-time chain over one second of a scan's rows
+/// and a query-time chain over a 300 s scan, 10,000 series every 15 s,
+/// fold the same rows per state (4: 40,000 rows a 60 s window over 10,000
+/// series), as a merge above either is then costed alike.
+#[test]
+fn ingestion_and_query_time_chains_over_a_fractional_rate_fold_the_same_rows() {
+    let settings = CostInputs::default();
+    let data: DataWorkload = serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 10_000.0 / 15.0}},
+        "sources": {
+            "latency": {"series_count": 10_000, "metric_type": "gauge",
+                "column_signs": {"value": "non_negative"}, "sample_interval": 15_000}
+        }
+    }))
+    .unwrap();
+    let chain_at = |output_state: ExecutionDataState| PhysicalASAPDAGNode {
+        retention_ms: Some(300_000),
+        output_state,
+        parameters: Some(SketchParams::Kll { k: 547 }),
+        ..node(Payload::ASAP(ASAPOp::SummaryTumblingWindowChain {
+            child: 0,
+            summary_type: FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::KLL),
+            input: SummaryUpdate::column(ColumnRef::SampleValue),
+            reduction: Reduction::PerEntity,
+            filter: None,
+            tumbling_window_width_ms: 60_000,
+        }))
+    };
+    let folded = |scan_state: ExecutionDataState, window_ms: u64, chain: PhysicalASAPDAGNode| {
+        let scan = PhysicalASAPDAGNode {
+            output_state: scan_state,
+            ..node(metric_scan("latency"))
+        };
+        let scan_usage = node_resource_usage_and_cost(
+            &scan,
+            &[],
+            (1, 1.0),
+            Some(window_ms),
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap();
+        let usage = node_resource_usage_and_cost(
+            &chain,
+            &[produced(&scan, &scan_usage)],
+            (1, 1.0),
+            None,
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap();
+        (
+            scan_usage.output_facts.statistics.rows,
+            usage
+                .output_facts
+                .state_input_rows
+                .and_then(|rows| rows.rows_per_state()),
+        )
+    };
+    let at_ingestion = folded(
+        ExecutionDataState::INGESTION_ROWS,
+        60_000,
+        chain_at(ExecutionDataState::INGESTION_SUMMARY),
+    );
+    let at_query_time = folded(
+        ExecutionDataState::QUERY_ROWS,
+        300_000,
+        chain_at(ExecutionDataState::QUERY_ROWS),
+    );
+    assert_eq!(at_ingestion, (667, Some(4)));
+    assert_eq!(at_query_time, (200_000, Some(4)));
+}
+
+/// A projection that computes a column keeps the rows an `Aggregate` folded
+/// but not their sign fact: `-sum_over_time(m[5m])` of non-negative samples
+/// is not non-negative, so a summary over it is not costed as one. A
+/// projection leaving its columns as they are passes the fact on.
+#[test]
+fn a_negating_projection_drops_the_non_negative_fact() {
+    use asap_types::ir::scalar::{ExprSemantics, ProjectItem};
+    let settings = CostInputs::default();
+    let data = DataWorkload::default();
+    let sums = node(Payload::NonASAP(NonASAPOp::Aggregate {
+        reduction: Reduction::PerEntity,
+        measures: vec![AggIntent::Sum { col: None }],
+        output_names: vec![String::new()],
+        filters: vec![],
+        having: None,
+        child: 0,
+    }));
+    let summed = ProducerOutput {
+        output_facts: OutputFacts {
+            folded_per_row: Some(StateInputRows {
+                folded_rows_per_state: Some(300.0),
+                non_negative: true,
+                ..StateInputRows::UNKNOWN
+            }),
+            ..raw_rows(&sums, "latency", 1_000, 300_000)
+                .output_facts
+                .clone()
+        },
+        ..raw_rows(&sums, "latency", 1_000, 300_000)
+    };
+    let projected = |expr| {
+        let project = node(Payload::NonASAP(NonASAPOp::Project {
+            cols: vec![ProjectItem { alias: None, expr }],
+            child: 0,
+        }));
+        node_resource_usage_and_cost(
+            &project,
+            std::slice::from_ref(&summed),
+            (1, 1.0),
+            None,
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap()
+        .output_facts
+        .folded_per_row
+        .unwrap()
+    };
+    let negated = projected(ScalarExpr::Negative {
+        expr: Box::new(ScalarExpr::Column(0)),
+        semantics: ExprSemantics::Promql,
+    });
+    assert!(!negated.non_negative);
+    assert_eq!(negated.rows_per_state(), Some(300));
+    assert!(projected(ScalarExpr::Column(0)).non_negative);
 }

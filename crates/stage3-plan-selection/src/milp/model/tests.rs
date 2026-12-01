@@ -25,7 +25,7 @@ use asap_types::stages::{
     Memo, MemoGroupId, MemoQuery, OriginOfCandidateForMemoGroup, PhysicalASAPMemoCandidates,
     PhysicalCandidate, PhysicalCandidateId, PhysicalEdge, PhysicalEdgeId, RequiredAccuracy,
 };
-use asap_types::stages::{Lifetime, PhysicalProperties, StorageMedium};
+use asap_types::stages::{Lifetime, PhysicalProperties, StorageMedium, ValueSign};
 use asap_types::summary_type::{
     ExactKind, ExactParams, SketchAlgorithm, SketchStatistic, SummaryUpdate,
 };
@@ -178,7 +178,12 @@ fn selection_inputs(
     edge_costs: &[((usize, usize), f64)],
     retention: &[(usize, f64)],
 ) -> (SelectableExecutions, ExecutionCosts) {
-    let mut selectable = SelectableExecutions::new(physical, entries, &output_groups(physical));
+    let mut selectable = SelectableExecutions::new(
+        physical,
+        entries,
+        &output_groups(physical),
+        asap_types::deployment_capabilities::FinalResultsCache::NotCached,
+    );
     selectable.retain_answering(|query, _, execution| {
         !physical.logical_candidates.query_must_not_read(
             query.0,
@@ -192,6 +197,11 @@ fn selection_inputs(
     let edge_of = |edge: &SelectableEdge| physical.edge(edge.edge);
     let mut costs = ExecutionCosts {
         per_execution: selectable
+            .executions()
+            .iter()
+            .map(|execution| Ok(w[execution.candidate.0]))
+            .collect(),
+        per_execution_at_largest_retention: selectable
             .executions()
             .iter()
             .map(|execution| Ok(w[execution.candidate.0]))
@@ -217,7 +227,13 @@ fn selection_inputs(
                 let edge = edge_of(selectable_edge);
                 retention_cost_per_retained_second
                     .contains_key(&edge.producer_candidate_id)
-                    .then(|| edge_retention_need_ms(physical, entries, selectable_edge.edge))
+                    .then(|| {
+                        edge_retention_need_ms(
+                            physical,
+                            selectable.retained_span_ms_of_query(),
+                            selectable_edge.edge,
+                        )
+                    })
                     .flatten()
             })
             .collect(),
@@ -226,9 +242,10 @@ fn selection_inputs(
         least_retention_ms_per_execution: Vec::new(),
         raw_data_source: HashMap::new(),
         unbounded_raw_data_on_disk_cost_per_second: HashMap::new(),
+        short_of_source_rows: HashMap::new(),
+        ..ExecutionCosts::default()
     };
-    costs.least_retention_ms_per_execution =
-        least_retention_ms_per_execution(&selectable, &costs, entries);
+    costs.least_retention_ms_per_execution = least_retention_ms_per_execution(&selectable, &costs);
     (selectable, costs)
 }
 
@@ -250,6 +267,8 @@ fn solve(
         entries,
         selectable: &selectable,
         costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
     });
     (solved, selectable)
 }
@@ -464,6 +483,176 @@ fn a_materialized_chain_runs_once_and_retains_what_its_consumers_read_back() {
     assert_eq!(chain_node.retention_ms, Some(300_000));
 }
 
+/// The chain of [`a_materialized_chain_runs_once_and_retains_what_its_consumers_read_back`]:
+/// its $h_v$, in seconds, would be at least 60 or 300 times a read, an
+/// unbounded column with whole-number coefficients that HiGHS's presolve
+/// takes for an integer (#1533). Its selection model holds $h_v$ as a
+/// share in $[0, 1]$ of the 300 s the longest read needs, and the optimum
+/// still retains 300 s.
+#[test]
+fn retention_is_a_share_of_the_longest_need() {
+    let mut memo = empty_memo();
+    let m = scan(&mut memo);
+    let chain = group(
+        &mut memo,
+        Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
+            child: m,
+            summary_type: FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum),
+            input: SummaryUpdate::column(ColumnRef::SampleValue),
+            reduction: Reduction::PerEntity,
+            filter: None,
+            tumbling_window_width_ms: 10_000,
+        }),
+    );
+    let last_1m = range(&mut memo, 60, chain);
+    let last_5m = range(&mut memo, 300, chain);
+    query(&mut memo, last_1m, None);
+    query(&mut memo, last_5m, None);
+    let physical = physical(
+        memo,
+        &[
+            (own_candidate(m), NONE),
+            (own_candidate(chain), ACROSS_EVALUATIONS),
+            (own_candidate(last_1m), NONE),
+            (own_candidate(last_5m), NONE),
+        ],
+    );
+    let entries = [every(10_000), every(20_000)];
+    let (selectable, costs) = selection_inputs(
+        &physical,
+        &entries,
+        &[1.0, 1.0, 1.0, 1.0],
+        &[],
+        &[(1, 1e-3)],
+    );
+    let inputs = SelectionInputs {
+        physical: &physical,
+        entries: &entries,
+        selectable: &selectable,
+        costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
+    };
+    let mut problem = ProblemVariables::new();
+    let kept = vec![true; selectable.executions().len()];
+    let model = selection_model(&inputs, &kept, None, &mut problem);
+    let [(&v, h)] = model.variables.h.iter().collect::<Vec<_>>()[..] else {
+        panic!("one h_v");
+    };
+    assert_eq!(v, PhysicalCandidateId(1));
+    assert_eq!(h.longest_need_s, 300.0);
+    let (_, definition) = problem
+        .iter_variables_with_def()
+        .find(|&(variable, _)| variable == h.share)
+        .unwrap();
+    assert_eq!((definition.get_min(), definition.get_max()), (0.0, 1.0));
+    let solved = solve_selection(&inputs).unwrap();
+    assert_eq!(
+        solved.retention_ms.get(&PhysicalCandidateId(1)),
+        Some(&300_000)
+    );
+    let optimum = solved.milp_optimum_per_second.unwrap();
+    assert!((optimum - 4.3).abs() <= 1e-9 * 4.3, "{optimum}");
+}
+
+/// The chain of [`a_materialized_chain_runs_once_and_retains_what_its_consumers_read_back`]
+/// under a window cache: its 1 m reader keeps 6 windows resident, its 5 m
+/// reader 30, at 2 per window. $r_v$ is the most over the selected reads,
+/// 30, held as a share of the most any read keeps: in $[0, 1]$, its term
+/// 2 · 30 per unit. Unbounded and in windows (whole numbers), HiGHS's
+/// presolve takes it for an integer and its root reduced-cost fixing steps
+/// through up to 1,024 of its values at every root LP solve (#1533).
+#[test]
+fn resident_windows_are_a_share_of_the_most_any_read_keeps() {
+    let mut memo = empty_memo();
+    let m = scan(&mut memo);
+    let chain = group(
+        &mut memo,
+        Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
+            child: m,
+            summary_type: FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum),
+            input: SummaryUpdate::column(ColumnRef::SampleValue),
+            reduction: Reduction::PerEntity,
+            filter: None,
+            tumbling_window_width_ms: 10_000,
+        }),
+    );
+    let last_1m = range(&mut memo, 60, chain);
+    let last_5m = range(&mut memo, 300, chain);
+    query(&mut memo, last_1m, None);
+    query(&mut memo, last_5m, None);
+    let physical = physical(
+        memo,
+        &[
+            (own_candidate(m), NONE),
+            (own_candidate(chain), ACROSS_EVALUATIONS),
+            (own_candidate(last_1m), NONE),
+            (own_candidate(last_5m), NONE),
+        ],
+    );
+    let entries = [every(10_000), every(20_000)];
+    let (selectable, mut costs) =
+        selection_inputs(&physical, &entries, &[1.0, 1.0, 1.0, 1.0], &[], &[]);
+    let executions = selectable.executions();
+    costs.resident_reads = selectable
+        .edges()
+        .iter()
+        .enumerate()
+        .filter(|(_, edge)| executions[edge.producer].candidate == PhysicalCandidateId(1))
+        .map(|(position, edge)| {
+            let reader = executions[edge.consumer].candidate;
+            crate::resident_windows::ResidentRead {
+                execution: edge.producer,
+                reader: crate::selectable::Reader::Edge(position),
+                resident_windows: if reader == PhysicalCandidateId(2) {
+                    6.0
+                } else {
+                    30.0
+                },
+                bytes_read_from_disk_per_second: 0.0,
+                most_bytes_read_from_disk_per_run: 0.0,
+            }
+        })
+        .collect();
+    assert_eq!(costs.resident_reads.len(), 2);
+    costs.per_resident_window = HashMap::from([(PhysicalCandidateId(1), 2.0)]);
+    let mut problem = ProblemVariables::new();
+    let y: BTreeMap<usize, Variable> = (0..selectable.edges().len())
+        .map(|position| (position, problem.add(variable().binary())))
+        .collect();
+    let mut rows = Vec::new();
+    let terms = resident_window_terms(
+        &costs,
+        &selectable,
+        &y,
+        &BTreeMap::new(),
+        &mut problem,
+        &mut rows,
+    );
+    let [(per_unit, share)] = terms[..] else {
+        panic!("one r_v: {terms:?}");
+    };
+    assert_eq!(per_unit, 2.0 * 30.0);
+    let (_, definition) = problem
+        .iter_variables_with_def()
+        .find(|&(variable, _)| variable == share)
+        .unwrap();
+    assert_eq!((definition.get_min(), definition.get_max()), (0.0, 1.0));
+    assert_eq!(rows.len(), 2);
+    let solved = solve_selection(&SelectionInputs {
+        physical: &physical,
+        entries: &entries,
+        selectable: &selectable,
+        costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
+    })
+    .unwrap();
+    let optimum = solved.milp_optimum_per_second.unwrap();
+    assert!((optimum - 64.0).abs() <= 1e-9 * 64.0, "{optimum}");
+    assert!((solved.cost_per_second_without_request_overhead - optimum).abs() <= 1e-9 * optimum);
+}
+
 /// A chain of 10 s windows materialized across evaluations, read every
 /// 10 s at its newest output only (no range above it): no read needs a
 /// retention, but a store always keeps the newest output, so the chain
@@ -502,13 +691,15 @@ fn a_stored_result_read_at_its_newest_output_retains_one_output() {
                 .newest_output_retention_ms
                 .insert(PhysicalCandidateId(1), newest_output_ms);
             costs.least_retention_ms_per_execution =
-                least_retention_ms_per_execution(&selectable, &costs, &entries);
+                least_retention_ms_per_execution(&selectable, &costs);
         }
         solve_selection(&SelectionInputs {
             physical: &physical,
             entries: &entries,
             selectable: &selectable,
             costs: &costs,
+            kept_query_time_results: None,
+            answer_cache: None,
         })
         .unwrap()
     };
@@ -640,7 +831,7 @@ fn a_query_reads_its_exact_only_groups_through_exact_candidates_only() {
     let mut memo = empty_memo();
     let m = scan(&mut memo);
     let window = range(&mut memo, 300, m);
-    let quantile = quantile_over_time_readouts(&mut memo, window, 0.9, &[SketchAlgorithm::Kll]);
+    let quantile = quantile_over_time_readouts(&mut memo, window, 0.9, &[SketchAlgorithm::KLL]);
     let state = quantile.by_algorithm[0].state;
     query(&mut memo, quantile.result, None);
     query(&mut memo, quantile.result, None);
@@ -731,7 +922,7 @@ fn queries_differing_in_exact_only_groups_with_a_materialized_answer(
     let mut memo = empty_memo();
     let m = scan(&mut memo);
     let window = range(&mut memo, 300, m);
-    let quantile = quantile_over_time_readouts(&mut memo, window, 0.9, &[SketchAlgorithm::Kll]);
+    let quantile = quantile_over_time_readouts(&mut memo, window, 0.9, &[SketchAlgorithm::KLL]);
     let state = quantile.by_algorithm[0].state;
     query(&mut memo, quantile.result, None);
     query(&mut memo, quantile.result, None);
@@ -797,6 +988,8 @@ fn contexts_whose_queries_read_different_groups_are_not_copies() {
         entries: &entries,
         selectable: &selectable,
         costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
     };
     let shared =
         copies_in_equivalent_contexts(&inputs, &vec![true; selectable.executions().len()], None);
@@ -823,6 +1016,8 @@ fn queries_reading_different_groups_select_differently_in_contexts_alike() {
         entries: &entries,
         selectable: &selectable,
         costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
     })
     .unwrap();
     let outputs: Vec<usize> = solved
@@ -851,7 +1046,7 @@ fn the_bound_leaves_out_of_each_query_only_what_it_must_not_read() {
     let mut memo = empty_memo();
     let m = scan(&mut memo);
     let window = range(&mut memo, 300, m);
-    let quantile = quantile_over_time_readouts(&mut memo, window, 0.9, &[SketchAlgorithm::Kll]);
+    let quantile = quantile_over_time_readouts(&mut memo, window, 0.9, &[SketchAlgorithm::KLL]);
     let state = quantile.by_algorithm[0].state;
     query(&mut memo, quantile.result, None);
     query(&mut memo, quantile.result, None);
@@ -890,8 +1085,10 @@ fn the_bound_leaves_out_of_each_query_only_what_it_must_not_read() {
         entries: &entries,
         selectable: &selectable,
         costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
     };
-    let left_out = dearer_than_a_feasible_plan(&inputs, None);
+    let (_, left_out) = dearer_than_a_feasible_plan(&inputs, None);
     let unused: Vec<bool> = selectable
         .executions()
         .iter()
@@ -925,12 +1122,14 @@ fn the_bound_counts_the_least_retention_an_execution_pays() {
     let entries = every_10s(1);
     let (selectable, costs) =
         selection_inputs(&physical, &entries, &[1.0, 2.0, 1.0], &[], &[(1, 1e6)]);
-    let left_out = dearer_than_a_feasible_plan(
+    let (_, left_out) = dearer_than_a_feasible_plan(
         &SelectionInputs {
             physical: &physical,
             entries: &entries,
             selectable: &selectable,
             costs: &costs,
+            kept_query_time_results: None,
+            answer_cache: None,
         },
         None,
     );
@@ -946,8 +1145,10 @@ fn the_bound_counts_the_least_retention_an_execution_pays() {
 
 /// `m[5m]` every 10 s over a scan offered with ℓ = None (v0) and
 /// `OneEvaluation` (v1). At equal cost and with the same consumer, v1
-/// dominates v0, which is left out; v0 is kept when v1 costs more, or when
-/// v1 cannot be read by v0's consumer (its edge is not costed).
+/// dominates v0, which is left out; v0 is kept when v1 costs more (and v1,
+/// read at most once, is left out for it), or when v1 cannot be read by
+/// v0's consumer (its edge is not costed, and v1, which no plan can read,
+/// is left out).
 #[test]
 fn a_none_execution_its_one_evaluation_twin_dominates_is_left_out() {
     let mut memo = empty_memo();
@@ -975,11 +1176,13 @@ fn a_none_execution_its_one_evaluation_twin_dominates_is_left_out() {
             entries: &entries,
             selectable: &selectable,
             costs: &costs,
+            kept_query_time_results: None,
+            answer_cache: None,
         };
         let candidates: Vec<usize> = selectable
             .executions()
             .iter()
-            .zip(dominated_by_one_evaluation_twin(&inputs))
+            .zip(dominated_by_lifetime_twin(&inputs))
             .filter(|(_, dominated)| *dominated)
             .map(|(execution, _)| execution.candidate.0)
             .collect();
@@ -987,8 +1190,61 @@ fn a_none_execution_its_one_evaluation_twin_dominates_is_left_out() {
         (candidates, self::candidates(&solved))
     };
     assert_eq!(dominated(&[1.0, 1.0, 1.0], true), (vec![0], vec![1, 2]));
-    assert_eq!(dominated(&[1.0, 2.0, 1.0], true), (vec![], vec![0, 2]));
-    assert_eq!(dominated(&[1.0, 1.0, 1.0], false), (vec![], vec![0, 2]));
+    assert_eq!(dominated(&[1.0, 2.0, 1.0], true), (vec![1], vec![0, 2]));
+    assert_eq!(dominated(&[1.0, 1.0, 1.0], false), (vec![1], vec![0, 2]));
+}
+
+/// A `OneEvaluation` execution that at most one consumer or output can read
+/// is left out when its ℓ = None twin does all it does at no more of any
+/// cost: a None execution is read exactly once (F), which is all the
+/// `OneEvaluation` one can be. `m[5m]` every 10 s over a scan offered with
+/// ℓ = None (v0, cost 1) and `OneEvaluation` (v1, cost 2): v1 is left out.
+/// With a second reader of the scan (`m[10m]`), v1 may be read twice, which
+/// v0 cannot be: v1 is kept, and the optimum reads it from both.
+#[test]
+fn a_one_evaluation_execution_read_at_most_once_is_left_out_for_its_cheaper_none_twin() {
+    let left_out_and_selected = |second_reader: bool| {
+        let mut memo = empty_memo();
+        let m = scan(&mut memo);
+        let last_5m = range(&mut memo, 300, m);
+        query(&mut memo, last_5m, None);
+        let mut candidates = vec![
+            (own_candidate(m), NONE),
+            (own_candidate(m), ONE_EVALUATION),
+            (own_candidate(last_5m), NONE),
+        ];
+        let mut weights = vec![1.0, 2.0, 1.0];
+        if second_reader {
+            let last_10m = range(&mut memo, 600, m);
+            query(&mut memo, last_10m, None);
+            candidates.push((own_candidate(last_10m), NONE));
+            weights.push(1.0);
+        }
+        let physical = physical(memo, &candidates);
+        let entries = every_10s(if second_reader { 2 } else { 1 });
+        let (selectable, costs) = selection_inputs(&physical, &entries, &weights, &[], &[]);
+        let inputs = SelectionInputs {
+            physical: &physical,
+            entries: &entries,
+            selectable: &selectable,
+            costs: &costs,
+            kept_query_time_results: None,
+            answer_cache: None,
+        };
+        let left_out: Vec<usize> = selectable
+            .executions()
+            .iter()
+            .zip(dominated_by_lifetime_twin(&inputs))
+            .filter(|(_, dominated)| *dominated)
+            .map(|(execution, _)| execution.candidate.0)
+            .collect();
+        (
+            left_out,
+            self::candidates(&solve_selection(&inputs).unwrap()),
+        )
+    };
+    assert_eq!(left_out_and_selected(false), (vec![1], vec![0, 2]));
+    assert_eq!(left_out_and_selected(true), (vec![], vec![1, 2, 3]));
 }
 
 /// The same query `m[5m]` every 10 s and every 20 s: two evaluation
@@ -1043,6 +1299,8 @@ fn a_context_equivalent_to_another_shares_its_variables() {
             entries: &entries,
             selectable: &selectable,
             costs,
+            kept_query_time_results: None,
+            answer_cache: None,
         };
         copies_in_equivalent_contexts(&inputs, &kept, None)
     };
@@ -1072,6 +1330,8 @@ fn a_context_equivalent_to_another_shares_its_variables() {
         entries: &entries,
         selectable: &selectable,
         costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
     })
     .unwrap();
     assert_eq!(candidates(&solved), vec![1, 1, 2, 2]);
@@ -1092,6 +1352,8 @@ fn a_context_equivalent_to_another_shares_its_variables() {
             entries: &differing_targets,
             selectable: &selectable,
             costs: &costs,
+            kept_query_time_results: None,
+            answer_cache: None,
         },
         &kept,
         None,
@@ -1164,6 +1426,8 @@ fn contexts_whose_small_edge_costs_differ_by_rounding_are_copies() {
             entries: &entries,
             selectable: &selectable,
             costs: &costs,
+            kept_query_time_results: None,
+            answer_cache: None,
         },
         &vec![true; executions.len()],
         None,
@@ -1226,6 +1490,8 @@ fn a_left_out_execution_does_not_set_the_tolerance_of_context_copies() {
         entries: &entries,
         selectable: &selectable,
         costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
     })
     .unwrap();
     assert!(
@@ -1294,9 +1560,9 @@ fn readouts_of(
     (group, readouts)
 }
 
-/// A memo over sources each declaring only its series count.
-fn memo_with_series(series: &[(&str, u64)]) -> Memo {
-    Memo::new(&DataWorkload {
+/// A data workload over sources each declaring only its series count.
+fn series_workload(series: &[(&str, u64)]) -> DataWorkload {
+    DataWorkload {
         sources: series
             .iter()
             .map(|&(metric, series_count)| {
@@ -1310,7 +1576,25 @@ fn memo_with_series(series: &[(&str, u64)]) -> Memo {
             })
             .collect(),
         ..DataWorkload::default()
-    })
+    }
+}
+
+/// A memo over sources each declaring only its series count.
+fn memo_with_series(series: &[(&str, u64)]) -> Memo {
+    Memo::new(&series_workload(series))
+}
+
+/// [`memo_with_series`] with every metric's values declared non-negative,
+/// so a Count-Min state over them lists its builds
+/// (`listed_build_parameters`).
+fn memo_with_non_negative_series(series: &[(&str, u64)]) -> Memo {
+    let mut data = series_workload(series);
+    for facts in data.sources.values_mut() {
+        facts
+            .column_signs
+            .insert("value".to_string(), ValueSign::NonNegative);
+    }
+    Memo::new(&data)
 }
 
 /// Every candidate of `memo` at query time, `OneEvaluation`.
@@ -1397,6 +1681,8 @@ fn k_allocates_a_ratio_s_error_among_its_readouts() {
             entries: &entries,
             selectable: &selectable,
             costs: &costs,
+            kept_query_time_results: None,
+            answer_cache: None,
         };
         let solved = solve_selection(&inputs).unwrap();
         let selected = candidates(&solved);
@@ -1556,6 +1842,8 @@ fn contexts_whose_queries_split_their_failure_probability_differently_are_not_co
         entries: &entries,
         selectable: &selectable,
         costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
     })
     .unwrap();
     let selected = candidates(&solved);
@@ -1822,6 +2110,8 @@ fn k_counts_an_exact_input_as_never_failing() {
         entries: &entries,
         selectable: &selectable,
         costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
     };
     let kept = vec![true; selectable.executions().len()];
     let rules = AccuracyRules::of(&inputs).unwrap();
@@ -1999,11 +2289,11 @@ fn k_charges_an_estimate_two_paths_reach_once_per_path() {
 #[test]
 fn k_charges_a_top_k_readout_for_every_estimate_it_ranks() {
     for (level, plans) in [(1e-3, true), (2e-3, false)] {
-        let mut memo = memo_with_series(&[("m", 10)]);
+        let mut memo = memo_with_non_negative_series(&[("m", 10)]);
         let (top_k, _) = readouts_of(
             &mut memo,
             "m",
-            SketchAlgorithm::CmsWithHeap,
+            SketchAlgorithm::CountMinSketchWithHeap,
             SketchStatistic::TopK { k: 3 },
             AccuracyMetric::Relative,
             &[(0.01, level)],
@@ -2030,11 +2320,11 @@ fn set_operator_over_top_k(
     top_k_level: f64,
     p90_level: f64,
 ) -> Option<Vec<usize>> {
-    let mut memo = memo_with_series(&[("m", 10), ("r", 10)]);
+    let mut memo = memo_with_non_negative_series(&[("m", 10), ("r", 10)]);
     let (top_k, _) = readouts_of(
         &mut memo,
         "m",
-        SketchAlgorithm::CmsWithHeap,
+        SketchAlgorithm::CountMinSketchWithHeap,
         SketchStatistic::TopK { k: 3 },
         AccuracyMetric::Relative,
         &[(0.01, top_k_level)],
@@ -2168,6 +2458,8 @@ fn contexts_whose_queries_bound_every_estimate_read_at_equal_delta_are_copies() 
         entries: &entries,
         selectable: &selectable,
         costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
     };
     let kept = vec![true; selectable.executions().len()];
     let rules = AccuracyRules::of(&inputs);
@@ -2242,6 +2534,8 @@ fn contexts_whose_queries_differ_only_in_values_not_split_by_k_are_copies() {
             entries: &entries,
             selectable: &selectable,
             costs: &costs,
+            kept_query_time_results: None,
+            answer_cache: None,
         };
         let kept = vec![true; selectable.executions().len()];
         let rules = AccuracyRules::of(&inputs);

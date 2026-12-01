@@ -1518,6 +1518,10 @@ pub enum AnalyticalCostError {
     /// exact accumulator and an aggregate measure.
     #[error("measured_operation_costs entry {0} names more than one family")]
     AmbiguousOperatorCost(String),
+    /// Bad input: a measured entry gives `stored_bytes_per_state` without a
+    /// sketch or an exact accumulator, so it names no state to size.
+    #[error("measured_operation_costs entry {0} gives stored_bytes_per_state but no sketch or exact state")]
+    StoredBytesWithoutState(String),
     /// Bad input: a non-empty measured table with `ms_per_cpu_op` not
     /// positive, so a measured time cannot be counted in CPU operations.
     #[error(
@@ -1536,6 +1540,21 @@ pub enum AnalyticalCostError {
     MissingSourceFact {
         source_name: String,
         missing: &'static str,
+    },
+    /// A query-time computation reads fewer of `source_name`'s raw rows
+    /// than arrive over the range it needs, because the source holds no
+    /// more (`rows_held`): it would answer from fewer samples than its
+    /// query asks for, so it is not offered (an ingestion-time build sees
+    /// every row). A data fact that rules out this candidate, not a bug.
+    #[error(
+        "a query-time computation would read {rows} of {source_name}'s rows, but {rows_in_range} \
+         arrive over the range it needs and the source holds no more: it would answer \
+         from fewer samples than asked, so it is not offered"
+    )]
+    FewerSourceRowsThanItsRange {
+        source_name: String,
+        rows: u64,
+        rows_in_range: u64,
     },
 }
 

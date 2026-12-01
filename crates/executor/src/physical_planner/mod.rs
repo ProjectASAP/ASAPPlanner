@@ -11,6 +11,7 @@ use crate::{
     Error,
 };
 use planner_types::ir::operator::asap::evaluated_rows_kind;
+use planner_types::ir::operator::tumbling_window_chain::CoverLevel;
 use planner_types::ir::operator::{AggIntent, GroupKeys, Reduction as PlannerReduction};
 use planner_types::ir::scalar::{ColumnRef, CompareOpKind};
 use planner_types::ir::schema::{DataType, FieldDataType};
@@ -207,11 +208,9 @@ fn compile_internal(
             // A chain's rows are read through the `TimeRange`s above it,
             // which select its windows; any other view's state is read for
             // the window of data it summarizes. Either is exact, so bounded.
-            let read_window = match node.payload {
-                Payload::ASAP(ASAPOp::SummaryTumblingWindowChain { .. }) => {
-                    window_read_above(id, &graph)
-                }
-                _ => window_below(id, &graph),
+            let read_window = match node.payload.chain_tumbling_window_width_ms() {
+                Some(_) => window_read_above(id, &graph),
+                None => window_below(id, &graph),
             }
             .ok_or_else(|| invalid(format!("materialized view {id} is read unbounded")))?;
             physical_dag.add_materialized_view(
@@ -220,6 +219,7 @@ fn compile_internal(
                     view: (*view).clone(),
                     schema: output,
                     read_window,
+                    cover_reads: cover_reads_of(id, &graph),
                 },
             )?;
         } else if let Payload::NonASAP(NonASAPOp::Scan {
@@ -590,6 +590,121 @@ fn compile_internal(
                 }
                 continue;
             }
+            // Wider windows merged from a narrower chain, refreshed in an
+            // ingestion run: the narrower windows inside the wider window
+            // ending at the run's end, each stamped with that end, merged
+            // per key, then laid out as the chain's rows (window_end, keys,
+            // state).
+            if let Payload::ASAP(ASAPOp::SummaryMergeWindows {
+                tumbling_window_width_ms,
+                ..
+            }) = &node.payload
+            {
+                let [input] = schemas.as_slice() else {
+                    return Err(invalid("SummaryMergeWindows reads one chain"));
+                };
+                let time = input
+                    .time_index
+                    .ok_or_else(|| invalid("SummaryMergeWindows reads a chain's window ends"))?;
+                let width_ms = i64::try_from(*tumbling_window_width_ms)
+                    .map_err(|_| invalid("tumbling-window width exceeds Int64"))?;
+                // Refreshed: the narrower windows inside its newest window.
+                // Built for its readers: those inside what they read; the
+                // wider windows reaching past it are partial, and a cover
+                // takes none of them (so no whole-windows check).
+                let (end_offset_ms, length_ms, _) =
+                    chain_input_window(id, &graph, "SummaryMergeWindows", None)?;
+                let window = Operator::time_range(
+                    input.clone(),
+                    time,
+                    end_offset_ms,
+                    length_ms,
+                    None,
+                    None,
+                )?
+                .with_tumbling_window_ends_from_epoch(width_ms)?;
+                let windowed = window.schema();
+                let state = summary_column(&windowed)?;
+                // The keys, then the wider window's end.
+                let groups = (0..windowed.fields.len())
+                    .filter(|&column| column != state && column != time)
+                    .collect();
+                let merge = Operator::summary_merge(windowed.clone(), state, groups)?
+                    .with_emit_empty_global(false, node.parameters.clone())?
+                    .with_sealed_output();
+                let compact = merge.schema();
+                let window_end_in_compact = compact
+                    .fields
+                    .iter()
+                    .position(|field| field.name == crate::operators::TUMBLING_WINDOW_END_COLUMN);
+                physical_dag.add(auxiliary, inputs, window)?;
+                physical_dag.add(helper_id(id, 1)?, vec![auxiliary], merge)?;
+                physical_dag.add(
+                    id,
+                    vec![helper_id(id, 1)?],
+                    Operator::window_end_timestamp(compact, output, window_end_in_compact)?,
+                )?;
+                continue;
+            }
+            // A cover's levels: from each, the windows the cover takes from
+            // it at this run's evaluation time, then their union.
+            if let Payload::NonASAP(NonASAPOp::TimeRangeCover {
+                range,
+                offset_ms,
+                levels,
+            }) = &node.payload
+            {
+                // Each level by its id, widest first, as the payload lists
+                // them (the inputs may come in another order).
+                let widths = cover_level_widths_ms(levels, &nodes)
+                    .ok_or_else(|| invalid("a time-range cover reads chains"))?;
+                let levels: Vec<(NodeId, SchemaRef)> = levels
+                    .iter()
+                    .map(|&level| {
+                        let level = level as NodeId;
+                        (level, Arc::new(nodes[&level].output_schema.clone()))
+                    })
+                    .collect();
+                let range_ms = i64::try_from(range.as_millis())
+                    .map_err(|_| invalid("a time-range cover overflows Int64"))?;
+                // Under an offset the range ends that much earlier, on every
+                // level's grid.
+                let end_offset_ms = i64::try_from(*offset_ms)
+                    .map_err(|_| invalid("a time-range cover's offset overflows Int64"))?;
+                if widths.iter().any(|&width| *offset_ms % width != 0) {
+                    return Err(invalid(
+                        "a time-range cover's offset is whole windows of every level",
+                    ));
+                }
+                let mut selected = Vec::with_capacity(levels.len());
+                for (index, (level, schema)) in levels.iter().enumerate() {
+                    let time = schema
+                        .time_index
+                        .ok_or_else(|| invalid("a time-range cover reads window ends"))?;
+                    let helper = helper_id(id, index as u64 + 1)?;
+                    physical_dag.add(
+                        helper,
+                        vec![*level],
+                        Operator::time_range(
+                            schema.clone(),
+                            time,
+                            end_offset_ms,
+                            range_ms,
+                            None,
+                            None,
+                        )?
+                        .with_cover_level(widths.clone(), index)?,
+                    )?;
+                    selected.push(helper);
+                }
+                let first = levels[0].1.clone();
+                physical_dag.add(
+                    id,
+                    selected,
+                    Operator::union(first, levels.len())?.with_output_schema(output)?,
+                )?;
+                continue;
+            }
             // A chain refreshed in an ingestion run builds the window of
             // its input ending at the run's end: one row per key, stamped
             // with that `window_end`. Older windows are earlier runs', in
@@ -633,53 +748,23 @@ fn compile_internal(
                     })) => Some(named_column(input, &ColumnRef::SampleValue)?),
                     _ => None,
                 };
-                let millis = |ms: u64| {
-                    i64::try_from(ms).map_err(|_| invalid("a chain's read overflows Int64"))
-                };
-                let (window, built_for_readers) = match graph.input_time_access(id).reads {
-                    // Refreshed: its newest window, `(T - length_ms, T]`.
-                    InputRows::LastWindow { length_ms } => (
-                        Operator::time_range(
-                            input.clone(),
-                            time,
-                            0,
-                            millis(length_ms)?,
-                            sample_value,
-                            None,
-                        )?,
-                        false,
-                    ),
-                    // The windows its readers read, whole tumbling windows.
-                    _ => {
-                        let read = window_read_above(id, &graph).ok_or_else(|| {
-                            invalid(format!(
-                                "node {id}: a tumbling-window chain built for its readers is \
-                                 read outside the time ranges above it"
-                            ))
-                        })?;
-                        let (end_offset_ms, read_width_ms) = (
-                            millis(read.ends_before_evaluation_ms)?,
-                            millis(read.length_ms)?,
-                        );
-                        if end_offset_ms % width_ms != 0 || read_width_ms % width_ms != 0 {
-                            return Err(invalid(format!(
-                                "node {id}: a window ({end_offset_ms} ms back, {read_width_ms} ms \
-                                 wide) is not whole tumbling windows of {width_ms} ms"
-                            )));
-                        }
-                        (
-                            Operator::time_range(
-                                input.clone(),
-                                time,
-                                end_offset_ms,
-                                read_width_ms,
-                                sample_value,
-                                None,
-                            )?
-                            .with_tumbling_window_ends(width_ms)?,
-                            true,
-                        )
-                    }
+                // Refreshed: its newest window, `(T - length_ms, T]`. Built
+                // for its readers: the windows they read, whole tumbling
+                // windows.
+                let (end_offset_ms, length_ms, built_for_readers) =
+                    chain_input_window(id, &graph, "a tumbling-window chain", Some(width_ms))?;
+                let window = Operator::time_range(
+                    input.clone(),
+                    time,
+                    end_offset_ms,
+                    length_ms,
+                    sample_value,
+                    None,
+                )?;
+                let window = if built_for_readers {
+                    window.with_tumbling_window_ends(width_ms)?
+                } else {
+                    window
                 };
                 // The rows the build reads: built for its readers, each
                 // followed by its tumbling window's end, which groups each
@@ -1165,7 +1250,9 @@ fn bind_operation(
         ));
     };
     match &node.payload {
-        Payload::ASAP(ASAPOp::FinalizeExactAccumulator { .. }) => {
+        Payload::ASAP(ASAPOp::FinalizeExactAccumulator {
+            counter_readout, ..
+        }) => {
             let state = summary_column(input)?;
             let statistic = match &input.fields[state].dtype {
                 FieldDataType::ExactAggregate(kind, _) => *kind,
@@ -1176,6 +1263,7 @@ fn bind_operation(
                 state,
                 SummaryEvaluation::Exact(ExactEvaluation {
                     statistic,
+                    counter_readout: *counter_readout,
                     lookback_ms: None,
                     offset_ms: 0,
                 }),
@@ -1505,7 +1593,7 @@ fn summary_agg_build(
     };
     if matches!(
         family,
-        FieldDataType::Sketch(planner_types::summary_type::SketchAlgorithm::HydraCms)
+        FieldDataType::Sketch(planner_types::summary_type::SketchAlgorithm::HydraCountMinSketch)
     ) {
         crate::capability::validate_summary_kernel(family, parameters, update)
             .map_err(Error::Invalid)?;
@@ -1605,7 +1693,7 @@ fn unkeyed_frequency_family(family: &FieldDataType) -> bool {
     matches!(family, FieldDataType::Sketch(kind) if matches!(
         kind,
         planner_types::summary_type::SketchAlgorithm::UnivMon
-            | planner_types::summary_type::SketchAlgorithm::Hll
+            | planner_types::summary_type::SketchAlgorithm::HLL
     ))
 }
 fn summary_column(input: &SchemaRef) -> Result<usize, Error> {
@@ -1983,3 +2071,88 @@ mod tests;
 /// Helpers for the Planner's own tests (`test-support`).
 #[cfg(feature = "test-support")]
 pub mod test_support;
+
+/// The widths of a cover's levels `levels`, in its order (widest first);
+/// `None` when one is not a chain.
+fn cover_level_widths_ms(
+    levels: &[PhysicalASAPNodeId],
+    nodes: &BTreeMap<NodeId, &PhysicalASAPDAGNode>,
+) -> Option<Vec<u64>> {
+    levels
+        .iter()
+        .map(|&level| {
+            nodes
+                .get(&(level as NodeId))
+                .and_then(|node| node.payload.chain_tumbling_window_width_ms())
+        })
+        .collect()
+}
+
+/// The window a chain-shaped node `id` (a chain, or `SummaryMergeWindows`,
+/// named `what` in errors) reads from its input, `(T - end_offset_ms -
+/// length_ms, T - end_offset_ms]`, as `(end_offset_ms, length_ms,
+/// built_for_readers)`. Refreshed: its newest window, `(0, length_ms,
+/// false)`. Built for its readers: the window they read
+/// ([`window_read_above`]), refused unless whole windows of
+/// `whole_windows_of_ms` when that is given.
+fn chain_input_window(
+    id: NodeId,
+    graph: &CompileGraph<'_>,
+    what: &str,
+    whole_windows_of_ms: Option<i64>,
+) -> Result<(i64, i64, bool), Error> {
+    let millis = |ms: u64| i64::try_from(ms).map_err(|_| invalid("a chain's read overflows Int64"));
+    if let InputRows::LastWindow { length_ms } = graph.input_time_access(id).reads {
+        return Ok((0, millis(length_ms)?, false));
+    }
+    let read = window_read_above(id, graph).ok_or_else(|| {
+        invalid(format!(
+            "node {id}: {what} built for its readers is read outside the time ranges above it"
+        ))
+    })?;
+    let (end_offset_ms, length_ms) = (
+        millis(read.ends_before_evaluation_ms)?,
+        millis(read.length_ms)?,
+    );
+    if let Some(width_ms) = whole_windows_of_ms {
+        if end_offset_ms % width_ms != 0 || length_ms % width_ms != 0 {
+            return Err(invalid(format!(
+                "node {id}: a window ({end_offset_ms} ms back, {length_ms} ms wide) is not \
+                 whole tumbling windows of {width_ms} ms"
+            )));
+        }
+    }
+    Ok((end_offset_ms, length_ms, true))
+}
+
+/// How the covers reading `id` read it, when every compiled reader of it
+/// is a `TimeRangeCover`: per cover, its range, its levels' widths and
+/// `id`'s index among them (each distinct read once). A query run then
+/// reads only the union of the windows those covers take from `id`
+/// (`Scan::materialized_view`). `None` when another operator reads it.
+/// Example: a 1 h and a 70 min cover over 5 min and 15 s levels: two
+/// reads of the 15 s level, whose edge windows differ.
+fn cover_reads_of(id: NodeId, graph: &CompileGraph<'_>) -> Option<Vec<CoverLevel>> {
+    let readers = graph.consumers.get(&id)?;
+    let mut reads: Vec<CoverLevel> = Vec::new();
+    for reader in readers {
+        let Payload::NonASAP(NonASAPOp::TimeRangeCover {
+            range,
+            offset_ms,
+            levels,
+        }) = &graph.nodes.get(reader)?.payload
+        else {
+            return None;
+        };
+        let read = CoverLevel {
+            range_ms: u64::try_from(range.as_millis()).ok()?,
+            offset_ms: *offset_ms,
+            level_widths_ms: cover_level_widths_ms(levels, graph.nodes)?,
+            level: levels.iter().position(|&level| level as NodeId == id)?,
+        };
+        if !reads.contains(&read) {
+            reads.push(read);
+        }
+    }
+    (!reads.is_empty()).then_some(reads)
+}

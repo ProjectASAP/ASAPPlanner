@@ -137,7 +137,8 @@ impl TryFrom<UncheckedOperator> for Operator {
                 width_ms,
                 sample_value,
                 latest_per_series,
-                tumbling_window_width_ms,
+                tumbling_window_ends,
+                cover_level,
             } => {
                 let time_range = Operator::time_range(
                     input(0)?,
@@ -147,8 +148,17 @@ impl TryFrom<UncheckedOperator> for Operator {
                     sample_value,
                     latest_per_series,
                 )?;
-                match tumbling_window_width_ms {
-                    Some(width_ms) => time_range.with_tumbling_window_ends(width_ms)?,
+                let time_range = match tumbling_window_ends {
+                    Some(ends) if ends.from_epoch => {
+                        time_range.with_tumbling_window_ends_from_epoch(ends.width_ms)?
+                    }
+                    Some(ends) => time_range.with_tumbling_window_ends(ends.width_ms)?,
+                    None => time_range,
+                };
+                match cover_level {
+                    Some(selection) => {
+                        time_range.with_cover_level(selection.level_widths_ms, selection.level)?
+                    }
                     None => time_range,
                 }
             }
@@ -266,14 +276,20 @@ impl TryFrom<UncheckedOperator> for Operator {
                 groups,
                 emit_empty_global,
                 parameters,
+                seal_output,
             } => {
                 if !emit_empty_global && parameters.is_some() {
                     return Err(invalid(
                         "only a merge that outputs an empty global state takes parameters θ",
                     ));
                 }
-                Operator::summary_merge(input(0)?, state, groups)?
-                    .with_emit_empty_global(emit_empty_global, parameters)?
+                let merge = Operator::summary_merge(input(0)?, state, groups)?
+                    .with_emit_empty_global(emit_empty_global, parameters)?;
+                if seal_output {
+                    merge.with_sealed_output()
+                } else {
+                    merge
+                }
             }
             Kind::Evaluation { state, query } => Operator::evaluation(input(0)?, state, query)?,
         }

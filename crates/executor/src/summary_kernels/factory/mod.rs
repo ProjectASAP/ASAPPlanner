@@ -109,7 +109,7 @@ pub(crate) fn exact_accumulator_input(
         ExactKind::Sum | ExactKind::Count | ExactKind::Min | ExactKind::Max => {
             not_a_stale_marker(value)
         }
-        ExactKind::Increase | ExactKind::Rate | ExactKind::IRate => finite_input(value),
+        ExactKind::Counter | ExactKind::IRate => finite_input(value),
     }
 }
 
@@ -255,9 +255,26 @@ impl AccumulatorUpdater for KllAccumulatorUpdater {
 // ---------------------------------------------------------------------------
 // DDSketchAccumulatorUpdater
 // ---------------------------------------------------------------------------
+// Calls of `ddsketch_indexable_bounds` on this thread, for the test that a
+// row's validation does not recompute them.
+#[cfg(test)]
+std::thread_local! {
+    static INDEXABLE_BOUNDS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The smallest and largest magnitudes a DDSketch of `alpha` indexes.
+fn ddsketch_indexable_bounds(alpha: f64) -> (f64, f64) {
+    #[cfg(test)]
+    INDEXABLE_BOUNDS_CALLS.with(|calls| calls.set(calls.get() + 1));
+    asap_sketchlib::sketches::ddsketch::ddsketch_indexable_bounds(alpha)
+}
+
 pub struct DDSketchAccumulatorUpdater {
     acc: DDSketchAccumulator,
     alpha: f64,
+    /// The smallest and largest magnitudes a DDSketch of `alpha` indexes,
+    /// computed once here rather than for each row validated.
+    indexable_magnitudes: (f64, f64),
 }
 
 impl DDSketchAccumulatorUpdater {
@@ -265,6 +282,7 @@ impl DDSketchAccumulatorUpdater {
         Self {
             acc: DDSketchAccumulator::new(alpha),
             alpha,
+            indexable_magnitudes: ddsketch_indexable_bounds(alpha),
         }
     }
 }
@@ -276,8 +294,7 @@ impl AccumulatorUpdater for DDSketchAccumulatorUpdater {
     /// and a nonzero magnitude below it, which the zero bucket would take
     /// without the relative error.
     fn validate_single_input(&self, value: f64) -> Result<(), String> {
-        let (minimum, maximum) =
-            asap_sketchlib::sketches::ddsketch::ddsketch_indexable_bounds(self.alpha);
+        let (minimum, maximum) = self.indexable_magnitudes;
         let magnitude = value.abs();
         if value == 0.0 || (magnitude >= minimum && magnitude <= maximum) {
             Ok(())
@@ -498,7 +515,7 @@ fn cms_dims(params: &SketchParams) -> (usize, usize) {
             (*depth as usize, *width as usize)
         }
         other => unreachable!(
-            "accumulator_spec() paired SketchAlgorithm::Cms/CountSketch with unexpected params: {other:?}"
+            "accumulator_spec() paired SketchAlgorithm::CountMinSketch/CountSketch with unexpected params: {other:?}"
         ),
     }
 }
@@ -514,7 +531,10 @@ pub fn create_planner_accumulator(
     input: &planner_types::summary_type::SummaryUpdate,
 ) -> Result<Box<dyn AccumulatorUpdater>, String> {
     crate::capability::validate_summary_kernel(family, parameters, input)?;
-    if matches!(family, SummaryFamilyType::Sketch(SketchAlgorithm::HydraCms)) {
+    if matches!(
+        family,
+        SummaryFamilyType::Sketch(SketchAlgorithm::HydraCountMinSketch)
+    ) {
         return Err(
             "HydraCms has one state for all groups; build it with `create_hydra_cms`".into(),
         );
@@ -534,7 +554,7 @@ pub fn create_planner_accumulator(
         return Err("a sketch summary needs its parameters θ".into());
     };
     let updater: Box<dyn AccumulatorUpdater> = match (kind, params) {
-        (SketchAlgorithm::Kll, SketchParams::Kll { k, .. }) => {
+        (SketchAlgorithm::KLL, SketchParams::Kll { k, .. }) => {
             if *k > planner_types::summary_type::KLL_MAX_K {
                 return Err("KLL k exceeds runtime bound".into());
             }
@@ -545,7 +565,7 @@ pub fn create_planner_accumulator(
         (SketchAlgorithm::DDSketch, SketchParams::DDSketch { alpha }) => {
             Box::new(DDSketchAccumulatorUpdater::new(*alpha))
         }
-        (SketchAlgorithm::Cms, params @ SketchParams::Cms { .. }) => {
+        (SketchAlgorithm::CountMinSketch, params @ SketchParams::Cms { .. }) => {
             let (r, c) = cms_dims(params);
             Box::new(CmsAccumulatorUpdater::new(r, c)?)
         }
@@ -556,7 +576,7 @@ pub fn create_planner_accumulator(
                     .map_err(|e| e.to_string())?,
             )
         }
-        (SketchAlgorithm::CmsWithHeap | SketchAlgorithm::CountSketchWithHeap, _) => {
+        (SketchAlgorithm::CountMinSketchWithHeap | SketchAlgorithm::CountSketchWithHeap, _) => {
             let (algorithm, width, depth, capacity) =
                 WeightedFrequency::configuration(kind, params).map_err(|e| e.to_string())?;
             Box::new(
@@ -564,10 +584,10 @@ pub fn create_planner_accumulator(
                     .map_err(|e| e.to_string())?,
             )
         }
-        (SketchAlgorithm::Hll, SketchParams::Hll { precision, .. }) => Box::new(HllUpdater {
+        (SketchAlgorithm::HLL, SketchParams::Hll { precision, .. }) => Box::new(HllUpdater {
             acc: HllSketchAccumulator::new(*precision).map_err(|e| e.to_string())?,
         }),
-        (SketchAlgorithm::Kmv, SketchParams::Kmv { k, .. }) => {
+        (SketchAlgorithm::KMV, SketchParams::Kmv { k, .. }) => {
             Box::new(crate::summary_kernels::kmv::KmvAccumulator::new(*k))
         }
         (
@@ -602,7 +622,7 @@ pub fn create_planner_accumulator(
     Ok(updater)
 }
 
-/// Construct the one state a HydraCms family shares across its groups,
+/// Construct the one state a HydraCountMinSketch family shares across its groups,
 /// sized by its θ `parameters` (`SketchParams::Hydra(HydraParams::HydraCms
 /// { .. })`). The update contract is checked with the plan by
 /// `validate_summary_kernel`.

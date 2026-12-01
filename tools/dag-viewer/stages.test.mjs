@@ -63,7 +63,7 @@ test("the plan's lane draws each node with its timing and Stage 3 cost; cytoscap
     assert.deepEqual(node.data.reachedBy, ['q1']);
   }
   const kll = nodesOf(elements).find((n) => n.data.kind === 'SummaryTumblingWindowChain');
-  assert.deepEqual(kll.data.label.split('\n').slice(0, 4), ['SummaryTumblingWindowChain', 'summary: Kll', 'tumbling windows of 1 min', 'per series']);
+  assert.deepEqual(kll.data.label.split('\n').slice(0, 4), ['SummaryTumblingWindowChain', 'summary: KLL', 'tumbling windows of 1 min', 'per series']);
   assert.deepEqual(nodesOf(elements).filter((n) => n.data.rootFor.length).map((n) => n.data.nodeId), plan.roots);
   assert.equal(cytoscape(elements).nodes().length, plan.nodes.length);
 });
@@ -77,10 +77,10 @@ test('Stage 0 nodes carry no timing; timing classes color the plan', () => {
 });
 
 test('summary types read as their algorithm or exact kind', () => {
-  assert.equal(call('summaryTypeText', { Sketch: 'Kll' }), 'Kll');
+  assert.equal(call('summaryTypeText', { Sketch: 'KLL' }), 'KLL');
   assert.equal(call('summaryTypeText', { ExactAggregate: ['Sum', 'Sum'] }), 'exact Sum');
-  const chain = { ASAP: { SummaryTumblingWindowChain: { child: 0, summary_type: { Sketch: 'Kll' }, reduction: 'PerEntity', tumbling_window_width_ms: 86400000 } } };
-  assert.deepEqual(call('stageNodeLines', chain, null), ['SummaryTumblingWindowChain', 'summary: Kll', 'tumbling windows of 24 h', 'per series']);
+  const chain = { ASAP: { SummaryTumblingWindowChain: { child: 0, summary_type: { Sketch: 'KLL' }, reduction: 'PerEntity', tumbling_window_width_ms: 86400000 } } };
+  assert.deepEqual(call('stageNodeLines', chain, null), ['SummaryTumblingWindowChain', 'summary: KLL', 'tumbling windows of 24 h', 'per series']);
 });
 
 test('the header shows why a stage failed and the selection\'s warnings', () => {
@@ -129,7 +129,7 @@ test('a materialized view row names its plan node, kind, refresh, inputs, cost a
   const chain = s3.plan.nodes.find((n) => n.payload.ASAP && n.payload.ASAP.SummaryTumblingWindowChain);
   assert.deepEqual(call('validateStagePipeline', doc), []);
   assert.deepEqual(call('materializedViewRows', doc), [{
-    nodeId: chain.id, definition: s3.materialized_views[0].coverage.definition_id, kind: 'SummaryTumblingWindowChain · Kll',
+    nodeId: chain.id, definition: s3.materialized_views[0].coverage.definition_id, kind: 'SummaryTumblingWindowChain · KLL',
     refresh: 'at ingestion', inputs: 'raw data', retention: '5 min', cost: s3.cost.per_node[String(chain.id)].detail, readBy: ['q1'],
   }]);
   // A view that reads other views names them.
@@ -198,7 +198,7 @@ test('the deployment settings name each capability left out and the caller exclu
     raw_data_retained: true,
     query_time_results_retained: false,
     counter_semantics: { reset_handling: true, extrapolation: false },
-    state_not_mergeable_across_windows: [{ exact: 'Rate' }],
+    state_not_mergeable_across_windows: [{ exact: 'Counter' }],
     excluded_candidates: [
       { timing: 'query_time', operator: 'Scan' },
       { operator: 'Aggregate', per_entity_reduction: true },
@@ -206,14 +206,57 @@ test('the deployment settings name each capability left out and the caller exclu
   });
   assert.match(text, /counter extrapolation not supported/);
   assert.doesNotMatch(text, /counter resets not handled/);
-  assert.match(text, /not mergeable across windows: exact Rate/);
+  assert.match(text, /not mergeable across windows: exact Counter/);
   assert.match(text, /excluded candidates: 2/);
   // Each supported summary by its wire field `summary_type`.
   const kllOnly = call('settingsRows', {
-    deployment_capabilities: { supported_summaries: [{ summary_type: 'Kll', readouts: ['Quantile'] }] },
+    deployment_capabilities: { supported_summaries: [{ summary_type: 'KLL', readouts: ['Quantile'] }] },
   });
-  assert.deepEqual(kllOnly.find(([name]) => name === 'summaries'), ['summaries', 'Kll (Quantile)']);
+  assert.deepEqual(kllOnly.find(([name]) => name === 'summaries'), ['summaries', 'KLL (Quantile)']);
   // The defaults leave nothing out, so the line names none of them.
   const defaults = call('capabilityLimitsText', { raw_data_retained: true, query_time_results_retained: false });
   assert.equal(defaults, '');
+});
+
+test('under cost model 3 the settings list each cluster limit, what the plan uses and which binds', () => {
+  const doc = {
+    cost_inputs: {
+      cost_model: { cluster_capacity: { memory_bytes: 1000, disk_bytes: 10, cpu_cores: 2, objective: 'lowest_mean_latency' } },
+      data_plane_execution: { precompute_threads: 2, query_threads: 4, allowed_lateness_ms: 5, max_thread_utilization: 0.7 },
+    },
+    workload: { queries: [{ requirements: { max_latency_ms: 40 } }, { requirements: {} }] },
+    stage3_plan_selection: {
+      cost: {
+        cpu_core_seconds_per_second: 0.5,
+        per_node: { 0: { ingest_cpu_core_seconds_per_second: 0.1 } },
+        usage: {
+          peak_memory_bytes: 1000, disk_bytes: 2, precompute_load: 0.35,
+          recommended_configuration: {
+            ingest: { predicted_busy_thread_seconds_per_second: 0.1, recommended_threads: 1 },
+            precompute: { predicted_busy_thread_seconds_per_second: 0.7, recommended_threads: 1 },
+            query: { predicted_busy_thread_seconds_per_second: 1.5, recommended_threads: 3 },
+          },
+          latency_per_query: [
+            { allowed_lateness_ms: 5, precompute_queueing_ms: 1, precompute_execution_ms: 30, query_execution_ms: 4, latency_ms: 40, evaluations_per_second: 0.1 },
+            { allowed_lateness_ms: 5, precompute_queueing_ms: 0, precompute_execution_ms: 0, query_execution_ms: 2, latency_ms: 7, evaluations_per_second: 1 },
+          ],
+        },
+      },
+    },
+  };
+  const rows = Object.fromEntries(call('clusterLimitRows', doc));
+  assert.equal(rows.objective, 'lowest mean latency');
+  assert.match(rows.memory, /1,000 of 1,000 B peak \(binds\)/);
+  assert.doesNotMatch(rows.disk, /binds/);
+  assert.match(rows['CPU cores (average)'], /0\.5 of 2/);
+  assert.match(rows['precompute load'], /0\.35 of 0\.7/);
+  assert.match(rows['q1 latency'], /40 of 40 ms \(binds\)/);
+  assert.equal(rows['q2 latency'], undefined);
+  assert.match(rows['data plane'], /precompute 2, query 4 · allowed lateness 5 ms/);
+  // Cost model 1 has no cluster rows.
+  assert.deepEqual(call('clusterLimitRows', { cost_inputs: { cost_model: { usage_over_time: {} } } }), []);
+  const breakdown = call('latencyBreakdownText', doc.stage3_plan_selection.cost.usage);
+  assert.match(breakdown, /q1 40 ms = lateness 5 \+ queueing 1 \+ precompute 30 \+ execution 4 ms, 0\.1\/s/);
+  assert.match(call('threadsText', doc.stage3_plan_selection.cost.usage), /query 3 \(1\.5 busy\)/);
+  assert.match(call('usageText', doc.stage3_plan_selection.cost.usage), /latency q1 40 ms, q2 7 ms/);
 });

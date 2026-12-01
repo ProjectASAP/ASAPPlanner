@@ -73,13 +73,13 @@ Based on our requirement, each field should contain the following information.
    | Term | Code | Values | KLL example |
    |---|---|---|---|
    | Family | `FieldDataType` variant | `ExactAggregate`, `Sketch`, `SummarySample`, `Wavelet`, `StatModel` | `Sketch` |
-   | Algorithm | `SketchAlgorithm` (other families: `ExactKind`, `SamplingKind`, …) | `Kll`, `Cms`, `Hll`, `DDSketch`, `HydraKll`, … | `Kll` |
-   | Summary type | family and algorithm: one `FieldDataType` value, the column's type | `FieldDataType::Sketch(SketchAlgorithm)`, … | `Sketch(Kll)` |
+   | Algorithm | `SketchAlgorithm` (other families: `ExactKind`, `SamplingKind`, …) | `KLL`, `CountMinSketch`, `HLL`, `DDSketch`, `HydraKLL`, … | `KLL` |
+   | Summary type | family and algorithm: one `FieldDataType` value, the column's type | `FieldDataType::Sketch(SketchAlgorithm)`, … | `Sketch(KLL)` |
    | Parameters θ | `SketchParams` (other families: `ExactParams`, `SamplingParams`, …), on the candidate's `LogicalProperties`, not in the type | per algorithm, from `parameter_list(algorithm)` | `Kll { k: 547 }` |
 
    - The summary type is the operator's `summary_type` argument (`SummaryAgg`, the chain). θ is structure only (sizes, no sized-for error fields) and lives on the candidate, so builds that differ only in θ are candidates of one memo group.
-   - A shared multi-subpopulation structure (Hydra) is an algorithm of its own (`HydraKll`, `HydraCms`, `HydraCountSketch`, …), not a separate grouping dimension.
-   - So a quantile KLL sketch with `k = 547` has the type `Sketch(Kll)` and θ `Kll { k: 547 }`. Which statistics a summary type answers is its row of the capability table (`SummaryTypeCapability`), not part of the type.
+   - A shared multi-subpopulation structure (Hydra) is an algorithm of its own (`HydraKLL`, `HydraCountMinSketch`, `HydraCountSketch`, …), not a separate grouping dimension.
+   - So a quantile KLL sketch with `k = 547` has the type `Sketch(KLL)` and θ `Kll { k: 547 }`. Which statistics a summary type answers is its row of the capability table (`SummaryTypeCapability`), not part of the type.
 
 2. **What query intent the summarized ASAP Primitive can support.** This is not stored in the field: it follows from the type in item 1. There are two kinds of intent:
 
@@ -87,10 +87,10 @@ Based on our requirement, each field should contain the following information.
 
      | Intent | Candidate types | Evaluation |
      |---|---|---|
-     | `Quantile` | `Sketch`: `Kll`, `DDSketch` | `SummaryEstimate(Quantile { q })` |
-     | `Cardinality` | `Sketch`: `Hll`, `Kmv`, `UnivMon` (one column only) | `SummaryEstimate(Cardinality)` |
-     | `Count` (approximate) | `Sketch`: `Cms`, `UnivMon` | `SummaryEstimate(PointCount { .. })` |
-     | `TopK` | `Sketch`: `CmsWithHeap`, `CountSketchWithHeap` | `SummaryEstimate(TopK { k })` |
+     | `Quantile` | `Sketch`: `KLL`, `DDSketch` | `SummaryEstimate(Quantile { q })` |
+     | `Cardinality` | `Sketch`: `HLL`, `KMV`, `UnivMon` (one column only) | `SummaryEstimate(Cardinality)` |
+     | `Count` (approximate) | `Sketch`: `CountMinSketch`, `UnivMon` | `SummaryEstimate(PointCount { .. })` |
+     | `TopK` | `Sketch`: `CountMinSketchWithHeap`, `CountSketchWithHeap` | `SummaryEstimate(TopK { k })` |
      | `FrequencyL2`, `FrequencyEntropy` | `Sketch`: `UnivMon` | `SummaryEstimate(FrequencyL2 \| FrequencyEntropy)` |
      | `Sum`, `Count`, `Min`, `Max`, `Rate`, `IRate`, `Increase` (exact) | `ExactAggregate(ExactKind, …)` | `FinalizeExactAccumulator` |
 
@@ -237,7 +237,7 @@ Formally, a state means `family(input(σ(C)))` for each group of `G`, where `C` 
 
 #### 4.2.2 Deriving the definition and the selection
 
-Coverage is a memo-group property, derived like an output schema and never declared; its types and derivation are in `crates/types/src/stages/logical/group/aggregate_coverage.rs`. The memo derives it once, when `Memo::find_or_add_group` creates an aggregate group (a summary state or an exact `Aggregate`): `aggregate_coverage` walks down from the group's `SummaryAgg` or `Aggregate` through its input groups' `expression`s, and the result, its inputs named by `MemoGroupId`, is stored in the group's `GroupProperties::aggregate_coverage`. Node trees have none. One walk produces both parts: every filter condition either moves into the `selection` or stays in the `definition`. A `SummaryMerge` group reads its input groups' stored coverage; it is a valid group only when their definitions are equal and their selections are disjoint (disjoint in time, for counter states).
+Coverage is a memo-group property, derived like an output schema and never declared; its types and derivation are in `crates/types/src/stages/logical/group/aggregate_coverage.rs`. The memo derives it once, when `Memo::find_or_add_group` creates an aggregate group (a summary state, an exact `Aggregate`, or a `FinalizeExactAccumulator` of an exact `SummaryAgg`): `aggregate_coverage` walks down from the group's `SummaryAgg` or `Aggregate` (for a finalize, the `Aggregate` it finalizes to) through its input groups' `expression`s, and the result, its inputs named by `MemoGroupId`, is stored in the group's `GroupProperties::aggregate_coverage`. Node trees have none. One walk produces both parts: every filter condition either moves into the `selection` or stays in the `definition`. A `SummaryMerge` group reads its input groups' stored coverage; it is a valid group only when their definitions are equal and their selections are disjoint (disjoint in time, for counter states).
 
 ```rust
 /// What a summary state computes, with every lifted selection removed,
@@ -319,9 +319,9 @@ Its definition differs from G4's, so G10 cannot merge with G4, even though both 
 **The fields.**
 
 - `input`: the group the definition reads, below everything the walk passed (`None` when the walk lifted a predicate out of a `Scan`).
-- `unlifted_operators`: what the state computes over `input`, top down from the `SummaryAgg`, each operator with only the conditions that stayed. Each operator's main input is `None`; any other group it reads, such as the group of a scalar subquery in a `Filter`'s condition, is `Some(group)`.
+- `unlifted_operators`: what the state computes over `input`, top down from the `SummaryAgg` or `Aggregate`, each operator with only the conditions that stayed. Each operator's main input is `None`; any other group it reads, such as the group of a scalar subquery in a `Filter`'s condition, is `Some(group)`.
 - `selection`: which output rows of that computation the state took, as a union of boxes.
-- Identity, in two scopes. In the memo, coverages compare by `AggregateDefinition` `==` (it holds `MemoGroupId`s); nothing in the memo needs an id. The plan carries the view's content id, [`ViewCoverage::definition_id`](../../../crates/types/src/plan/physical_asap_dag.rs) (defined there), on the view's plan node (`PhysicalASAPDAGNode::view_coverage`), made by `view_coverage(memo, group)`, which expands the memo's coverage (each input group to its expression, down to the `Scan`s) rather than re-deriving it; a summary store files states under it together with a concrete selection.
+- Identity, in two scopes. In the memo, coverages compare by `AggregateDefinition` `==` (it holds `MemoGroupId`s); nothing in the memo needs an id. The plan carries the view's content id, [`ViewCoverage::definition_id`](../../../crates/types/src/plan/physical_asap_dag.rs) (defined there), on the view's plan node (`PhysicalASAPDAGNode::view_coverage`), made by `view_coverage(memo, group)`, which expands the memo's coverage (each input group to its expression, down to the `Scan`s) rather than re-deriving it; it is not a store key on its own (it leaves out θ and the tumbling-window width): a summary store files states under the view's `ViewStateKey` (`MaterializedView::view_state_key`: this id, the view node's window and its θ) together with a concrete selection.
 
 ##### The definition
 
@@ -338,7 +338,7 @@ The `definition` is what remains of the operators the walk passed, with every co
 | a `Scan` with a predicate that moves into `selection` (a PromQL label matcher) | the last operator, with only the predicates that stay; `input` is `None` |
 | any other operator (the first group the walk cannot pass) | not in the list: it is the `input` |
 
-An exact `Aggregate` is the first unlifted operator, kept whole (its per-measure filters and `HAVING` read its input or output, not the rows it reads). A `SummaryTumblingWindowChain[w](X)` has the definition of a build over X, and its selection leaves the timestamp column unconstrained: a chain has no range. A `TimeRange` or `TimeShift` over a chain (a group whose output is the chain's state with a time index) has the chain's coverage with the interval they select on the timestamp column of X, computed as over raw rows. A `SummaryMerge` over that group reads it, so `SummaryMerge(TimeRange(W, TimeShift(o, Chain[w](X))))` covers exactly what `SummaryAgg(TimeRange(W, TimeShift(o, X)))` does, and `Memo::add_candidate` accepts the merge as a candidate of the direct build's group:
+An exact `Aggregate` is the first unlifted operator, kept whole (its per-measure filters and `HAVING` read its input or output, not the rows it reads). A `FinalizeExactAccumulator` of an exact `SummaryAgg` covers what the `Aggregate` it finalizes to covers: the walk starts at that `Aggregate` over the `SummaryAgg`'s input (one unnamed measure: the aggregate the exact kind finalizes to, read with the finalize's `counter_readout` for a counter, of the column the build reads; the build's filter as that measure's filter), written as the front ends write it: the sample value as no column, and no filter list when unfiltered. A build whose input is no column has none, unless it counts rows. So `FinalizeExactAccumulator[Rate]` of `SummaryAgg[Counter](m[5m])` and `Aggregate(Rate)(m[5m])` have one coverage, whichever creates their group. A finalize over any other state, such as a merge of exact states, has none for now. A `SummaryTumblingWindowChain[w](X)` has the definition of a build over X, and its selection leaves the timestamp column unconstrained: a chain has no range. A `TimeRange` or `TimeShift` over a chain (a group whose output is the chain's state with a time index) has the chain's coverage with the interval they select on the timestamp column of X, computed as over raw rows. A `SummaryMerge` over that group reads it, so `SummaryMerge(TimeRange(W, TimeShift(o, Chain[w](X))))` covers exactly what `SummaryAgg(TimeRange(W, TimeShift(o, X)))` does, and `Memo::add_candidate` accepts the merge as a candidate of the direct build's group:
 
 ```text
 G1 Scan latency
@@ -468,7 +468,7 @@ Any other shape stays in `definition`:
 
 #### 4.2.3 Cost of deriving coverage
 
-**When it runs.** `find_or_add_group` derives an aggregate group's coverage once, when it creates the group, and stores it in `GroupProperties::aggregate_coverage`; `add_candidate` derives a candidate's the same way. A `SummaryMerge` reads its inputs' stored coverage, so each state is derived once. Operator-node trees carry no coverage.
+**When it runs.** `find_or_add_group` derives an aggregate group's coverage once, when it creates the group, and stores it in `GroupProperties::aggregate_coverage`; `add_candidate` derives a candidate's only for a `SummaryMerge`, to check the merge; any other candidate shares its group's stored coverage. A `SummaryMerge` reads its inputs' stored coverage, so each state is derived once. Operator-node trees carry no coverage.
 
 **Sizes used below.**
 
@@ -609,7 +609,7 @@ Both need the same KLL state, so the planner builds it once (sub-DAG sharing, [P
 |---|---|
 | What comes out? | the same columns, with `state` replaced by the answer: `quantile` Float64 here. Counts and cardinalities are Int64 (Float64 when the state was built per series, `PerEntity`). A top-k evaluation is a `topk` Utf8 field today; #579 changes it to return the selected rows: the partition keys, the item identity columns and a Float64 `value` score |
 | When is it rejected? | the input is not a sketch, or the sketch cannot answer the question. For example, asking a KLL for a cardinality |
-| What is its coverage? | none: the output is a value |
+| What is its coverage? | none for now: unlike an exact readout (§5.3), an estimate is not an exact `Aggregate`'s value, so it takes no `Aggregate`'s coverage |
 | State or value? | value. The node carries the evaluation's error bound |
 
 ### 5.3 `FinalizeExactAccumulator`: exact state → value
@@ -650,7 +650,7 @@ aggregate coverage of the SummaryAgg
 |---|---|
 | What comes out? | the same columns, with `state` turned into the value type an ordinary `Aggregate` would give: a sum of Float64 is Float64, a count is Int64, a rate is Float64 |
 | When is it rejected? | the input has no exact accumulator, for example a sketch (sketches are read with `SummaryEstimate`) |
-| What is its coverage? | none on the output. The `SummaryAgg` below has coverage as in 5.1, whose selection has no conditions (all rows), because there is no filter |
+| What is its coverage? | the coverage of the `Aggregate` it finalizes to (§4.2.2): here `SUM(bytes) by host` over `Scan t`, all rows. The `SummaryAgg` below has its own coverage as in 5.1, whose selection has no conditions (all rows), because there is no filter |
 | State or value? | value. Exact state is only ever read through this operator |
 
 ### 5.4 `MaintainPopulation`: values → maintained membership (state)
@@ -881,7 +881,7 @@ input groups                       output groups
 |---|---|---|
 | **must not overlap** | KLL, DDSketch, Count-Min, Count Sketch, UnivMon, exact `Sum`/`Count` | KLL `A + C` ✗: the rows in `(t − 60s, t − 30s]` would be counted twice |
 | **may overlap** | HLL, exact `Min`/`Max` | HLL over `A`'s and `C`'s rows ✓: a value seen twice is still one distinct value. The result keeps both boxes, `(t − 1m, t]` and `(t − 90s, t − 30s]`, which together cover `(t − 90s, t]` |
-| **cannot merge (yet)** | `CmsWithHeap`, `CountSketchWithHeap`, Theta, KMV, exact `Rate`/`IRate`/`Increase`, samples, wavelets, models | no sound merge is modeled yet, so #592 rejects them |
+| **cannot merge (yet)** | `CountMinSketchWithHeap`, `CountSketchWithHeap`, Theta, KMV, exact `Rate`/`IRate`/`Increase`, samples, wavelets, models | no sound merge is modeled yet, so #592 rejects them |
 | **right inside left** | subtraction | 5.7 |
 
 | Question | Answer |
@@ -965,7 +965,7 @@ MemoGroup.group_properties.aggregate_coverage: AggregateCoverage   §6.6
 | §6.5 Update input and evaluations | `SummaryUpdate`, `SketchStatistic`, `MaintainedPopulation`, `PopulationStatistic` | fields of the `ASAPOp` variants in §6.2 |
 | §6.6 Aggregate coverage | `AggregateCoverage`, `AggregateDefinition`, `SelectionBox`, `Constraint` | `GroupProperties::aggregate_coverage` of aggregate memo groups |
 
-**Example: the p99 latency state of §5.1.** The `SummaryAgg` node (§6.1) holds `ASAPOp::SummaryAgg` (§6.2) with `summary_type = Sketch(Kll)` (§6.3, §6.4) and `input = SummaryUpdate::column(latency)` (§6.5); its candidate's θ is `Kll { k: 200 }`. Its `schema` (§6.3) is `(job Utf8, state Sketch(Kll))`: the `state` field has the same type as `summary_type`. A `SummaryEstimate` above it holds `query = Quantile { q: 0.99 }` (§6.5). The memo derives the `SummaryAgg` group's `AggregateCoverage` (§6.6) and stores it in the group's `GroupProperties::aggregate_coverage`.
+**Example: the p99 latency state of §5.1.** The `SummaryAgg` node (§6.1) holds `ASAPOp::SummaryAgg` (§6.2) with `summary_type = Sketch(KLL)` (§6.3, §6.4) and `input = SummaryUpdate::column(latency)` (§6.5); its candidate's θ is `Kll { k: 200 }`. Its `schema` (§6.3) is `(job Utf8, state Sketch(KLL))`: the `state` field has the same type as `summary_type`. A `SummaryEstimate` above it holds `query = Quantile { q: 0.99 }` (§6.5). The memo derives the `SummaryAgg` group's `AggregateCoverage` (§6.6) and stores it in the group's `GroupProperties::aggregate_coverage`.
 
 ### 6.1 DAG node (`crates/types/src/ir/operator/node.rs`)
 
@@ -1192,8 +1192,8 @@ pub enum DataType {
 pub enum ExactKind   { Sum, Count, Min, Max, Increase, Rate, IRate }
 pub enum ExactParams { Sum, Count, Min, Max, Increase, Rate, IRate }
 
-/// `asap_sketchlib`'s algorithm enum, the Hydra algorithms (`HydraKll`,
-/// `HydraCms`, `HydraCountSketch`, …) included. Which statistics each
+/// `asap_sketchlib`'s algorithm enum, the Hydra algorithms (`HydraKLL`,
+/// `HydraCountMinSketch`, `HydraCountSketch`, …) included. Which statistics each
 /// answers is its row of the capability table (`SummaryTypeCapability`).
 pub use asap_sketchlib::SketchAlgorithm;
 
@@ -1260,7 +1260,7 @@ This part of the code answers two questions about summary state:
 | how often each `endpoint` occurs | Count-Min | `Column(endpoint)` | `Constant(1.0)`: each row counts once |
 | `topk(5, rate(http_requests_total[5m]))` | Count-Min with heap | `Tuple(every column except value and the group columns)`: one item per series, including its timestamp | `Column(value)`: the rate |
 
-Some sketches (e.g. Count-Min) are only accurate when weights are never negative. The sign of the weights is not part of the update: it is the state group's `column_signs` entry for its state column, derived from the input groups and the declared source signs, and Stage 2 prunes a Count-Min build whose weights are not proven non-negative (`CountMinWeightsNotProvenNonNegative`).
+Some sketches (e.g. Count-Min) are only accurate when weights are never negative. The sign of the weights is not part of the update: it is the state group's `column_signs` entry for its state column, derived from the input groups and the declared source signs, and no build of a Count-Min state whose weights are not proven non-negative is listed (`listed_build_parameters`, `GroupProperties::count_min_weights_not_proven_non_negative`); Stage 2 prunes any that a later rule adds (`CountMinWeightsNotProvenNonNegative`).
 
 **Evaluation examples:** `Quantile { q: 0.99 }` reads p99 from a KLL; `PointCount { key: endpoint, value: Some("checkout") }` reads how often `checkout` occurred from a Count-Min; `TopK { k: 5 }` reads the 5 heaviest items.
 
@@ -1416,10 +1416,12 @@ A PromQL range `m[r]` evaluated at t reads the samples in (t − r, t]: left-ope
 ```rust
 /// The coverage of what a memo group computes with `operator` over its
 /// input groups (§4.2.2). Errors: `NoCoverage` for an operator that is
-/// not a `SummaryAgg`, `SummaryTumblingWindowChain`, `SummaryMerge` or a
-/// `Filter` keeping whole states; `TumblingWindowChainExpansion` for a `SummaryTumblingWindowChain`
-/// that does not expand to one build over its whole window; for a
-/// merge, an input's own error, `EmptyMerge` (no inputs),
+/// not a `SummaryAgg`, an exact `Aggregate`, a `SummaryTumblingWindowChain`,
+/// a `SummaryMerge`, a `FinalizeExactAccumulator` of an exact `SummaryAgg`
+/// whose input is a column or that counts rows, a `Filter` keeping whole
+/// states, or one time interval
+/// (`TimeRange`/`TimeShift`) over a chain; for a merge, an input's own
+/// error, `EmptyMerge` (no inputs),
 /// `DefinitionMismatch` (inputs compute different things) or
 /// `InputsOverlap { required }` (inputs not proven disjoint, or disjoint
 /// in time for counter states, as the family's `MergeInputRule`

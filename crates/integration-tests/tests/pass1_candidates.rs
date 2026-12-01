@@ -191,12 +191,14 @@ fn topk_offers_both_heap_algorithms() {
     assert_eq!(
         algorithms,
         [
-            SketchAlgorithm::CmsWithHeap,
+            SketchAlgorithm::CountMinSketchWithHeap,
             SketchAlgorithm::CountSketchWithHeap
         ]
     );
     let count = sketch_builds(promql("count by (job) (m)"));
-    assert!(count.iter().any(|(kind, _)| *kind == SketchAlgorithm::Cms));
+    assert!(count
+        .iter()
+        .any(|(kind, _)| *kind == SketchAlgorithm::CountMinSketch));
 }
 
 /// Top-K over a grouped sum is a whole-expression heap: it absorbs the
@@ -396,6 +398,7 @@ async fn avg_as_sum_and_count(
         &[single_query_entry(accuracy())],
         &declared_data(&exact),
         &asap_cost::CostInputs::default(),
+        asap_types::deployment_capabilities::FinalResultsCache::NotCached,
     )
     .expect("a plan computing avg as sum over count");
     match plan.query_roots().unwrap().as_slice() {
@@ -891,7 +894,8 @@ async fn heap_updates_over(fields: Vec<Field>, sql: &str) -> Vec<(String, String
             Operator::ASAP(ASAPOp::SummaryAgg {
                 summary_type:
                     FieldDataType::Sketch(
-                        SketchAlgorithm::CmsWithHeap | SketchAlgorithm::CountSketchWithHeap,
+                        SketchAlgorithm::CountMinSketchWithHeap
+                        | SketchAlgorithm::CountSketchWithHeap,
                     ),
                 input,
                 ..

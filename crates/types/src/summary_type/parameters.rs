@@ -4,13 +4,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Bytes the executor holds per group for an exact accumulator of any
-/// [`ExactKind`]: one element of its column of fixed-size states (the
-/// executor's `ScalarState`, whose largest variant, a counter's, is 48
-/// bytes). Plan selection prices exact state with it; an executor test
-/// asserts it equals that state's size.
-pub const EXACT_ACCUMULATOR_STATE_BYTES: u64 = 56;
-
 /// An exact, mergeable accumulator family — zero approximation error. The
 /// partial state built for one of these *is* the answer; no
 /// `SummaryEstimate` evaluation is needed to get a value out of it.
@@ -24,44 +17,103 @@ pub enum ExactKind {
     Min,
     /// Exact maximum accumulator (mergeable by comparison).
     Max,
-    /// Exact increase accumulator (counter-reset-aware delta).
-    Increase,
-    /// Rate accumulator (increase / time window duration).
-    Rate,
+    /// A counter's window: its first and last samples, its sample count
+    /// and the increase between them with counter resets handled. It
+    /// answers both PromQL `rate` and `increase` (a [`CounterReadout`]),
+    /// so `rate(x[1h])` and `increase(x[1h])` share one state.
+    Counter,
     /// Instant-rate accumulator retaining the final two timestamped samples.
     IRate,
 }
 
 impl ExactKind {
-    /// The aggregate an exact accumulator of this kind computes, of input
-    /// column `column` (`None`: the sample value): `ExactKind::Rate`
-    /// finalizes to what `AggIntent::Rate` computes, and
-    /// `ExactKind::Sum.measure(Some(2))` to `AggIntent::Sum { col: Some(2) }`.
-    pub(crate) fn measure(
-        self,
-        column: Option<crate::ir::schema::ColumnId>,
-    ) -> crate::ir::operator::AggIntent {
-        use crate::ir::operator::AggIntent;
+    /// Bytes the executor keeps per group for a sealed state of this kind:
+    /// its record in the column of the kind's records, whole bytes (a
+    /// validity bit counted as one byte). Plan selection prices exact state
+    /// with it; an executor test asserts each kind's sealed column holds it
+    /// per group. Sum: the compensated sum and whether it saw a sample (24);
+    /// count (8); min and max: the value and a validity bit (9); a counter:
+    /// its two samples, increase and sample count, and a validity bit (49);
+    /// irate: the last two samples (48).
+    pub fn sealed_state_bytes(self) -> u64 {
         match self {
-            ExactKind::Sum => AggIntent::Sum { col: column },
-            ExactKind::Min => AggIntent::Min { col: column },
-            ExactKind::Max => AggIntent::Max { col: column },
-            ExactKind::Count => AggIntent::Count,
-            ExactKind::Rate => AggIntent::Rate,
-            ExactKind::IRate => AggIntent::IRate,
-            ExactKind::Increase => AggIntent::Increase,
+            ExactKind::Sum => 24,
+            ExactKind::Count => 8,
+            ExactKind::Min | ExactKind::Max => 9,
+            ExactKind::Counter => 49,
+            ExactKind::IRate => 48,
+        }
+    }
+}
+
+/// What a finalize reads from a [`ExactKind::Counter`] state: PromQL
+/// `increase`, the increase extrapolated to the evaluation range, or
+/// `rate`, that increase per second of the range. Both follow Prometheus'
+/// `extrapolatedRate`. Example: samples 0 at 0 s and 60 at 60 s in
+/// `(0 s, 60 s]` finalize to increase 60 and rate 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CounterReadout {
+    Rate,
+    Increase,
+}
+
+impl CounterReadout {
+    /// The readout that answers `intent`: `Rate` for `AggIntent::Rate`,
+    /// `Increase` for `AggIntent::Increase`, `None` for any other.
+    pub fn for_intent(intent: &crate::ir::operator::AggIntent) -> Option<Self> {
+        use crate::ir::operator::AggIntent;
+        match intent {
+            AggIntent::Rate => Some(Self::Rate),
+            AggIntent::Increase => Some(Self::Increase),
+            _ => None,
         }
     }
 
-    /// Whether this accumulator tracks a counter's increase (`Rate`,
-    /// `Increase`, `IRate`): besides its value it keeps the window's first
+    /// The aggregate this readout computes: `AggIntent::Rate` or
+    /// `AggIntent::Increase`.
+    pub(crate) fn measure(self) -> crate::ir::operator::AggIntent {
+        use crate::ir::operator::AggIntent;
+        match self {
+            Self::Rate => AggIntent::Rate,
+            Self::Increase => AggIntent::Increase,
+        }
+    }
+}
+
+impl ExactKind {
+    /// The aggregate an exact accumulator of this kind finalizes to, of
+    /// input column `column` (`None`: the sample value), read with
+    /// `counter_readout`: `ExactKind::Counter` with `CounterReadout::Rate`
+    /// finalizes to what `AggIntent::Rate` computes, and
+    /// `ExactKind::Sum.measure(Some(2), None)` to `AggIntent::Sum { col:
+    /// Some(2) }`. `None` when the readout does not fit the kind: a
+    /// `Counter` needs one, any other kind takes none.
+    pub(crate) fn measure(
+        self,
+        column: Option<crate::ir::schema::ColumnId>,
+        counter_readout: Option<CounterReadout>,
+    ) -> Option<crate::ir::operator::AggIntent> {
+        use crate::ir::operator::AggIntent;
+        match (self, counter_readout) {
+            (ExactKind::Counter, Some(readout)) => Some(readout.measure()),
+            (ExactKind::Counter, None) | (_, Some(_)) => None,
+            (ExactKind::Sum, None) => Some(AggIntent::Sum { col: column }),
+            (ExactKind::Min, None) => Some(AggIntent::Min { col: column }),
+            (ExactKind::Max, None) => Some(AggIntent::Max { col: column }),
+            (ExactKind::Count, None) => Some(AggIntent::Count),
+            (ExactKind::IRate, None) => Some(AggIntent::IRate),
+        }
+    }
+
+    /// Whether this accumulator tracks a counter's increase (`Counter`,
+    /// `IRate`): besides its value it keeps the window's first
     /// and last samples and the resets between them, so it needs its rows
     /// in time order and does more work per row than a `Sum`. Example:
     /// `rate(requests_total[5m])`'s accumulator does; `sum_over_time`'s
     /// does not.
     pub fn tracks_counter_increase(&self) -> bool {
         match self {
-            Self::Rate | Self::Increase | Self::IRate => true,
+            Self::Counter | Self::IRate => true,
             Self::Sum | Self::Min | Self::Max | Self::Count => false,
         }
     }
@@ -77,8 +129,7 @@ pub enum ExactParams {
     Count,
     Min,
     Max,
-    Increase,
-    Rate,
+    Counter,
     IRate,
 }
 
@@ -131,6 +182,22 @@ pub enum SketchParams {
     /// The sizes of a Hydra structure shared across subpopulations, for the
     /// `Hydra*` algorithms.
     Hydra(HydraParams),
+}
+
+// θ compares and hashes as a value so it can key a stored view
+// (`ViewStateKey`). Its only float, DDSketch `alpha`, lies in (0, 1) in every
+// θ the planner builds (`parameters_fit` checks it against the algorithm's
+// list), so `==` is an equivalence there; the hash is that of its JSON text,
+// which equal values share. The hash allocates a string: fine for a store's
+// keys, not for a hot map keyed by θ.
+impl Eq for SketchParams {}
+
+impl std::hash::Hash for SketchParams {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        serde_json::to_string(self)
+            .expect("sketch parameters serialize")
+            .hash(state);
+    }
 }
 
 /// A sampling summary family — retains an actual (weighted) subset of input
@@ -198,14 +265,14 @@ pub enum StatModelParams {
     },
 }
 
-/// θ of the `Hydra*` algorithms ([`SketchAlgorithm::HydraKll`](crate::summary_type::SketchAlgorithm::HydraKll),
-/// [`SketchAlgorithm::HydraCms`](crate::summary_type::SketchAlgorithm::HydraCms), [`SketchAlgorithm::HydraCountSketch`](crate::summary_type::SketchAlgorithm::HydraCountSketch)): one
+/// θ of the `Hydra*` algorithms ([`SketchAlgorithm::HydraKLL`](crate::summary_type::SketchAlgorithm::HydraKLL),
+/// [`SketchAlgorithm::HydraCountMinSketch`](crate::summary_type::SketchAlgorithm::HydraCountMinSketch), [`SketchAlgorithm::HydraCountSketch`](crate::summary_type::SketchAlgorithm::HydraCountSketch)): one
 /// structure shared by every subpopulation of a grouped aggregate (Manousis
 /// et al., "Enabling Efficient and General Subpopulation Analytics in
 /// Multidimensional Data Streams", VLDB 2022). It holds both the
-/// per-subpopulation sketch's sizes and the shared grid's. HydraCms and
+/// per-subpopulation sketch's sizes and the shared grid's. HydraCountMinSketch and
 /// HydraCountSketch are the paper's proven construction (§4.5, Theorem 2);
-/// HydraKll is not (the paper excludes quantiles, §4.3), so no error model
+/// HydraKLL is not (the paper excludes quantiles, §4.3), so no error model
 /// covers it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HydraParams {
@@ -297,20 +364,20 @@ pub enum SketchParameterRange {
 }
 
 impl SketchParameterRange {
-    /// The algorithm whose parameter it ranges over (`Kll`, `Kmv`,
+    /// The algorithm whose parameter it ranges over (`KLL`, `KMV`,
     /// `DDSketch`).
     pub fn algorithm(&self) -> super::SketchAlgorithm {
         use super::SketchAlgorithm;
         match self {
-            Self::KllK { .. } => SketchAlgorithm::Kll,
-            Self::KmvK { .. } => SketchAlgorithm::Kmv,
+            Self::KllK { .. } => SketchAlgorithm::KLL,
+            Self::KmvK { .. } => SketchAlgorithm::KMV,
             Self::DDSketchAlpha { .. } => SketchAlgorithm::DDSketch,
         }
     }
 
     /// Whether `parameters` are that algorithm's and the parameter is in
     /// range, both ends included: `KllK { at_most: Some(547) }` contains
-    /// `Kll { k: 547 }`, not `Kll { k: 1404 }` nor any `Kmv`.
+    /// `Kll { k: 547 }`, not `Kll { k: 1404 }` nor any `KMV`.
     pub fn contains(&self, parameters: &SketchParams) -> bool {
         fn within<T: PartialOrd>(value: T, at_least: Option<T>, at_most: Option<T>) -> bool {
             at_least.is_none_or(|low| value >= low) && at_most.is_none_or(|high| value <= high)
@@ -382,7 +449,7 @@ mod sketch_parameter_range_tests {
             at_least: None,
             at_most: Some(2863),
         };
-        assert_eq!(at_most_2863.algorithm(), SketchAlgorithm::Kll);
+        assert_eq!(at_most_2863.algorithm(), SketchAlgorithm::KLL);
         assert!(!at_most_2863.contains(&SketchParams::Kmv { k: 547 }));
         assert!(!at_most_2863.contains(&SketchParams::DDSketch { alpha: 0.01 }));
     }
@@ -395,7 +462,7 @@ mod sketch_parameter_range_tests {
             at_least: Some(4323),
             at_most: None,
         };
-        assert_eq!(kmv.algorithm(), SketchAlgorithm::Kmv);
+        assert_eq!(kmv.algorithm(), SketchAlgorithm::KMV);
         let kmv_contained: Vec<bool> = [1_118, 4_323, 26_656, 106_263]
             .into_iter()
             .map(|k| kmv.contains(&SketchParams::Kmv { k }))

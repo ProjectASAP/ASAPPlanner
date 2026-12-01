@@ -339,18 +339,22 @@ impl Batch {
             if 2 * indices.len() >= state_column.len() {
                 continue;
             }
-            let mut moved = ahash::AHashMap::<u32, u32>::new();
+            // States in their view layout that something outside the run
+            // holds cost the run nothing: indices into them are kept as
+            // they are.
+            if matches!(
+                state_column.storage(),
+                super::StateStorage::Mapped(_)
+                    | super::StateStorage::Exact(super::state_column::ExactRecords::Mapped(_))
+            ) && state_column.is_held_outside_run()
+            {
+                continue;
+            }
             let mut used = Vec::new();
-            let remapped = indices
-                .values()
-                .iter()
-                .map(|&index| {
-                    *moved.entry(index).or_insert_with(|| {
-                        used.push(index as usize);
-                        (used.len() - 1) as u32
-                    })
-                })
-                .collect::<UInt32Array>();
+            let remapped = UInt32Array::from(remap_each_distinct(indices.values(), |index| {
+                used.push(index as usize);
+                (used.len() - 1) as u32
+            }));
             if used.len() == state_column.len() {
                 continue;
             }
@@ -358,8 +362,18 @@ impl Batch {
             *slot = Some(Arc::new(match state_column.storage() {
                 super::StateStorage::Exact(records) => StateColumn::from_exact(
                     family,
-                    used.iter().map(|&index| records[index].clone()).collect(),
+                    used.iter().map(|&index| records.get(index)).collect(),
                 ),
+                // Sealed views the run holds: the used states copied into a
+                // buffer of their own, so this batch keeps none of the rest
+                // of the source buffer.
+                super::StateStorage::Mapped(mapped) => {
+                    let (copied, charged) = super::mapped_states::MappedSketches::copied(
+                        mapped.kernel(),
+                        used.iter().map(|&index| (mapped, index)),
+                    )?;
+                    StateColumn::stored_views(family, super::StateStorage::Mapped(copied), charged)
+                }
                 // Shared by pointer: stored sketches are not charged again.
                 super::StateStorage::Objects(_) => StateColumn::from_objects_of(
                     family,
@@ -470,6 +484,60 @@ impl Batch {
                 states.push(Some(first.clone()));
                 continue;
             }
+            // Mapped sketch columns stay mapped. Columns a deployment holds
+            // are pointed at, not copied, and charged nothing; when any is
+            // sealed views the run holds, the referenced states are copied
+            // into one buffer of their own, charged its bytes.
+            if let Some(first_mapped) = columns.iter().try_fold(None, |kernel, column| match column
+                .map(|column| column.storage())
+            {
+                Some(super::StateStorage::Mapped(mapped))
+                    if kernel.is_none_or(|k| k == mapped.kernel()) =>
+                {
+                    Some(Some(mapped.kernel()))
+                }
+                _ => None,
+            }) {
+                let kernel = first_mapped.expect("at least two columns");
+                let mut indices = Vec::with_capacity(rows);
+                let mut selected: Vec<(&super::mapped_states::MappedSketches, usize)> = Vec::new();
+                let mut any_run_held = false;
+                for (batch, state_column) in batches.iter().zip(&columns) {
+                    let state_column = state_column.expect("one schema");
+                    let super::StateStorage::Mapped(mapped) = state_column.storage() else {
+                        unreachable!("checked mapped")
+                    };
+                    any_run_held |= !state_column.is_held_outside_run();
+                    let local = batch
+                        .column(column)
+                        .as_any()
+                        .downcast_ref::<UInt32Array>()
+                        .expect("summary columns hold state indices");
+                    indices.extend(remap_each_distinct(local.values(), |index| {
+                        selected.push((mapped, index as usize));
+                        (selected.len() - 1) as u32
+                    }));
+                }
+                arrays.push(Arc::new(UInt32Array::from(indices)) as ArrayRef);
+                let family = first.family().clone();
+                states.push(Some(Arc::new(if any_run_held {
+                    let (copied, charged) =
+                        super::mapped_states::MappedSketches::copied(kernel, selected.into_iter())?;
+                    StateColumn::stored_views(family, super::StateStorage::Mapped(copied), charged)
+                } else {
+                    StateColumn::mapped_column(
+                        family,
+                        super::StateStorage::Mapped(super::mapped_states::MappedSketches::gather(
+                            kernel,
+                            selected.into_iter(),
+                        )),
+                        // It points into its inputs' bytes, whose own
+                        // columns report their stored size.
+                        0,
+                    )
+                })));
+                continue;
+            }
             // Different state columns: one column of the states the rows
             // reference (each once), exact records kept as records.
             let all_exact = columns.iter().all(|column| {
@@ -488,29 +556,25 @@ impl Batch {
                     .as_any()
                     .downcast_ref::<UInt32Array>()
                     .expect("summary columns hold state indices");
-                let mut moved = ahash::AHashMap::<u32, u32>::new();
-                for &index in local.values().iter() {
+                indices.extend(remap_each_distinct(local.values(), |index| {
                     let next = (objects.len() + records.len()) as u32;
-                    let new_index = *moved.entry(index).or_insert_with(|| {
-                        match state_column.storage() {
-                            super::StateStorage::Exact(states) if all_exact => {
-                                records.push(states[index as usize].clone())
-                            }
-                            // An object is shared by pointer (not charged
-                            // again when held outside the run); an exact
-                            // record becomes a new object.
-                            super::StateStorage::Objects(_) => objects.push((
-                                state_column.state(index as usize),
-                                state_column.state_held_outside_run(index as usize),
-                            )),
-                            super::StateStorage::Exact(_) => {
-                                objects.push((state_column.state(index as usize), false))
-                            }
+                    match state_column.storage() {
+                        super::StateStorage::Exact(states) if all_exact => {
+                            records.push(states.get(index as usize))
                         }
-                        next
-                    });
-                    indices.push(new_index);
-                }
+                        // An object is shared by pointer (not charged
+                        // again when held outside the run); an exact
+                        // record becomes a new object.
+                        super::StateStorage::Objects(_) => objects.push((
+                            state_column.state(index as usize),
+                            state_column.state_held_outside_run(index as usize),
+                        )),
+                        super::StateStorage::Exact(_) | super::StateStorage::Mapped(_) => {
+                            objects.push((state_column.state(index as usize), false))
+                        }
+                    }
+                    next
+                }));
             }
             arrays.push(Arc::new(UInt32Array::from(indices)) as ArrayRef);
             let family = first.family().clone();
@@ -656,19 +720,47 @@ impl Batch {
     /// `Self::mark_states_held_outside_run`). Constant time in the number
     /// of rows.
     pub fn memory_bytes(&self) -> usize {
+        self.bytes(StateColumn::charged_state_bytes)
+    }
+
+    /// Memory the batch holds, counting every state column in full: what a
+    /// store of tumbling windows reports for the batches it keeps. Unlike
+    /// [`Self::memory_bytes`], it does not drop the states once a run has
+    /// read them (a run marks a store's states as held outside it, and
+    /// the mark is on the store's own state columns). Constant time in the
+    /// number of rows.
+    pub fn stored_bytes(&self) -> usize {
+        self.bytes(StateColumn::state_memory_bytes)
+    }
+
+    /// The column buffers, a fixed slot per row, and `state_bytes` of each
+    /// state column once.
+    fn bytes(&self, state_bytes: fn(&StateColumn) -> usize) -> usize {
         let mut seen = std::collections::BTreeSet::new();
         let states = self
             .state_columns
             .iter()
             .flatten()
             .filter(|column| seen.insert(Arc::as_ptr(column)))
-            .map(|column| column.charged_state_bytes())
+            .map(|column| state_bytes(column))
             .sum::<usize>();
         std::mem::size_of::<Self>()
             + self.record_batch.get_array_memory_size()
             + self.num_rows() * ROW_SLOT_BYTES
             + states
     }
+}
+
+/// `indices` renumbered so each distinct index gets the number `add_state`
+/// returns the first time it is met (which also collects that state), and
+/// every repeat the same number. Example: `[7, 3, 7]`, `add_state`
+/// numbering 0, 1, … gives `[0, 1, 0]`, adding states 7 and 3.
+fn remap_each_distinct(indices: &[u32], mut add_state: impl FnMut(u32) -> u32) -> Vec<u32> {
+    let mut renumbered = ahash::AHashMap::<u32, u32>::new();
+    indices
+        .iter()
+        .map(|&index| *renumbered.entry(index).or_insert_with(|| add_state(index)))
+        .collect()
 }
 
 #[cfg(test)]

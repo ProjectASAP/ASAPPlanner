@@ -97,6 +97,22 @@ pub enum RootPruneReason {
         tumbling_window_width_ms: u64,
         evaluation_period_ms: Option<u64>,
     },
+    /// The consumer's input has no producer edge: its group has no
+    /// candidate (e.g. a Count-Min state over weights not proven
+    /// non-negative, for which `listed_build_parameters` lists no build),
+    /// or none with the θ the consumer reads.
+    InputHasNoProducer {
+        consumer: CandidateForMemoGroupId,
+        input: usize,
+    },
+    /// Search-space pruning rule 1 (`SearchSpacePruning::threshold_theta`):
+    /// another θ of the producer's θ set, no larger in every size field,
+    /// meets every reader the producer's θ meets, in every place it has a
+    /// candidate, so this edge out of the producer is cut.
+    AboveReaderThreshold {
+        consumer: CandidateForMemoGroupId,
+        input: usize,
+    },
     /// The candidate never had a consumer and is not a query output. A
     /// candidate whose consumers were eliminated is traced to their causes.
     NoConsumer,
@@ -129,9 +145,11 @@ pub enum PruneReason {
     /// Stage 2: no query output can read it, directly or through other
     /// candidates, once each candidate's allowed consumers are applied.
     ReachesNoQueryOutput,
-    /// Stage 2: a Count-Min build (`Cms`, `CmsWithHeap`, `HydraCms`) whose
+    /// Stage 2: a Count-Min build (`CountMinSketch`, `CountMinSketchWithHeap`, `HydraCountMinSketch`) whose
     /// weight column's `column_signs` is not `NonNegative`: its estimates are
-    /// bounds only for non-negative weights.
+    /// bounds only for non-negative weights. `listed_build_parameters`
+    /// lists no such build, so Stage 2 prunes one only if a later rule adds
+    /// it.
     CountMinWeightsNotProvenNonNegative,
     /// Stage 2: the deployment's capabilities exclude it
     /// (`DeploymentCapabilities::exclusions`): the executor cannot run it,
@@ -147,4 +165,13 @@ pub enum PruneReason {
     /// Stage 3: `asap-cost` could not cost it, so the selection MILP leaves
     /// it out.
     UsageNotCostable,
+    /// Stage 3: a query-time computation (a summary build, an aggregate)
+    /// that would read `rows` raw rows
+    /// where `rows_in_range` arrive over the range it needs, because the
+    /// source holds no more (its `rows_held`): it would answer from fewer
+    /// samples than its query asks for. A data fact, not a bug; an
+    /// ingestion-time build sees every row. Example: a source holding 80
+    /// rows read back 60 s at 8 rows a second: `{rows: 80, rows_in_range:
+    /// 480}`.
+    ReadsFewerSourceRowsThanItsRange { rows: u64, rows_in_range: u64 },
 }

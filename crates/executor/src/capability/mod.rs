@@ -71,15 +71,15 @@ fn validate_sketch_parameters(
     use SketchParams as P;
     let keyed = match (algorithm, parameters) {
         // `asap_sketchlib` silently caps a larger `k`.
-        (A::Kll, P::Kll { k }) if (8..=planner_types::summary_type::KLL_MAX_K).contains(k) => false,
+        (A::KLL, P::Kll { k }) if (8..=planner_types::summary_type::KLL_MAX_K).contains(k) => false,
         (A::DDSketch, P::DDSketch { alpha })
             if alpha.is_finite() && *alpha > 0.0 && *alpha < 1.0 =>
         {
             false
         }
-        (A::Hll, P::Hll { precision }) if HLL_PRECISIONS.contains(precision) => false,
-        (A::Kmv, P::Kmv { k }) if *k >= crate::summary_kernels::kmv::KMV_MIN_K => false,
-        (A::Cms, P::Cms { width, depth }) if valid_matrix(*width, *depth) => true,
+        (A::HLL, P::Hll { precision }) if HLL_PRECISIONS.contains(precision) => false,
+        (A::KMV, P::Kmv { k }) if *k >= crate::summary_kernels::kmv::KMV_MIN_K => false,
+        (A::CountMinSketch, P::Cms { width, depth }) if valid_matrix(*width, *depth) => true,
         // The kernel's shape rules (an odd depth, for the median).
         (A::CountSketch, P::CountSketch { width, depth })
             if valid_matrix(*width, *depth)
@@ -92,7 +92,7 @@ fn validate_sketch_parameters(
         {
             true
         }
-        (A::CmsWithHeap | A::CountSketchWithHeap, _)
+        (A::CountMinSketchWithHeap | A::CountSketchWithHeap, _)
             if weighted_frequency::WeightedFrequency::configuration(algorithm, parameters)
                 .is_ok_and(|(_, width, depth, _)| valid_matrix(width as u32, depth as u32)) =>
         {
@@ -173,11 +173,13 @@ pub(crate) fn constant_row_weight(weight: f64) -> Result<std::num::NonZeroU32, S
     }
 }
 
-/// A HydraCms family: the only Hydra algorithm with a kernel.
+/// A HydraCountMinSketch family: the only Hydra algorithm with a kernel.
 fn validate_hydra_cms_family(family: &SummaryFamilyType) -> Result<(), String> {
     match family {
-        SummaryFamilyType::Sketch(SketchAlgorithm::HydraCms) => Ok(()),
-        _ => Err("a Hydra algorithm other than HydraCms has no registered kernel".into()),
+        SummaryFamilyType::Sketch(SketchAlgorithm::HydraCountMinSketch) => Ok(()),
+        _ => {
+            Err("a Hydra algorithm other than HydraCountMinSketch has no registered kernel".into())
+        }
     }
 }
 
@@ -248,18 +250,18 @@ pub fn validate_native_family(family: &SummaryFamilyType) -> Result<(), Error> {
     use planner_types::summary_type::SketchAlgorithm as A;
     let native = match family {
         SummaryFamilyType::ExactAggregate(..) => exact_kernel(family),
-        // HydraCms is built by the all-groups summary build. Plain Count-Min
+        // HydraCountMinSketch is built by the all-groups summary build. Plain Count-Min
         // is native as stored state only: it merges and reads its bare
         // count, but the DAG does not build it from rows.
         SummaryFamilyType::Sketch(
-            A::HydraCms
-            | A::Cms
-            | A::CmsWithHeap
+            A::HydraCountMinSketch
+            | A::CountMinSketch
+            | A::CountMinSketchWithHeap
             | A::CountSketchWithHeap
-            | A::Kll
+            | A::KLL
             | A::DDSketch
-            | A::Hll
-            | A::Kmv
+            | A::HLL
+            | A::KMV
             | A::UnivMon,
         ) => true,
         _ => false,
@@ -281,12 +283,15 @@ pub fn validate_native_family(family: &SummaryFamilyType) -> Result<(), Error> {
 /// grid; KLL's rank; UnivMon's G-sum). Plain Count Sketch is built but read
 /// from nothing.
 pub(crate) const EVALUATED_READOUTS: &[(SketchAlgorithm, &[StatisticKind])] = &[
-    (SketchAlgorithm::Cms, &[StatisticKind::Total]),
-    (SketchAlgorithm::CmsWithHeap, &[StatisticKind::TopK]),
+    (SketchAlgorithm::CountMinSketch, &[StatisticKind::Total]),
+    (
+        SketchAlgorithm::CountMinSketchWithHeap,
+        &[StatisticKind::TopK],
+    ),
     (SketchAlgorithm::CountSketchWithHeap, &[StatisticKind::TopK]),
-    (SketchAlgorithm::Hll, &[StatisticKind::Distinct]),
-    (SketchAlgorithm::Kmv, &[StatisticKind::Distinct]),
-    (SketchAlgorithm::Kll, &[StatisticKind::Quantile]),
+    (SketchAlgorithm::HLL, &[StatisticKind::Distinct]),
+    (SketchAlgorithm::KMV, &[StatisticKind::Distinct]),
+    (SketchAlgorithm::KLL, &[StatisticKind::Quantile]),
     (SketchAlgorithm::DDSketch, &[StatisticKind::Quantile]),
     (
         SketchAlgorithm::UnivMon,
@@ -303,7 +308,9 @@ pub(crate) const EVALUATED_READOUTS: &[(SketchAlgorithm, &[StatisticKind])] = &[
 /// family-capability table row answers it.
 fn evaluates(family: &SummaryFamilyType, readout: StatisticKind) -> bool {
     match family {
-        SummaryFamilyType::Sketch(SketchAlgorithm::HydraCms | SketchAlgorithm::HydraKll) => true,
+        SummaryFamilyType::Sketch(
+            SketchAlgorithm::HydraCountMinSketch | SketchAlgorithm::HydraKLL,
+        ) => true,
         SummaryFamilyType::Sketch(kind) => EVALUATED_READOUTS
             .iter()
             .any(|(family, readouts)| family == kind && readouts.contains(&readout)),
@@ -324,7 +331,10 @@ pub fn validate_sketch_evaluation(
     // HydraCms answers a group's item frequency. A group's total needs a
     // group-mass query asap_sketchlib's Hydra lacks.
     if readout == StatisticKind::Total
-        && matches!(family, SummaryFamilyType::Sketch(SketchAlgorithm::HydraCms))
+        && matches!(
+            family,
+            SummaryFamilyType::Sketch(SketchAlgorithm::HydraCountMinSketch)
+        )
     {
         return Err(Error::Invalid(
             "HydraCms does not answer a group total: asap_sketchlib's Hydra has no group-mass \
@@ -358,18 +368,22 @@ pub fn validate_exact_evaluation(
     validate_native_family(family)?;
     use planner_types::summary_type::ExactKind as E;
     // `validate_native_family` admits only exact families with a kernel.
+    // A counter state is read as `rate` or `increase`; no other exact
+    // state takes a counter readout.
     let supported = matches!(
         family,
         SummaryFamilyType::ExactAggregate(kind, _) if *kind == evaluation.statistic
-    );
+    ) && (evaluation.statistic == E::Counter)
+        == evaluation.counter_readout.is_some();
     if !supported {
         return Err(Error::Invalid(
             "evaluation is not implemented for this summary family".into(),
         ));
     }
-    if evaluation.lookback_ms.is_some_and(|lookback| {
-        lookback <= 0 || !matches!(evaluation.statistic, E::Rate | E::Increase)
-    }) {
+    if evaluation
+        .lookback_ms
+        .is_some_and(|lookback| lookback <= 0 || evaluation.statistic != E::Counter)
+    {
         return Err(Error::Invalid("invalid exact counter lookback".into()));
     }
     Ok(())

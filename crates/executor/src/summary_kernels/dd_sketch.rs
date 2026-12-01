@@ -6,7 +6,7 @@ use planner_types::summary_type::SketchStatistic;
 
 #[derive(Debug, Clone)]
 pub struct DDSketchAccumulator {
-    pub inner: DdSketch,
+    pub(crate) inner: DdSketch,
 }
 
 impl DDSketchAccumulator {
@@ -14,6 +14,21 @@ impl DDSketchAccumulator {
         Self {
             inner: DdSketch::new(alpha),
         }
+    }
+
+    /// The `asap_sketchlib` sketch, so a deployment can persist it with the
+    /// library's codec.
+    pub fn sketch(&self) -> &DdSketch {
+        &self.inner
+    }
+
+    /// The accumulator restored from a sketch that was read from an
+    /// accumulator with [`Self::sketch`] and persisted (for example a
+    /// materialized view written to disk).
+    pub fn restore_from_disk(mut sketch: DdSketch) -> Result<Self, KernelError> {
+        // A stored sketch takes no more samples: keep just what it answers from.
+        sketch.shrink_to_fit();
+        Ok(Self { inner: sketch })
     }
 }
 
@@ -35,6 +50,10 @@ impl AggregateCore for DDSketchAccumulator {
     /// included); the bucket stores grow with the values' range.
     fn approx_memory_bytes(&self) -> usize {
         self.inner.memory_bytes()
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.inner.shrink_to_fit();
     }
 
     /// Quantiles.
@@ -99,7 +118,8 @@ mod tests {
     // at ranks ⌊q (n − 1)⌋ and ⌈q (n − 1)⌉, as PromQL `quantile_over_time`
     // and SQL `percentile_cont` do: [20, 40] at q = 0.9 is 38 (nearest rank
     // read 40), within α of the interpolated value; q = 0 and q = 1 read the
-    // exact minimum and maximum.
+    // lowest and highest occupied bucket, within α of the minimum and
+    // maximum (the sketch keeps no exact minimum or maximum).
     #[test]
     fn quantile_interpolates_between_adjacent_order_statistics() {
         let alpha = 0.01;
@@ -109,8 +129,8 @@ mod tests {
         }
         let at = |q| dd.estimate(&SketchStatistic::Quantile { q }).unwrap();
         assert!((at(0.9) - 38.0).abs() <= alpha * 38.0, "{}", at(0.9));
-        assert_eq!(at(0.0), 20.0);
-        assert_eq!(at(1.0), 40.0);
+        assert!((at(0.0) - 20.0).abs() <= alpha * 20.0, "{}", at(0.0));
+        assert!((at(1.0) - 40.0).abs() <= alpha * 40.0, "{}", at(1.0));
         let mut four = DDSketchAccumulator::new(alpha);
         for v in [1.0, 2.0, 3.0, 4.0] {
             four.inner.add(&v);

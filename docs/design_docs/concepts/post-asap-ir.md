@@ -37,9 +37,13 @@ Implemented:
 - `SummaryEstimate { summary_input, query }`: read the requested statistic
   (`SketchStatistic`) from summary state and return query values in a row-shaped
   schema.
-- `FinalizeExactAccumulator { child }`: read an exact accumulator's state as
-  its finalized value — the maintenance-to-read boundary before query-time
-  operators consume it.
+- `FinalizeExactAccumulator { child, counter_readout }`: read an exact
+  accumulator's state as its finalized value — the maintenance-to-read
+  boundary before query-time operators consume it. A `Counter` state (a
+  counter's first and last samples, sample count and reset-aware increase)
+  is read as `rate` or `increase` (`counter_readout`), so `rate(x[1h])` and
+  `increase(x[1h])` over the same series and range read one state and one
+  tumbling-window chain, as two quantiles read one DDSketch.
 - `MaintainPopulation { child, population }`: maintain the full declared
   population, including membership changes.
 - `EvaluatePopulation { child, evaluation }`: read an aggregate or TopK prefix from a
@@ -105,7 +109,7 @@ for the corresponding correctness and realization requirements.
 
 An operator defines what computation happens. The plan decides when it
 happens: **ingestion time** or **query time**. Operator identity must not imply
-one of these phases. Backend capability restrictions are implementation gaps,
+one of these phases. Runtime capability restrictions are implementation gaps,
 not definitions of the operator.
 
 Operator nodes carry no physical properties: the logical DAG has no timing
@@ -252,7 +256,7 @@ of the same computation, not separate summary semantics.
 
 This follows the evidence-dependent candidate contract from #455. Missing
 population or margin evidence is exported as symbolic unknown terms, rather than
-erasing a constructible summary. Backend/runtime/deployment inspects these
+erasing a constructible summary. The deployment runtime inspects these
 requirements and supplies applicable evidence before selection and installation.
 Re-running planning with that provider resolves guarantees and may resize the
 candidate. Known-invalid evidence or known bounds that already miss the target

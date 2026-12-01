@@ -9,9 +9,9 @@ use asap_executor::runtime::{Limits, RunContext, Scope};
 use asap_executor::sources::InMemoryDataStore;
 use asap_executor::values::{Batch, Value};
 use futures::{executor::block_on, StreamExt};
-use planner_types::ir::operator::{AtModifier, Reduction, Source, TimeShift};
+use planner_types::ir::operator::{AtModifier, Reduction, TimeShift};
 use planner_types::ir::scalar::ColumnRef;
-use planner_types::ir::schema::{DataType, Field, FieldDataType, Schema};
+use planner_types::ir::schema::FieldDataType;
 use planner_types::ir::{ASAPOp, NonASAPOp, Operator, OperatorNode, QueryRoot, TimeRangeKind};
 use planner_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use planner_types::summary_type::{ExactKind, ExactParams, SummaryUpdate};
@@ -20,31 +20,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::common::{id_of, node, run, samples_schema, source};
+
 const MINUTE_MS: i64 = 60_000;
 const WIDTH_MS: i64 = 10 * MINUTE_MS;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
-
-fn samples_schema() -> Schema {
-    Schema::with_time_index(
-        vec![
-            Field::plain("job", DataType::Utf8, false),
-            Field::plain("ts", DataType::Timestamp, false),
-            Field::plain("value", DataType::Float64, false),
-        ],
-        1,
-        vec![],
-    )
-}
-
-fn source() -> Source {
-    Source::TimeSeries {
-        metric: "latency".into(),
-    }
-}
-
-fn node(operator: Operator) -> Rc<OperatorNode> {
-    OperatorNode::new_shared(operator).unwrap()
-}
 
 fn scan() -> Rc<OperatorNode> {
     node(Operator::NonASAP(NonASAPOp::Scan {
@@ -78,6 +58,7 @@ fn shift(offset_ms: i64, at: Option<AtModifier>, child: Rc<OperatorNode>) -> Rc<
 fn finalized_sum(states: Rc<OperatorNode>) -> Rc<OperatorNode> {
     node(Operator::ASAP(ASAPOp::FinalizeExactAccumulator {
         child: states,
+        counter_readout: None,
     }))
 }
 
@@ -136,26 +117,6 @@ fn sums_of(rows: Vec<Vec<Value>>) -> BTreeMap<String, f64> {
             (job.unwrap(), sum.unwrap())
         })
         .collect()
-}
-
-fn run(
-    dag: &asap_executor::plan::PhysicalDAG<'static, Batch, asap_executor::values::SchemaRef>,
-    roots: &[u64],
-    context: RunContext,
-) -> Vec<Vec<Vec<Value>>> {
-    crate::common::run_roots(dag, roots, context)
-        .unwrap()
-        .into_iter()
-        .map(|batches| batches.iter().flat_map(Batch::to_rows).collect())
-        .collect()
-}
-
-/// The id of the node of `dag` that is `operator`'s node in `nodes`.
-fn id_of(nodes: &[Rc<OperatorNode>], operator: &Rc<OperatorNode>) -> PhysicalASAPNodeId {
-    nodes
-        .iter()
-        .position(|node| Rc::ptr_eq(node, operator))
-        .unwrap()
 }
 
 /// `quantile`-style panel over a chain, with exact sums: the chain of
@@ -223,6 +184,7 @@ fn a_chain_built_at_ingestion_answers_queries_through_its_time_ranges() {
     let query = compile(&dag, &views, &[now as u64, shifted as u64]).unwrap();
     let mut store = Arc::new(store_with_samples());
     let mut window_end = WIDTH_MS;
+    let mut window_bytes = 0;
     while window_end <= 4 * HOUR_MS {
         let context = RunContext::new(
             Scope::Ingestion {
@@ -250,18 +212,24 @@ fn a_chain_built_at_ingestion_answers_queries_through_its_time_ranges() {
                 .clone(),
         );
         let batch = Batch::try_new(schema, rows).unwrap();
+        // Its columns and states, before the store marks them as its own.
+        window_bytes = batch.memory_bytes();
         Arc::get_mut(&mut store)
             .unwrap()
             .append_materialized_view(&views[0], (window_end - WIDTH_MS, window_end), vec![batch])
             .unwrap();
         window_end += WIDTH_MS;
     }
+    // The store reports its 12 windows (2 h of 10-minute windows) with
+    // their states, right after appending and after a query read them.
+    assert_eq!(store.materialized_view_bytes(), 12 * window_bytes);
     let evaluation_time_ms = 4 * HOUR_MS;
     let context = RunContext::new(Scope::Query { evaluation_time_ms }, Limits::default()).unwrap();
     let answers = {
         let query = query.instantiate(store.clone()).unwrap();
         run(&query, &[now as u64, shifted as u64], context)
     };
+    assert_eq!(store.materialized_view_bytes(), 12 * window_bytes);
     assert_eq!(
         sums_of(answers[0].clone()),
         direct_sums(evaluation_time_ms - HOUR_MS, evaluation_time_ms)

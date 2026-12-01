@@ -7,12 +7,12 @@
 //! that pruned the same candidates in Stage 2 (a throwaway patch, since
 //! deleted); the counts of pruned candidates are the probe's.
 
-use asap_devtools::planning_stages::{lower_promql_roots, run_planning_stages_over};
 use asap_planner::{
     CandidateExclusion, CounterSemanticsSupport, DeploymentCapabilities, ErrorSelectingPlan,
     ExclusionSource, OperatorKind, PlanningModels, PlanningRun, RejectionCause, Selection,
     SelectionError, SketchAlgorithm, SketchParameterRange, SketchParams, SummaryFamily,
 };
+use asap_planner_cli::planning_stages::{lower_promql_roots, run_stages_until, RunUntil};
 use asap_types::deployment_capabilities::CandidateDescription;
 use asap_types::ir::flat::NodeId;
 use asap_types::ir::operator::arguments::Reduction;
@@ -21,9 +21,11 @@ use asap_types::ir::properties::ExecutionTiming::{self, IngestionTime, QueryTime
 use asap_types::ir::schema::FieldDataType;
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator};
 use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPDAGNode};
-use asap_types::stages::{PhysicalProperties, PruneReason};
+use asap_types::stages::{PhysicalProperties, PruneReason, SearchSpacePruning};
 use asap_types::summary_type::ExactKind;
 use asap_types::workload::PlanningWorkload;
+
+use crate::planning_common::cost_inputs_without_disk_cost;
 
 // ---------------------------------------------------------------------------
 // Workloads.
@@ -106,10 +108,30 @@ fn planned(workload: &PlanningWorkload, capabilities: &DeploymentCapabilities) -
     let entries: Vec<_> = workload.query_workload.entries().collect();
     let data = workload.data_workload.clone().unwrap();
     let roots = lower_promql_roots(workload).unwrap();
-    let models = PlanningModels::builtin().with_deployment_capabilities(capabilities);
-    run_planning_stages_over(roots, &entries, &data, models)
-        .unwrap()
-        .run
+    // Disk at no cost: these plans differ in which candidates a
+    // deployment excludes, and the raw data a query-time scan keeps would
+    // make scan twins near-equal in cost, a tie the solver may break
+    // either way.
+    let cost_inputs = cost_inputs_without_disk_cost();
+    let models = PlanningModels::builtin()
+        .with_cost_inputs(&cost_inputs)
+        .with_deployment_capabilities(capabilities);
+    // Every lifetime offered (rule 5 off): these tests count the
+    // alternatives each exclusion prunes.
+    let every_alternative = SearchSpacePruning {
+        one_evaluation_by_readers: false,
+        ..SearchSpacePruning::default()
+    };
+    run_stages_until(
+        roots,
+        &entries,
+        &data,
+        models,
+        every_alternative,
+        RunUntil::Stage3,
+    )
+    .unwrap()
+    .run
 }
 
 /// The capabilities of the default deployment plus the caller's
@@ -191,9 +213,11 @@ fn some_node_matches(plan: &PhysicalASAPDAG, exclusion: &CandidateExclusion) -> 
 }
 
 /// Asserts the selected plan costs `expected` per second, as observed (six
-/// decimals).
+/// decimals), at the default costs with disk at no cost ([`planned`]).
 fn assert_cost(selection: &Selection, expected: f64) {
-    let cost = selection.selected_plan_cost_per_second;
+    let cost = selection
+        .selected_plan_cost_per_second
+        .expect("cost model 1");
     assert!(
         (cost - expected).abs() <= 5e-7,
         "cost {cost} per second, expected {expected}"
@@ -274,9 +298,32 @@ const KLL_PLAN: [(OperatorKind, ExecutionTiming); 5] = [
     (OperatorKind::Project, QueryTime),
 ];
 
+/// The KLL quantile over stored windows: a chain built at ingestion, its
+/// windows merged at query time.
+const STORED_KLL_PLAN: [(OperatorKind, ExecutionTiming); 6] = [
+    (OperatorKind::Scan, IngestionTime),
+    (OperatorKind::SummaryTumblingWindowChain, IngestionTime),
+    (OperatorKind::TimeRange, QueryTime),
+    (OperatorKind::SummaryMerge, QueryTime),
+    (OperatorKind::SummaryEstimate, QueryTime),
+    (OperatorKind::Project, QueryTime),
+];
+
+/// [`STORED_KLL_PLAN`] with a level merged from the chain's windows,
+/// covered at query time.
+const LEVELED_KLL_PLAN: [(OperatorKind, ExecutionTiming); 7] = [
+    (OperatorKind::Scan, IngestionTime),
+    (OperatorKind::SummaryTumblingWindowChain, IngestionTime),
+    (OperatorKind::SummaryMergeWindows, IngestionTime),
+    (OperatorKind::TimeRangeCover, QueryTime),
+    (OperatorKind::SummaryMerge, QueryTime),
+    (OperatorKind::SummaryEstimate, QueryTime),
+    (OperatorKind::Project, QueryTime),
+];
+
 fn kll(k: u32) -> (FieldDataType, Option<SketchParams>) {
     (
-        FieldDataType::Sketch(SketchAlgorithm::Kll),
+        FieldDataType::Sketch(SketchAlgorithm::KLL),
         Some(SketchParams::Kll { k }),
     )
 }
@@ -312,21 +359,30 @@ fn an_exclusion_matching_nothing_changes_nothing() {
     }
 }
 
-/// The answer-10 example: a KLL `k` range moves the quantile's state from
-/// k = 547 to k = 1,404, and to 2,863 when 1,404 is excluded too; the
-/// plan's shape stays and its cost never falls as more is excluded.
+/// The answer-10 example: a KLL `k` range moves the quantile's state to a
+/// larger `k`, and its cost never falls as more is excluded. Unrestricted,
+/// the quantile reads stored windows of KLL at k = 547 and a level merged
+/// from them (sealed into their view layout, priced at what they retain;
+/// the open state at what an unshrunk sketch holds); excluding k up to
+/// 1,403 moves it to stored windows at k = 1,404; excluding k up to 2,862 rules every
+/// stored size out, and the quantile is built at query time at k = 2,863.
 #[test]
-fn a_kll_k_range_moves_the_quantile_from_k_547_to_k_1404() {
+fn a_kll_k_range_moves_the_quantile_to_a_larger_k() {
     let workload = kll_workload();
     let cases = [
-        (None, 547, 0.060946),
-        (Some(kll_at_most(1403)), 1404, 0.061518),
-        (Some(kll_at_most(2862)), 2863, 0.062491),
+        (None, LEVELED_KLL_PLAN.as_slice(), 547, 0.032476),
+        (
+            Some(kll_at_most(1403)),
+            STORED_KLL_PLAN.as_slice(),
+            1404,
+            0.060762,
+        ),
+        (Some(kll_at_most(2862)), KLL_PLAN.as_slice(), 2863, 0.062491),
     ];
-    for (exclusion, k, cost) in cases {
+    for (exclusion, plan_operators, k, cost) in cases {
         let run = planned(&workload, &excluding(exclusion.iter().cloned().collect()));
         let (plan, selection) = selected(&run);
-        assert_eq!(operators(plan), KLL_PLAN, "k = {k}");
+        assert_eq!(operators(plan), plan_operators, "k = {k}");
         assert_eq!(builds(plan), vec![kll(k)]);
         assert_cost(selection, cost);
         if let Some(exclusion) = &exclusion {
@@ -341,7 +397,7 @@ fn a_kll_k_range_moves_the_quantile_from_k_547_to_k_1404() {
 fn excluding_every_kll_size_selects_a_plan_without_kll() {
     let workload = kll_workload();
     let by_family = CandidateExclusion {
-        summary_family: Some(SummaryFamily::Sketch(SketchAlgorithm::Kll)),
+        summary_family: Some(SummaryFamily::Sketch(SketchAlgorithm::KLL)),
         ..Default::default()
     };
     for exclusion in [by_family, kll_at_most(2863)] {
@@ -400,7 +456,7 @@ fn the_stored_arm_exclusions_select_an_ingestion_time_chain() {
         builds(plan),
         vec![(FieldDataType::exact(ExactKind::Sum), None)]
     );
-    assert_cost(selection, 0.113237);
+    assert_cost(selection, 0.089237);
     let excluded: usize = (0..4)
         .map(|index| pruned_by(&stored, ExclusionSource::ExcludedCandidate { index }))
         .sum();
@@ -499,18 +555,15 @@ fn an_exclusion_setting_no_field_is_refused_before_planning() {
 // ---------------------------------------------------------------------------
 // Capabilities a target may lack (the new dimensions).
 
-/// A target without mergeable rate state: `rate(c[5m])` no longer reads an
-/// ingestion-time chain of rate states merged across windows, but builds
-/// and finalizes the rate state within each evaluation. `increase` the
-/// same with its own state. No node of the new plans keeps a counter state
+/// A target without mergeable counter state: `rate(c[5m])` no longer reads
+/// an ingestion-time chain of counter states merged across windows, but
+/// builds and finalizes the counter state within each evaluation.
+/// `increase` the same. No node of the new plans keeps a counter state
 /// across windows.
 #[test]
 fn a_target_without_mergeable_rate_state_builds_rate_within_one_evaluation() {
     let not_mergeable = DeploymentCapabilities {
-        state_not_mergeable_across_windows: vec![
-            SummaryFamily::Exact(ExactKind::Rate),
-            SummaryFamily::Exact(ExactKind::Increase),
-        ],
+        state_not_mergeable_across_windows: vec![SummaryFamily::Exact(ExactKind::Counter)],
         ..Default::default()
     };
     // A counter state merged across windows: a chain of it, or a build of
@@ -530,24 +583,34 @@ fn a_target_without_mergeable_rate_state_builds_rate_within_one_evaluation() {
         ]
     };
     let cases = [
-        ("rate", "5m", ExactKind::Rate, 0.279284, 0.367671),
-        ("increase", "1h", ExactKind::Increase, 1.490206, 3.953715),
+        ("rate", "5m", ExactKind::Counter, 0.226034, 0.367668),
+        ("increase", "1h", ExactKind::Counter, 0.782737, 3.953688),
     ];
     for (function, range, kind, unrestricted_cost, restricted_cost) in cases {
         let workload = counter_workload(function, range);
         let unrestricted = planned(&workload, &DeploymentCapabilities::default());
         let (plan, selection) = selected(&unrestricted);
-        assert_eq!(
-            operators(plan),
-            [
-                (OperatorKind::Scan, IngestionTime),
-                (OperatorKind::SummaryTumblingWindowChain, IngestionTime),
-                (OperatorKind::TimeRange, QueryTime),
-                (OperatorKind::SummaryMerge, QueryTime),
-                (OperatorKind::FinalizeExactAccumulator, QueryTime),
+        // Over an hour, a 1 min level merged from the chain and a cover
+        // over both (`multi_level_window_chains.md`); over 5 min, the chain.
+        let windows: &[(OperatorKind, ExecutionTiming)] = match range {
+            "1h" => &[
+                (OperatorKind::SummaryMergeWindows, IngestionTime),
+                (OperatorKind::TimeRangeCover, QueryTime),
             ],
-            "{function}"
-        );
+            _ => &[(OperatorKind::TimeRange, QueryTime)],
+        };
+        let expected: Vec<(OperatorKind, ExecutionTiming)> = [
+            (OperatorKind::Scan, IngestionTime),
+            (OperatorKind::SummaryTumblingWindowChain, IngestionTime),
+        ]
+        .into_iter()
+        .chain(windows.iter().copied())
+        .chain([
+            (OperatorKind::SummaryMerge, QueryTime),
+            (OperatorKind::FinalizeExactAccumulator, QueryTime),
+        ])
+        .collect();
+        assert_eq!(operators(plan), expected, "{function}");
         assert_eq!(builds(plan), vec![(FieldDataType::exact(kind), None)]);
         assert_cost(selection, unrestricted_cost);
 
@@ -577,14 +640,14 @@ fn a_target_without_mergeable_rate_state_builds_rate_within_one_evaluation() {
 }
 
 /// Why an aggregate's measure is a dimension of its own: excluding every
-/// rate state alone lets the planner rebuild the query-time rate as a
+/// counter state alone lets the planner rebuild the query-time rate as a
 /// per-series `Aggregate[rate]` over raw rows; excluding that measure too
 /// leaves no plan, reported as excluded by the deployment.
 #[test]
 fn excluding_rate_state_alone_rebuilds_it_as_an_aggregate_unless_its_measure_is_excluded() {
     let workload = counter_workload("rate", "5m");
     let rate_state = CandidateExclusion {
-        summary_family: Some(SummaryFamily::Exact(ExactKind::Rate)),
+        summary_family: Some(SummaryFamily::Exact(ExactKind::Counter)),
         ..Default::default()
     };
     let state_only = planned(&workload, &excluding(vec![rate_state.clone()]));
@@ -621,7 +684,7 @@ fn excluding_rate_state_alone_rebuilds_it_as_an_aggregate_unless_its_measure_is_
 }
 
 /// A target whose counter functions do not extrapolate plans no `rate`
-/// (every rate state and `Aggregate[rate]` needs extrapolation), but plans
+/// (every counter state and `Aggregate[rate]` needs extrapolation), but plans
 /// `irate` as before; one that does not handle counter resets plans
 /// neither.
 #[test]
@@ -655,7 +718,7 @@ fn counter_semantics_a_target_lacks_rule_out_the_functions_that_need_them() {
         builds(plan),
         vec![(FieldDataType::exact(ExactKind::IRate), None)]
     );
-    assert_cost(selection, 0.367671);
+    assert_cost(selection, 0.367668);
     assert_eq!(
         pruned_by(
             &irate_without_extrapolation,

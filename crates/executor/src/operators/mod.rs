@@ -153,9 +153,13 @@ enum Kind {
         sample_value: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         latest_per_series: Option<Vec<usize>>,
-        /// Set by [`Operator::with_tumbling_window_ends`].
+        /// Set by [`Operator::with_tumbling_window_ends`] or
+        /// [`Operator::with_tumbling_window_ends_from_epoch`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        tumbling_window_width_ms: Option<i64>,
+        tumbling_window_ends: Option<time_range::TumblingWindowEnds>,
+        /// Set by [`Operator::with_cover_level`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cover_level: Option<time_range::CoverLevelSelection>,
     },
     Limit {
         n: u64,
@@ -268,6 +272,11 @@ enum Kind {
         /// exact family, and without `emit_empty_global`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parameters: Option<SketchParams>,
+        /// Whether the merged states are a stored chain level's windows
+        /// (`SummaryMergeWindows`), sealed as a chain seals its windows (a
+        /// DDSketch into its view layout); `false` for a query-time merge.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        seal_output: bool,
     },
     Evaluation {
         state: usize,
@@ -299,8 +308,7 @@ impl Operator {
             self.kind,
             Kind::Evaluation {
                 query: SummaryEvaluation::Exact(crate::summary_kernels::exact::ExactEvaluation {
-                    statistic: planner_types::summary_type::ExactKind::Rate
-                        | planner_types::summary_type::ExactKind::Increase,
+                    statistic: planner_types::summary_type::ExactKind::Counter,
                     ..
                 }),
                 ..
@@ -438,6 +446,7 @@ impl Operator {
                 groups,
                 emit_empty_global,
                 parameters: slot,
+                ..
             } if groups.is_empty() => {
                 // An empty state of this family and θ can be built.
                 crate::StateColumnUpdater::new(
@@ -455,6 +464,16 @@ impl Operator {
             }
         }
         Ok(self)
+    }
+
+    /// A `SummaryMerge` whose output states are a stored chain level's
+    /// windows (`SummaryMergeWindows`), sealed as a chain seals its windows;
+    /// any other operator is returned unchanged.
+    pub fn with_sealed_output(mut self) -> Self {
+        if let Kind::SummaryMerge { seal_output, .. } = &mut self.kind {
+            *seal_output = true;
+        }
+        self
     }
 }
 impl PhysicalOperator<Batch, SchemaRef> for Operator {

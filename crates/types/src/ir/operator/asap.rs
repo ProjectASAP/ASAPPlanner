@@ -12,11 +12,12 @@ use super::non_asap::NonASAPOp;
 use super::tumbling_window_chain::is_time_indexed_state;
 use crate::ir::operator::arguments::Reduction;
 use crate::ir::operator::maintained_population::{MaintainedPopulation, PopulationStatistic};
+use crate::ir::scalar::column_resolution::resolve_column_ref;
 use crate::ir::schema::aggregate_schema::{aggregate_output, OutputColumnSource};
 use crate::ir::schema::{ColumnId, DataType, Field, FieldDataType, Schema};
 use crate::ir::SchemaDerivationError;
 use crate::summary_type::SummaryTypeCapability;
-use crate::summary_type::{SketchStatistic, SummaryUpdate};
+use crate::summary_type::{CounterReadout, SketchStatistic, SummaryInputExpr, SummaryUpdate};
 
 /// Why an ASAP operator cannot be used yet.
 pub const UNIMPLEMENTED_ASAP_OP: &str =
@@ -48,6 +49,11 @@ pub enum ASAPOp<C = Rc<OperatorNode>> {
     /// maintenance-to-read boundary before query-time operators.
     FinalizeExactAccumulator {
         child: C,
+        /// For a [`Counter`](crate::summary_type::ExactKind::Counter)
+        /// state, which value it reads (`rate` or `increase`), so one
+        /// counter state answers both; `None` for every other state.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counter_readout: Option<CounterReadout>,
     },
     /// Maintain the full declared population, including membership changes.
     MaintainPopulation {
@@ -96,6 +102,20 @@ pub enum ASAPOp<C = Rc<OperatorNode>> {
         #[serde(alias = "pane_width_ms")]
         tumbling_window_width_ms: u64,
     },
+    /// A chain of wider tumbling windows built from a narrower chain
+    /// `child` (a `SummaryTumblingWindowChain` or another
+    /// `SummaryMergeWindows`, whose width divides
+    /// `tumbling_window_width_ms`): its window `(k·w, (k+1)·w]`, `w` =
+    /// `tumbling_window_width_ms`, is the merge of `child`'s windows inside
+    /// it, per key. Same output schema as `child` (window_end, keys, state).
+    /// A candidate of the group `SummaryTumblingWindowChain[w](X)` of the
+    /// same build: it holds the same states as that chain built from the
+    /// rows, for a merge per narrower state instead of an update per row.
+    /// Example: 5 min windows from 1 min windows, five merges per key each.
+    SummaryMergeWindows {
+        child: C,
+        tumbling_window_width_ms: u64,
+    },
     // ── Reserved: migrated but unimplemented ──
     SummarySubtract {
         left: C,
@@ -128,9 +148,10 @@ impl<C> ASAPOp<C> {
                 }
                 inputs
             }
-            FinalizeExactAccumulator { child }
+            FinalizeExactAccumulator { child, .. }
             | MaintainPopulation { child, .. }
             | EvaluatePopulation { child, .. }
+            | SummaryMergeWindows { child, .. }
             | Extension { child, .. } => vec![child],
             SummaryEstimate { summary_input, .. } | SummaryDelete { summary_input, .. } => {
                 vec![summary_input]
@@ -178,6 +199,13 @@ impl<C> ASAPOp<C> {
                     .map(|p| crate::ir::scalar::Predicate(p.0.map_operator_refs(&mut f))),
                 tumbling_window_width_ms: *tumbling_window_width_ms,
             },
+            SummaryMergeWindows {
+                child,
+                tumbling_window_width_ms,
+            } => SummaryMergeWindows {
+                child: f(child),
+                tumbling_window_width_ms: *tumbling_window_width_ms,
+            },
             SummaryEstimate {
                 summary_input,
                 query,
@@ -185,7 +213,13 @@ impl<C> ASAPOp<C> {
                 summary_input: f(summary_input),
                 query: query.clone(),
             },
-            FinalizeExactAccumulator { child } => FinalizeExactAccumulator { child: f(child) },
+            FinalizeExactAccumulator {
+                child,
+                counter_readout,
+            } => FinalizeExactAccumulator {
+                child: f(child),
+                counter_readout: *counter_readout,
+            },
             MaintainPopulation { child, population } => MaintainPopulation {
                 child: f(child),
                 population: population.clone(),
@@ -234,6 +268,7 @@ impl<C> ASAPOp<C> {
             EvaluatePopulation { .. } => "EvaluatePopulation",
             SummaryMerge { .. } => "SummaryMerge",
             SummaryTumblingWindowChain { .. } => "SummaryTumblingWindowChain",
+            SummaryMergeWindows { .. } => "SummaryMergeWindows",
             SummarySubtract { .. } => "SummarySubtract",
             SummaryDelete { .. } => "SummaryDelete",
             SummaryJoin { .. } => "SummaryJoin",
@@ -265,6 +300,7 @@ impl<I: OperatorInput> ASAPOp<I> {
             ASAPOp::SummaryMerge { children, .. } => children
                 .first()
                 .and_then(|child| child.schema().summary_state_type()),
+            ASAPOp::SummaryMergeWindows { child, .. } => child.schema().summary_state_type(),
             _ => None,
         }
     }
@@ -288,6 +324,10 @@ impl<I: OperatorInput> ASAPOp<I> {
                 reduction,
                 ..
             } => chain_schema(child.schema(), family, reduction)?,
+            SummaryMergeWindows { child, .. } => {
+                self.validate_inputs()?;
+                child.schema().clone()
+            }
             SummaryEstimate {
                 summary_input,
                 query,
@@ -331,14 +371,21 @@ impl<I: OperatorInput> ASAPOp<I> {
                 }
                 schema
             }
-            FinalizeExactAccumulator { child } => {
+            FinalizeExactAccumulator {
+                child,
+                counter_readout,
+            } => {
                 // A rollup finalizes as the coarse build it stands for.
                 if let Some((build, schema)) = rolled_up_build(child) {
-                    return finalized_schema(Some(&build), &schema);
+                    return finalized_schema(Some(&build), &schema, *counter_readout);
                 }
                 // The windows a `TimeRange` over a chain selects, merged,
                 // finalize as the chain's build over that range.
-                finalized_schema(summary_build(child).as_ref(), child.schema())?
+                finalized_schema(
+                    summary_build(child).as_ref(),
+                    child.schema(),
+                    *counter_readout,
+                )?
             }
             MaintainPopulation { child, .. } => child.schema().clone(),
             EvaluatePopulation { child, evaluation } => {
@@ -439,6 +486,7 @@ impl<I: OperatorInput> ASAPOp<I> {
         match self {
             SummaryAgg { .. }
             | SummaryTumblingWindowChain { .. }
+            | SummaryMergeWindows { .. }
             | MaintainPopulation { .. }
             | SummaryMerge { .. }
             | SummarySubtract { .. }
@@ -446,7 +494,7 @@ impl<I: OperatorInput> ASAPOp<I> {
             | SummaryJoin { .. }
             | Extension { .. } => OperatorResultKind::State,
             SummaryEstimate { summary_input, .. } => source_kind(summary_input),
-            FinalizeExactAccumulator { child } | EvaluatePopulation { child, .. } => {
+            FinalizeExactAccumulator { child, .. } | EvaluatePopulation { child, .. } => {
                 source_kind(child)
             }
         }
@@ -487,15 +535,22 @@ impl<I: OperatorInput> ASAPOp<I> {
                     ));
                 }
                 // Over a time-indexed state: the windows one `TimeRange`
-                // over a chain selects, not the whole chain.
+                // over a chain, or one `TimeRangeCover` over levels,
+                // selects, not the whole chain.
                 if children.iter().any(is_time_indexed_state)
                     && !matches!(
                         children.as_slice(),
-                        [child] if matches!(child.operator(), Operator::NonASAP(NonASAPOp::TimeRange { .. }))
+                        [child] if matches!(
+                            child.operator(),
+                            Operator::NonASAP(
+                                NonASAPOp::TimeRange { .. } | NonASAPOp::TimeRangeCover { .. }
+                            )
+                        )
                     )
                 {
                     return Err(SchemaDerivationError::InvalidScalarSignature(
-                        "a summary merge over a time-indexed state reads one TimeRange over a chain"
+                        "a summary merge over a time-indexed state reads one TimeRange over a \
+                         chain or one TimeRangeCover"
                             .into(),
                     ));
                 }
@@ -543,7 +598,10 @@ impl<I: OperatorInput> ASAPOp<I> {
                 }
                 Ok(())
             }
-            FinalizeExactAccumulator { child } => {
+            FinalizeExactAccumulator {
+                child,
+                counter_readout,
+            } => {
                 needs_state(child, "FinalizeExactAccumulator")?;
                 if child
                     .schema()
@@ -553,6 +611,17 @@ impl<I: OperatorInput> ASAPOp<I> {
                 {
                     return Err(SchemaDerivationError::InvalidScalarSignature(
                         "FinalizeExactAccumulator requires exact accumulator state".into(),
+                    ));
+                }
+                // A counter state is read as `rate` or `increase`; no other
+                // exact state takes a counter readout.
+                if child.schema().fields.iter().any(|f| {
+                    matches!(&f.dtype, FieldDataType::ExactAggregate(kind, _)
+                        if kind.measure(None, *counter_readout).is_none())
+                }) {
+                    return Err(SchemaDerivationError::InvalidScalarSignature(
+                        "a counter state's finalize needs a counter readout, and only it takes one"
+                            .into(),
                     ));
                 }
                 Ok(())
@@ -591,6 +660,25 @@ impl<I: OperatorInput> ASAPOp<I> {
                 self.summary_agg_inputs()
             }
             SummaryAgg { .. } => self.summary_agg_inputs(),
+            SummaryMergeWindows {
+                child,
+                tumbling_window_width_ms,
+            } => {
+                let narrower_width_ms = child.operator().chain_tumbling_window_width_ms();
+                match narrower_width_ms {
+                    Some(narrower_width_ms)
+                        if narrower_width_ms > 0
+                            && *tumbling_window_width_ms > narrower_width_ms
+                            && tumbling_window_width_ms.is_multiple_of(narrower_width_ms) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(SchemaDerivationError::InvalidScalarSignature(format!(
+                        "SummaryMergeWindows of {tumbling_window_width_ms} ms needs a narrower \
+                         chain whose width divides it, got {narrower_width_ms:?}"
+                    ))),
+                }
+            }
             MaintainPopulation { child, population } => {
                 if !population.matches_node(child) {
                     return Err(SchemaDerivationError::InvalidScalarSignature(
@@ -792,59 +880,89 @@ fn chain_schema(
     Ok(schema)
 }
 
+/// The exact `Aggregate` that finalizing the state `build` builds (a
+/// `SummaryAgg` or `SummaryTumblingWindowChain` of an exact summary type)
+/// with `counter_readout` computes, over the build's input: the build's
+/// reduction, one unnamed measure (the kind's [`ExactKind::measure`] of the
+/// column the build reads, `None` for an input that is no column), filtered
+/// by the build's filter. For a chain it is the aggregate of one window,
+/// whose value column a finalize outputs. `Ok(None)` for any other build.
+/// Errors when the build's column does not resolve, or when
+/// `counter_readout` does not fit the kind (a counter needs one, any other
+/// kind takes none). Example: finalizing `SummaryAgg[Counter](m[5m])` with
+/// `CounterReadout::Rate` computes `Aggregate(Rate)` over `m[5m]`.
+///
+/// [`ExactKind::measure`]: crate::summary_type::ExactKind::measure
+pub(crate) fn finalized_aggregate<J: OperatorInput>(
+    build: &ASAPOp<J>,
+    counter_readout: Option<CounterReadout>,
+) -> Result<Option<NonASAPOp<J>>, SchemaDerivationError> {
+    let (ASAPOp::SummaryAgg {
+        child: source,
+        summary_type: FieldDataType::ExactAggregate(kind, _),
+        input,
+        reduction,
+        filter,
+    }
+    | ASAPOp::SummaryTumblingWindowChain {
+        child: source,
+        summary_type: FieldDataType::ExactAggregate(kind, _),
+        input,
+        reduction,
+        filter,
+        ..
+    }) = build
+    else {
+        return Ok(None);
+    };
+    let column = match &input.weight {
+        SummaryInputExpr::Column(col) => Some(
+            resolve_column_ref(col, source.schema())
+                .map_err(|e| SchemaDerivationError::InvalidScalarSignature(e.to_string()))?,
+        ),
+        _ => None,
+    };
+    let measure = kind.measure(column, counter_readout).ok_or_else(|| {
+        SchemaDerivationError::InvalidScalarSignature(
+            "an exact state's finalize reads a counter readout only from a counter".into(),
+        )
+    })?;
+    Ok(Some(NonASAPOp::Aggregate {
+        child: source.clone(),
+        reduction: reduction.clone(),
+        measures: vec![measure],
+        output_names: vec![String::new()],
+        // A filtered SUM/MIN/MAX is NULL for a group without a matching
+        // row.
+        filters: vec![filter.clone()],
+        having: None,
+    }))
+}
+
 /// The schema `FinalizeExactAccumulator` derives over state of
 /// `state_schema` that `build` (the state's `SummaryAgg`, if any) builds:
-/// each exact aggregate replaced by the value it finalizes to.
+/// each exact aggregate replaced by the value it finalizes to
+/// ([`finalized_aggregate`]), a counter state read as `counter_readout`.
 fn finalized_schema<J: OperatorInput>(
     build: Option<&ASAPOp<J>>,
     state_schema: &Schema,
+    counter_readout: Option<CounterReadout>,
 ) -> Result<Schema, SchemaDerivationError> {
-    let value_result = if let Some(
-        ASAPOp::SummaryAgg {
-            child: source,
-            summary_type: FieldDataType::ExactAggregate(kind, _),
-            input,
-            reduction,
-            filter,
-            ..
+    let aggregate = build
+        .map(|build| finalized_aggregate(build, counter_readout))
+        .transpose()?
+        .flatten();
+    let value_result = match &aggregate {
+        Some(aggregate @ NonASAPOp::Aggregate { reduction, .. }) => {
+            let aggregate_schema = aggregate.output_schema()?;
+            match reduction {
+                Reduction::PerEntity => aggregate_schema
+                    .column_id("value")
+                    .and_then(|i| aggregate_schema.fields.get(i).cloned()),
+                Reduction::Reduce(_) => aggregate_schema.fields.last().cloned(),
+            }
         }
-        | ASAPOp::SummaryTumblingWindowChain {
-            child: source,
-            summary_type: FieldDataType::ExactAggregate(kind, _),
-            input,
-            reduction,
-            filter,
-            ..
-        },
-    ) = build
-    {
-        use crate::summary_type::SummaryInputExpr;
-        let column = match &input.weight {
-            SummaryInputExpr::Column(col) => Some(
-                crate::ir::scalar::column_resolution::resolve_column_ref(col, source.schema())
-                    .map_err(|e| SchemaDerivationError::InvalidScalarSignature(e.to_string()))?,
-            ),
-            _ => None,
-        };
-        let aggregate_schema = crate::ir::NonASAPOp::Aggregate {
-            child: source.clone(),
-            reduction: reduction.clone(),
-            measures: vec![kind.measure(column)],
-            output_names: vec![String::new()],
-            // A filtered SUM/MIN/MAX is NULL for a
-            // group without a matching row.
-            filters: vec![filter.clone()],
-            having: None,
-        }
-        .output_schema()?;
-        match reduction {
-            Reduction::PerEntity => aggregate_schema
-                .column_id("value")
-                .and_then(|i| aggregate_schema.fields.get(i).cloned()),
-            Reduction::Reduce(_) => aggregate_schema.fields.last().cloned(),
-        }
-    } else {
-        None
+        _ => None,
     };
     let mut out = state_schema.clone();
     for f in &mut out.fields {
@@ -915,6 +1033,9 @@ pub fn selected_from<I: OperatorInput>(node: &I) -> Option<I> {
             | NonASAPOp::TimeRange { child, .. }
             | NonASAPOp::TimeShift { child, .. },
         ) if node.result_kind() == OperatorResultKind::State => Some(child),
+        // A cover selects windows of its narrowest level (and of wider
+        // levels of the same build).
+        Operator::NonASAP(NonASAPOp::TimeRangeCover { levels, .. }) => levels.last().cloned(),
         _ => None,
     }
 }
@@ -938,7 +1059,12 @@ pub fn summary_build<I: OperatorInput>(state: &I) -> Option<ASAPOp<I>> {
         }) => summary_build(children.first()?),
         Operator::NonASAP(
             NonASAPOp::TimeRange { child, .. } | NonASAPOp::TimeShift { child, .. },
-        ) => summary_build(&child),
+        )
+        | Operator::ASAP(ASAPOp::SummaryMergeWindows { child, .. }) => summary_build(&child),
+        // Every level of a cover holds states of one build.
+        Operator::NonASAP(NonASAPOp::TimeRangeCover { levels, .. }) => {
+            summary_build(levels.last()?)
+        }
         _ => None,
     }
 }

@@ -74,7 +74,7 @@ fn a_plus_b_above_10() -> ScalarExpr<MemoGroupId> {
 }
 
 fn kll_summary_type() -> FieldDataType {
-    FieldDataType::Sketch(SketchAlgorithm::Kll)
+    FieldDataType::Sketch(SketchAlgorithm::KLL)
 }
 
 /// `SummaryAgg[KLL]` of the sample value per series.
@@ -517,13 +517,13 @@ fn value_and_absolute_timestamp_filters_lift_with_fixed_value_limits() {
 /// over the minute before it are disjoint too.
 ///
 /// ```text
-/// G2 TimeRange[5m](G1);  G3 SummaryAgg[Increase](G2)
-/// G4 TimeShift(5m)(G1);  G5 TimeRange[5m](G4);  G6 SummaryAgg[Increase](G5)
+/// G2 TimeRange[5m](G1);  G3 SummaryAgg[Counter](G2)
+/// G4 TimeShift(5m)(G1);  G5 TimeRange[5m](G4);  G6 SummaryAgg[Counter](G5)
 /// G7 SummaryMerge(G3, G6)
 /// ```
 #[test]
 fn counter_states_merge_over_windows_disjoint_in_time() {
-    let increase = || FieldDataType::exact(ExactKind::Increase);
+    let increase = || FieldDataType::exact(ExactKind::Counter);
     let mut memo = Memo::new(&DataWorkload::default());
     let g1 = memo.find_or_add_group(latency(vec![])).unwrap();
     let g2 = memo.find_or_add_group(range(5 * MINUTE_MS, g1)).unwrap();
@@ -642,4 +642,100 @@ fn a_group_without_aggregate_coverage_has_no_view_coverage() {
     let mut memo = Memo::new(&DataWorkload::default());
     let (scan, _) = kll_of_last_minute_of(&mut memo, "latency");
     assert_eq!(view_coverage(&memo, scan), None);
+}
+
+/// A cover selects the windows of `(t − offset − range, t − offset]`, as the
+/// range over its narrowest level shifted by its offset does: over a 1 min
+/// KLL chain and a 5 min level merged from it, a 5 min cover an hour back
+/// (`m[5m] offset 1h`) covers `(t − 65m, t − 60m]`, what the direct build
+/// over `TimeRange[5m](TimeShift(1h)(G1))` covers; without the offset,
+/// `(t − 5m, t]`.
+///
+/// ```text
+/// G1 Scan latency;  G2 Chain[KLL, 1m](G1);  G3 MergeWindows[5m](G2)
+/// G4 Cover[5m, offset 1h](G3, G2);  G5 Cover[5m](G3, G2)
+/// ```
+#[test]
+fn a_cover_under_an_offset_covers_its_range_that_much_earlier() {
+    let mut memo = Memo::new(&DataWorkload::default());
+    let g1 = memo.find_or_add_group(latency(vec![])).unwrap();
+    let g2 = memo.find_or_add_group(kll_chain(MINUTE_MS, g1)).unwrap();
+    let g3 = memo
+        .find_or_add_group(Operator::ASAP(ASAPOp::SummaryMergeWindows {
+            child: g2,
+            tumbling_window_width_ms: 5 * MINUTE_MS as u64,
+        }))
+        .unwrap();
+    let cover = |offset_ms: i64| {
+        Operator::NonASAP(NonASAPOp::TimeRangeCover {
+            range: std::time::Duration::from_millis(5 * MINUTE_MS as u64),
+            offset_ms: offset_ms as u64,
+            levels: vec![g3, g2],
+        })
+    };
+    let an_hour_back = memo.find_or_add_group(cover(HOUR_MS)).unwrap();
+    let now = memo.find_or_add_group(cover(0)).unwrap();
+    assert_eq!(
+        time_of(&memo, an_hour_back),
+        relative(-3_900_000, -3_600_000)
+    );
+    assert_eq!(time_of(&memo, now), relative(-5 * MINUTE_MS, 0));
+    let direct = kll_over_last_5m_of(&mut memo, shift(HOUR_MS, None, g1));
+    assert_eq!(coverage(&memo, an_hour_back), coverage(&memo, direct));
+}
+
+/// Known limitation (#1494): `sum(rate(latency{job="api"}[5m]))` from the
+/// scan (the matcher below `rate`, never lifted) and from
+/// `sum by (job) (rate(latency[5m]))` filtered to `job = "api"` (the
+/// filter lifted) aggregate the same rows but get different coverages, so
+/// one stored state gets two keys.
+#[test]
+#[ignore = "known limitation: #1494"]
+fn known_limitation_1494_coverage_does_not_depend_on_where_the_filter_sits() {
+    use asap_types::test_support::memo_fixtures::aggregate;
+    let mut memo = Memo::new(&DataWorkload::default());
+    let sum_of = |memo: &mut Memo, input: MemoGroupId| {
+        memo.find_or_add_group(aggregate(
+            Reduction::by(vec![]),
+            AggIntent::Sum { col: Some(1) },
+            input,
+        ))
+        .unwrap()
+    };
+    let rate_of = |memo: &mut Memo, predicates: Vec<ScalarExpr<MemoGroupId>>| {
+        let series = memo.find_or_add_group(latency(predicates)).unwrap();
+        let window = memo
+            .find_or_add_group(range(5 * MINUTE_MS, series))
+            .unwrap();
+        memo.find_or_add_group(aggregate(Reduction::PerEntity, AggIntent::Rate, window))
+            .unwrap()
+    };
+    // From the scan: the matcher sits below `rate`.
+    let api_rate = rate_of(&mut memo, vec![job_is("api")]);
+    let from_scan = sum_of(&mut memo, api_rate);
+    // From `sum by (job)`: keep job "api" (column 0 of `[job, sum]`), then sum.
+    let rate = rate_of(&mut memo, vec![]);
+    let by_job = memo
+        .find_or_add_group(aggregate(
+            Reduction::by(vec![JOB]),
+            AggIntent::Sum { col: Some(1) },
+            rate,
+        ))
+        .unwrap();
+    let api_row = memo
+        .find_or_add_group(filter(
+            ScalarExpr::Compare {
+                left: Box::new(ScalarExpr::Column(0)),
+                op: CompareOpKind::Eq,
+                right: Box::new(ScalarExpr::Literal(ScalarValue::Utf8("api".into()))),
+                semantics: ExprSemantics::Promql,
+            },
+            by_job,
+        ))
+        .unwrap();
+    let from_rollup = sum_of(&mut memo, api_row);
+    let from_scan = view_coverage(&memo, from_scan).unwrap();
+    let from_rollup = view_coverage(&memo, from_rollup).unwrap();
+    assert_eq!(from_scan.definition_id(), from_rollup.definition_id());
+    assert_eq!(from_scan.selection(), from_rollup.selection());
 }

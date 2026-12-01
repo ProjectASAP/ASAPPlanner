@@ -29,7 +29,11 @@
 //!   edge, only where the producer delivers on $\kappa$
 //!   (`PhysicalASAPMemoCandidates::delivers_on`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use good_lp::Variable;
+
+use asap_types::deployment_capabilities::FinalResultsCache;
 
 use asap_types::ir::operator::AtModifier;
 use asap_types::ir::properties::ExecutionTiming;
@@ -52,6 +56,38 @@ pub struct QueryId(pub usize);
 pub(crate) enum Reader {
     Edge(usize),
     Output(QueryId),
+}
+
+impl Reader {
+    /// The selection variable of this read of execution `execution`: the
+    /// edge's $y$ or the query output's $z_{q,e}$; `None` when the MILP has
+    /// none (the edge or output is not selectable).
+    pub(crate) fn variable(
+        self,
+        execution: usize,
+        y: &BTreeMap<usize, Variable>,
+        z: &BTreeMap<(QueryId, usize), Variable>,
+    ) -> Option<Variable> {
+        match self {
+            Reader::Edge(position) => y.get(&position).copied(),
+            Reader::Output(query) => z.get(&(query, execution)).copied(),
+        }
+    }
+
+    /// Whether this read of execution `execution` is in a selection: its
+    /// edge among `edges` (by position) or its query output among
+    /// `outputs` (query, answering execution).
+    pub(crate) fn is_selected(
+        self,
+        execution: usize,
+        edges: &HashSet<usize>,
+        outputs: &HashSet<(QueryId, usize)>,
+    ) -> bool {
+        match self {
+            Reader::Edge(position) => edges.contains(&position),
+            Reader::Output(query) => outputs.contains(&(query, execution)),
+        }
+    }
 }
 
 /// One run of candidate `candidate` in context `context`: a node of the
@@ -122,6 +158,13 @@ pub(crate) struct SelectableExecutions {
     /// Example: a query every 60 s is evaluated in the context of grid
     /// 60 s at phase 0.
     evaluation_context_of_query: Vec<Option<ExecutionContextId>>,
+    /// Per query, by [`QueryId`], how far back from a request's end its
+    /// evaluations' inputs are kept beyond their look-back, in ms
+    /// ([`QueryWorkloadEntry::retained_range_span_ms`]).
+    ///
+    /// Example: a 1 h range evaluation at 15 s steps every 15 s: 3,600,000
+    /// ms, or 15,000 ms when the data plane caches final query results.
+    retained_span_ms_of_query: Vec<u64>,
 }
 
 impl SelectableExecutions {
@@ -131,11 +174,14 @@ impl SelectableExecutions {
     /// per output the executions that may answer it: a candidate of its
     /// group a query-time consumer may read
     /// (`producer_satisfies_physical_requirements`) that delivers on the
-    /// query's context.
+    /// query's context. `final_results_cache` (whether the data plane
+    /// caches final query results) sets how far back each query's
+    /// evaluations are read ([`Self::retained_span_ms_of_query`]).
     pub(crate) fn new(
         physical: &PhysicalASAPMemoCandidates,
         entries: &[QueryWorkloadEntry],
         outputs: &[(QueryId, MemoGroupId)],
+        final_results_cache: FinalResultsCache,
     ) -> Self {
         let mut selectable = Self {
             reads_of_group: reads_of_groups(physical, entries, outputs),
@@ -148,6 +194,10 @@ impl SelectableExecutions {
             edges_out_of: Vec::new(),
             answering: Vec::new(),
             evaluation_context_of_query: vec![None; entries.len()],
+            retained_span_ms_of_query: entries
+                .iter()
+                .map(|entry| entry.retained_range_span_ms(final_results_cache))
+                .collect(),
         };
         let mut reached: BTreeSet<Execution> = BTreeSet::new();
         let mut pending: Vec<Execution> = Vec::new();
@@ -171,7 +221,7 @@ impl SelectableExecutions {
                     continue;
                 }
                 if let Some(execution) =
-                    selectable.execution_reading(physical, context, PhysicalCandidateId(v))
+                    selectable.execution_reading(physical, context, PhysicalCandidateId(v), false)
                 {
                     executions.push(execution);
                     if reached.insert(execution) {
@@ -188,7 +238,10 @@ impl SelectableExecutions {
             for input in 0..physical.input_count(c) {
                 for &edge in physical.admissible_edges_into(c, input) {
                     let u = physical.edge(edge).producer_candidate_id;
-                    if let Some(producer) = selectable.execution_reading(physical, context, u) {
+                    let off_the_grid = physical.operator(c).reads_input_off_the_grid(input);
+                    if let Some(producer) =
+                        selectable.execution_reading(physical, context, u, off_the_grid)
+                    {
                         edges.insert((consumer, edge, producer));
                         if reached.insert(producer) {
                             pending.push(producer);
@@ -249,7 +302,9 @@ impl SelectableExecutions {
     }
 
     /// The execution of producer `u` a consumer whose inputs run in
-    /// `context` reads, when `u` delivers on it: its own for an
+    /// `context` reads, when `u` delivers on it (an input read off the grid
+    /// on purpose, `read_off_the_grid`, only when stored at ingestion
+    /// time): its own for an
     /// `AcrossEvaluations` producer, the one ingestion context
     /// `ExecutionContext::EVERY_ARRIVING_ROW` for another ingestion-time producer, otherwise
     /// its run in `context`.
@@ -258,9 +313,21 @@ impl SelectableExecutions {
         physical: &PhysicalASAPMemoCandidates,
         context: ExecutionContextId,
         u: PhysicalCandidateId,
+        read_off_the_grid: bool,
     ) -> Option<Execution> {
         let producer = &physical.physical_candidates[u.0];
-        if !physical.delivers_on(u, &self.contexts[context.0]) {
+        // Read off the grid on purpose (`Operator::reads_input_off_the_grid`):
+        // only windows stored at ingestion time, anchored at the epoch; a
+        // chain built at query time ends its windows at the evaluation
+        // time, not on the epoch grid.
+        if read_off_the_grid {
+            let epoch_anchored = producer.physical_properties.timing()
+                == ExecutionTiming::IngestionTime
+                && producer.physical_properties.is_across_evaluations();
+            if !epoch_anchored {
+                return None;
+            }
+        } else if !physical.delivers_on(u, &self.contexts[context.0]) {
             return None;
         }
         let properties = producer.physical_properties;
@@ -426,25 +493,31 @@ impl SelectableExecutions {
     /// in ms, `None` when unbounded): each selectable edge into its
     /// producer, `need_ms_per_edge` by edge position
     /// (`crate::retention::edge_retention_need_ms`), and each query output
-    /// into each execution that may answer it, the query's range-evaluation
-    /// span. Costing ($h_v$ at its largest), (R), the least $h_v$ of a
+    /// into each execution that may answer it, the query's retained span
+    /// ([`Self::retained_span_ms_of_query`]). Costing ($h_v$ at its largest), (R), the least $h_v$ of a
     /// selection and the greedy bound each fold it.
     pub(crate) fn reads_back<'a>(
         &'a self,
         need_ms_per_edge: &'a [Option<u64>],
-        entries: &'a [QueryWorkloadEntry],
     ) -> impl Iterator<Item = (usize, Reader, Option<u64>)> + 'a {
         let edges =
             self.edges().iter().zip(need_ms_per_edge).enumerate().map(
                 |(position, (edge, &need_ms))| (edge.producer, Reader::Edge(position), need_ms),
             );
         let outputs = self.answering().iter().flat_map(move |(query, answering)| {
-            let need_ms = entries[query.0].range_span_ms();
+            let need_ms = self.retained_span_ms_of_query[query.0];
             answering
                 .iter()
                 .map(move |&index| (index, Reader::Output(*query), Some(need_ms)))
         });
         edges.chain(outputs)
+    }
+
+    /// Per query, by [`QueryId`], how far back from a request's end its
+    /// evaluations' inputs are kept beyond their look-back, in ms
+    /// ([`QueryWorkloadEntry::retained_range_span_ms`]).
+    pub(crate) fn retained_span_ms_of_query(&self) -> &[u64] {
+        &self.retained_span_ms_of_query
     }
 
     /// The positions in [`Self::edges`] of the edges into input `input` of

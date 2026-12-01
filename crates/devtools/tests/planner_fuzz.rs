@@ -225,10 +225,12 @@ fn witness_of(relation: Relation, workload: FuzzWorkload) -> Witness {
 /// latest samples (a 15 s range), too few rows for a sketch, and plans an
 /// exact quantile. p90 per (city, host) over 1 h at 100,000 rows/s
 /// (4 cities x 5 hosts, ε 0.05, δ 0.01) reads a KLL tumbling-window
-/// chain, and p90 per city rolls up from it.
+/// chain, and p90 per city rolls up from it. The deployment builds only
+/// KLL: a DDSketch, which costs less, would be selected otherwise.
 #[test]
 fn sketch_rollup_witness_costs_for_a_grouped_quantile() {
     use asap_types::accuracy::AccuracyTarget;
+    use asap_types::summary_type::SketchAlgorithm;
     let mut workload = seed("issue902.json");
     let per_city_and_host = SqlSpec {
         table: "metrics".into(),
@@ -248,9 +250,10 @@ fn sketch_rollup_witness_costs_for_a_grouped_quantile() {
         }},
     }))
     .expect("the data facts deserialize");
+    workload.sketch_families = Some(vec![SketchAlgorithm::KLL]);
     match check(Relation::CoarserGrouping, workload, 0) {
         Outcome::Holds(m) | Outcome::Violated(m) => {
-            assert!(m.base_plan.contains("Kll"), "{}", m.base_plan);
+            assert!(m.base_plan.contains("KLL"), "{}", m.base_plan);
             assert_eq!(
                 m.witness.and_then(|w| w.derivation),
                 Some(Witness::SketchRollup {
@@ -359,10 +362,12 @@ fn threshold_witness_costs_over_the_result() {
     ));
 }
 
-/// An exact `sum by (labels) (sum_over_time(m_gauge[30m]))` every minute at
+/// An exact `sum by (labels) (sum_over_time(m_gauge[5m]))` every minute at
 /// phase 0 over 1,000 series sampled every second: reading a chain of
-/// tumbling windows is cheaper than scanning 30 minutes of raw data, so
-/// `W`'s plan reads one.
+/// tumbling windows is cheaper than scanning 5 minutes of raw data, so
+/// `W`'s plan reads one, through a `TimeRange`. (At 30 minutes, a plan of
+/// wider chain levels with a cover over them is cheaper, and the relation
+/// needs a `TimeRange` over one chain, so this uses 5 minutes.)
 fn summed_over_a_chain(labels: &[&str]) -> FuzzWorkload {
     use asap_devtools::planner_fuzz::generate::generated_workload;
     use asap_devtools::planner_fuzz::{FuzzQuery, Language};
@@ -375,7 +380,7 @@ fn summed_over_a_chain(labels: &[&str]) -> FuzzWorkload {
     ) else {
         unreachable!("a PromQL spec")
     };
-    spec.window_ms = 1_800_000;
+    spec.window_ms = 300_000;
     let mut query = FuzzQuery::generated(
         QuerySpec::Promql(spec),
         AccuracyTarget::exact(),

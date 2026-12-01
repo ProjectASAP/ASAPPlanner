@@ -16,6 +16,7 @@ use asap_types::deployment_capabilities::DeploymentCapabilitiesError;
 use asap_types::ir::schema::series_identity::{with_promql_series_identity, SeriesIdentityError};
 use asap_types::ir::{OperatorNode, QueryRoot};
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAG;
+use asap_types::stages::SearchSpacePruning;
 use asap_types::stages::{LogicalASAPMemoCandidates, Memo, PhysicalASAPMemoCandidates};
 use asap_types::workload::{DataWorkload, QueryWorkloadEntry};
 
@@ -30,6 +31,9 @@ pub struct PlanSearchSettings {
     /// [`PlanningRun::pass1_memo`]. Default off:
     /// production planning copies no memo.
     pub inspect: bool,
+    /// The exact search-space pruning rules the stages apply; default
+    /// every rule.
+    pub search_space_pruning: SearchSpacePruning,
 }
 
 /// Why the facade selected no plan.
@@ -207,7 +211,13 @@ pub fn run_planning_until(
         }
         // Pass 2: the reuse rules, readout requirements and logical edges.
         let started = Instant::now();
-        let logical = generate_logical_asap_memo_candidates(pass1, entries, models.evidence);
+        let logical = generate_logical_asap_memo_candidates(
+            pass1,
+            entries,
+            models.evidence,
+            &exclusions,
+            settings.search_space_pruning,
+        );
         report.pass2_ms = elapsed_ms(started);
         let logical = logical_asap_candidates.insert(
             logical.map_err(|error| SelectionError::LogicalASAPCandidates(error.to_string()))?,
@@ -224,7 +234,12 @@ pub fn run_planning_until(
         }
         // Stage 2.
         let started = Instant::now();
-        let physical = generate_physical_asap_memo_candidates(logical, data, &exclusions);
+        let physical = generate_physical_asap_memo_candidates(
+            logical,
+            data,
+            &exclusions,
+            settings.search_space_pruning,
+        );
         report.stage2_ms = elapsed_ms(started);
         let physical = physical_asap_candidates.insert(physical);
         report.physical_candidates = physical.physical_candidates.len();
@@ -234,7 +249,13 @@ pub fn run_planning_until(
         }
         // Stage 3: the selection and the plan it builds.
         let started = Instant::now();
-        let selection = select_plan(physical, entries, data, models.cost_inputs);
+        let selection = select_plan(
+            physical,
+            entries,
+            data,
+            models.cost_inputs,
+            models.deployment_capabilities.final_results_cache(),
+        );
         report.stage3_ms = elapsed_ms(started);
         selection.map_err(SelectionError::Selection)
     })();
@@ -298,8 +319,9 @@ impl OptimizationPass for Stage1ToStage3Pass {
             input.models,
             PlanSearchSettings::default(),
         )?;
-        let (plan, _selection) = run.selection?;
-        let output = PlanOutput::new(plan);
+        let (plan, selection) = run.selection?;
+        let mut output = PlanOutput::new(plan);
+        output.optimality_gap = selection.optimality_gap;
         Ok(output)
     }
 }

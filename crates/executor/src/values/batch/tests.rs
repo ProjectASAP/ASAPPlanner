@@ -286,7 +286,12 @@ fn a_batch_from_columns_holds_sealed_states_and_labels() {
             .as_any()
             .downcast_ref::<crate::summary_kernels::exact::ExactAccumulator>()
             .unwrap()
-            .evaluation(planner_types::summary_type::ExactKind::Sum, None, None)
+            .evaluation(
+                planner_types::summary_type::ExactKind::Sum,
+                None,
+                None,
+                None,
+            )
             .unwrap()
             .unwrap()
     };
@@ -428,7 +433,12 @@ fn a_selective_filter_compacts_its_state_column() {
                 .as_any()
                 .downcast_ref::<crate::summary_kernels::exact::ExactAccumulator>()
                 .unwrap()
-                .evaluation(planner_types::summary_type::ExactKind::Sum, None, None)
+                .evaluation(
+                    planner_types::summary_type::ExactKind::Sum,
+                    None,
+                    None,
+                    None,
+                )
                 .unwrap()
                 .unwrap()
         })
@@ -498,7 +508,12 @@ fn concat_of_different_exact_columns_keeps_records() {
                 .as_any()
                 .downcast_ref::<crate::summary_kernels::exact::ExactAccumulator>()
                 .unwrap()
-                .evaluation(planner_types::summary_type::ExactKind::Sum, None, None)
+                .evaluation(
+                    planner_types::summary_type::ExactKind::Sum,
+                    None,
+                    None,
+                    None,
+                )
                 .unwrap()
                 .unwrap()
         })
@@ -506,8 +521,8 @@ fn concat_of_different_exact_columns_keeps_records() {
     assert_eq!(sums, vec![30.0, 10.0, 30.0, 2.0]);
 }
 
-/// A batch of `count` rows, one state each: KLL (k = 200) objects, or
-/// exact sums.
+/// A batch of `count` rows, one state each: KMV (k = 64) objects (a
+/// family with no view layout, so sealed as objects), or exact sums.
 fn state_batch(count: u32, exact: bool) -> Batch {
     use crate::StateColumnUpdater;
     use planner_types::summary_type::{ExactKind, ExactParams, SketchAlgorithm};
@@ -518,8 +533,8 @@ fn state_batch(count: u32, exact: bool) -> Batch {
         )
     } else {
         (
-            FieldDataType::Sketch(SketchAlgorithm::Kll),
-            Some(planner_types::summary_type::SketchParams::Kll { k: 200 }),
+            FieldDataType::Sketch(SketchAlgorithm::KMV),
+            Some(planner_types::summary_type::SketchParams::Kmv { k: 64 }),
         )
     };
     let mut updater = StateColumnUpdater::new(&family, parameters.as_ref()).unwrap();
@@ -593,7 +608,8 @@ fn derived_columns_of_stored_exact_records_charge_the_copies() {
     let stored = state_batch(100, true);
     stored.mark_states_held_outside_run();
     assert_eq!(charged_states(&stored), 0);
-    let record = std::mem::size_of::<crate::summary_kernels::exact::ScalarState>();
+    // A sum record: its compensated sum and whether it saw a sample.
+    let record = 24;
     let keep = BooleanArray::from((0..100).map(|i| i % 10 == 0).collect::<Vec<_>>());
     let kept = stored.filter(&keep).unwrap();
     assert_eq!(charged_states(&kept), 10 * record);
@@ -601,6 +617,24 @@ fn derived_columns_of_stored_exact_records_charge_the_copies() {
     other.mark_states_held_outside_run();
     let joined = Batch::concat(&stored.schema().clone(), &[stored, other]).unwrap();
     assert!(charged_states(&joined) >= 150 * record);
+}
+
+// A store reports its batches with `stored_bytes`, which still counts
+// their states after a run read them (a run marks the store's own state
+// columns as held outside it, and `memory_bytes` then drops them).
+#[test]
+fn stored_bytes_count_states_a_run_has_read() {
+    for exact in [false, true] {
+        let stored = state_batch(100, exact);
+        let before = stored.memory_bytes();
+        assert_eq!(stored.stored_bytes(), before);
+        // What a run reading the store's batch does (`Scan` of a view).
+        stored.clone().mark_states_held_outside_run();
+        let states = stored.state_column(0).unwrap().state_memory_bytes();
+        assert!(states > 0);
+        assert_eq!(stored.memory_bytes(), before - states, "exact: {exact}");
+        assert_eq!(stored.stored_bytes(), before, "exact: {exact}");
+    }
 }
 
 // Deriving twice keeps each sketch's "held outside the run" bit: concat

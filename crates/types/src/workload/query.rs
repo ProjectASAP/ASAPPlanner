@@ -1,6 +1,7 @@
 //! The query workload: each query, its requirements and its recurrence.
 
 use crate::accuracy::AccuracyTarget;
+use crate::deployment_capabilities::FinalResultsCache;
 use crate::ir::operator::AtModifier;
 use crate::stages::EvaluationGrid;
 use serde::{Deserialize, Serialize};
@@ -303,6 +304,15 @@ impl RangeEvaluation {
     pub fn evaluations_per_request(&self) -> u64 {
         self.span_ms / self.step_ms.max(1) + 1
     }
+
+    /// Steps one request evaluates on average, `span_ms / step_ms + 1` in
+    /// reals: [`Self::evaluations_per_request`] for a span that is a
+    /// multiple of the step (every workload entry's); for a range as a data
+    /// plane keeping its answers computes it, the mean of the new steps per
+    /// request. Example: a 5 s span at 15 s steps is 4/3 steps.
+    pub fn mean_evaluations_per_request(&self) -> f64 {
+        self.span_ms as f64 / self.step_ms.max(1) as f64 + 1.0
+    }
 }
 
 /// The greatest common divisor of `a` and `b` (`a` when `b` is 0): the
@@ -313,6 +323,13 @@ pub fn greatest_common_divisor(a: u64, b: u64) -> u64 {
     } else {
         greatest_common_divisor(b, a % b)
     }
+}
+
+/// The least common multiple of `a` and `b`, both nonzero: the period
+/// after which two cadences in milliseconds line up again. Example: 15 s
+/// and 20 s line up every 60 s.
+pub fn least_common_multiple(a: u64, b: u64) -> u64 {
+    a / greatest_common_divisor(a, b) * b
 }
 
 /// One query submitted as part of a finite batch, including how many times it
@@ -458,6 +475,36 @@ impl QueryWorkloadEntry {
     /// 3,600,000 ms; an instant query: 0.
     pub fn range_span_ms(&self) -> u64 {
         self.range_evaluation.map_or(0, |range| range.span_ms)
+    }
+
+    /// How far back from a request's end the inputs of its evaluations are
+    /// kept beyond their own look-back, in ms: [`Self::range_span_ms`],
+    /// except when the data plane caches final query results
+    /// ([`FinalResultsCache::Cached`], from the deployment capability
+    /// `final_query_results_cached`) and the
+    /// query repeats at a fixed interval that is a whole number of steps.
+    /// Then consecutive requests evaluate at the same step times, every
+    /// step but those newer than the previous request is answered from the
+    /// cache, and the oldest step evaluated is at most one interval back:
+    /// the span is at most that interval.
+    ///
+    /// Example: a range request over the last hour at 15 s steps, every
+    /// 15 s, cached: 15,000 ms (not 3,600,000). Uncached, or every 10 s
+    /// (not a whole number of steps), or a one-off request: 3,600,000 ms.
+    pub fn retained_range_span_ms(&self, final_results_cache: FinalResultsCache) -> u64 {
+        let span_ms = self.range_span_ms();
+        match (
+            final_results_cache,
+            self.range_evaluation,
+            self.recurrence.fixed_interval_ms(),
+        ) {
+            (FinalResultsCache::Cached, Some(range), Some(interval_ms))
+                if range.step_ms > 0 && interval_ms % range.step_ms == 0 =>
+            {
+                span_ms.min(interval_ms)
+            }
+            _ => span_ms,
+        }
     }
 
     /// The grid, in ms, of the times its requests anchor `@ end()` or
@@ -949,5 +996,77 @@ mod tests {
             range_evaluation: None,
         }]);
         assert_eq!(workload.validate(), Err(WorkloadError::InvalidRate(-1.0)));
+    }
+
+    /// With final query results cached, a range evaluation repeating at a
+    /// whole number of steps keeps its inputs for its refresh interval
+    /// beyond their look-back, not for its whole span; otherwise, for the
+    /// whole span.
+    #[test]
+    fn cached_final_results_retain_the_refresh_interval_not_the_span() {
+        let hour_at_15s = RangeEvaluation {
+            step_ms: 15_000,
+            span_ms: 3_600_000,
+        };
+        let entry = |recurrence, range_evaluation| QueryWorkloadEntry {
+            query: Query("quantile_over_time(0.9, lat[1m])".into()),
+            requirements: QueryRequirements::default(),
+            predictability: Predictability::Predictable { known_at: None },
+            recurrence,
+            range_evaluation,
+        };
+        let every = |interval_ms| {
+            QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+                interval: RepetitionInterval(interval_ms),
+                evaluation_phase: TimestampMs(0),
+            })
+        };
+        let dashboard = entry(every(15_000), Some(hour_at_15s));
+        assert_eq!(
+            dashboard.retained_range_span_ms(FinalResultsCache::NotCached),
+            3_600_000
+        );
+        assert_eq!(
+            dashboard.retained_range_span_ms(FinalResultsCache::Cached),
+            15_000
+        );
+        // Every minute: four new steps per request.
+        let minutely = entry(every(60_000), Some(hour_at_15s));
+        assert_eq!(
+            minutely.retained_range_span_ms(FinalResultsCache::Cached),
+            60_000
+        );
+        // Refreshing less often than the span re-evaluates every step.
+        let daily = entry(every(86_400_000), Some(hour_at_15s));
+        assert_eq!(
+            daily.retained_range_span_ms(FinalResultsCache::Cached),
+            3_600_000
+        );
+        // Every 10 s at 15 s steps: requests evaluate at other step times,
+        // so the cache answers none of them.
+        let off_grid = entry(every(10_000), Some(hour_at_15s));
+        assert_eq!(
+            off_grid.retained_range_span_ms(FinalResultsCache::Cached),
+            3_600_000
+        );
+        // No known interval: the whole span.
+        let one_off = entry(
+            QueryRecurrence::OneTime {
+                invocations: 1,
+                execute_at: None,
+            },
+            Some(hour_at_15s),
+        );
+        assert_eq!(
+            one_off.retained_range_span_ms(FinalResultsCache::Cached),
+            3_600_000
+        );
+        // An instant query has no span either way.
+        let instant = entry(every(15_000), None);
+        assert_eq!(instant.retained_range_span_ms(FinalResultsCache::Cached), 0);
+        assert_eq!(
+            instant.retained_range_span_ms(FinalResultsCache::NotCached),
+            0
+        );
     }
 }

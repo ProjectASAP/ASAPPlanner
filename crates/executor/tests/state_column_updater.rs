@@ -116,17 +116,16 @@ fn value_families() -> Vec<Family> {
         exact(ExactKind::Count, ExactParams::Count),
         exact(ExactKind::Min, ExactParams::Min),
         exact(ExactKind::Max, ExactParams::Max),
-        exact(ExactKind::Rate, ExactParams::Rate),
-        exact(ExactKind::Increase, ExactParams::Increase),
+        exact(ExactKind::Counter, ExactParams::Counter),
         // `k` above any group's sample count (at most 600): no compaction,
         // so the random compaction coin never flips.
-        sketch(SketchAlgorithm::Kll, SketchParams::Kll { k: 1024 }),
+        sketch(SketchAlgorithm::KLL, SketchParams::Kll { k: 1024 }),
         sketch(
             SketchAlgorithm::DDSketch,
             SketchParams::DDSketch { alpha: 0.01 },
         ),
-        sketch(SketchAlgorithm::Hll, SketchParams::Hll { precision: 10 }),
-        sketch(SketchAlgorithm::Kmv, SketchParams::Kmv { k: 32 }),
+        sketch(SketchAlgorithm::HLL, SketchParams::Hll { precision: 10 }),
+        sketch(SketchAlgorithm::KMV, SketchParams::Kmv { k: 32 }),
         sketch(
             SketchAlgorithm::UnivMon,
             SketchParams::UnivMon {
@@ -143,7 +142,7 @@ fn value_families() -> Vec<Family> {
 fn keyed_families() -> Vec<Family> {
     vec![
         sketch(
-            SketchAlgorithm::CmsWithHeap,
+            SketchAlgorithm::CountMinSketchWithHeap,
             SketchParams::CmsWithHeap {
                 width: 64,
                 depth: 3,
@@ -174,13 +173,17 @@ fn fingerprint(state: &dyn AggregateCore) -> String {
         // its count and quantiles are deterministic.
         return format!(
             "KLL k={} n={} q={:?}",
-            s.inner.k(),
-            s.inner.count(),
-            [0.1, 0.5, 0.9, 1.0].map(|q| s.inner.quantile(q).to_bits())
+            s.sketch().k(),
+            s.sketch().count(),
+            [0.1, 0.5, 0.9, 1.0].map(|q| s.sketch().quantile(q).to_bits())
         );
     }
     if let Some(s) = any.downcast_ref::<DDSketchAccumulator>() {
-        return format!("{s:?}");
+        // Shrunk, as a sealed state is: the buckets it holds, without the
+        // empty slots an open store grows by.
+        let mut sketch = s.sketch().clone();
+        sketch.shrink_to_fit();
+        return format!("{sketch:?}");
     }
     if let Some(s) = any.downcast_ref::<HllSketchAccumulator>() {
         return format!("{s:?}");
@@ -484,7 +487,7 @@ fn per_sample_updates_build_the_batch_states_for_every_keyed_family() {
 // and a value outside the kernel's domain, leaving the state unchanged.
 #[test]
 fn per_sample_updates_keep_each_kernels_input_contract() {
-    let mut rate = updater(&exact(ExactKind::Rate, ExactParams::Rate));
+    let mut rate = updater(&exact(ExactKind::Counter, ExactParams::Counter));
     let group = rate.add_group().unwrap();
     rate.update(group, 1.0, 100).unwrap();
     assert!(rate.update(group, 2.0, 100).is_err());
@@ -514,10 +517,8 @@ fn per_sample_updates_keep_each_kernels_input_contract() {
 // their merge is refused, not (v30-v10)+(v40-v20).
 #[test]
 fn merging_counter_shards_that_overlap_in_time_is_refused() {
-    for family in [
-        exact(ExactKind::Rate, ExactParams::Rate),
-        exact(ExactKind::Increase, ExactParams::Increase),
-    ] {
+    {
+        let family = exact(ExactKind::Counter, ExactParams::Counter);
         let shard = |samples: &[(i64, f64)]| {
             let mut updater = updater(&family);
             let group = updater.add_group().unwrap();
@@ -562,10 +563,8 @@ fn merging_counter_shards_that_overlap_in_time_is_refused() {
 // 12 s applied, being more than 5 s behind 18 s), 11.5 s is refused.
 #[test]
 fn counter_samples_late_within_the_declared_bound_build_the_in_order_state() {
-    for family in [
-        exact(ExactKind::Rate, ExactParams::Rate),
-        exact(ExactKind::Increase, ExactParams::Increase),
-    ] {
+    {
+        let family = exact(ExactKind::Counter, ExactParams::Counter);
         let build = |samples: &[(i64, f64)], bound: Option<u64>| {
             let mut updater = updater(&family);
             if let Some(bound) = bound {
@@ -629,10 +628,8 @@ fn counter_samples_late_within_the_declared_bound_build_the_in_order_state() {
 // so A's 11 s sample (1 s behind A's newest) is folded in time order.
 #[test]
 fn counter_samples_are_late_relative_to_their_own_series_only() {
-    for family in [
-        exact(ExactKind::Rate, ExactParams::Rate),
-        exact(ExactKind::Increase, ExactParams::Increase),
-    ] {
+    {
+        let family = exact(ExactKind::Counter, ExactParams::Counter);
         let build = |samples: &[(u32, i64, f64)], bound: Option<u64>| {
             let mut updater = updater(&family);
             if let Some(bound) = bound {
@@ -660,7 +657,7 @@ fn counter_samples_are_late_relative_to_their_own_series_only() {
 // sample) and builds the same states from the rest.
 #[test]
 fn a_zero_bound_refuses_what_no_bound_refuses() {
-    let family = exact(ExactKind::Rate, ExactParams::Rate);
+    let family = exact(ExactKind::Counter, ExactParams::Counter);
     let build = |samples: &[(u32, i64, f64)], bound: Option<u64>| {
         let mut updater = updater(&family);
         if let Some(bound) = bound {
@@ -710,10 +707,10 @@ fn an_unknown_group_is_bad_input() {
     sum.update(2, 1.0, 0).unwrap();
 }
 
-/// A HydraCms family: one shared grid for all groups.
+/// A HydraCountMinSketch family: one shared grid for all groups.
 fn hydra_family() -> Family {
     (
-        FieldDataType::Sketch(SketchAlgorithm::HydraCms),
+        FieldDataType::Sketch(SketchAlgorithm::HydraCountMinSketch),
         Some(SketchParams::Hydra(HydraParams::HydraCms {
             width: 64,
             depth: 3,

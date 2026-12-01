@@ -5,7 +5,7 @@ use super::*;
 fn sketch_kernels_need_their_own_parameters() {
     use planner_types::summary_type::{ExactKind, ExactParams, SummaryUpdate};
     let update = SummaryUpdate::column(planner_types::ir::scalar::ColumnRef::SampleValue);
-    let kll = SummaryFamilyType::Sketch(SketchAlgorithm::Kll);
+    let kll = SummaryFamilyType::Sketch(SketchAlgorithm::KLL);
     let k200 = SketchParams::Kll { k: 200 };
     assert!(create_planner_accumulator(&kll, Some(&k200), &update).is_ok());
     assert!(create_planner_accumulator(&kll, None, &update).is_err());
@@ -21,7 +21,7 @@ fn sketch_kernels_need_their_own_parameters() {
 #[test]
 fn hydra_cms_builds_one_shared_grid() {
     use planner_types::summary_type::{HydraParams, SummaryInputExpr, SummaryUpdate};
-    let family = SummaryFamilyType::Sketch(SketchAlgorithm::HydraCms);
+    let family = SummaryFamilyType::Sketch(SketchAlgorithm::HydraCountMinSketch);
     let hydra = SketchParams::Hydra(HydraParams::HydraCms {
         width: 128,
         depth: 3,
@@ -131,7 +131,7 @@ fn exact_accumulators_take_non_finite_values_as_promql_does() {
             .downcast_ref::<crate::summary_kernels::exact::ExactAccumulator>()
             .expect("an exact state");
         exact
-            .evaluation(kind, None, None)
+            .evaluation(kind, None, None, None)
             .map_err(|error| error.to_string())
     };
     let (inf, nan) = (f64::INFINITY, f64::NAN);
@@ -146,9 +146,7 @@ fn exact_accumulators_take_non_finite_values_as_promql_does() {
     assert_eq!(finalized(ExactKind::Min, &[nan, 2.0, -inf]), Ok(Some(-inf)));
     assert_eq!(finalized(ExactKind::Max, &[2.0, nan]), Ok(Some(2.0)));
     assert!(finalized(ExactKind::Max, &[nan]).unwrap().unwrap().is_nan());
-    for kind in [ExactKind::Rate, ExactKind::Increase] {
-        assert!(finalized(kind, &[1.0, nan]).is_err(), "{kind:?}");
-    }
+    assert!(finalized(ExactKind::Counter, &[1.0, nan]).is_err());
     let stale = f64::from_bits(crate::values::STALE_MARKER);
     for kind in [
         ExactKind::Sum,

@@ -168,7 +168,7 @@ fn promql_binary_arithmetic_retains_two_summary_leaves() {
             panic!("expected BinaryOp for {op}, got {:?}", root.operator);
         };
         for operand in [lhs, rhs] {
-            let Some(ASAPOp::FinalizeExactAccumulator { child }) = operand.asap() else {
+            let Some(ASAPOp::FinalizeExactAccumulator { child, .. }) = operand.asap() else {
                 panic!(
                     "expected an explicit exact evaluation, got {:?}",
                     operand.operator
@@ -209,7 +209,7 @@ fn value_ranked_topk_over_binary_ratio_finalizes_both_summary_operands() {
             Some(NonASAPOp::Aggregate { child, .. }) => child,
             _ => operand,
         };
-        let Some(ASAPOp::FinalizeExactAccumulator { child }) = finalized.asap() else {
+        let Some(ASAPOp::FinalizeExactAccumulator { child, .. }) = finalized.asap() else {
             panic!(
                 "expected exact accumulator finalization, got {:?}",
                 operand.operator
@@ -289,7 +289,7 @@ fn promql_binary_arithmetic_preserves_nested_structure_and_vector_matching() {
 }
 
 /// Execute the ungrouped temporal TopK subset with exact state. This tests
-/// the emitted update contract, not sketch approximation or backend execution.
+/// the emitted update contract, not sketch approximation or runtime execution.
 fn execute_topk_reference(plan: &OperatorNode) -> Vec<(String, f64)> {
     use std::collections::BTreeMap;
     let Some(ASAPOp::SummaryEstimate {
@@ -400,7 +400,7 @@ fn planner_heap_topk_reference_execution_matches_ground_truth() {
         // different execution contract and must not enter this fixture.
         let accuracy = AccuracyTarget::max_error(0.01).failure_probability(0.01);
         let candidates: Vec<_> = [
-            SketchAlgorithm::CmsWithHeap,
+            SketchAlgorithm::CountMinSketchWithHeap,
             SketchAlgorithm::CountSketchWithHeap,
         ]
         .into_iter()
@@ -421,9 +421,9 @@ fn planner_heap_topk_reference_execution_matches_ground_truth() {
 ///
 /// ```text
 /// SummaryEstimate { query: Quantile{0.99} }          → {quantile: Float64}
-/// └─ SummaryAgg { Kll{k:269}, input: SampleValue }   → {state: Sketch(Kll)}
+/// └─ SummaryAgg { Kll{k:269}, input: SampleValue }   → {state: Sketch(KLL)}
 ///    └─ FinalizeExactAccumulator
-///       └─ SummaryAgg { Rate, input: SampleValue }   → {ts, state: ExactAggregate(Rate), …}
+///       └─ SummaryAgg { Counter, input: SampleValue } → {ts, state: ExactAggregate(Counter), …}
 ///          └─ TimeRange{5m} → Scan                   → {ts, value}
 /// ```
 ///
@@ -437,11 +437,11 @@ fn promql_quantile_of_rate_binds_kll_over_rate_accumulator() {
         AccuracyTarget::max_error(0.01),
     )
     .expect("lowering failed");
-    // The KLL candidate over the per-series Rate accumulator.
+    // The KLL candidate over the per-series counter accumulator.
     let root = &candidates_using(
         &pre_asap,
         AccuracyTarget::max_error(0.01),
-        SketchAlgorithm::Kll,
+        SketchAlgorithm::KLL,
     )
     .into_iter()
     .find(|plan| {
@@ -449,7 +449,7 @@ fn promql_quantile_of_rate_binds_kll_over_rate_accumulator() {
                 if matches!(summary_input.asap(), Some(ASAPOp::SummaryAgg { child, .. })
                     if matches!(child.asap(), Some(ASAPOp::FinalizeExactAccumulator { .. }))))
     })
-    .expect("a KLL over the finalized Rate accumulator");
+    .expect("a KLL over the finalized counter accumulator");
 
     // Root: the sketch evaluation, back to a plain row shape.
     let Some(ASAPOp::SummaryEstimate {
@@ -481,7 +481,7 @@ fn promql_quantile_of_rate_binds_kll_over_rate_accumulator() {
     else {
         panic!("expected SummaryAgg, got {:?}", summary_input.operator);
     };
-    assert_eq!(family, &FieldDataType::Sketch(SketchAlgorithm::Kll));
+    assert_eq!(family, &FieldDataType::Sketch(SketchAlgorithm::KLL));
     assert_eq!(input, &SummaryUpdate::column(ColumnRef::SampleValue));
     assert_eq!(
         reduction,
@@ -490,10 +490,10 @@ fn promql_quantile_of_rate_binds_kll_over_rate_accumulator() {
     );
     assert_eq!(
         dtype(&summary_input.schema, "state"),
-        &FieldDataType::Sketch(SketchAlgorithm::Kll)
+        &FieldDataType::Sketch(SketchAlgorithm::KLL)
     );
 
-    let Some(ASAPOp::FinalizeExactAccumulator { child }) = child.asap() else {
+    let Some(ASAPOp::FinalizeExactAccumulator { child, .. }) = child.asap() else {
         panic!("rate needs a maintenance evaluation");
     };
 
@@ -514,12 +514,12 @@ fn promql_quantile_of_rate_binds_kll_over_rate_accumulator() {
     };
     assert_eq!(
         family,
-        &FieldDataType::ExactAggregate(ExactKind::Rate, ExactParams::Rate)
+        &FieldDataType::ExactAggregate(ExactKind::Counter, ExactParams::Counter)
     );
     assert_eq!(reduction, &Reduction::PerEntity);
     assert_eq!(
         dtype(&child.schema, "state"),
-        &FieldDataType::ExactAggregate(ExactKind::Rate, ExactParams::Rate)
+        &FieldDataType::ExactAggregate(ExactKind::Counter, ExactParams::Counter)
     );
     assert_eq!(
         child.schema.time_index,

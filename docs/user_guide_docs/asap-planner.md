@@ -21,7 +21,7 @@ sudo apt-get install build-essential cmake libclang-dev
 Run it through Cargo; a checkout does not put `asap_planner` on your `PATH`:
 
 ```sh
-cargo run --release -p asap-devtools --bin asap_planner -- \
+cargo run --release -p asap-planner-cli --bin asap_planner -- \
   --workload tools/dag-viewer/workloads/planner-layering/example1.json \
   --run-until stage3
 ```
@@ -77,7 +77,7 @@ object; an omitted field keeps its default.
 
 `supported_summaries` lists the sketch summary types the deployment builds,
 each with the statistics it reads from them, e.g.
-`[{"summary_type": "Kll", "readouts": ["Quantile"]}]`. Without the file, or
+`[{"summary_type": "KLL", "readouts": ["Quantile"]}]`. Without the file, or
 when the file leaves it out, the planner uses the summary types the
 Planner's executor builds. To plan for a runtime that builds every summary
 type, pass the ready-to-use
@@ -92,19 +92,21 @@ do or what the caller rules out:
 ```json
 {
   "counter_semantics": {"reset_handling": true, "extrapolation": false},
-  "state_not_mergeable_across_windows": [{"exact": "Rate"}, {"sketch": "Kll"}],
+  "state_not_mergeable_across_windows": [{"exact": "Counter"}, {"sketch": "KLL"}],
   "excluded_candidates": [
     {"timing": "query_time", "operator": "Scan"},
-    {"summary_family": {"sketch": "Kll"}, "sketch_parameter_range": {"kll_k": {"at_most": 1403}}},
+    {"summary_family": {"sketch": "KLL"}, "sketch_parameter_range": {"kll_k": {"at_most": 1403}}},
     {"timing": "query_time", "aggregate_measure": "rate"}
   ]
 }
 ```
 
 - `counter_semantics` (default: both `true`): without `extrapolation`, no
-  `rate`, `increase` or `delta` and no `Rate` or `Increase` state is
-  planned; without `reset_handling`, no `rate`, `increase`, `irate` or
-  `resets` and no `Rate`, `Increase` or `IRate` state.
+  `rate`, `increase` or `delta` and no `Counter` state is planned;
+  without `reset_handling`, no `rate`, `increase`, `irate` or `resets`
+  and no `Counter` or `IRate` state. One `Counter` state answers both
+  `rate` and `increase`; the earlier names `Rate` and `Increase` are
+  refused.
 - `state_not_mergeable_across_windows` (default none): for each family
   listed, no tumbling-window chain and no state kept across evaluations;
   its state is built and finalized within one evaluation.
@@ -113,10 +115,10 @@ do or what the caller rules out:
   the fields it sets: `timing`, `kept_across_evaluations`, `operator`,
   `per_entity_reduction`, `aggregate_measure` (an `Aggregate` measure's
   JSON `kind`, e.g. `"rate"` or `"i_rate"`), `summary_family`,
-  `sketch_parameter_range` and `readout` (`{"summary_type": "Kll",
+  `sketch_parameter_range` and `readout` (`{"summary_type": "KLL",
   "statistic": "Quantile"}`). `aggregate_measure` matches the `Aggregate`
-  only: to rule out a `Rate` state as well, add `{"summary_family":
-  {"exact": "Rate"}}`. An entry that sets no field, or whose fields match
+  only: to rule out the counter state as well, add `{"summary_family":
+  {"exact": "Counter"}}`. An entry that sets no field, or whose fields match
   no operator in common, is refused.
 
 Stage 2 prints each candidate a capability rules out as
@@ -146,7 +148,7 @@ with raw data retained and AWS Fargate costs:
 
 ```sh
 echo '{"raw_data_retained": true, "query_time_results_retained": false}' > capabilities.json
-cargo run --release -p asap-devtools --bin asap_planner -- \
+cargo run --release -p asap-planner-cli --bin asap_planner -- \
   --workload tools/dag-viewer/memo-examples/promql/rangeheavy-t8-t5-1h.json \
   --deployment-capabilities capabilities.json \
   --cost-inputs tools/dag-viewer/cost-inputs/aws-fargate-us-east-1.json \
@@ -156,7 +158,7 @@ cargo run --release -p asap-devtools --bin asap_planner -- \
 A SQL workload also needs its tables:
 
 ```sh
-cargo run --release -p asap-devtools --bin asap_planner -- \
+cargo run --release -p asap-planner-cli --bin asap_planner -- \
   --workload tools/dag-viewer/memo-examples/sql/rollupheavy-t11-service-endpoint-5m.json \
   $(python3 -c 'import json; [print("--sql-catalog-table", json.dumps(t, separators=(",", ":"))) for t in json.load(open("tools/dag-viewer/memo-examples/sql/tables.json"))]') \
   --run-until stage3
@@ -174,7 +176,7 @@ plan file is written whether or not the Planner's executor can run the plan:
 another runtime may run it.
 
 ```sh
-cargo run --release -p asap-devtools --bin asap_planner -- \
+cargo run --release -p asap-planner-cli --bin asap_planner -- \
   --workload tools/dag-viewer/workloads/planner-layering/example1.json \
   --run-until stage3 --plan-file plan.json
 ```
@@ -194,7 +196,7 @@ With `--format json`, open the document in the
 [Plan Viewer](plan-viewer.md), or read Stage 3 directly:
 
 ```sh
-cargo run --release -p asap-devtools --bin asap_planner -- \
+cargo run --release -p asap-planner-cli --bin asap_planner -- \
   --workload tools/dag-viewer/workloads/planner-layering/example1.json \
   --run-until stage3 --format json --out plan.json
 python3 -c 'import json; print(json.dumps(json.load(open("plan.json"))["stage3_plan_selection"]["cost"], indent=2))'
@@ -213,7 +215,7 @@ text.
 ## Troubleshooting
 
 - **`asap_planner: command not found`:** use `cargo run ... -- ...`, or the
-  binary's path after `cargo build --release -p asap-devtools --bin asap_planner`.
+  binary's path after `cargo build --release -p asap-planner-cli --bin asap_planner`.
 - **`unknown argument ...`:** the option does not exist. Earlier
   `stage_pipeline` options such as `--promql`, `--example`, `--table`,
   `--cost-model` and `--milp-time-limit-s` were removed: write a workload
