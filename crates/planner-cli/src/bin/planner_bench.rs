@@ -1,5 +1,6 @@
 // planner_bench --workload <file> [--sql-catalog-table <json>]...
 //     [--deployment-capabilities <file>] [--ignore-accuracy-guarantees]
+//     [--search-space-pruning <rule>=on|off]... [--plan-out <file>]
 //
 // Plans one workload through Stage 3 without keeping inspection copies
 // and prints one JSON line: per-stage wall time (the facade's
@@ -10,15 +11,20 @@
 // Peak RSS per stage comes from a thread sampling /proc/self/statm every
 // millisecond; the stages' boundaries are reconstructed from the report's
 // durations, so a stage shorter than a few samples reads its neighbours'.
+//
+// `--search-space-pruning` switches pruning rules as `asap_planner` does
+// (default: every rule on). `--plan-out` writes the selected
+// `PhysicalASAPDAG` as JSON, to compare plans across settings offline.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asap_cost::CostInputs;
-use asap_devtools::planning_stages::{lower_sql_roots, sql_catalog};
 use asap_planner::{run_planning_until, PlanSearchSettings, PlanningModels, RunUntil};
+use asap_planner_cli::planning_stages::{lower_sql_roots, sql_catalog};
 use asap_types::deployment_capabilities::DeploymentCapabilities;
+use asap_types::stages::SearchSpacePruning;
 use asap_types::workload::PlanningWorkload;
 use serde_json::json;
 
@@ -47,6 +53,8 @@ fn main() {
     let mut tables = Vec::new();
     let mut capabilities_path = None;
     let mut ignore_accuracy = false;
+    let mut search_space_pruning = SearchSpacePruning::default();
+    let mut plan_out = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -54,6 +62,22 @@ fn main() {
             "--sql-catalog-table" => tables.push(args.next().expect("a table")),
             "--deployment-capabilities" => capabilities_path = args.next(),
             "--ignore-accuracy-guarantees" => ignore_accuracy = true,
+            "--search-space-pruning" => {
+                let setting = args.next().expect("a <rule>=on|off");
+                let (rule, on) = match setting.split_once('=') {
+                    Some((rule, "on")) => (rule, true),
+                    Some((rule, "off")) => (rule, false),
+                    _ => {
+                        eprintln!("planner_bench: expected <rule>=on|off, got {setting}");
+                        std::process::exit(2);
+                    }
+                };
+                if let Err(message) = search_space_pruning.set(rule, on) {
+                    eprintln!("planner_bench: {message}");
+                    std::process::exit(2);
+                }
+            }
+            "--plan-out" => plan_out = args.next(),
             other => {
                 eprintln!("planner_bench: unknown argument {other}");
                 std::process::exit(2);
@@ -116,7 +140,10 @@ fn main() {
         &entries,
         &data,
         models,
-        PlanSearchSettings { inspect: false },
+        PlanSearchSettings {
+            inspect: false,
+            search_space_pruning,
+        },
         RunUntil::Stage3,
     );
     let planning_ms = planning_started.elapsed().as_secs_f64() * 1000.0;
@@ -131,8 +158,8 @@ fn main() {
     let peak = |from_ms: f64, to_ms: f64| -> u64 {
         let before = samples
             .iter()
-            .filter(|(t, _)| *t < planning_started || ms_of(t) < from_ms)
-            .last()
+            .rev()
+            .find(|(t, _)| *t < planning_started || ms_of(t) < from_ms)
             .map(|(_, rss)| *rss)
             .unwrap_or(rss_before_planning);
         samples
@@ -160,6 +187,10 @@ fn main() {
             let b2 = b1 + r.pass2_ms;
             let b3 = b2 + r.stage2_ms;
             let selection = run.selection.as_ref();
+            if let (Some(path), Ok((plan, _))) = (&plan_out, selection) {
+                let file = std::fs::File::create(path).expect("--plan-out creates");
+                serde_json::to_writer(std::io::BufWriter::new(file), plan).expect("plan writes");
+            }
             let (status, error, milp) = match selection {
                 Ok((_, s)) => (
                     "ok",
@@ -181,6 +212,7 @@ fn main() {
                 "status": status,
                 "error": error,
                 "queries": entries.len(),
+                "search_space_pruning_off": search_space_pruning.rules_off(),
                 "lowering_ms": lowering_ms,
                 "planning_ms": planning_ms,
                 "stage0_pass1_ms": r.pass1_ms,

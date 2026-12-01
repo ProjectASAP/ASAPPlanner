@@ -3,7 +3,7 @@
 
 usage: runner.py <bench_dir> <shard.jsonl> <results.jsonl>
     [--workers 4] [--mem-gb 3.2] [--timeout-s 1200]
-    [--solo-mem-gb 14] [--solo-timeout-s 3600]
+    [--solo-mem-gb 14] [--solo-timeout-s 3600] [--pruning on|off]
 
 Tier 1 runs jobs `--workers` at a time, each killed above `--mem-gb` RSS or
 after `--timeout-s`. Jobs that hit a limit, and jobs of a series whose
@@ -13,12 +13,17 @@ one result line (appended, flushed), so a rerun resumes: jobs whose id is
 already in the results with a final outcome are skipped.
 
 The RSS limit is a watchdog polling /proc/<pid>/status every 50 ms, not a
-cgroup: a spike shorter than that can overshoot, so the tier-1 caps leave
-headroom under the node's 15 GB.
+cgroup: a spike shorter than that can overshoot, so the caps leave
+headroom under the node's memory.
+
+`--pruning off` plans with every search-space pruning rule off. Each
+selected plan is kept gzipped at <bench_dir>/plans/<job>.json.gz.
 """
 import argparse
+import gzip
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -38,9 +43,11 @@ def rss_bytes(pid):
     return 0
 
 
-def run_job(bench_dir, job, mem_bytes, timeout_s):
+def run_job(bench_dir, job, mem_bytes, timeout_s, pruning):
     catalog = json.load(open(f"{bench_dir}/catalogs/{job['id']}.json"))
-    cmd = [f"{bench_dir}/{BIN}", "--workload", f"{bench_dir}/workloads/{job['id']}.json"]
+    plan = f"{bench_dir}/plans/{job['id']}.json"
+    cmd = [f"{bench_dir}/{BIN}", "--workload", f"{bench_dir}/workloads/{job['id']}.json",
+           "--plan-out", plan, "--search-space-pruning", f"all={pruning}"]
     for t in catalog:
         cmd += ["--sql-catalog-table", t]
     if job["config"]["capabilities"] == "every":
@@ -66,7 +73,7 @@ def run_job(bench_dir, job, mem_bytes, timeout_s):
     result = {"id": job["id"], "series": job["series"], "rank": job["rank"], "seed": job["seed"],
               "config": job["config"], "generated_queries": job["generated_queries"],
               "wall_s": wall, "watchdog_peak_rss_bytes": peak, "exit_code": proc.returncode,
-              "mem_limit_bytes": mem_bytes, "timeout_s": timeout_s}
+              "mem_limit_bytes": mem_bytes, "timeout_s": timeout_s, "pruning": pruning}
     if killed:
         result["outcome"] = f"killed_{killed}"
     elif proc.returncode != 0:
@@ -76,9 +83,14 @@ def run_job(bench_dir, job, mem_bytes, timeout_s):
         try:
             result["bench"] = json.loads(out.strip().splitlines()[-1])
             result["outcome"] = result["bench"]["status"]
+            if os.path.exists(plan):
+                with open(plan, "rb") as src, gzip.open(plan + ".gz", "wb") as dst:
+                    shutil.copyfileobj(src, dst)
         except (ValueError, IndexError):
             result["outcome"] = "bad_output"
             result["stderr"] = err[-4000:]
+    if os.path.exists(plan):
+        os.remove(plan)
     return result
 
 
@@ -92,7 +104,9 @@ def main():
     ap.add_argument("--timeout-s", type=float, default=1200)
     ap.add_argument("--solo-mem-gb", type=float, default=14)
     ap.add_argument("--solo-timeout-s", type=float, default=3600)
+    ap.add_argument("--pruning", default="on", choices=["on", "off"])
     args = ap.parse_args()
+    os.makedirs(f"{args.bench_dir}/plans", exist_ok=True)
 
     jobs = [json.loads(l) for l in open(args.shard)]
     jobs.sort(key=lambda j: (j["rank"], j["series"], j["seed"]))
@@ -136,7 +150,7 @@ def main():
                 if past(tier1_failed, job):
                     deferred.append(job)
                     continue
-            r = run_job(args.bench_dir, job, args.mem_gb * 2**30, args.timeout_s)
+            r = run_job(args.bench_dir, job, args.mem_gb * 2**30, args.timeout_s, args.pruning)
             r["tier"] = 1
             record(r)
             if r["outcome"].startswith("killed"):
@@ -160,7 +174,7 @@ def main():
                     "generated_queries": job["generated_queries"],
                     "tier": 2, "outcome": "skipped_after_smaller_failed"})
             continue
-        r = run_job(args.bench_dir, job, args.solo_mem_gb * 2**30, args.solo_timeout_s)
+        r = run_job(args.bench_dir, job, args.solo_mem_gb * 2**30, args.solo_timeout_s, args.pruning)
         r["tier"] = 2
         record(r)
         if r["outcome"].startswith("killed"):

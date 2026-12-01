@@ -52,7 +52,7 @@ def load(bench_dir):
             r = json.loads(line)
             latest[r["id"]] = r  # a tier-2 line supersedes tier 1
         for r in latest.values():
-            row = {k: r.get(k) for k in ["id", "series", "rank", "seed", "outcome", "tier",
+            row = {k: r.get(k) for k in ["id", "series", "rank", "seed", "outcome", "tier", "pruning",
                                          "wall_s", "watchdog_peak_rss_bytes", "generated_queries"]}
             row.update({f"cfg_{k}": (",".join(v) if isinstance(v, list) else v)
                         for k, v in r.get("config", {}).items()})
