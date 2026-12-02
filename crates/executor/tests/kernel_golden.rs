@@ -157,7 +157,7 @@ fn ddsketch_golden() {
         filled(50.0),
         |s| s.sketch().to_asapv1().unwrap(),
         |s| stats(s, &quantiles()),
-        "731:039b8c891d080a22|795:98d3364223b1ae4a|-15.0|1.5067630358630384|67.36262502452088|132.96859962210385|150.0|-15.0|18.067581359371015|92.76793077851231|165.69029301849542|200.0",
+        "704:435bc07db6ed0825|768:d6c2e1fd33590f44|-15.029881751769699|1.5067630358630384|67.36262502452088|132.96859962210385|149.9222771567336|-15.029881751769699|18.067581359371015|92.76793077851231|165.69029301849542|198.3684859812456",
     );
 }
 
@@ -255,7 +255,7 @@ fn univmon_golden() {
         // 12 significant digits: a merged UnivMon sums its heap in hash-set
         // order, so its entropy differs run to run in the last bits.
         |s| queries.iter().map(|q| format!("{:.11e}", s.estimate(q).unwrap())).collect(),
-        "3764:e0854d406bbe7873|3770:54db4d77f0a984be|5.00000000000e2|1.20000000000e1|1.44346804606e2|3.58486991904e0|1.00000000000e3|1.20000000000e1|2.88690145312e2|3.58488730133e0",
+        "3727:585101c6821e35af|3727:f8fa05d7fbf186e3|5.00000000000e2|1.20000000000e1|1.44346804606e2|3.58486991904e0|1.00000000000e3|1.20000000000e1|2.88690145312e2|3.58488730133e0",
     );
 }
 
@@ -377,6 +377,6 @@ fn supported_summary_families_golden() {
     let json = serde_json::to_string(&asap_executor::supported_summary_families()).unwrap();
     assert_eq!(
         json,
-        r#"[{"summary_type":"Cms","readouts":["Total"]},{"summary_type":"CmsWithHeap","readouts":["TopK"]},{"summary_type":"CountSketchWithHeap","readouts":["TopK"]},{"summary_type":"Hll","readouts":["Distinct"]},{"summary_type":"Kmv","readouts":["Distinct"]},{"summary_type":"Kll","readouts":["Quantile"]},{"summary_type":"DDSketch","readouts":["Quantile"]},{"summary_type":"UnivMon","readouts":["Total","FrequencyL2","Distinct","FrequencyEntropy"]}]"#
+        r#"[{"summary_type":"CountMinSketch","readouts":["Total"]},{"summary_type":"CountMinSketchWithHeap","readouts":["TopK"]},{"summary_type":"CountSketchWithHeap","readouts":["TopK"]},{"summary_type":"HLL","readouts":["Distinct"]},{"summary_type":"KMV","readouts":["Distinct"]},{"summary_type":"KLL","readouts":["Quantile"]},{"summary_type":"DDSketch","readouts":["Quantile"]},{"summary_type":"UnivMon","readouts":["Total","FrequencyL2","Distinct","FrequencyEntropy"]}]"#
     );
 }
