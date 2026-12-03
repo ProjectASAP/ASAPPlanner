@@ -138,3 +138,31 @@ fn hll_has_no_guarantee_without_a_table() {
 fn no_measured_guarantee_below_the_recorded_failure_probabilities() {
     assert_eq!(measured(&table(), 18, 5e-6), None);
 }
+
+/// UnivMon's committed table (`measured/univmon.json`) loads, and the
+/// shape (13,500 heap, 5 x 56,817, 19 layers) reads the entropy within 0.1
+/// bits at δ 0.05 per value, while the entropy has no theoretical
+/// guarantee at all.
+#[test]
+fn univmon_table_loads_and_gives_entropy_a_guarantee() {
+    let table = MeasuredSketchAccuracy::from_json(include_str!("../measured/univmon.json"))
+        .expect("the committed UnivMon table loads");
+    let univmon = FieldDataType::Sketch(SketchAlgorithm::UnivMon);
+    let shape = SketchParams::UnivMon {
+        heap_size: 13_500,
+        sketch_rows: 5,
+        sketch_cols: 56_817,
+        layers: 19,
+    };
+    let entropy = SketchStatistic::FrequencyEntropy;
+    assert_eq!(
+        theoretical_guarantee(&univmon, &shape, &entropy, 0.05, None, None),
+        None
+    );
+    let guarantee = table
+        .measured_guarantee(&univmon, &shape, &entropy, 0.05)
+        .expect("measured at δ 0.05");
+    assert_eq!(guarantee.spec.accuracy_metric, AccuracyMetric::ABSOLUTE);
+    let (error, delta) = error_and_delta(&guarantee);
+    assert!(error <= 0.1 && delta <= 0.05, "{error} at {delta}");
+}

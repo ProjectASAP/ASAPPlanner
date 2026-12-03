@@ -12,15 +12,15 @@
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.125
+          "error": 0.0587
         },
         {
           "failure_probability": 0.01,
-          "error": 0.1
+          "error": 0.0568
         },
         {
           "failure_probability": 0.02,
-          "error": 0.07692307692307693
+          "error": 0.0527
         },
         {
           "failure_probability": 0.05,
@@ -44,11 +44,11 @@
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.1
+          "error": 0.050418483436074774
         },
         {
           "failure_probability": 0.01,
-          "error": 0.07692307692307693
+          "error": 0.047762241266977395
         },
         {
           "failure_probability": 0.02,
@@ -76,7 +76,7 @@
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.0625
+          "error": 0.04277712190098214
         },
         {
           "failure_probability": 0.01,
@@ -108,11 +108,11 @@
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.04
+          "error": 0.03794392758677124
         },
         {
           "failure_probability": 0.01,
-          "error": 0.04
+          "error": 0.037201163244495364
         },
         {
           "failure_probability": 0.02,
@@ -140,23 +140,23 @@
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.04
+          "error": 0.03526427701607052
         },
         {
           "failure_probability": 0.01,
-          "error": 0.025
+          "error": 0.03449450750525273
         },
         {
           "failure_probability": 0.02,
-          "error": 0.02
+          "error": 0.016333710894820726
         },
         {
           "failure_probability": 0.05,
-          "error": 0.012658227848101266
+          "error": 0.015035634453655163
         },
         {
           "failure_probability": 0.1,
-          "error": 0.007936507936507936
+          "error": 0.01370748674358229
         }
       ]
     },
@@ -172,23 +172,23 @@
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.025
+          "error": 0.015860057723174927
         },
         {
           "failure_probability": 0.01,
-          "error": 0.02
+          "error": 0.015395358534263402
         },
         {
           "failure_probability": 0.02,
-          "error": 0.012658227848101266
+          "error": 0.0147221726822186
         },
         {
           "failure_probability": 0.05,
-          "error": 0.007936507936507936
+          "error": 0.013579263866247014
         },
         {
           "failure_probability": 0.1,
-          "error": 0.005025125628140704
+          "error": 0.012677496251007895
         }
       ]
     },
@@ -204,23 +204,23 @@
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.02
+          "error": 0.01404205819258543
         },
         {
           "failure_probability": 0.01,
-          "error": 0.012658227848101266
+          "error": 0.013771389149066884
         },
         {
           "failure_probability": 0.02,
-          "error": 0.01
+          "error": 0.013208649323705069
         },
         {
           "failure_probability": 0.05,
-          "error": 0.005
+          "error": 0.01255778469347675
         },
         {
           "failure_probability": 0.1,
-          "error": 0.00398406374501992
+          "error": 0.011919509321086503
         }
       ]
     }

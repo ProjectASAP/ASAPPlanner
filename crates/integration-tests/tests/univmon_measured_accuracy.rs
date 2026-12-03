@@ -110,3 +110,15 @@ fn univmon_entropy_pruned_without_a_meeting_entry() {
         assert!(line.contains(", 0 kept"), "{name}: {line}");
     }
 }
+
+/// The committed UnivMon table (`crates/accuracy/measured/univmon.json`,
+/// measured per value over distinct counts 1..=100,000) has shapes within
+/// 0.1 bits at δ 0.05, so Pass 2 keeps UnivMon's entropy readout with it.
+#[test]
+fn univmon_entropy_kept_with_the_committed_table() {
+    let table =
+        MeasuredSketchAccuracy::from_json(include_str!("../../accuracy/measured/univmon.json"))
+            .unwrap();
+    let line = univmon_pass2_line(&table);
+    assert!(!line.contains(", 0 kept"), "{line}");
+}

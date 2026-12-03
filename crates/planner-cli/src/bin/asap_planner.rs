@@ -50,13 +50,16 @@
 //     defaults it. To plan for a runtime that builds every summary family,
 //     pass a file listing them all, e.g.
 //     `tools/dag-viewer/deployment-capabilities/every-summary-family.json`.
-//   - `--measured-accuracy <file>`: the deployment's measured sketch
-//     accuracy (`MeasuredSketchAccuracy` JSON, checked by
-//     `MeasuredSketchAccuracy::from_json`), which Pass 2 reads before each
-//     summary's theoretical guarantee (`PlanningModels::evidence`). Without
-//     it no θ has a measured guarantee, as `PlanningModels::builtin`. Example:
-//     `crates/accuracy/measured/hll_distinct.json`, HLL's measured
-//     per-value relative error at each precision 12..=18.
+//   - `--measured-accuracy <file>` (repeatable): the deployment's measured
+//     sketch accuracy (`MeasuredSketchAccuracy` JSON, checked by
+//     `MeasuredSketchAccuracy::from_json`; the files' entries are joined
+//     and must not repeat a sketch, statistic and metric), which Pass 2
+//     reads before each summary's theoretical guarantee
+//     (`PlanningModels::evidence`). Without it no θ has a measured
+//     guarantee, as `PlanningModels::builtin`. Examples in
+//     `crates/accuracy/measured/`: `hll_distinct.json` (HLL's per-value
+//     relative error at each precision 12..=18) and `univmon.json`
+//     (UnivMon's distinct count and entropy per listed shape).
 //   - `--ignore-accuracy-guarantees`: Stage 3 accepts every query output
 //     regardless of its accuracy guarantee
 //     (`PlanningModels::ignore_accuracy_guarantees`), comparing candidates
@@ -286,8 +289,12 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
                 let path = value()?;
                 let text =
                     std::fs::read_to_string(&path).map_err(|e| format!("{flag} {path}: {e}"))?;
-                measured_accuracy = MeasuredSketchAccuracy::from_json(&text)
+                let table = MeasuredSketchAccuracy::from_json(&text)
                     .map_err(|e| format!("{flag} {path}: {e}"))?;
+                measured_accuracy.entries.extend(table.entries);
+                measured_accuracy
+                    .validate()
+                    .map_err(|e| format!("{flag} {path}: {e:?}"))?;
             }
             "--ignore-accuracy-guarantees" => ignore_accuracy_guarantees = true,
             "--verbose" => verbose = true,

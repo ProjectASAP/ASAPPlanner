@@ -1,0 +1,868 @@
+{
+  "entries": [
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 1,
+          "sketch_rows": 5,
+          "sketch_cols": 624,
+          "layers": 1
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.99999
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.99999
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.99999
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 1,
+          "sketch_rows": 5,
+          "sketch_cols": 624,
+          "layers": 1
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 5.211860080675258
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 5.210329064060954
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 5.208294412742729
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 1,
+          "sketch_rows": 5,
+          "sketch_cols": 2367,
+          "layers": 1
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.99999
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.99999
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.99999
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 1,
+          "sketch_rows": 5,
+          "sketch_cols": 2367,
+          "layers": 1
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 5.21114899162583
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 5.209282924635904
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 5.207427073441291
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 1,
+          "sketch_rows": 5,
+          "sketch_cols": 14349,
+          "layers": 1
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.99999
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.99999
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.99999
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 1,
+          "sketch_rows": 5,
+          "sketch_cols": 14349,
+          "layers": 1
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 5.211190821114194
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 5.209324771288973
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 5.2074211463442595
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 1,
+          "sketch_rows": 5,
+          "sketch_cols": 56817,
+          "layers": 1
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.99999
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.99999
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.99999
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 1,
+          "sketch_rows": 5,
+          "sketch_cols": 56817,
+          "layers": 1
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 5.21114899162583
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 5.209408464326142
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 5.207427073441291
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 1,
+          "sketch_rows": 5,
+          "sketch_cols": 226130,
+          "layers": 1
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.99999
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.99999
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.99999
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 1,
+          "sketch_rows": 5,
+          "sketch_cols": 226130,
+          "layers": 1
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 5.21114899162583
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 5.209408464326142
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 5.207427073441291
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 1,
+          "sketch_rows": 5,
+          "sketch_cols": 1409067,
+          "layers": 1
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.99999
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.99999
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.99999
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 1,
+          "sketch_rows": 5,
+          "sketch_cols": 1409067,
+          "layers": 1
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 5.21114899162583
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 5.209408464326142
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 5.207427073441291
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 256,
+          "sketch_rows": 5,
+          "sketch_cols": 1024,
+          "layers": 16
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.14669695248911604
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.13458262350936967
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.12953498643447536
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 256,
+          "sketch_rows": 5,
+          "sketch_cols": 1024,
+          "layers": 16
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.34126409732855834
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.282783387956588
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.24568541649654563
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 13500,
+          "sketch_rows": 1,
+          "sketch_cols": 1,
+          "layers": 19
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.0100481805502726
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.008515234482931852
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.007209062821833162
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 13500,
+          "sketch_rows": 1,
+          "sketch_cols": 1,
+          "layers": 19
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 327.7268158812719
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 306.2933393600696
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 298.16916055011677
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 13500,
+          "sketch_rows": 5,
+          "sketch_cols": 624,
+          "layers": 19
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.00954
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.00872
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.00784
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 13500,
+          "sketch_rows": 5,
+          "sketch_cols": 624,
+          "layers": 19
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.5040131925856706
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.45276958723168015
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.39600955984142416
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 13500,
+          "sketch_rows": 5,
+          "sketch_cols": 2367,
+          "layers": 19
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.013086835296777273
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.01207683529859262
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.011127577805129235
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 13500,
+          "sketch_rows": 5,
+          "sketch_cols": 2367,
+          "layers": 19
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.25205218012683517
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.22671596478998168
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.20878732737861938
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 13500,
+          "sketch_rows": 5,
+          "sketch_cols": 14349,
+          "layers": 19
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.012082087865162894
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.010775916204064203
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.009218557685061917
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 13500,
+          "sketch_rows": 5,
+          "sketch_cols": 14349,
+          "layers": 19
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.05392991711015327
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.046377241801550895
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.03975658960483841
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 13500,
+          "sketch_rows": 5,
+          "sketch_cols": 56817,
+          "layers": 19
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.011379485228857613
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.010491948776467605
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.009192341828325092
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 13500,
+          "sketch_rows": 5,
+          "sketch_cols": 56817,
+          "layers": 19
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.024807271786290386
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.02021158356163255
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.016123003463512475
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 54000,
+          "sketch_rows": 1,
+          "sketch_cols": 1,
+          "layers": 19
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.00386
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.00364
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.00354
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 54000,
+          "sketch_rows": 1,
+          "sketch_cols": 1,
+          "layers": 19
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 267.24067839715207
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 260.6847771089489
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 251.2735117785696
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 54000,
+          "sketch_rows": 5,
+          "sketch_cols": 624,
+          "layers": 19
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.002694307087612527
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.00232
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.00194
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 54000,
+          "sketch_rows": 5,
+          "sketch_cols": 624,
+          "layers": 19
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.5509297281280077
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.511945718220506
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.4826424715624924
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 54000,
+          "sketch_rows": 5,
+          "sketch_cols": 2367,
+          "layers": 19
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.00668
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.00628
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.00588
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 54000,
+          "sketch_rows": 5,
+          "sketch_cols": 2367,
+          "layers": 19
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.26124628298491714
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.2314158613498627
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.20903519899370693
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 54000,
+          "sketch_rows": 5,
+          "sketch_cols": 14349,
+          "layers": 19
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.00554
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.0051
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.00484
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "UnivMon": {
+          "heap_size": 54000,
+          "sketch_rows": 5,
+          "sketch_cols": 14349,
+          "layers": 19
+        }
+      },
+      "statistic": "FrequencyEntropy",
+      "accuracy_metric": "absolute",
+      "trials": 200,
+      "error_at": [
+        {
+          "failure_probability": 0.02,
+          "error": 0.04927633564544465
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.03933266493779186
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.03307348088133466
+        }
+      ]
+    }
+  ]
+}
