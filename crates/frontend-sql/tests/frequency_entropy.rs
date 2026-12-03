@@ -113,7 +113,9 @@ fn entropy_aggregate(node: &OperatorNode) -> Option<(Vec<String>, String)> {
             }
         }
     }
-    node.children().iter().find_map(|child| entropy_aggregate(child))
+    node.children()
+        .iter()
+        .find_map(|child| entropy_aggregate(child))
 }
 
 /// `entropy(dst_port)` grouped by `src_p24` is one frequency-entropy

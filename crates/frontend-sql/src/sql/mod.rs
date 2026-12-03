@@ -1718,7 +1718,9 @@ fn lower_agg_intent(expr: &Expr) -> Result<AggIntent<ColumnRef>, LoweringError> 
             // every frequency 1, so it is refused like any other reducer's.
             if name == "entropy" {
                 if agg_fn.params.distinct {
-                    return Err(LoweringError::UnsupportedAggregate("DISTINCT entropy".into()));
+                    return Err(LoweringError::UnsupportedAggregate(
+                        "DISTINCT entropy".into(),
+                    ));
                 }
                 return Ok(AggIntent::FrequencyEntropy {
                     col: Some(reducer_col(&name, &agg_fn.params.args)?),
