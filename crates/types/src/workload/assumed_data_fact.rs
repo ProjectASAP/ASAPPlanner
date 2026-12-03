@@ -50,6 +50,11 @@ pub enum DataFactAssumption {
     /// order, a counter at 100 after 120 looks like a reset and adds 100
     /// to an `increase`), or ingestion may reject the sample and fail.
     InOrderArrival,
+    /// The sources declare no per-value row counts for `column`, so an
+    /// IN-list keeping k of its N declared values is costed as keeping
+    /// k/N of the rows. A binding chosen by a top-k selects heavy values,
+    /// which hold more. Cost only.
+    UniformRowsPerValue { column: String },
 }
 
 impl AssumedDataFact {
@@ -60,6 +65,7 @@ impl AssumedDataFact {
         match self.assumption {
             DataFactAssumption::DDSketchValueMagnitudeRange { .. } => false,
             DataFactAssumption::InOrderArrival => true,
+            DataFactAssumption::UniformRowsPerValue { .. } => false,
         }
     }
 }
@@ -104,6 +110,11 @@ impl fmt::Display for AssumedDataFact {
                 "the data arrival declares no max_out_of_order_ms, so the samples of {sources} \
                  that an ingestion-time rate, increase or irate state reads are taken to arrive \
                  in timestamp order"
+            )?,
+            DataFactAssumption::UniformRowsPerValue { column } => write!(
+                f,
+                "{sources} declares no per-value row counts for {column}, so an IN-list keeping \
+                 k of its N values is costed as keeping k/N of the rows"
             )?,
         }
         if self.accuracy_target_depends_on_it() {
@@ -191,6 +202,29 @@ mod tests {
             "assumed data fact: a DDSketch state folds values computed from the data workload, \
              whose magnitudes no source declares, so it is costed for magnitudes in \
              [1, 1000000000]; this affects cost only, the accuracy guarantee does not depend on it"
+        );
+    }
+
+    /// Q2 of the IN-list selectivity plan: the uniform rows-per-value
+    /// assumption names the column and affects cost only.
+    #[test]
+    fn the_uniform_rows_per_value_warning_names_the_column() {
+        let uniform = AssumedDataFact {
+            sources: vec!["auth".into()],
+            assumption: DataFactAssumption::UniformRowsPerValue {
+                column: "host".into(),
+            },
+        };
+        assert!(!uniform.accuracy_target_depends_on_it());
+        assert_eq!(
+            uniform.to_string(),
+            "assumed data fact: source auth declares no per-value row counts for host, so an \
+             IN-list keeping k of its N values is costed as keeping k/N of the rows; this \
+             affects cost only, the accuracy guarantee does not depend on it"
+        );
+        assert_eq!(
+            serde_json::to_value(&uniform.assumption).unwrap(),
+            serde_json::json!({"uniform_rows_per_value": {"column": "host"}})
         );
     }
 }

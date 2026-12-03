@@ -4950,3 +4950,647 @@ fn a_negating_projection_drops_the_non_negative_fact() {
     assert_eq!(negated.rows_per_state(), Some(300));
     assert!(projected(ScalarExpr::Column(0)).non_negative);
 }
+
+// IN-list selectivity (test plan `sil-inlist-selectivity`, section 4.1):
+// a predicate `column IN (k values)` on a source column passed on unchanged
+// whose `distinct_values_per_label` the sources declare (N) keeps k/N of
+// the rows, wherever it is evaluated; anything else keeps every row.
+
+/// `auth`: 100,000 series of `(ts, host, user, value)` sampled every 10 s
+/// (10,000 rows per second, 10 per ms), 10,000 hosts and 100,000 users;
+/// `host` declared only when `host_declared`.
+fn auth_data(host_declared: bool) -> DataWorkload {
+    let labels = match host_declared {
+        true => serde_json::json!({"host": 10_000, "user": 100_000}),
+        false => serde_json::json!({"user": 100_000}),
+    };
+    serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 10_000.0}},
+        "sources": {"auth": {"series_count": 100_000, "sample_interval": 10_000,
+            "distinct_values_per_label": labels}}
+    }))
+    .unwrap()
+}
+
+/// `auth`'s rows: `(ts, host, user, value)`.
+fn auth_schema() -> Schema {
+    use asap_types::ir::schema::DataType;
+    Schema::new(vec![
+        Field::plain("ts", DataType::Timestamp, false),
+        Field::plain("host", DataType::Utf8, false),
+        Field::plain("user", DataType::Utf8, false),
+        Field::plain("value", DataType::Float64, false),
+    ])
+}
+
+/// `auth`'s column `host`, `user` or `value` in [`auth_schema`].
+const HOST: usize = 1;
+const USER: usize = 2;
+const VALUE: usize = 3;
+
+/// The literal `'{prefix}{i}'`.
+fn text(prefix: &str, i: usize) -> ScalarExpr<usize> {
+    ScalarExpr::Literal(asap_types::ir::scalar::ScalarValue::Utf8(format!(
+        "{prefix}{i}"
+    )))
+}
+
+/// `column IN ('{prefix}0', …)` of `values` values.
+fn in_list(column: usize, prefix: &str, values: usize) -> ScalarExpr<usize> {
+    ScalarExpr::InList {
+        expr: Box::new(ScalarExpr::Column(column)),
+        list: (0..values).map(|i| text(prefix, i)).collect(),
+        negated: false,
+    }
+}
+
+/// `column = '{prefix}i'`.
+fn equals(column: usize, prefix: &str, i: usize) -> ScalarExpr<usize> {
+    ScalarExpr::Compare {
+        left: Box::new(ScalarExpr::Column(column)),
+        op: asap_types::ir::scalar::CompareOpKind::Eq,
+        right: Box::new(text(prefix, i)),
+        semantics: asap_types::ir::scalar::ExprSemantics::Sql,
+    }
+}
+
+/// `column = '{prefix}0' OR …` of `values` equalities: Pass 2's
+/// compensation shape (`rules/rollup/compensation.rs`).
+fn or_of_equalities(column: usize, prefix: &str, values: usize) -> ScalarExpr<usize> {
+    ScalarExpr::BoolOr((0..values).map(|i| equals(column, prefix, i)).collect())
+}
+
+/// A query-time `Filter(pred)` with output schema `schema`.
+fn filter_node(pred: ScalarExpr<usize>, schema: Schema) -> PhysicalASAPDAGNode {
+    PhysicalASAPDAGNode {
+        output_schema: schema,
+        ..node(Payload::NonASAP(NonASAPOp::Filter {
+            pred: asap_types::ir::scalar::Predicate(pred),
+            child: 0,
+        }))
+    }
+}
+
+/// A `Scan` of `auth` under `predicates`, at `timing`.
+fn auth_scan(predicates: Vec<ScalarExpr<usize>>, timing: ExecutionTiming) -> PhysicalASAPDAGNode {
+    PhysicalASAPDAGNode {
+        output_state: match timing {
+            ExecutionTiming::IngestionTime => ExecutionDataState::INGESTION_ROWS,
+            ExecutionTiming::QueryTime => ExecutionDataState::QUERY_ROWS,
+        },
+        output_schema: auth_schema(),
+        ..node(Payload::NonASAP(NonASAPOp::Scan {
+            source: Source::Table {
+                table_ref: "auth".into(),
+            },
+            predicates: predicates
+                .into_iter()
+                .map(asap_types::ir::scalar::Predicate)
+                .collect(),
+            schema: auth_schema(),
+        }))
+    }
+}
+
+/// `rows` raw rows of `auth` spanning 10 s, as `producer` (of
+/// [`auth_schema`]) outputs them: `host`, `user` and `value` unchanged.
+fn auth_rows(producer: &PhysicalASAPDAGNode, rows: u64) -> ProducerOutput<'_> {
+    let mut output = raw_rows(producer, "auth", rows, 10_000);
+    output.output_facts.unchanged_columns = ["host", "user", "value"].into();
+    output
+}
+
+/// The usage of `filter` over `input` (query time) under `data`.
+fn filtered<'a>(
+    filter: &'a PhysicalASAPDAGNode,
+    input: ProducerOutput<'a>,
+    data: &DataWorkload,
+    settings: &'a CostInputs,
+) -> NodeResourceUsageAndCost<'a> {
+    node_resource_usage_and_cost(filter, &[input], (1, 1.0), None, None, data, settings).unwrap()
+}
+
+/// U1. A query-time `host IN (10 values)` over 100,000 raw rows of `auth`
+/// (10,000 hosts declared) keeps 10/10,000 of them, 100, and evaluates its
+/// predicate on each of the 100,000 it reads, as a `TRUE` filter does.
+#[test]
+fn a_filter_keeps_its_in_list_share_of_rows() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let rows = node(Payload::NonASAP(NonASAPOp::TimeRange {
+        range: Duration::from_secs(10),
+        kind: TimeRangeKind::Range,
+        child: 0,
+    }));
+    let rows = PhysicalASAPDAGNode {
+        output_schema: auth_schema(),
+        ..rows
+    };
+    let selecting = filter_node(in_list(HOST, "h", 10), auth_schema());
+    let usage = filtered(&selecting, auth_rows(&rows, 100_000), &data, &settings);
+    assert_eq!(usage.output_facts.statistics.rows, 100);
+    assert!(
+        usage
+            .cost
+            .detail
+            .starts_with("filter: keep 100 of 100000 rows"),
+        "{}",
+        usage.cost.detail
+    );
+    let all = filter_node(
+        ScalarExpr::Literal(asap_types::ir::scalar::ScalarValue::Boolean(true)),
+        auth_schema(),
+    );
+    let all = filtered(&all, auth_rows(&rows, 100_000), &data, &settings);
+    assert_eq!(usage.cpu_ops_per_second, all.cpu_ops_per_second);
+}
+
+/// U2. Pass 2's compensation `host = 'h0' OR … OR host = 'h9'` is the same
+/// 10-value IN-list: it keeps 100 of 100,000 rows.
+#[test]
+fn an_or_of_equalities_keeps_the_share_of_its_in_list() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let rows = PhysicalASAPDAGNode {
+        output_schema: auth_schema(),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+            range: Duration::from_secs(10),
+            kind: TimeRangeKind::Range,
+            child: 0,
+        }))
+    };
+    let selecting = filter_node(or_of_equalities(HOST, "h", 10), auth_schema());
+    let usage = filtered(&selecting, auth_rows(&rows, 100_000), &data, &settings);
+    assert_eq!(usage.output_facts.statistics.rows, 100);
+}
+
+/// U3. `host = 'h1'` keeps one host of 10,000: 10 of 100,000 rows.
+#[test]
+fn an_equality_keeps_one_value() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let rows = PhysicalASAPDAGNode {
+        output_schema: auth_schema(),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+            range: Duration::from_secs(10),
+            kind: TimeRangeKind::Range,
+            child: 0,
+        }))
+    };
+    let selecting = filter_node(equals(HOST, "h", 1), auth_schema());
+    let usage = filtered(&selecting, auth_rows(&rows, 100_000), &data, &settings);
+    assert_eq!(usage.output_facts.statistics.rows, 10);
+}
+
+/// U4. A query-time scan of 10 min of `auth` under `host IN (10 values)`
+/// selects the 10 hosts' series before reading their samples (Q1: a label
+/// IN-list is a series selection): it reads and outputs 6,000 of the
+/// 6,000,000 rows, which still span 10 min, at 0.01 rows per ms.
+#[test]
+fn a_query_time_scan_keeps_its_predicates_share() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let scan = |predicates| {
+        let scan = auth_scan(predicates, ExecutionTiming::QueryTime);
+        let usage = node_resource_usage_and_cost(
+            &scan,
+            &[],
+            (1, 1.0),
+            Some(600_000),
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap();
+        (
+            usage.output_facts.statistics.rows,
+            usage.output_facts.raw_rows_span_ms,
+            usage.output_facts.raw_rows_per_ms,
+            usage.scanned_bytes_per_second,
+        )
+    };
+    let (all_rows, _, _, all_scanned) = scan(vec![]);
+    assert_eq!(all_rows, 6_000_000);
+    let (rows, span_ms, rows_per_ms, scanned) = scan(vec![in_list(HOST, "h", 10)]);
+    assert_eq!(rows, 6_000);
+    assert_eq!(span_ms, Some(600_000));
+    assert_eq!(rows_per_ms, Some(0.01));
+    // Q1: it reads the selected rows only.
+    assert_eq!(scanned * 1_000.0, all_scanned);
+}
+
+/// U5. An ingestion-time scan under `host IN (10 values)` sees every
+/// arriving row (10,000 a second, the CPU of an unfiltered scan) and
+/// passes on the 10 a second of the selected hosts, at 0.01 rows per ms.
+#[test]
+fn an_ingestion_time_scan_reads_every_arriving_row() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let all = auth_scan(vec![], ExecutionTiming::IngestionTime);
+    let all =
+        node_resource_usage_and_cost(&all, &[], (1, 1.0), None, None, &data, &settings).unwrap();
+    assert_eq!(all.output_facts.statistics.rows, 10_000);
+    let selecting = auth_scan(vec![in_list(HOST, "h", 10)], ExecutionTiming::IngestionTime);
+    let usage =
+        node_resource_usage_and_cost(&selecting, &[], (1, 1.0), None, None, &data, &settings)
+            .unwrap();
+    assert_eq!(usage.output_facts.statistics.rows, 10);
+    assert_eq!(usage.output_facts.raw_rows_per_ms, Some(0.01));
+    assert_eq!(usage.cpu_ops_per_second, all.cpu_ops_per_second);
+}
+
+/// U6. A 10 s count-by-user chain at ingestion time over U5's scan counts
+/// the selected hosts' rows: 100 a window (0.01 rows per ms), into at most
+/// 100 users' states, not 100,000.
+#[test]
+fn an_ingestion_time_chain_over_a_filtered_scan_counts_the_kept_rows_and_groups() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let scan = auth_scan(vec![in_list(HOST, "h", 10)], ExecutionTiming::IngestionTime);
+    let scan_usage =
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), None, None, &data, &settings).unwrap();
+    let chain = PhysicalASAPDAGNode {
+        output_state: ExecutionDataState::INGESTION_SUMMARY,
+        retention_ms: Some(600_000),
+        output_schema: Schema::new(vec![
+            Field::new(
+                "state",
+                FieldDataType::ExactAggregate(ExactKind::Count, ExactParams::Count),
+                false,
+            ),
+            Field::plain("user", asap_types::ir::schema::DataType::Utf8, false),
+        ]),
+        ..node(Payload::ASAP(ASAPOp::SummaryTumblingWindowChain {
+            child: 0,
+            summary_type: FieldDataType::ExactAggregate(ExactKind::Count, ExactParams::Count),
+            input: SummaryUpdate::column(ColumnRef::Wildcard),
+            reduction: Reduction::by(vec![USER]),
+            filter: None,
+            tumbling_window_width_ms: 10_000,
+        }))
+    };
+    let usage = node_resource_usage_and_cost(
+        &chain,
+        &[produced(&scan, &scan_usage)],
+        (1, 1.0),
+        Some(10_000),
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(usage.output_facts.statistics.rows, 100);
+    assert!(
+        usage.cost.detail.contains("for 100 groups"),
+        "{}",
+        usage.cost.detail
+    );
+}
+
+/// The usage of a query-time `count(*) GROUP BY key` over U4's scan (10
+/// min of `auth` under `host IN (10 values)`).
+fn count_by_over_selected_hosts(key: usize) -> u64 {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let scan = auth_scan(vec![in_list(HOST, "h", 10)], ExecutionTiming::QueryTime);
+    let scan_usage =
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(600_000), None, &data, &settings)
+            .unwrap();
+    let aggregate = node(Payload::NonASAP(NonASAPOp::Aggregate {
+        reduction: Reduction::by(vec![key]),
+        measures: vec![asap_types::ir::operator::AggIntent::Count],
+        output_names: vec!["c".into()],
+        filters: vec![],
+        having: None,
+        child: 0,
+    }));
+    let usage = node_resource_usage_and_cost(
+        &aggregate,
+        &[produced(&scan, &scan_usage)],
+        (1, 1.0),
+        None,
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    let detail = &usage.cost.detail;
+    let groups = detail
+        .split(" groups")
+        .next()
+        .and_then(|head| head.rsplit(' ').next())
+        .and_then(|groups| groups.parse().ok());
+    groups.unwrap_or_else(|| panic!("no group count in {detail}"))
+}
+
+/// U7. `GROUP BY host` under `host IN (10 values)` has the 10 kept hosts
+/// as its groups, not min(10,000 hosts, 6,000 rows).
+#[test]
+fn a_restricted_group_key_has_its_kept_values_as_groups() {
+    assert_eq!(count_by_over_selected_hosts(HOST), 10);
+}
+
+/// U8. `GROUP BY user` under `host IN (10 values)`: each series has one
+/// host, so the selected series are 100,000 x 10/10,000 = 100, which bound
+/// the users, not min(100,000 users, 6,000 rows).
+#[test]
+fn a_grouping_on_another_label_is_bounded_by_the_selected_series() {
+    assert_eq!(count_by_over_selected_hosts(USER), 100);
+}
+
+/// `(state, host, user)` rows of exact count states.
+fn host_user_count_states_schema() -> Schema {
+    use asap_types::ir::schema::DataType;
+    Schema::new(vec![
+        Field::new(
+            "state",
+            FieldDataType::ExactAggregate(ExactKind::Count, ExactParams::Count),
+            false,
+        ),
+        Field::plain("host", DataType::Utf8, false),
+        Field::plain("user", DataType::Utf8, false),
+    ])
+}
+
+/// U9. The lightcone's compensation: `host = 'h0' OR …` (10 hosts) over
+/// 100,000 `(host, user)` count states of `auth` keeps 100 of them, and a
+/// merge by user over those merges 100 states into 100 groups, not
+/// 100,000 into 100,000.
+#[test]
+fn a_merge_by_key_over_a_filtered_state_merges_the_kept_states() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let states = PhysicalASAPDAGNode {
+        output_schema: host_user_count_states_schema(),
+        ..node(Payload::ASAP(ASAPOp::SummaryMerge {
+            children: vec![0],
+            group_by: None,
+        }))
+    };
+    let states_output = ProducerOutput {
+        payload: &states.payload,
+        output_schema: &states.output_schema,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows: 100_000,
+                bytes: 100_000 * 40,
+            },
+            sources: BTreeSet::from(["auth"]),
+            family: StateFamily::Exact(&ExactKind::Count),
+            unchanged_columns: ["host", "user"].into(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: true,
+            state_input_rows: None,
+        },
+    };
+    let compensation = filter_node(
+        or_of_equalities(HOST, "h", 10),
+        host_user_count_states_schema(),
+    );
+    let kept = filtered(&compensation, states_output, &data, &settings);
+    assert_eq!(kept.output_facts.statistics.rows, 100);
+    let merge = PhysicalASAPDAGNode {
+        output_schema: Schema::new(vec![
+            Field::new(
+                "state",
+                FieldDataType::ExactAggregate(ExactKind::Count, ExactParams::Count),
+                false,
+            ),
+            Field::plain("user", asap_types::ir::schema::DataType::Utf8, false),
+        ]),
+        ..node(Payload::ASAP(ASAPOp::SummaryMerge {
+            children: vec![0],
+            group_by: Some(vec![USER]),
+        }))
+    };
+    let usage = node_resource_usage_and_cost(
+        &merge,
+        &[produced(&compensation, &kept)],
+        (1, 1.0),
+        None,
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    assert!(
+        usage.cost.detail.starts_with("merge 100 states into 100;"),
+        "{}",
+        usage.cost.detail
+    );
+}
+
+/// U10. `host IN (100 values)` at the scan, then `host IN (10 of them)`
+/// above it: the second keeps 10 of the 100 hosts left, not 10 of 10,000,
+/// so together they keep 10/10,000 of the 6,000,000 rows, 6,000.
+#[test]
+fn a_second_in_list_on_the_same_column_narrows_the_kept_values() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let scan = auth_scan(vec![in_list(HOST, "h", 100)], ExecutionTiming::QueryTime);
+    let scan_usage =
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(600_000), None, &data, &settings)
+            .unwrap();
+    assert_eq!(scan_usage.output_facts.statistics.rows, 60_000);
+    let narrower = filter_node(in_list(HOST, "h", 10), auth_schema());
+    let usage = filtered(&narrower, produced(&scan, &scan_usage), &data, &settings);
+    assert_eq!(usage.output_facts.statistics.rows, 6_000);
+}
+
+/// U11. IN-lists on two independent columns multiply: `host IN (10)` and
+/// `user IN (5,000)` keep 10/10,000 x 5,000/100,000 of 6,000,000 rows,
+/// 300. (5,000 users rather than the plan's 5, whose 0.3 rows would round
+/// to the 1-row floor and hide the product.)
+#[test]
+fn in_lists_on_two_columns_multiply() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let scan = auth_scan(vec![], ExecutionTiming::QueryTime);
+    let scan_usage =
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(600_000), None, &data, &settings)
+            .unwrap();
+    let both = filter_node(
+        ScalarExpr::BoolAnd(vec![in_list(HOST, "h", 10), in_list(USER, "u", 5_000)]),
+        auth_schema(),
+    );
+    let usage = filtered(&both, produced(&scan, &scan_usage), &data, &settings);
+    assert_eq!(usage.output_facts.statistics.rows, 300);
+}
+
+/// U12 (anchor). An IN-list of more values than the column takes (20,000
+/// of 10,000 hosts) keeps every row.
+#[test]
+fn more_values_than_the_column_takes_keep_every_row() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let rows = PhysicalASAPDAGNode {
+        output_schema: auth_schema(),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+            range: Duration::from_secs(10),
+            kind: TimeRangeKind::Range,
+            child: 0,
+        }))
+    };
+    let selecting = filter_node(in_list(HOST, "h", 20_000), auth_schema());
+    let usage = filtered(&selecting, auth_rows(&rows, 100_000), &data, &settings);
+    assert_eq!(usage.output_facts.statistics.rows, 100_000);
+}
+
+/// U13 (anchor). Without `host` in `distinct_values_per_label`, an IN-list
+/// on it keeps every row: a filter, a query-time scan and a grouping cost
+/// what they cost without the predicate.
+#[test]
+fn an_undeclared_column_keeps_every_row() {
+    let settings = CostInputs::default();
+    let data = auth_data(false);
+    let rows = PhysicalASAPDAGNode {
+        output_schema: auth_schema(),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+            range: Duration::from_secs(10),
+            kind: TimeRangeKind::Range,
+            child: 0,
+        }))
+    };
+    let selecting = filter_node(in_list(HOST, "h", 10), auth_schema());
+    let all = filter_node(
+        ScalarExpr::Literal(asap_types::ir::scalar::ScalarValue::Boolean(true)),
+        auth_schema(),
+    );
+    let selected = filtered(&selecting, auth_rows(&rows, 100_000), &data, &settings);
+    let every = filtered(&all, auth_rows(&rows, 100_000), &data, &settings);
+    assert_eq!(
+        selected.output_facts.statistics,
+        every.output_facts.statistics
+    );
+    assert_eq!(selected.cost.cost_per_second, every.cost.cost_per_second);
+    let scan = |predicates| {
+        let scan = auth_scan(predicates, ExecutionTiming::QueryTime);
+        let usage = node_resource_usage_and_cost(
+            &scan,
+            &[],
+            (1, 1.0),
+            Some(600_000),
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap();
+        (
+            usage.output_facts.statistics,
+            usage.output_facts.raw_rows_per_ms,
+            usage.cost.cost_per_second,
+        )
+    };
+    assert_eq!(scan(vec![in_list(HOST, "h", 10)]), scan(vec![]));
+}
+
+/// U14 (anchor, Q3). Only `In` constraints have a share: `host NOT IN
+/// (…)`, `value > 3` and `lower(host) IN (…)` (a computed column) keep
+/// every row.
+#[test]
+fn not_in_ranges_and_computed_columns_keep_every_row() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let rows = PhysicalASAPDAGNode {
+        output_schema: auth_schema(),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+            range: Duration::from_secs(10),
+            kind: TimeRangeKind::Range,
+            child: 0,
+        }))
+    };
+    let not_in = ScalarExpr::InList {
+        expr: Box::new(ScalarExpr::Column(HOST)),
+        list: (0..10).map(|i| text("h", i)).collect(),
+        negated: true,
+    };
+    let range = ScalarExpr::Compare {
+        left: Box::new(ScalarExpr::Column(VALUE)),
+        op: asap_types::ir::scalar::CompareOpKind::Gt,
+        right: Box::new(ScalarExpr::Literal(
+            asap_types::ir::scalar::ScalarValue::Float64(3.0),
+        )),
+        semantics: asap_types::ir::scalar::ExprSemantics::Sql,
+    };
+    let computed = ScalarExpr::InList {
+        expr: Box::new(ScalarExpr::FunctionCall {
+            name: "lower".into(),
+            args: vec![ScalarExpr::Column(HOST)],
+        }),
+        list: (0..10).map(|i| text("h", i)).collect(),
+        negated: false,
+    };
+    for pred in [not_in, range, computed] {
+        let shown = format!("{pred:?}");
+        let selecting = filter_node(pred, auth_schema());
+        let usage = filtered(&selecting, auth_rows(&rows, 100_000), &data, &settings);
+        assert_eq!(usage.output_facts.statistics.rows, 100_000, "{shown}");
+    }
+}
+
+/// U15 (Q7). A share never rounds a non-empty input to no rows: 3 rows
+/// under `host IN (10 of 10,000)` keep 1; no rows keep none.
+#[test]
+fn the_share_never_rounds_rows_to_zero() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let rows = PhysicalASAPDAGNode {
+        output_schema: auth_schema(),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+            range: Duration::from_secs(10),
+            kind: TimeRangeKind::Range,
+            child: 0,
+        }))
+    };
+    let selecting = filter_node(in_list(HOST, "h", 10), auth_schema());
+    let three = filtered(&selecting, auth_rows(&rows, 3), &data, &settings);
+    assert_eq!(three.output_facts.statistics.rows, 1);
+    let mut none = auth_rows(&rows, 0);
+    none.output_facts.statistics = EdgeStatistics { rows: 0, bytes: 0 };
+    let none = filtered(&selecting, none, &data, &settings);
+    assert_eq!(none.output_facts.statistics.rows, 0);
+}
+
+/// U16 (Q2). Rows per host are assumed uniform: a filter whose IN-list
+/// keeps a share of `auth`'s rows names that assumption once, for `auth`
+/// and `host`; an IN-list on an undeclared column (share 1) assumes
+/// nothing.
+#[test]
+fn an_in_list_share_names_the_uniform_rows_per_value_assumption() {
+    let settings = CostInputs::default();
+    let rows = PhysicalASAPDAGNode {
+        output_schema: auth_schema(),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+            range: Duration::from_secs(10),
+            kind: TimeRangeKind::Range,
+            child: 0,
+        }))
+    };
+    let selecting = filter_node(in_list(HOST, "h", 10), auth_schema());
+    let declared = auth_data(true);
+    let usage = filtered(&selecting, auth_rows(&rows, 100_000), &declared, &settings);
+    assert_eq!(
+        usage.cost.assumed_data_facts,
+        [AssumedDataFact {
+            sources: vec!["auth".into()],
+            assumption: DataFactAssumption::UniformRowsPerValue {
+                column: "host".into()
+            },
+        }]
+    );
+    let undeclared = auth_data(false);
+    let usage = filtered(
+        &selecting,
+        auth_rows(&rows, 100_000),
+        &undeclared,
+        &settings,
+    );
+    assert!(usage.cost.assumed_data_facts.is_empty());
+}

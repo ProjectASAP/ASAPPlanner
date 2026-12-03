@@ -506,6 +506,11 @@ pub fn unchanged_source_columns<'a>(
 ///   sources): each is in one group;
 /// - `rows_read`, the rows the grouping reads per evaluation: each row is
 ///   in at most one group.
+///
+/// `kept_values_per_column` (column -> distinct values left after the
+/// IN-lists below the grouping) is not read yet: test-first placeholder of
+/// the IN-list selectivity rule (a restricted key counts its kept values;
+/// the declared series scale by the restricted columns' shares).
 pub fn group_count_bound(
     keys: &GroupKeys,
     input: Option<&Schema>,
@@ -513,6 +518,7 @@ pub fn group_count_bound(
     unchanged_input_columns: &BTreeSet<&str>,
     data: &DataWorkload,
     rows_read: u64,
+    _kept_values_per_column: &BTreeMap<&str, u64>,
 ) -> u64 {
     let labels = || -> Option<Vec<&str>> {
         keys.keys()
@@ -695,5 +701,117 @@ mod tests {
         );
         // A node reading no source sees the whole rate.
         assert_eq!(source_rows_per_ms(&BTreeSet::new(), &data), Some(4.0));
+    }
+
+    // IN-list selectivity (test plan `sil-inlist-selectivity`, section
+    // 4.1): a key restricted by IN-lists below the grouping counts its kept
+    // values, and the declared series scale by the restricted columns'
+    // shares.
+
+    /// `auth`'s `(host, user, value)` columns, unchanged.
+    fn auth_columns() -> Schema {
+        use crate::ir::schema::{DataType, Field};
+        Schema::new(vec![
+            Field::plain("host", DataType::Utf8, false),
+            Field::plain("user", DataType::Utf8, false),
+            Field::plain("value", DataType::Float64, false),
+        ])
+    }
+
+    /// `auth`: 10,000 hosts, 100,000 users, 100,000 series (`series` `None`
+    /// leaves it undeclared), and the label set `(host, user)` at
+    /// `host_user` when given.
+    fn auth(series: Option<u64>, host_user: Option<u64>) -> DataWorkload {
+        let mut facts = SourceFacts {
+            series_count: series,
+            distinct_values_per_label: BTreeMap::from([
+                ("host".to_string(), 10_000),
+                ("user".to_string(), 100_000),
+            ]),
+            ..SourceFacts::default()
+        };
+        if let Some(distinct_values) = host_user {
+            facts.distinct_values_per_label_set = serde_json::from_value(serde_json::json!([
+                {"labels": ["host", "user"], "distinct_values": distinct_values}
+            ]))
+            .unwrap();
+        }
+        DataWorkload {
+            sources: BTreeMap::from([("auth".to_string(), facts)]),
+            ..DataWorkload::default()
+        }
+    }
+
+    /// The bound for `GROUP BY keys` (columns of [`auth_columns`]) over
+    /// `rows_read` rows of `auth`, with `kept` values per restricted column.
+    fn bound(keys: &[usize], data: &DataWorkload, rows_read: u64, kept: &[(&str, u64)]) -> u64 {
+        let schema = auth_columns();
+        group_count_bound(
+            &GroupKeys::by(keys.to_vec()),
+            Some(&schema),
+            &BTreeSet::from(["auth"]),
+            &BTreeSet::from(["host", "user", "value"]),
+            data,
+            rows_read,
+            &kept.iter().copied().collect(),
+        )
+    }
+
+    /// T1. `GROUP BY host` under `host IN (10 values)`: 10 groups, not
+    /// the 10,000 declared hosts.
+    #[test]
+    fn a_restricted_key_counts_its_kept_values() {
+        assert_eq!(
+            bound(&[0], &auth(None, None), 1_000_000, &[("host", 10)]),
+            10
+        );
+    }
+
+    /// T2. `GROUP BY host, user` with the set `(host, user)` declared at
+    /// 100,000, under `host IN (10 of 10,000)`: the set's combinations times
+    /// the host share, 100,000 x 10/10,000 = 100.
+    #[test]
+    fn kept_values_scale_a_declared_label_set() {
+        assert_eq!(
+            bound(
+                &[0, 1],
+                &auth(None, Some(100_000)),
+                1_000_000,
+                &[("host", 10)]
+            ),
+            100
+        );
+    }
+
+    /// T3. `GROUP BY user` under `host IN (10 of 10,000)`: each of the
+    /// 100,000 series has one host, so 100 series are left, which bound the
+    /// users (100,000 declared).
+    #[test]
+    fn kept_values_scale_the_declared_series() {
+        assert_eq!(
+            bound(&[1], &auth(Some(100_000), None), 1_000_000, &[("host", 10)]),
+            100
+        );
+    }
+
+    /// T4 (anchor). With no kept values the bound is today's: the smallest
+    /// of the declared values (or label set), the declared series and the
+    /// rows read.
+    #[test]
+    fn no_kept_values_is_todays_bound() {
+        assert_eq!(bound(&[0], &auth(None, None), 1_000_000, &[]), 10_000);
+        assert_eq!(bound(&[0], &auth(None, None), 6_000, &[]), 6_000);
+        assert_eq!(
+            bound(&[1], &auth(Some(50_000), None), 1_000_000, &[]),
+            50_000
+        );
+        assert_eq!(
+            bound(&[0, 1], &auth(None, Some(200_000)), 1_000_000, &[]),
+            200_000
+        );
+        assert_eq!(
+            bound(&[0, 1], &auth(None, None), 10_000_000_000, &[]),
+            1_000_000_000
+        );
     }
 }

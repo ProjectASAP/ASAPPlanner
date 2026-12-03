@@ -1093,6 +1093,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             }),
             data,
             rows_read,
+            &BTreeMap::new(),
         ))
     };
     let groups = |reduction: &Reduction| match reduction {
