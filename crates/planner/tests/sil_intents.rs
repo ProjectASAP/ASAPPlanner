@@ -1229,6 +1229,8 @@ async fn a_count_ranked_binding_marks_its_placeholders_heaviest() {
         .unwrap()
         .heaviest_value_placeholders
         .is_empty());
+}
+
 /// The exclusive choice of `query_id`'s lowered entry.
 fn exclusive_group_of(lowered: &LoweredIntents, query_id: &str) -> Option<String> {
     let entries: Vec<_> = lowered.workload.query_workload.entries().collect();
