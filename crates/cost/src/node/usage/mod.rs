@@ -416,8 +416,8 @@ pub struct OutputFacts<'a> {
     /// `auth` leaves `{host: 10}`, which a merge or grouping above keeps.
     pub kept_values_per_column: BTreeMap<&'a str, u64>,
     /// A chain's or window merge's groups and how a window's rows reach
-    /// them (its rows are the groups one window holds a state for); `None`
-    /// for any other node.
+    /// them (a window merge sizes its wider window from them); `None` for
+    /// any other node.
     pub window_groups: Option<WindowGroups>,
 }
 
@@ -717,6 +717,10 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     let mut narrower_states_merged_per_execution: u64 = 0;
     // A chain's or window merge's groups and how its windows reach them.
     let mut built_window_groups: Option<WindowGroups> = None;
+    // The share of its groups one window of a chain or window merge holds a
+    // state for: what its memory and emitted states count; 1 for any other
+    // node.
+    let mut window_group_share = 1.0_f64;
     // The time its raw output rows span, when it reads or narrows raw rows
     // (else passed on below).
     let mut read_raw_rows_span_ms: Option<u64> = None;
@@ -2068,11 +2072,10 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 groups: group_count,
                 reach,
             });
-            let window_groups = group_count as f64
-                * groups_reached_share(rows_per_tumbling_window, group_count, reach);
-            let window_states = (window_groups.round() as u64).clamp(1, group_count.max(1));
+            window_group_share = groups_reached_share(rows_per_tumbling_window, group_count, reach);
+            let window_groups = group_count as f64 * window_group_share;
             open_output_bytes = Some(
-                window_states
+                group_count
                     .checked_mul(
                         open_state_bytes
                             + state_row_bytes_beside_state(
@@ -2110,10 +2113,11 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             }
             // Each group's state found once per raw batch.
             let group_visits = visits(group_count);
-            // One window: a state for each group it reaches.
+            // Its readers read every group's state per window: the measured
+            // merge prices were fitted on those state counts.
             let out = EdgeStatistics {
-                rows: window_states,
-                bytes: window_states
+                rows: group_count,
+                bytes: group_count
                     .checked_mul(
                         state_bytes
                             + state_row_bytes_beside_state(
@@ -2169,12 +2173,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             // Every group, and the narrower windows' states: the groups one
             // narrower window reaches.
             let window_groups = narrower.output_facts.window_groups;
-            let group_count = window_groups
-                .map_or(narrower.output_facts.statistics.rows, |groups| {
-                    groups.groups
-                })
-                .max(1);
-            let narrower_states = narrower.output_facts.statistics.rows.max(1);
+            let group_count = narrower.output_facts.statistics.rows.max(1);
             // Stage 2 offers it at ingestion time only.
             if !ingestion {
                 return Err(AnalyticalCostError::UnsupportedCandidate);
@@ -2186,20 +2185,20 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 .state_input_rows
                 .and_then(|rows| rows.folded_rows_per_state)
                 .map(|per_state| per_state * group_count as f64);
-            let wider_states = match (window_groups, narrower_rows) {
-                (Some(groups), Some(rows)) => ((group_count as f64
-                    * groups_reached_share(
-                        rows * windows_per_window as f64,
-                        group_count,
-                        groups.reach,
-                    ))
-                .round() as u64)
-                    .clamp(narrower_states.min(group_count), group_count),
-                (None, _) | (_, None) => group_count,
+            let share = |rows: f64| {
+                window_groups.map_or(1.0, |groups| {
+                    groups_reached_share(rows, group_count, groups.reach)
+                })
             };
+            let narrower_share = narrower_rows.map_or(1.0, share);
+            window_group_share = narrower_rows
+                .map_or(1.0, |rows| share(rows * windows_per_window as f64))
+                .max(narrower_share);
             built_window_groups = window_groups;
-            let merged = narrower_states as f64 * ONE_SECOND_MS as f64 / narrower_width_ms as f64;
-            let emitted = wider_states as f64 * ONE_SECOND_MS as f64 / width_ms as f64;
+            let merged = group_count as f64 * narrower_share * ONE_SECOND_MS as f64
+                / narrower_width_ms as f64;
+            let emitted =
+                group_count as f64 * window_group_share * ONE_SECOND_MS as f64 / width_ms as f64;
             narrower_states_merged_per_execution = merged.round() as u64;
             let merged_input_rows = narrower.output_facts.state_input_rows.map(|mut rows| {
                 rows.folded_rows_per_state = rows
@@ -2233,8 +2232,8 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     .times(emitted),
             );
             let out = EdgeStatistics {
-                rows: wider_states,
-                bytes: wider_states
+                rows: group_count,
+                bytes: group_count
                     .checked_mul(
                         merged_state_bytes
                             + state_row_bytes_beside_state(
@@ -2589,11 +2588,13 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // what the node holds: its output, or the values an exact aggregate
     // keeps per group when that is more. A computation that keeps nothing holds its
     // working memory while it runs.
-    let state = out.bytes.max(estimate.peak_memory_bytes());
+    // A chain's or window merge's window holds the groups its rows reach.
+    let reached = |bytes: u64| (bytes as f64 * window_group_share).round() as u64;
+    let state = reached(out.bytes.max(estimate.peak_memory_bytes()));
     // The output being built, its states still open: what a query-time
     // build holds while it runs, and the newest window an ingestion-time
     // view keeps besides its sealed ones.
-    let open_state = open_output_bytes.map_or(state, |open| state.max(open));
+    let open_state = open_output_bytes.map_or(state, |open| state.max(reached(open)));
     // One output's bytes in a stored view's files: its rows at the measured
     // file bytes per state's row, else its decoded bytes (`state`). Only an
     // output of states has them; raw rows kept at ingestion do not.
@@ -2601,7 +2602,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         Some(bytes)
             if outputs_states(&node.output_schema) && !raw_rows_materialized_at_ingestion =>
         {
-            (out.rows as f64 * bytes).round() as u64
+            (out.rows as f64 * window_group_share * bytes).round() as u64
         }
         _ => state,
     };

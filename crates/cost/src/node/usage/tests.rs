@@ -5903,10 +5903,9 @@ fn auth_data_unsampled() -> DataWorkload {
 /// T6. A window holds a state only for the groups its rows reach: a 10 s
 /// window of `auth` (rows at random, no sample interval) holds 100,000
 /// rows over its 100,000 (host, user) groups, of which 100,000 · (1 −
-/// e^−1) = 63,212 appear (`expected_distinct_values`). So the chain's
-/// window is 63,212 states (what its readers read), it emits 6,321.2 states
-/// per second, not 10,000, and keeps its 60 sealed windows and the one
-/// being built.
+/// e^−1) = 63,212 appear (`expected_distinct_values`). So the chain emits
+/// 6,321.2 states per second, not 10,000, and keeps its 60 sealed windows
+/// and the one being built at 63,212 states each.
 #[test]
 fn a_chain_emits_and_keeps_states_only_for_the_groups_its_windows_reach() {
     let settings = CostInputs::default();
@@ -5925,20 +5924,15 @@ fn a_chain_emits_and_keeps_states_only_for_the_groups_its_windows_reach() {
         &settings,
     )
     .unwrap();
-    assert_eq!(
-        usage.output_facts.statistics.rows, 63_212,
-        "the groups reached"
-    );
-    assert_eq!(
-        usage.output_facts.window_groups.map(|groups| groups.groups),
-        Some(100_000)
-    );
+    // Its readers read every group's state per window (the measured merge
+    // prices were fitted on those counts); its memory holds those reached.
+    assert_eq!(usage.output_facts.statistics.rows, 100_000, "the groups");
     assert!(
         usage.cost.detail.contains("6321.2 states emitted"),
         "{}",
         usage.cost.detail
     );
-    let window_bytes = usage.output_facts.statistics.bytes as f64;
+    let window_bytes = usage.output_facts.statistics.bytes as f64 * -(-1.0_f64).exp_m1();
     assert_close(
         usage.cost.memory_and_disk.average_memory_bytes,
         61.0 * window_bytes,
@@ -5970,17 +5964,24 @@ fn a_chain_over_periodic_series_reaches_rows_over_groups_of_them() {
             &settings,
         )
         .unwrap()
-        .output_facts
-        .statistics
-        .rows
+        .cost
+        .detail
     };
-    assert_eq!(emitted(&auth_data(true)), 100_000);
+    assert!(
+        emitted(&auth_data(true)).contains("10000.0 states emitted"),
+        "{}",
+        emitted(&auth_data(true))
+    );
     let mut sparse = auth_data(true);
     for facts in sparse.sources.values_mut() {
         facts.series_count = Some(100_000);
         facts.sample_interval = Some(asap_types::workload::DurationMs(15_000));
     }
-    assert_eq!(emitted(&sparse), 66_667);
+    assert!(
+        emitted(&sparse).contains("6666.7 states emitted"),
+        "{}",
+        emitted(&sparse)
+    );
 }
 
 /// T6. A dense chain is unchanged: 1,000 series at 1 Hz put 10,000 rows in
