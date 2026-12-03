@@ -36,7 +36,7 @@ minutes in a debug build.
 asap_planner (--workload <file>)... --run-until stage0|stage1_pass1|stage1_pass2|stage2|stage3
   [--format text|json] [--verbose] [--out <file>] [--sql-catalog-table <json>]...
   [--cost-inputs <file>] [--deployment-capabilities <file>]
-  [--ignore-accuracy-guarantees] [--plan-file <file>]
+  [--measured-accuracy <file>] [--ignore-accuracy-guarantees] [--plan-file <file>]
 ```
 
 | Option | Meaning |
@@ -49,6 +49,7 @@ asap_planner (--workload <file>)... --run-until stage0|stage1_pass1|stage1_pass2
 | `--sql-catalog-table <json>` | One SQL table a SQL workload reads, as `{"name", "columns": [{"name", "type", "nullable"}], "time_index"}`. Repeat it per table. |
 | `--cost-inputs <file>` | The cost model and its costs (`CostInputs` JSON). The files in `tools/dag-viewer/cost-inputs/` are ready to use. Without it, the built-in usage-over-time model is used. Stage 3 costs only usage-over-time models (`aws-fargate-us-east-1.json` is one); a provisioned- or cluster-capacity model ends Stage 3 with an `UnsupportedCostModel` error. |
 | `--deployment-capabilities <file>` | What the deployment can do, e.g. `{"raw_data_retained": true, "query_time_results_retained": false}`. Set it to match your deployment; see [Deployment capabilities](#deployment-capabilities). |
+| `--measured-accuracy <file>` | Measured sketch accuracy (`MeasuredSketchAccuracy` JSON): per sketch configuration and statistic, the error not exceeded except with each recorded failure probability. Pass 2 uses it before a sketch's theoretical guarantee. `crates/accuracy/measured/hll_distinct.json` holds HLL's measured relative error per value at each precision 12..=18; without a table HLL has no guarantee with a known failure probability and is pruned under an accuracy target. |
 | `--ignore-accuracy-guarantees` | Accept candidates without an accuracy guarantee. By default each query's accuracy requirement is enforced. |
 | `--plan-file <file>` | Also write the plan Stage 3 selects to this file, as `InstallablePlan` JSON; needs `--run-until stage3`. See [Write a plan file](#write-a-plan-file). |
 
