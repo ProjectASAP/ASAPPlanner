@@ -303,7 +303,10 @@ fn a_variance_readout_fits_only_the_sum_of_squared_deviations() {
     assert!(memo
         .find_or_add_group(finalize_variance(moments, None))
         .is_err());
-    let sum = add(&mut memo, state(FieldDataType::exact(ExactKind::Sum), last_5m));
+    let sum = add(
+        &mut memo,
+        state(FieldDataType::exact(ExactKind::Sum), last_5m),
+    );
     assert!(memo
         .find_or_add_group(finalize_variance(
             sum,

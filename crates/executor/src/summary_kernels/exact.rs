@@ -1,9 +1,10 @@
 //! Exact summary state identified by Planner family, independent of keyed layout.
 use super::increase::IncreaseAccumulator;
+use super::moments::Moments;
 use crate::summary_kernels::traits::{aggregate_core_object_methods, downcast_peer};
 use crate::AggregateCore;
 use planner_types::ir::schema::FieldDataType as SummaryFamilyType;
-use planner_types::summary_type::{CounterReadout, ExactKind, ExactParams};
+use planner_types::summary_type::{CounterReadout, ExactKind, ExactParams, VarianceReadout};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -25,6 +26,9 @@ pub(crate) enum ScalarState {
     /// PromQL `irate`: the last two samples, `(time, value)`, the newer
     /// second. Samples arrive in increasing time.
     LastTwoSamples([Option<(i64, f64)>; 2]),
+    /// A standard deviation's or variance's count, mean and sum of squared
+    /// deviations.
+    SumOfSquaredDeviations(Moments),
 }
 
 /// Both the family and population layout survive persistence. One counter
@@ -85,6 +89,10 @@ pub struct ExactEvaluation {
     /// `None` for every other state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counter_readout: Option<CounterReadout>,
+    /// For a `SumOfSquaredDeviations` state, which variance or standard
+    /// deviation it reads; `None` for every other state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variance_readout: Option<VarianceReadout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookback_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -98,11 +106,13 @@ fn is_zero(ms: &i64) -> bool {
 impl ExactAccumulator {
     /// Read one population. An empty MIN/MAX population reads as `None`.
     /// `range_ms` extrapolates a counter to that evaluation range, read as
-    /// `counter_readout`.
+    /// `counter_readout`; a sum of squared deviations is read as
+    /// `variance_readout`.
     pub fn evaluation(
         &self,
         statistic: ExactKind,
         counter_readout: Option<CounterReadout>,
+        variance_readout: Option<VarianceReadout>,
         range_ms: Option<(i64, i64)>,
         key: Option<&[String]>,
     ) -> Result<Option<f64>, Error> {
@@ -114,7 +124,7 @@ impl ExactAccumulator {
             (None, None) => &self.scalar,
             _ => return Err("evaluation population differs from installed layout".into()),
         };
-        state.evaluation(counter_readout, range_ms)
+        state.evaluation(counter_readout, variance_readout, range_ms)
     }
 
     /// The earliest sample time of a counter state, over
@@ -172,6 +182,10 @@ impl ExactAccumulator {
             SummaryFamilyType::ExactAggregate(K::IRate, P::IRate) => {
                 ScalarState::LastTwoSamples([None; 2])
             }
+            SummaryFamilyType::ExactAggregate(
+                K::SumOfSquaredDeviations,
+                P::SumOfSquaredDeviations,
+            ) => ScalarState::SumOfSquaredDeviations(Moments::default()),
             _ => return Err(format!("unsupported exact Planner family: {family:?}")),
         };
         Ok(Self {
@@ -284,17 +298,34 @@ impl ScalarState {
                     *older = newer.replace((timestamp_ms, value));
                 }
             }
+            ScalarState::SumOfSquaredDeviations(moments) => moments.add(value),
         }
     }
 
     /// The population's value; `range_ms` extrapolates a counter, read as
-    /// `counter_readout` (a counter needs one). An empty MIN/MAX reads as
-    /// `None`.
+    /// `counter_readout` (a counter needs one); a sum of squared deviations
+    /// is read as `variance_readout` (it needs one, and no other state
+    /// takes one). An empty MIN/MAX reads as `None`, as does a variance
+    /// with no value or a sample variance with one (SQL's NULL).
     pub(crate) fn evaluation(
         &self,
         counter_readout: Option<CounterReadout>,
+        variance_readout: Option<VarianceReadout>,
         range_ms: Option<(i64, i64)>,
     ) -> Result<Option<f64>, Error> {
+        if let ScalarState::SumOfSquaredDeviations(moments) = self {
+            let readout = variance_readout
+                .ok_or("a sum of squared deviations is read with a variance readout")?;
+            let variance = moments.variance(readout.population());
+            return Ok(if readout.standard_deviation() {
+                variance.map(f64::sqrt)
+            } else {
+                variance
+            });
+        }
+        if variance_readout.is_some() {
+            return Err("only a sum of squared deviations takes a variance readout".into());
+        }
         match self {
             ScalarState::Sum {
                 sum, compensation, ..
@@ -313,6 +344,7 @@ impl ScalarState {
                 Ok(super::increase::instant_rate(*previous, *last))
             }
             ScalarState::LastTwoSamples(_) => Err("irate population lacks two samples".into()),
+            ScalarState::SumOfSquaredDeviations(_) => unreachable!("read above"),
         }
     }
 
@@ -423,6 +455,9 @@ fn merge_scalar(left: &ScalarState, right: &ScalarState) -> Result<ScalarState, 
         (ScalarState::LastTwoSamples(_), ScalarState::LastTwoSamples(_)) => {
             return Err("irate states do not merge".into())
         }
+        (ScalarState::SumOfSquaredDeviations(a), ScalarState::SumOfSquaredDeviations(b)) => {
+            ScalarState::SumOfSquaredDeviations(a.merge(b).ok_or("exact count overflow")?)
+        }
         _ => return Err("exact scalar state families differ".into()),
     })
 }
@@ -495,7 +530,9 @@ mod tests {
         state.update(None, f64::INFINITY, 0);
         state.update(None, 1.0, 0);
         assert_eq!(
-            state.evaluation(ExactKind::Sum, None, None, None, None).unwrap(),
+            state
+                .evaluation(ExactKind::Sum, None, None, None, None)
+                .unwrap(),
             Some(f64::INFINITY)
         );
         state.update(None, f64::NEG_INFINITY, 0);
@@ -681,7 +718,10 @@ mod tests {
 
     // Adversarial data, a mean of 1e9 and a variance of 1/3, built in four
     // tumbling windows and merged: every readout matches the exact variance
-    // (integer arithmetic) to 1e-9. The naive formula over the same values,
+    // (integer arithmetic) to 1e-6. Welford's relative error grows as
+    // ε · mean / σ (here 2.2e-16 · 1.7e9 ≈ 4e-7: each deviation is taken
+    // from a mean rounded to its ulp, 1.2e-7), the same as the raw
+    // `Aggregate`'s, which updates alike. The naive formula over the same values,
     // (Σx² − (Σx)²/n) / (n − 1), even with compensated sums, is off by more
     // than 1%: Σx² is about 1e22, so its rounding alone swamps n · 1/3.
     #[test]
@@ -708,8 +748,8 @@ mod tests {
                     VarianceReadout::SampleStdDev,
                 )
             };
-            assert_close(read(&state, variance).unwrap(), exact, 1e-9, "variance");
-            assert_close(read(&state, stddev).unwrap(), exact.sqrt(), 1e-9, "stddev");
+            assert_close(read(&state, variance).unwrap(), exact, 1e-6, "variance");
+            assert_close(read(&state, stddev).unwrap(), exact.sqrt(), 1e-6, "stddev");
         }
         let (mut sum, mut sum_compensation) = (0.0, 0.0);
         let (mut squares, mut squares_compensation) = (0.0, 0.0);

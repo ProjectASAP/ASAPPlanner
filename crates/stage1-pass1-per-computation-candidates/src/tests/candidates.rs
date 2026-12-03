@@ -60,6 +60,7 @@ fn exact_accumulator_is_a_state_group_and_a_finalize() {
     let finalize = Operator::ASAP(ASAPOp::FinalizeExactAccumulator {
         child: state,
         counter_readout: None,
+        variance_readout: None,
     });
     let finalize_groups = groups_where(&memo, |e| *e == finalize);
     assert!(candidates_of(&memo, s).iter().any(|c| {

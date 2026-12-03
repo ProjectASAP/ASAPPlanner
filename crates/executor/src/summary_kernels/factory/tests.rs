@@ -131,7 +131,7 @@ fn exact_accumulators_take_non_finite_values_as_promql_does() {
             .downcast_ref::<crate::summary_kernels::exact::ExactAccumulator>()
             .expect("an exact state");
         exact
-            .evaluation(kind, None, None, None)
+            .evaluation(kind, None, None, None, None)
             .map_err(|error| error.to_string())
     };
     let (inf, nan) = (f64::INFINITY, f64::NAN);

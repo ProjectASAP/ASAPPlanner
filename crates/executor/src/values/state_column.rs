@@ -5,6 +5,7 @@ use super::mapped_states::{
 };
 use crate::summary_kernels::exact::{ExactAccumulator, ScalarState};
 use crate::summary_kernels::increase::IncreaseAccumulator;
+use crate::summary_kernels::moments::Moments;
 use crate::AggregateCore;
 use arrow::buffer::BooleanBuffer;
 use planner_types::ir::schema::FieldDataType;
@@ -41,7 +42,8 @@ pub(crate) enum StateStorage {
     /// One kernel object per state: sketches, and states read from rows.
     Objects(Vec<Arc<dyn AggregateCore>>),
     /// One fixed-size numeric record per state, for an exact accumulator
-    /// (sum, count, min, max, rate, increase) of one population: one
+    /// (sum, count, min, max, rate, increase, sum of squared deviations) of
+    /// one population: one
     /// contiguous buffer, no allocation per state.
     Exact(ExactRecords),
     /// Sketch states in their view layout, read through read-only views
@@ -69,6 +71,8 @@ pub(crate) enum ExactRecords {
     Counter(Optional<IncreaseAccumulator>),
     /// irate: the last two samples.
     LastTwoSamples(Box<[LastTwoSamples]>),
+    /// A variance's count, mean and sum of squared deviations.
+    SumOfSquaredDeviations(Box<[Moments]>),
     /// Records of any exact kind in their view layout, in bytes something
     /// outside the run holds ([`StateColumn::from_views`]).
     Mapped(MappedRecords),
@@ -173,6 +177,15 @@ impl ExactRecords {
                     })
                     .collect(),
             ),
+            ExactKind::SumOfSquaredDeviations => Self::SumOfSquaredDeviations(
+                states
+                    .into_iter()
+                    .map(|state| match state {
+                        ScalarState::SumOfSquaredDeviations(moments) => moments,
+                        _ => wrong(),
+                    })
+                    .collect(),
+            ),
         }
     }
 
@@ -192,6 +205,9 @@ impl ExactRecords {
             Self::Max(records) => ScalarState::Max(records.get(index)),
             Self::Counter(records) => ScalarState::Counter(records.get(index)),
             Self::LastTwoSamples(records) => ScalarState::LastTwoSamples(records[index]),
+            Self::SumOfSquaredDeviations(records) => {
+                ScalarState::SumOfSquaredDeviations(records[index])
+            }
             Self::Mapped(records) => records.get(index),
         }
     }
@@ -204,6 +220,7 @@ impl ExactRecords {
             Self::Min(records) | Self::Max(records) => records.values.len(),
             Self::Counter(records) => records.values.len(),
             Self::LastTwoSamples(records) => records.len(),
+            Self::SumOfSquaredDeviations(records) => records.len(),
             Self::Mapped(records) => records.len(),
         }
     }
@@ -216,6 +233,7 @@ impl ExactRecords {
             Self::Min(records) | Self::Max(records) => records.memory_bytes(),
             Self::Counter(records) => records.memory_bytes(),
             Self::LastTwoSamples(records) => std::mem::size_of_val(&**records),
+            Self::SumOfSquaredDeviations(records) => std::mem::size_of_val(&**records),
             // Held outside the run; `StateColumn::from_views` sizes them.
             Self::Mapped(_) => 0,
         }

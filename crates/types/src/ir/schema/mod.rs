@@ -163,6 +163,7 @@ impl FieldDataType {
             ExactKind::Max => ExactParams::Max,
             ExactKind::Counter => ExactParams::Counter,
             ExactKind::IRate => ExactParams::IRate,
+            ExactKind::SumOfSquaredDeviations => ExactParams::SumOfSquaredDeviations,
         };
         FieldDataType::ExactAggregate(kind, params)
     }

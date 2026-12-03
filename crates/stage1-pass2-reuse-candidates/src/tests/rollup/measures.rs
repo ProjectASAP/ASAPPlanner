@@ -141,11 +141,7 @@ fn a_coarse_sum_of_squared_deviations_merges_the_finer_states_by_its_keys() {
         query(memo, finalized, Some(AccuracyTarget::exact()));
         state
     };
-    let fine = state_read_as(
-        &mut memo,
-        vec![2, 3],
-        VarianceReadout::PopulationVariance,
-    );
+    let fine = state_read_as(&mut memo, vec![2, 3], VarianceReadout::PopulationVariance);
     let coarse = state_read_as(&mut memo, vec![2], VarianceReadout::PopulationStdDev);
     let logical = pass2(memo, &[entry(60_000), entry(60_000)]);
     let rollups: Vec<_> = candidates_of(&logical.memo, coarse)

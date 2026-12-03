@@ -11,6 +11,7 @@ use crate::operators::common::{row_chunks, Workspace};
 use crate::operators::group_table::GroupTable;
 use crate::operators::{Kind, Operator};
 use crate::runtime::{Cooperative, Input, RunContext};
+use crate::summary_kernels::moments::Moments;
 use crate::values::arrow_columns::float64_array;
 use crate::values::arrow_columns::{self, ColumnDepth};
 use crate::values::{Batch, SchemaRef, Value};
@@ -22,37 +23,6 @@ use planner_types::ir::schema::{DataType, FieldDataType};
 
 fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
-}
-
-/// Welford's running count, mean and sum of squared deviations from the
-/// mean (its M2), as Prometheus `stddev`/`stdvar` and DataFusion's variance
-/// update them: the same operations, so the same rounding. The values 1, 2
-/// and 4 give count 3, mean 7/3 and a sum of squared deviations of 14/3.
-#[derive(Clone, Copy, Default)]
-struct Moments {
-    count: u64,
-    mean: f64,
-    sum_squared_deviations: f64,
-}
-
-impl Moments {
-    fn add(&mut self, value: f64) {
-        self.count += 1;
-        let delta = value - self.mean;
-        self.mean += delta / self.count as f64;
-        self.sum_squared_deviations += delta * (value - self.mean);
-    }
-
-    /// The variance over n (`population`) or n - 1; `None` with no value,
-    /// or one value of a sample. 1, 2 and 4: 14/9, or 7/3 for a sample.
-    fn variance(&self, population: bool) -> Option<f64> {
-        let divisor = if population {
-            self.count
-        } else {
-            self.count.saturating_sub(1)
-        };
-        (divisor > 0).then(|| self.sum_squared_deviations / divisor as f64)
-    }
 }
 
 /// DataFusion's `corr` state, Welford's update over pairs: the count, both

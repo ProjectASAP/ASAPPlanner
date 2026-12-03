@@ -299,6 +299,9 @@ fn a_sum_of_squared_deviations_skips_nulls_and_reads_sql_nulls() {
                 offset_ms: 0,
             }),
         )
+        .unwrap()
+        // As the Planner types a variance of a nullable column.
+        .with_nullable_value()
         .unwrap();
         let mut rows: Vec<(String, Value)> = run(evaluation, states.clone())
             .iter()

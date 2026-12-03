@@ -334,16 +334,24 @@ impl Operator {
             DataType::Float64
         };
         // A state-only row represents the global population. Its extrema may
-        // be empty, just like an ordinary ungrouped MIN/MAX aggregate.
-        let nullable = fields.len() == 1
-            && matches!(
-                fields[state].dtype,
-                SummaryFamilyType::ExactAggregate(
-                    planner_types::summary_type::ExactKind::Min
-                        | planner_types::summary_type::ExactKind::Max,
-                    _
-                )
-            );
+        // be empty, just like an ordinary ungrouped MIN/MAX aggregate. A
+        // sample variance is NULL with fewer than two values (SQL), in any
+        // group; a population one only with none ([`Self::with_nullable_value`]).
+        let sample_variance = matches!(
+            &query,
+            SummaryEvaluation::Exact(evaluation)
+                if evaluation.variance_readout.is_some_and(|readout| !readout.population())
+        );
+        let nullable = sample_variance
+            || fields.len() == 1
+                && matches!(
+                    fields[state].dtype,
+                    SummaryFamilyType::ExactAggregate(
+                        planner_types::summary_type::ExactKind::Min
+                            | planner_types::summary_type::ExactKind::Max,
+                        _
+                    )
+                );
         fields[state] = result_field("value", result_type, nullable);
         Ok(Self {
             kind: Kind::Evaluation { state, query },
@@ -354,7 +362,7 @@ impl Operator {
 }
 /// Whether a per-group build of `family` takes values of `dtype`: every
 /// family takes Float64; an exact count any type (it counts values); an
-/// exact sum, min or max also Int64 (SQL integer columns; each value as its
+/// exact sum, min, max or sum of squared deviations also Int64 (SQL integer columns; each value as its
 /// exact Float64, refused beyond ±2^53); a sketch also takes Int64 (a numeric sketch as its exact Float64, a
 /// distinct count as an integer item); a distinct count (KMV, HLL) also
 /// takes Utf8, and UnivMon Utf8 and Bool.
@@ -364,7 +372,10 @@ fn accepts_update_type(family: &SummaryFamilyType, dtype: &DataType) -> bool {
         return match family {
             SummaryFamilyType::ExactAggregate(ExactKind::Count, _) => true,
             SummaryFamilyType::ExactAggregate(
-                ExactKind::Sum | ExactKind::Min | ExactKind::Max,
+                ExactKind::Sum
+                | ExactKind::Min
+                | ExactKind::Max
+                | ExactKind::SumOfSquaredDeviations,
                 _,
             ) => matches!(dtype, DataType::Float64 | DataType::Int64),
             _ => *dtype == DataType::Float64,
@@ -397,6 +408,27 @@ impl Operator {
         let mut fields = self.output.fields.clone();
         let nullable = fields[*state].nullable;
         fields[*state] = result_field("value", DataType::Int64, nullable);
+        self.output = schema(fields);
+        Ok(self)
+    }
+}
+
+impl Operator {
+    /// This exact evaluation with a nullable value, where the Planner types
+    /// it so: a population variance over a nullable SQL column is NULL for a
+    /// group whose values are all NULL.
+    pub fn with_nullable_value(mut self) -> Result<Self, Error> {
+        let Kind::Evaluation {
+            state,
+            query: SummaryEvaluation::Exact(_),
+        } = &self.kind
+        else {
+            return Err(invalid(
+                "a nullable exact value requires an exact evaluation",
+            ));
+        };
+        let mut fields = self.output.fields.clone();
+        fields[*state].nullable = true;
         self.output = schema(fields);
         Ok(self)
     }
@@ -1473,7 +1505,11 @@ fn evaluate_states(
             ));
         }
         match record
-            .evaluation(evaluation.counter_readout, range_ms)
+            .evaluation(
+                evaluation.counter_readout,
+                evaluation.variance_readout,
+                range_ms,
+            )
             .map_err(|e| Error::Operator(e.to_string()))?
         {
             // An Int64 sum, min or max (`with_whole_exact_value`): its

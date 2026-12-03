@@ -2783,6 +2783,7 @@ fn a_finalize_charges_each_group_its_measured_time() {
     let finalize = node(Payload::ASAP(ASAPOp::FinalizeExactAccumulator {
         child: 0,
         counter_readout: None,
+        variance_readout: None,
     }));
     let usage = node_resource_usage_and_cost(
         &finalize,
@@ -3787,6 +3788,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
     let finalize = node(Payload::ASAP(ASAPOp::FinalizeExactAccumulator {
         child: 0,
         counter_readout: None,
+        variance_readout: None,
     }));
     check(
         "FinalizeExactAccumulator",

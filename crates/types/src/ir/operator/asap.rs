@@ -17,7 +17,9 @@ use crate::ir::schema::aggregate_schema::{aggregate_output, OutputColumnSource};
 use crate::ir::schema::{ColumnId, DataType, Field, FieldDataType, Schema};
 use crate::ir::SchemaDerivationError;
 use crate::summary_type::SummaryTypeCapability;
-use crate::summary_type::{CounterReadout, SketchStatistic, SummaryInputExpr, SummaryUpdate};
+use crate::summary_type::{
+    CounterReadout, SketchStatistic, SummaryInputExpr, SummaryUpdate, VarianceReadout,
+};
 
 /// Why an ASAP operator cannot be used yet.
 pub const UNIMPLEMENTED_ASAP_OP: &str =
@@ -54,6 +56,12 @@ pub enum ASAPOp<C = Rc<OperatorNode>> {
         /// counter state answers both; `None` for every other state.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         counter_readout: Option<CounterReadout>,
+        /// For a [`SumOfSquaredDeviations`](crate::summary_type::ExactKind::SumOfSquaredDeviations)
+        /// state, which value it reads (sample or population variance or
+        /// standard deviation), so one state answers all four; `None` for
+        /// every other state.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variance_readout: Option<VarianceReadout>,
     },
     /// Maintain the full declared population, including membership changes.
     MaintainPopulation {
@@ -216,9 +224,11 @@ impl<C> ASAPOp<C> {
             FinalizeExactAccumulator {
                 child,
                 counter_readout,
+                variance_readout,
             } => FinalizeExactAccumulator {
                 child: f(child),
                 counter_readout: *counter_readout,
+                variance_readout: *variance_readout,
             },
             MaintainPopulation { child, population } => MaintainPopulation {
                 child: f(child),
@@ -374,10 +384,16 @@ impl<I: OperatorInput> ASAPOp<I> {
             FinalizeExactAccumulator {
                 child,
                 counter_readout,
+                variance_readout,
             } => {
                 // A rollup finalizes as the coarse build it stands for.
                 if let Some((build, schema)) = rolled_up_build(child) {
-                    return finalized_schema(Some(&build), &schema, *counter_readout);
+                    return finalized_schema(
+                        Some(&build),
+                        &schema,
+                        *counter_readout,
+                        *variance_readout,
+                    );
                 }
                 // The windows a `TimeRange` over a chain selects, merged,
                 // finalize as the chain's build over that range.
@@ -385,6 +401,7 @@ impl<I: OperatorInput> ASAPOp<I> {
                     summary_build(child).as_ref(),
                     child.schema(),
                     *counter_readout,
+                    *variance_readout,
                 )?
             }
             MaintainPopulation { child, .. } => child.schema().clone(),
@@ -601,6 +618,7 @@ impl<I: OperatorInput> ASAPOp<I> {
             FinalizeExactAccumulator {
                 child,
                 counter_readout,
+                variance_readout,
             } => {
                 needs_state(child, "FinalizeExactAccumulator")?;
                 if child
@@ -613,14 +631,16 @@ impl<I: OperatorInput> ASAPOp<I> {
                         "FinalizeExactAccumulator requires exact accumulator state".into(),
                     ));
                 }
-                // A counter state is read as `rate` or `increase`; no other
-                // exact state takes a counter readout.
+                // A counter state is read as `rate` or `increase`, a sum of
+                // squared deviations as a variance or standard deviation;
+                // no other exact state takes a readout.
                 if child.schema().fields.iter().any(|f| {
                     matches!(&f.dtype, FieldDataType::ExactAggregate(kind, _)
-                        if kind.measure(None, *counter_readout).is_none())
+                        if kind.measure(None, *counter_readout, *variance_readout).is_none())
                 }) {
                     return Err(SchemaDerivationError::InvalidScalarSignature(
-                        "a counter state's finalize needs a counter readout, and only it takes one"
+                        "a counter state's finalize needs a counter readout, a sum of squared \
+                         deviations' a variance readout, and no other state takes one"
                             .into(),
                     ));
                 }
@@ -882,20 +902,21 @@ fn chain_schema(
 
 /// The exact `Aggregate` that finalizing the state `build` builds (a
 /// `SummaryAgg` or `SummaryTumblingWindowChain` of an exact summary type)
-/// with `counter_readout` computes, over the build's input: the build's
+/// with `counter_readout` or `variance_readout` computes, over the build's input: the build's
 /// reduction, one unnamed measure (the kind's [`ExactKind::measure`] of the
 /// column the build reads, `None` for an input that is no column), filtered
 /// by the build's filter. For a chain it is the aggregate of one window,
 /// whose value column a finalize outputs. `Ok(None)` for any other build.
-/// Errors when the build's column does not resolve, or when
-/// `counter_readout` does not fit the kind (a counter needs one, any other
-/// kind takes none). Example: finalizing `SummaryAgg[Counter](m[5m])` with
+/// Errors when the build's column does not resolve, or when a readout
+/// does not fit the kind (a counter needs a counter readout, a sum of
+/// squared deviations a variance readout, any other kind takes none). Example: finalizing `SummaryAgg[Counter](m[5m])` with
 /// `CounterReadout::Rate` computes `Aggregate(Rate)` over `m[5m]`.
 ///
 /// [`ExactKind::measure`]: crate::summary_type::ExactKind::measure
 pub(crate) fn finalized_aggregate<J: OperatorInput>(
     build: &ASAPOp<J>,
     counter_readout: Option<CounterReadout>,
+    variance_readout: Option<VarianceReadout>,
 ) -> Result<Option<NonASAPOp<J>>, SchemaDerivationError> {
     let (ASAPOp::SummaryAgg {
         child: source,
@@ -922,11 +943,15 @@ pub(crate) fn finalized_aggregate<J: OperatorInput>(
         ),
         _ => None,
     };
-    let measure = kind.measure(column, counter_readout).ok_or_else(|| {
-        SchemaDerivationError::InvalidScalarSignature(
-            "an exact state's finalize reads a counter readout only from a counter".into(),
-        )
-    })?;
+    let measure = kind
+        .measure(column, counter_readout, variance_readout)
+        .ok_or_else(|| {
+            SchemaDerivationError::InvalidScalarSignature(
+                "an exact state's finalize reads a counter readout only from a counter, and a \
+                 variance readout only from a sum of squared deviations"
+                    .into(),
+            )
+        })?;
     Ok(Some(NonASAPOp::Aggregate {
         child: source.clone(),
         reduction: reduction.clone(),
@@ -942,14 +967,16 @@ pub(crate) fn finalized_aggregate<J: OperatorInput>(
 /// The schema `FinalizeExactAccumulator` derives over state of
 /// `state_schema` that `build` (the state's `SummaryAgg`, if any) builds:
 /// each exact aggregate replaced by the value it finalizes to
-/// ([`finalized_aggregate`]), a counter state read as `counter_readout`.
+/// ([`finalized_aggregate`]), a counter state read as `counter_readout`, a
+/// sum of squared deviations as `variance_readout`.
 fn finalized_schema<J: OperatorInput>(
     build: Option<&ASAPOp<J>>,
     state_schema: &Schema,
     counter_readout: Option<CounterReadout>,
+    variance_readout: Option<VarianceReadout>,
 ) -> Result<Schema, SchemaDerivationError> {
     let aggregate = build
-        .map(|build| finalized_aggregate(build, counter_readout))
+        .map(|build| finalized_aggregate(build, counter_readout, variance_readout))
         .transpose()?
         .flatten();
     let value_result = match &aggregate {
