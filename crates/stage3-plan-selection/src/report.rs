@@ -310,6 +310,9 @@ fn shortfalls_in_words(shortfalls: &[crate::ClusterLimitShortfall]) -> String {
                 ClusterLimit::QueryLatencyMs { query } => {
                     (format!("query {} latency", query + 1), " ms")
                 }
+                ClusterLimit::GroupLatencyMs { group } => {
+                    (format!("group {} summed latency", group + 1), " ms")
+                }
             };
             format!(
                 "{name}: the least any plan needs is {:.6}{unit}, the limit is {}{unit} ({:?})",

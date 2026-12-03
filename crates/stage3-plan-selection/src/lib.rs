@@ -42,7 +42,7 @@ use asap_types::stages::{
     MemoGroupId, OriginOfCandidateForMemoGroup, PhysicalASAPMemoCandidates, PruneReason,
     PrunedCandidate,
 };
-use asap_types::workload::{DataWorkload, QueryWorkloadEntry};
+use asap_types::workload::{DataWorkload, GroupLatencyBound, QueryWorkloadEntry};
 
 use crate::cost::{execution_costs, execution_quantities, Quantity};
 use crate::milp::model::cluster::{
@@ -67,7 +67,10 @@ pub use report::{
 /// selected edges, each node's `selected_physical_candidate` set and each
 /// materialized view node's `view_coverage` from its memo group
 /// (`asap_types::plan::view_coverage`).
-/// `entries[q]` is query `q`'s workload entry; `data` the data workload
+/// `entries[q]` is query `q`'s workload entry; `group_latency_bounds` the
+/// workload's bounds on groups' summed latency (cost model 3's
+/// `lowest_mean_latency` enforces them; cost model 1 does not, as it does
+/// not enforce `max_latency_ms`); `data` the data workload
 /// with its bounds. `final_results_cache` is whether the deployment's data
 /// plane caches final query results (`DeploymentCapabilities::final_results_cache`):
 /// when it does, a range evaluation repeating on its step grid retains its
@@ -80,6 +83,7 @@ pub use report::{
 pub fn select_plan(
     physical: &PhysicalASAPMemoCandidates,
     entries: &[QueryWorkloadEntry],
+    group_latency_bounds: &[GroupLatencyBound],
     data: &DataWorkload,
     cost_inputs: &CostInputs,
     final_results_cache: FinalResultsCache,
@@ -286,6 +290,7 @@ pub fn select_plan(
                 limits,
                 cost_inputs,
                 data,
+                group_latency_bounds,
                 feasible_plan,
             })
             .map_err(|error| match error {

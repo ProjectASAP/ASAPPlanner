@@ -28,6 +28,7 @@ fn workload(language: QueryLanguage, query: &str) -> PlanningWorkload {
                 range_evaluation: None,
             }]),
             repeating_queries: None,
+            group_latency_bounds: Vec::new(),
         },
         data_workload: Some(DataWorkload {
             arrival: DataArrival::Unknown,

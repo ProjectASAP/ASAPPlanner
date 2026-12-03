@@ -18,7 +18,7 @@ use asap_types::ir::{OperatorNode, QueryRoot};
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAG;
 use asap_types::stages::SearchSpacePruning;
 use asap_types::stages::{LogicalASAPMemoCandidates, Memo, PhysicalASAPMemoCandidates};
-use asap_types::workload::{DataWorkload, QueryWorkloadEntry};
+use asap_types::workload::{DataWorkload, GroupLatencyBound, QueryWorkloadEntry};
 
 use crate::models::PlanningModels;
 use crate::pass::{OptimizationInput, OptimizationPass, OptimizeError, PlanOutput};
@@ -138,16 +138,27 @@ pub struct PlanningRun {
 }
 
 /// Run the planning stages over the frontends' `roots` (query `i` is
-/// `roots[i]`, with workload entry `entries[i]`). Only a Stage 0 or Pass 1
-/// failure is an error; a failed selection is reported in the run.
+/// `roots[i]`, with workload entry `entries[i]`), Stage 3 under
+/// `group_latency_bounds` (`QueryWorkload::group_latency_bounds`). Only a
+/// Stage 0 or Pass 1 failure is an error; a failed selection is reported
+/// in the run.
 pub fn run_planning(
     roots: Vec<QueryRoot>,
     entries: &[QueryWorkloadEntry],
+    group_latency_bounds: &[GroupLatencyBound],
     data: &DataWorkload,
     models: PlanningModels<'_>,
     settings: PlanSearchSettings,
 ) -> Result<PlanningRun, PerComputationCandidateError> {
-    run_planning_until(&roots, entries, data, models, settings, RunUntil::Stage3)
+    run_planning_until(
+        &roots,
+        entries,
+        group_latency_bounds,
+        data,
+        models,
+        settings,
+        RunUntil::Stage3,
+    )
 }
 
 /// [`run_planning`], stopped after the stage `until`: the stages after it
@@ -155,6 +166,7 @@ pub fn run_planning(
 pub fn run_planning_until(
     roots: &[QueryRoot],
     entries: &[QueryWorkloadEntry],
+    group_latency_bounds: &[GroupLatencyBound],
     data: &DataWorkload,
     models: PlanningModels<'_>,
     settings: PlanSearchSettings,
@@ -252,6 +264,7 @@ pub fn run_planning_until(
         let selection = select_plan(
             physical,
             entries,
+            group_latency_bounds,
             data,
             models.cost_inputs,
             models.deployment_capabilities.final_results_cache(),
@@ -315,6 +328,7 @@ impl OptimizationPass for Stage1ToStage3Pass {
         let run = run_planning(
             roots,
             &entries,
+            &workload.query_workload().group_latency_bounds,
             &data,
             input.models,
             PlanSearchSettings::default(),

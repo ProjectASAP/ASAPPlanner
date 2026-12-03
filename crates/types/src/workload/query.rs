@@ -576,6 +576,26 @@ pub struct QueryWorkload {
     pub query_batch: Option<Vec<BatchEntry>>,
     /// Queries that repeat on a fixed interval.
     pub repeating_queries: Option<Vec<RepeatingEntry>>,
+    /// Bounds on the summed latency of groups of queries evaluated in one
+    /// round (a SIL intent's `GROUP (q1, q2) LATENCY <= 15ms`); empty (the
+    /// default) for none. Only cost model 3's `lowest_mean_latency`
+    /// enforces them, as it does `max_latency_ms`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_latency_bounds: Vec<GroupLatencyBound>,
+}
+
+/// `Σ_{q ∈ query_indices} L_q ≤ max_latency_ms`: the queries' latencies
+/// (each its freshness wait plus its query execution) sum to at most the
+/// bound, which bounds their elapsed time when a round runs them one after
+/// another. JSON: `{"query_indices": [0, 1], "max_latency_ms": 15.0}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupLatencyBound {
+    /// The queries, as positions in [`QueryWorkload::entries`]; at least
+    /// one, each at most once.
+    pub query_indices: Vec<usize>,
+    /// The bound on their summed latency, in milliseconds.
+    pub max_latency_ms: f64,
 }
 
 impl QueryWorkload {
@@ -597,6 +617,21 @@ impl QueryWorkload {
     pub(crate) fn validate(&self) -> Result<(), WorkloadError> {
         for entry in self.entries() {
             validate_entry(&entry)?;
+        }
+        let queries = self.entries().count();
+        for (group, bound) in self.group_latency_bounds.iter().enumerate() {
+            let mut indices = bound.query_indices.clone();
+            indices.sort_unstable();
+            indices.dedup();
+            if indices.is_empty()
+                || indices.len() != bound.query_indices.len()
+                || indices.last().is_some_and(|&last| last >= queries)
+            {
+                return Err(WorkloadError::InvalidGroupLatencyQueries { group, queries });
+            }
+            if !bound.max_latency_ms.is_finite() || bound.max_latency_ms < 0.0 {
+                return Err(WorkloadError::InvalidLatency(bound.max_latency_ms));
+            }
         }
         Ok(())
     }
@@ -878,6 +913,7 @@ mod tests {
             language: QueryLanguage::PromQL,
             query_batch: None,
             repeating_queries: None,
+            group_latency_bounds: Vec::new(),
         }
     }
 

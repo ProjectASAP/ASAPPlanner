@@ -321,6 +321,7 @@ fn population_fixture_compiles_with_dynamic_identity() {
                 range_evaluation: None,
             }]),
             repeating_queries: None,
+            group_latency_bounds: Vec::new(),
         },
         data_workload: Some(DataWorkload::sampled_every(
             ["m".to_string()],

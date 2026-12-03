@@ -96,6 +96,17 @@ pub enum WorkloadError {
     /// finite.
     #[error("response latency must be finite and non-negative, got {0} ms")]
     InvalidLatency(f64),
+    /// Bad input: group latency bound `group` names no query, a query
+    /// twice, or a position past the workload's `queries`.
+    #[error(
+        "group latency bound {group} must name each of its queries once, by a position below {queries}"
+    )]
+    InvalidGroupLatencyQueries {
+        /// Its position in `group_latency_bounds`.
+        group: usize,
+        /// The workload's query count.
+        queries: usize,
+    },
     /// Bad input: a source's stream norm bound that is negative or not
     /// finite.
     #[error("a stream norm must be finite and non-negative, got {0}")]
@@ -184,6 +195,7 @@ mod tests {
                     predictability: Predictability::Predictable { known_at: None },
                     range_evaluation: None,
                 }]),
+                group_latency_bounds: Vec::new(),
             },
             data_workload: Some(DataWorkload {
                 arrival: DataArrival::Ingesting {
