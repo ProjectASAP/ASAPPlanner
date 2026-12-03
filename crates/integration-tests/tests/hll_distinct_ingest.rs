@@ -548,3 +548,46 @@ fn hll_chain_only_option_without_raw() {
     let (_, text) = selected.unwrap();
     assert!(keeps_hll_at_ingestion(&text), "{text}");
 }
+
+// ---------------------------------------------------------------------------
+// Part D: the ranking contract (`Limit` over a `Sort` of one estimate)
+// ---------------------------------------------------------------------------
+
+/// Q4: W1 ranked (`ORDER BY c DESC LIMIT 10`, the drill's q1) keeps its
+/// distinct-count estimates: neither the HLL nor the KMV `SummaryAgg` group
+/// is pruned by the metric rule, and the estimate's per-value δ is split
+/// over the 10,000 ranked hosts (δ 0.000005), not over the 10 output rows
+/// (0.005). Today: `MetricRule 4` on both.
+#[test]
+fn ranked_distinct_keeps_estimates() {
+    let ranked = workload(
+        sql(),
+        &[(
+            "SELECT host, count(DISTINCT value) AS c FROM flows \
+             WHERE ts > now() - INTERVAL '1 hour' GROUP BY host ORDER BY c DESC LIMIT 10",
+            10_000,
+        )],
+        0.05,
+        0.05,
+        30_000.0,
+        e6_x1_sources(),
+    );
+    let text = stages_text(&ranked, RunUntil::Pass2);
+    let pass2 = section(&text, PASS2);
+    for sketch in ["SummaryAgg HLL", "SummaryAgg KMV"] {
+        let block = group_block(pass2, sketch);
+        assert!(!block.contains("MetricRule"), "{block}");
+        assert!(!block.contains(", 0 kept"), "{block}");
+    }
+    let estimates: Vec<&str> = group_blocks(pass2, "SummaryEstimate \"Cardinality\"")
+        .into_iter()
+        .filter(|block| !block.contains("pruned  SummaryEstimate"))
+        .collect();
+    assert!(!estimates.is_empty(), "every estimate pruned:\n{pass2}");
+    for estimate in estimates {
+        assert!(
+            estimate.contains("requires=[Relative ≤ 0.05 (δ 0.000005)]"),
+            "{estimate}"
+        );
+    }
+}
