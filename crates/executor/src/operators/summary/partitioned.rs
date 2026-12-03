@@ -15,7 +15,7 @@ use crate::values::arrow_columns::text_dictionary_array;
 use arrow::array::{Int64Array, StringArray, TimestampMillisecondArray};
 use rayon::prelude::*;
 use std::collections::BinaryHeap;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::BuildHasher;
 
 /// Rows of input folded per round of partition tasks: memory is checked
 /// and cancellation seen after each.
@@ -104,9 +104,7 @@ fn row_hashes(batch: &Batch, groups: &[usize]) -> Result<Vec<u64>, Error> {
                 ColumnDepth::BatchColumn,
             );
             for (row, value) in values.iter().enumerate() {
-                let mut h = state.build_hasher();
-                value.key()?.hash(&mut h);
-                mix(row, h.finish());
+                mix(row, state.hash_one(value.key()?));
             }
         }
     }
@@ -119,7 +117,7 @@ fn split(batch: &Batch, groups: &[usize], parts: usize) -> Result<Vec<Option<Bat
     let hashes = row_hashes(batch, groups)?;
     let mut indices: Vec<Vec<u32>> = vec![Vec::new(); parts];
     for (row, hash) in hashes.into_iter().enumerate() {
-        let part = ((hash >> 32) * parts as u64 >> 32) as usize;
+        let part = (((hash >> 32) * parts as u64) >> 32) as usize;
         indices[part].push(row as u32);
     }
     indices
