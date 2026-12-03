@@ -1,0 +1,42 @@
+[
+  {
+    "name": "flows",
+    "columns": [
+      {
+        "name": "ts",
+        "type": "timestamp"
+      },
+      {
+        "name": "host",
+        "type": "utf8"
+      },
+      {
+        "name": "value",
+        "type": "float64"
+      }
+    ],
+    "time_index": 0
+  },
+  {
+    "name": "auth",
+    "columns": [
+      {
+        "name": "ts",
+        "type": "timestamp"
+      },
+      {
+        "name": "host",
+        "type": "utf8"
+      },
+      {
+        "name": "user",
+        "type": "utf8"
+      },
+      {
+        "name": "value",
+        "type": "float64"
+      }
+    ],
+    "time_index": 0
+  }
+]
