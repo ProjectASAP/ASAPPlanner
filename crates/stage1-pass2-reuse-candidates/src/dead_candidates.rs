@@ -81,6 +81,58 @@ fn dead_candidates(
         }
         dead.extend(newly_dead);
     }
+    #[cfg(test)]
+    assert_eq!(
+        dead,
+        dead_candidates_by_rescanning(memo, graph),
+        "the rounds of rescanning every candidate"
+    );
+    dead
+}
+
+/// [`dead_candidates`] rescanning every candidate each round: the
+/// reference a faster elimination must agree with. The tests check the
+/// two agree on every memo they eliminate over.
+#[cfg(test)]
+fn dead_candidates_by_rescanning(
+    memo: &Memo,
+    graph: &EdgeGraph<'_>,
+) -> BTreeMap<CandidateForMemoGroupId, Option<usize>> {
+    let outputs = memo.root_groups();
+    let all: Vec<CandidateForMemoGroupId> = memo
+        .groups()
+        .iter()
+        .enumerate()
+        .flat_map(|(group, memo_group)| {
+            (0..memo_group.candidates.len()).map(move |index_in_group| CandidateForMemoGroupId {
+                group: MemoGroupId(group as u32),
+                index_in_group,
+            })
+        })
+        .collect();
+    let mut dead: BTreeMap<CandidateForMemoGroupId, Option<usize>> = BTreeMap::new();
+    loop {
+        let newly_dead: Vec<(CandidateForMemoGroupId, Option<usize>)> = all
+            .iter()
+            .copied()
+            .filter(|candidate| !dead.contains_key(candidate))
+            .filter_map(|candidate| {
+                if let Some(input) = graph.cut_off_input(memo, candidate, &dead) {
+                    Some((candidate, Some(input)))
+                } else if !outputs.contains(&candidate.group)
+                    && !graph.has_live_consumer(candidate, &dead)
+                {
+                    Some((candidate, None))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if newly_dead.is_empty() {
+            break;
+        }
+        dead.extend(newly_dead);
+    }
     dead
 }
 
