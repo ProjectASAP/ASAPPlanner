@@ -2418,7 +2418,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // declare, at most one per row read; none for any other node.
     let series_visited = match &node.payload {
         Payload::NonASAP(NonASAPOp::Scan { .. }) => series.map_or(0, |series| series.min(out.rows)),
-        _ => 0,
+        Payload::NonASAP(_) | Payload::ASAP(_) => 0,
     };
     let mut detail = detail;
     // A node with an entry takes its measured time, scanning included;

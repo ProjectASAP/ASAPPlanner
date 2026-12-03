@@ -117,8 +117,12 @@ fn within(predicted: f64, measured: f64, ratio: f64) -> bool {
 fn the_measured_cost_files_validate_and_the_slower_machine_is_one_factor_slower() {
     let (measured_json, measured) = cost_file(MEASURED_MACHINE);
     let (slower_json, slower) = cost_file(SLOWER_MACHINE);
-    measured.validate().expect("the measured machine's file validates");
-    slower.validate().expect("the slower machine's file validates");
+    measured
+        .validate()
+        .expect("the measured machine's file validates");
+    slower
+        .validate()
+        .expect("the slower machine's file validates");
     assert_eq!(
         slower.frozen_calibration_factor.unwrap(),
         1.25 * measured.frozen_calibration_factor.unwrap()
