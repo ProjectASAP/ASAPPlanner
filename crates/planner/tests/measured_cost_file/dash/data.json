@@ -22,6 +22,9 @@
      "min_abs": 1.0,
      "max_abs": 100000.0
     }
+   },
+   "zipf_exponent_per_label": {
+    "service": 0.8
    }
   },
   "errors": {
@@ -34,6 +37,9 @@
    "rows_held": 600000,
    "column_signs": {
     "value": "non_negative"
+   },
+   "zipf_exponent_per_label": {
+    "service": 0.8
    }
   }
  }

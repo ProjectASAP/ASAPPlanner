@@ -16,7 +16,10 @@
    "column_signs": {
     "value": "non_negative"
    },
-   "max_distinct_per_evaluation": 100000
+   "max_distinct_per_evaluation": 100000,
+   "zipf_exponent_per_label": {
+    "host": 1.0
+   }
   },
   "auth": {
    "series_count": 100000,
@@ -29,7 +32,10 @@
    "column_signs": {
     "value": "non_negative"
    },
-   "max_distinct_per_evaluation": 100000
+   "max_distinct_per_evaluation": 100000,
+   "zipf_exponent_per_label": {
+    "host": 1.0
+   }
   }
  }
 }

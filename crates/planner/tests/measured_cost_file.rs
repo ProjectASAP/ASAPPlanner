@@ -252,15 +252,42 @@ async fn full_intent_keeps_the_measured_cheaper_state_and_predicts_its_upkeep() 
     }
 }
 
-/// T4. Once a binding chosen by an upstream top-k is costed at the rows its
-/// heavy values hold (10 of 10,000 Zipf(1) hosts hold 29.3% of `auth`, not
-/// 0.1%), `drill_cnt`'s full intent keeps the (host, user) counts and
-/// filters them before the time merge: predicted 39.5 per second against
-/// 45 for reading the selected rows at query time.
+/// T4. With the hosts' declared Zipf(1) skew (item 6), q2's IN-list over
+/// q1's top-10 hosts keeps the 29.9% of `auth` they hold, not 0.1%. Priced
+/// from the measured cost file, full intent planning keeps the (host, user)
+/// counts (`lightcone_query_indices` non-empty) and costs less than the
+/// on-demand plan of the same file; with the formulas alone it does not.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the skew-aware share of a top-k binding (item 6 of the cost calibration, on the IN-list selectivity branch)"]
 async fn drill_cnt_keeps_the_lightcone_once_top_k_bindings_hold_their_heavy_rows() {
     let (_, inputs) = cost_file(MEASURED_MACHINE);
-    let (plan, _) = planned("drill_cnt", IntentPlanningMode::IntentFull, &inputs).await;
-    assert!(!plan.lightcone_query_indices.is_empty());
+    let (full, full_report) = planned("drill_cnt", IntentPlanningMode::IntentFull, &inputs).await;
+    let (_, on_demand) = planned(
+        "drill_cnt",
+        IntentPlanningMode::IntentOnDemandHoles,
+        &inputs,
+    )
+    .await;
+    let (formula_full, formula_report) = planned(
+        "drill_cnt",
+        IntentPlanningMode::IntentFull,
+        &CostInputs::default(),
+    )
+    .await;
+    eprintln!(
+        "with file: full {:?} (lightcone {:?}), on demand {:?}; formulas: full {:?} (lightcone {:?})",
+        full_report.cost_per_second,
+        full.lightcone_query_indices,
+        on_demand.cost_per_second,
+        formula_report.cost_per_second,
+        formula_full.lightcone_query_indices
+    );
+    assert!(
+        !full.lightcone_query_indices.is_empty(),
+        "no lightcone kept"
+    );
+    assert!(full_report.cost_per_second.unwrap() < on_demand.cost_per_second.unwrap());
+    assert!(
+        formula_full.lightcone_query_indices.is_empty(),
+        "the formulas alone keep the lightcone too"
+    );
 }
