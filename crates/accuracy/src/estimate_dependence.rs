@@ -41,7 +41,9 @@ pub(crate) fn input_error_reaches_output(
 /// chosen by estimates, so that a consumer keeping or dropping a value by
 /// its labels depends on every estimate that choice read. A top-k readout
 /// chooses its keys by all the estimates it ranks
-/// ([`ranks_by_estimate`]), and an operator reading such an input value by
+/// ([`ranks_by_estimate`]), a `Limit` its rows by their order, which
+/// estimates may decide (`ORDER BY c DESC LIMIT 10` over estimated `c`),
+/// and an operator reading such an input value by
 /// value ([`inputs_read_value_by_value`]) passes the choice on: `topk(3,
 /// q) * 2` holds the 3 keys the top-k chose. A reduction does not: `sum`
 /// returns its one value whichever keys it reads. `order` is the memo's
@@ -59,6 +61,7 @@ pub fn values_chosen_by_estimate(memo: &Memo, order: &[MemoGroupId]) -> Vec<bool
                 .any(|candidate| {
                     let operator = &candidate.expression.operator;
                     ranks_by_estimate(operator)
+                        || matches!(operator, Operator::NonASAP(NonASAPOp::Limit { .. }))
                         || inputs_read_value_by_value(operator).is_some_and(|value_by_value| {
                             operator
                                 .children()

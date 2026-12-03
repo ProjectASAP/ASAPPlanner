@@ -20,6 +20,14 @@ use asap_types::summary_type::{ExactKind, SummaryInputExpr};
 /// (concepts doc, section 4, "Local propagation"):
 /// - value-preserving (`Sort`, `TimeRange`, `TimeShift`, `TimeRangeCover`, `Concat`, a
 ///   readout, a finalize, a `SummaryMerge`): $\beta = 1$ in any metric;
+/// - a `Limit` (a ranking: `ORDER BY c DESC LIMIT 10`), which copies the
+///   values of the rows it keeps: $\beta = 1$ in any metric. Which rows it
+///   keeps may be chosen by estimates, so each kept value depends on every
+///   estimate of its input (`inputs_read_value_by_value` gives it none) and
+///   δ is split over the input's rows, not the k kept: with every input
+///   estimate within ε, each reported value is within ε and no omitted
+///   row's true value exceeds the k-th reported one by more than the
+///   errors of both (in relative error, a factor (1+ε)/(1−ε));
 /// - PromQL `and`, `unless` and `or`, which copy values and choose series
 ///   by labels only, and `label_replace` / `label_join` of labels
 ///   ([`set_operator_error_factors`], [`reads_an_estimate`]): $\beta = 1$
@@ -47,9 +55,9 @@ use asap_types::summary_type::{ExactKind, SummaryInputExpr};
 ///   ($(1+x)(1+y)-1 \le (1+b)\,x + y$ for $y \le b$), with $b$ =
 ///   [`RELATIVE_OPERAND_VALIDITY_CAP`].
 ///
-/// Every other operator (a filter comparing a computed value, a ranking,
-/// a `sum` of values of unknown sign or in absolute error, a comparison,
-/// another function) has none.
+/// Every other operator (a filter comparing a computed value, a `sum` of
+/// values of unknown sign or in absolute error, a comparison, another
+/// function) has none.
 pub(crate) fn error_contract(
     memo: &Memo,
     consumer: &Operator<MemoGroupId>,
@@ -67,6 +75,7 @@ pub(crate) fn error_contract(
             NonASAPOp::Scan { .. }
             | NonASAPOp::Values { .. }
             | NonASAPOp::Sort { .. }
+            | NonASAPOp::Limit { .. }
             | NonASAPOp::TimeRange { .. }
             | NonASAPOp::TimeShift { .. }
             | NonASAPOp::TimeRangeCover { .. }
