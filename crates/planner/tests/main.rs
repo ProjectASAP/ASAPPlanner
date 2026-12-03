@@ -8,6 +8,7 @@ mod columnar_batches;
 mod deployment_exclusions;
 mod e2e_plan;
 mod exact_only_reads;
+mod measured_cost_file;
 mod metricsql_workloads;
 mod reduce_aggregates;
 mod runtime_install;
