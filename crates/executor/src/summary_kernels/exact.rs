@@ -482,7 +482,7 @@ mod tests {
         restored.merge_from(&negative).unwrap();
         assert_eq!(
             restored
-                .evaluation(ExactKind::Sum, None, None, None)
+                .evaluation(ExactKind::Sum, None, None, None, None)
                 .unwrap(),
             Some(1.0)
         );
@@ -495,12 +495,12 @@ mod tests {
         state.update(None, f64::INFINITY, 0);
         state.update(None, 1.0, 0);
         assert_eq!(
-            state.evaluation(ExactKind::Sum, None, None, None).unwrap(),
+            state.evaluation(ExactKind::Sum, None, None, None, None).unwrap(),
             Some(f64::INFINITY)
         );
         state.update(None, f64::NEG_INFINITY, 0);
         assert!(state
-            .evaluation(ExactKind::Sum, None, None, None)
+            .evaluation(ExactKind::Sum, None, None, None, None)
             .unwrap()
             .unwrap()
             .is_nan());
@@ -517,7 +517,7 @@ mod tests {
         assert_eq!(restored.family(), &sum());
         assert_eq!(
             restored
-                .evaluation(ExactKind::Sum, None, None, Some(&key))
+                .evaluation(ExactKind::Sum, None, None, None, Some(&key))
                 .unwrap(),
             Some(2.5)
         );
@@ -536,7 +536,13 @@ mod tests {
         }
         let read = |state: &ExactAccumulator, readout| {
             state
-                .evaluation(ExactKind::Counter, Some(readout), Some((0, 60_000)), None)
+                .evaluation(
+                    ExactKind::Counter,
+                    Some(readout),
+                    None,
+                    Some((0, 60_000)),
+                    None,
+                )
                 .unwrap()
                 .unwrap()
         };
@@ -549,7 +555,7 @@ mod tests {
         assert!((increase - 13.5).abs() < 1e-12, "{increase}");
         assert!((rate - 0.225).abs() < 1e-12, "{rate}");
         assert!(state
-            .evaluation(ExactKind::Counter, None, Some((0, 60_000)), None)
+            .evaluation(ExactKind::Counter, None, None, Some((0, 60_000)), None)
             .is_err());
         let json = serde_json::to_string(&state).unwrap();
         for old_name in ["Rate", "Increase"] {
@@ -597,5 +603,213 @@ mod tests {
             keyed: None,
         };
         assert!(decode(&payload).is_err());
+    }
+
+    fn moments() -> SummaryFamilyType {
+        SummaryFamilyType::exact(ExactKind::SumOfSquaredDeviations)
+    }
+
+    const READOUTS: [VarianceReadout; 4] = [
+        VarianceReadout::SampleVariance,
+        VarianceReadout::PopulationVariance,
+        VarianceReadout::SampleStdDev,
+        VarianceReadout::PopulationStdDev,
+    ];
+
+    /// One sum-of-squared-deviations state over `values`.
+    fn moments_of(values: impl IntoIterator<Item = f64>) -> ExactAccumulator {
+        let mut state = ExactAccumulator::new(moments(), false).unwrap();
+        for value in values {
+            state.update(None, value, 0);
+        }
+        state
+    }
+
+    fn read(state: &ExactAccumulator, readout: VarianceReadout) -> Option<f64> {
+        state
+            .evaluation(
+                ExactKind::SumOfSquaredDeviations,
+                None,
+                Some(readout),
+                None,
+                None,
+            )
+            .unwrap()
+    }
+
+    fn merged(a: &ExactAccumulator, b: &ExactAccumulator) -> ExactAccumulator {
+        let mut merged = a.clone();
+        merged.merge_from(b).unwrap();
+        merged
+    }
+
+    /// `n` values `1e9 + k / 1024` with `k` a pseudo-random integer in
+    /// [-1024, 1024]: a mean of about 1e9 and a variance of about 1/3, each
+    /// value exact in an f64. Also the `k`s, for the exact variance.
+    fn large_mean_small_variance(n: usize) -> (Vec<f64>, Vec<i64>) {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let ks: Vec<i64> = (0..n)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((seed >> 33) % 2_049) as i64 - 1_024
+            })
+            .collect();
+        let values = ks.iter().map(|&k| 1e9 + k as f64 / 1_024.0).collect();
+        (values, ks)
+    }
+
+    /// The exact variance of `1e9 + k / 1024` over `ks`, by integer
+    /// arithmetic (the shift by 1e9 does not change it): `(n Σk² − (Σk)²) /
+    /// (n · divisor) / 1024²`, rounded once to f64.
+    fn exact_variance(ks: &[i64], population: bool) -> f64 {
+        let n = ks.len() as i128;
+        let sum: i128 = ks.iter().map(|&k| k as i128).sum();
+        let sum_of_squares: i128 = ks.iter().map(|&k| (k as i128) * (k as i128)).sum();
+        let divisor = if population { n } else { n - 1 };
+        let numerator = n * sum_of_squares - sum * sum;
+        numerator as f64 / (n * divisor) as f64 / (1_024.0 * 1_024.0)
+    }
+
+    fn assert_close(actual: f64, expected: f64, relative: f64, what: &str) {
+        assert!(
+            (actual - expected).abs() <= relative * expected.abs(),
+            "{what}: {actual} vs {expected}"
+        );
+    }
+
+    // Adversarial data, a mean of 1e9 and a variance of 1/3, built in four
+    // tumbling windows and merged: every readout matches the exact variance
+    // (integer arithmetic) to 1e-9. The naive formula over the same values,
+    // (Σx² − (Σx)²/n) / (n − 1), even with compensated sums, is off by more
+    // than 1%: Σx² is about 1e22, so its rounding alone swamps n · 1/3.
+    #[test]
+    fn merged_variance_matches_exact_two_pass_on_a_large_mean_and_small_variance() {
+        let (values, ks) = large_mean_small_variance(10_000);
+        let windows: Vec<ExactAccumulator> = values
+            .chunks(2_500)
+            .map(|window| moments_of(window.iter().copied()))
+            .collect();
+        let mut state = windows[0].clone();
+        for window in &windows[1..] {
+            state.merge_from(window).unwrap();
+        }
+        for population in [false, true] {
+            let exact = exact_variance(&ks, population);
+            let (variance, stddev) = if population {
+                (
+                    VarianceReadout::PopulationVariance,
+                    VarianceReadout::PopulationStdDev,
+                )
+            } else {
+                (
+                    VarianceReadout::SampleVariance,
+                    VarianceReadout::SampleStdDev,
+                )
+            };
+            assert_close(read(&state, variance).unwrap(), exact, 1e-9, "variance");
+            assert_close(read(&state, stddev).unwrap(), exact.sqrt(), 1e-9, "stddev");
+        }
+        let (mut sum, mut sum_compensation) = (0.0, 0.0);
+        let (mut squares, mut squares_compensation) = (0.0, 0.0);
+        for &value in &values {
+            compensated_add(&mut sum, &mut sum_compensation, value);
+            compensated_add(&mut squares, &mut squares_compensation, value * value);
+        }
+        let n = values.len() as f64;
+        let (sum, squares) = (sum + sum_compensation, squares + squares_compensation);
+        let naive = (squares - sum * sum / n) / (n - 1.0);
+        let exact = exact_variance(&ks, false);
+        assert!(
+            (naive - exact).abs() > 0.01 * exact,
+            "naive {naive} vs exact {exact}"
+        );
+    }
+
+    // Chan's merge is associative and has the empty state as identity, to
+    // rounding: three states of different sizes and means merged either way
+    // round, and the state of all values built in one pass, read alike to
+    // 1e-12 for every readout; merging an empty state changes nothing.
+    #[test]
+    fn merge_is_associative_and_matches_one_pass() {
+        let a: Vec<f64> = (0..37).map(|i| 1e6 + f64::from(i) * 0.25).collect();
+        let b: Vec<f64> = (0..5).map(|i| -3.0 + f64::from(i * i)).collect();
+        let c: Vec<f64> = (0..101).map(|i| 1e-3 * f64::from(i % 7)).collect();
+        let [sa, sb, sc] = [&a, &b, &c].map(|values| moments_of(values.iter().copied()));
+        let left = merged(&merged(&sa, &sb), &sc);
+        let right = merged(&sa, &merged(&sb, &sc));
+        let one_pass = moments_of(a.iter().chain(&b).chain(&c).copied());
+        let empty = moments_of([]);
+        for readout in READOUTS {
+            let expected = read(&one_pass, readout).unwrap();
+            assert_close(read(&left, readout).unwrap(), expected, 1e-12, "left");
+            assert_close(read(&right, readout).unwrap(), expected, 1e-12, "right");
+            assert_eq!(read(&merged(&sa, &empty), readout), read(&sa, readout));
+            assert_eq!(read(&merged(&empty, &sa), readout), read(&sa, readout));
+        }
+    }
+
+    // SQL semantics: no value reads NULL (`None`) for every readout; one
+    // value has population variance and stddev 0 and no sample variance
+    // or stddev (NULL); 1, 2 and 4 have population variance 14/9 and
+    // sample variance 7/3, and their square roots.
+    #[test]
+    fn sample_and_population_readouts_follow_sql() {
+        let empty = moments_of([]);
+        for readout in READOUTS {
+            assert_eq!(read(&empty, readout), None, "{readout:?}");
+        }
+        let one = moments_of([5.0]);
+        assert_eq!(read(&one, VarianceReadout::PopulationVariance), Some(0.0));
+        assert_eq!(read(&one, VarianceReadout::PopulationStdDev), Some(0.0));
+        assert_eq!(read(&one, VarianceReadout::SampleVariance), None);
+        assert_eq!(read(&one, VarianceReadout::SampleStdDev), None);
+        let three = moments_of([1.0, 2.0, 4.0]);
+        for (readout, expected) in [
+            (VarianceReadout::PopulationVariance, 14.0 / 9.0),
+            (VarianceReadout::SampleVariance, 7.0 / 3.0),
+            (VarianceReadout::PopulationStdDev, (14.0f64 / 9.0).sqrt()),
+            (VarianceReadout::SampleStdDev, (7.0f64 / 3.0).sqrt()),
+        ] {
+            assert_close(read(&three, readout).unwrap(), expected, 1e-15, "1, 2, 4");
+        }
+    }
+
+    // A NaN or infinite value makes every readout NaN, as Prometheus'
+    // `stdvar_over_time` gives.
+    #[test]
+    fn a_nan_or_infinite_value_reads_nan() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let state = moments_of([1.0, bad, 3.0]);
+            for readout in READOUTS {
+                assert!(read(&state, readout).unwrap().is_nan(), "{bad} {readout:?}");
+            }
+        }
+    }
+
+    // The state is read only with a variance readout, and a variance
+    // readout reads no other state; it survives persistence.
+    #[test]
+    fn a_variance_readout_reads_only_the_sum_of_squared_deviations() {
+        let state = moments_of([1.0, 2.0, 4.0]);
+        let kind = ExactKind::SumOfSquaredDeviations;
+        assert!(state.evaluation(kind, None, None, None, None).is_err());
+        let mut plain_sum = ExactAccumulator::new(sum(), false).unwrap();
+        plain_sum.update(None, 1.0, 0);
+        assert!(plain_sum
+            .evaluation(
+                ExactKind::Sum,
+                None,
+                Some(VarianceReadout::SampleVariance),
+                None,
+                None
+            )
+            .is_err());
+        let bytes = rmp_serde::to_vec_named(&state).unwrap();
+        let restored: ExactAccumulator = rmp_serde::from_slice(&bytes).unwrap();
+        for readout in READOUTS {
+            assert_eq!(read(&restored, readout), read(&state, readout));
+        }
     }
 }
