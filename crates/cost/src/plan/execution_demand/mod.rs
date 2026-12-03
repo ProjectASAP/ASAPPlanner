@@ -47,9 +47,11 @@ pub struct ScheduleGroup {
 }
 
 /// One fixed (interval, phase) schedule's queries: each step in ms they
-/// use with the longest span in ms at that step, the queries, and the
-/// largest fraction of the schedule's times any of them is requested at.
-type FixedSchedule = (BTreeMap<u64, u64>, Vec<usize>, f64);
+/// use with the longest span in ms at that step, the queries, the largest
+/// fraction of the schedule's times any of them outside an exclusive
+/// choice is requested at, and per exclusive choice the sum of its
+/// alternatives' fractions.
+type FixedSchedule = (BTreeMap<u64, u64>, Vec<usize>, f64, BTreeMap<String, f64>);
 
 /// The groups of `queries` evaluated together (each a recurrence with its
 /// range evaluation), in the order [`evaluation_rate`] adds them: fixed
@@ -65,7 +67,9 @@ type FixedSchedule = (BTreeMap<u64, u64>, Vec<usize>, f64);
 /// whose instants coincide, e.g. every 20 s and every 30 s meet every 60 s);
 /// each estimated rate is its own group.
 /// A fixed group is computed at the largest `requested_fraction` of its
-/// queries' times (all of them when none gives one).
+/// queries' times (all of them when none gives one), the alternatives of
+/// one exclusive choice (`exclusive_group`, one of them asked a time)
+/// counting as one query at the sum of their fractions, at most 1.
 /// One-off, scheduled and unknown queries form one batch group: the most
 /// evaluations among them, spread over `non_repeating_query_horizon_seconds`.
 pub fn schedule_groups<'r>(
@@ -88,7 +92,7 @@ pub fn schedule_groups<'r>(
                 interval,
                 evaluation_phase,
                 requested_fraction,
-                ..
+                exclusive_group,
             }) => {
                 if interval.0 == 0 {
                     return Err(AnalyticalCostError::InvalidRecurrence);
@@ -99,13 +103,19 @@ pub fn schedule_groups<'r>(
                     .map_or((u64::from(interval.0), 0), |range| {
                         (range.step_ms, range.span_ms)
                     });
-                let (longest_span_ms_by_step_ms, members, fraction) =
+                let (longest_span_ms_by_step_ms, members, fraction, exclusive_sums) =
                     by_schedule.entry((interval.0, phase_ms)).or_default();
                 // A node read by queries requested at different fractions of
                 // one schedule's times is computed at the largest: the
                 // others' requests (a dependent query's, below its upstream
                 // requested every time) fall on times it is computed anyway.
-                *fraction = fraction.max(requested_fraction.unwrap_or(1.0));
+                // Exclusive alternatives are asked at different times, so
+                // their fractions add.
+                let requested = requested_fraction.unwrap_or(1.0);
+                match exclusive_group {
+                    Some(group) => *exclusive_sums.entry(group.clone()).or_default() += requested,
+                    None => *fraction = fraction.max(requested),
+                }
                 let longest_span_ms = longest_span_ms_by_step_ms.entry(step_ms).or_default();
                 *longest_span_ms = (*longest_span_ms).max(span_ms);
                 members.push(query);
@@ -140,12 +150,17 @@ pub fn schedule_groups<'r>(
     let mut groups: Vec<ScheduleGroup> = by_schedule
         .into_iter()
         .map(
-            |((interval_ms, _), (longest_span_ms_by_step_ms, queries, fraction))| ScheduleGroup {
-                queries,
-                evaluations_per_second: 1_000.0 / f64::from(interval_ms)
-                    * fraction
-                    * distinct_instants_per_request(&longest_span_ms_by_step_ms),
-                schedule: Schedule::FixedInterval,
+            |((interval_ms, _), (longest_span_ms_by_step_ms, queries, fraction, exclusive_sums))| {
+                let fraction = exclusive_sums
+                    .values()
+                    .fold(fraction, |largest, &sum| largest.max(sum.min(1.0)));
+                ScheduleGroup {
+                    queries,
+                    evaluations_per_second: 1_000.0 / f64::from(interval_ms)
+                        * fraction
+                        * distinct_instants_per_request(&longest_span_ms_by_step_ms),
+                    schedule: Schedule::FixedInterval,
+                }
             },
         )
         .collect();

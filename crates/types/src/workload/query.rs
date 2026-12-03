@@ -1,5 +1,7 @@
 //! The query workload: each query, its requirements and its recurrence.
 
+use std::collections::BTreeMap;
+
 use crate::accuracy::AccuracyTarget;
 use crate::deployment_capabilities::FinalResultsCache;
 use crate::ir::operator::AtModifier;
@@ -639,8 +641,39 @@ impl QueryWorkload {
     }
 
     pub(crate) fn validate(&self) -> Result<(), WorkloadError> {
+        // Per exclusive choice, its alternatives' (interval, phase) and
+        // the sum of their fractions.
+        let mut exclusive_groups: BTreeMap<String, ((u32, u64), f64)> = BTreeMap::new();
         for entry in self.entries() {
             validate_entry(&entry)?;
+            if let QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+                interval,
+                evaluation_phase,
+                requested_fraction,
+                exclusive_group: Some(group),
+            }) = &entry.recurrence
+            {
+                let schedule = (interval.0, evaluation_phase.0 % u64::from(interval.0));
+                let (first_schedule, sum) = exclusive_groups
+                    .entry(group.clone())
+                    .or_insert((schedule, 0.0));
+                let invalid = |reason: String| WorkloadError::InvalidExclusiveGroup {
+                    exclusive_group: group.clone(),
+                    reason,
+                };
+                if *first_schedule != schedule {
+                    return Err(invalid(format!(
+                        "alternatives every {} ms at phase {} ms and every {} ms at phase {} ms",
+                        first_schedule.0, first_schedule.1, schedule.0, schedule.1
+                    )));
+                }
+                *sum += requested_fraction.unwrap_or(1.0);
+                if *sum > 1.0 + 1e-9 {
+                    return Err(invalid(format!(
+                        "the alternatives' requested fractions add to {sum}, more than 1"
+                    )));
+                }
+            }
         }
         let queries = self.entries().count();
         for (group, bound) in self.group_latency_bounds.iter().enumerate() {
