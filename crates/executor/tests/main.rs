@@ -15,6 +15,7 @@ mod kernel_state_round_trip;
 mod keyed_summary_row_weight;
 mod multi_level_window_chains;
 mod node_ids;
+mod parallel_execution;
 mod physical_dag;
 mod physical_semantics;
 mod plan_properties;
