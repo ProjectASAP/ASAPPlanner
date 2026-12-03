@@ -36,7 +36,7 @@ ahash = { version = "0.8", default-features = false, features = ["std", "runtime
 # (#270), the zero-copy sketch views its mapped state columns read (#271),
 # DDSketch indexable bounds computed once (#273), and sealed DDSketch stores
 # with `u32` counts (#272).
-asap_sketchlib = { git = "https://github.com/ProjectASAP/asap_sketchlib", rev = "d28d5a65cede6486aa32f778c5edebad123f463d" }
+asap_sketchlib = { git = "https://github.com/ProjectASAP/asap_sketchlib", rev = "dc11008c28a47b4e6398d0301942073bc69f7ada" }
 
 [profile.dev]
 # Backtraces and profilers keep file:line; full variable info is opt-in via
