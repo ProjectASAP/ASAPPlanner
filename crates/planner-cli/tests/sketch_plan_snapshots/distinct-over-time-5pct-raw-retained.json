@@ -23,8 +23,8 @@
       }
     ],
     "cost": {
-      "cost_per_second": 9.50576144852e-9,
-      "cpu_core_seconds_per_second": 0.000807966666667,
+      "cost_per_second": 9.50576144658e-9,
+      "cpu_core_seconds_per_second": 0.000807966666495,
       "per_node": {
         "0": {
           "cost_per_second": 4.30131012023e-10,
@@ -41,15 +41,15 @@
           "timing": "query_time"
         },
         "1": {
-          "cost_per_second": 5.43807654299e-9,
+          "cost_per_second": 5.43807654104e-9,
           "cost_source": "analytical",
-          "cpu_core_seconds_per_second": 0.0004796,
+          "cpu_core_seconds_per_second": 0.000479599999828,
           "detail": "build KMV in tumbling windows of 300000 ms for 10000 groups: 400000 rows x 116.2 ops, 400000 group visits, 10000.0 states emitted; x 0.0033/s; holds 82400000 bytes for 143.880 ms",
           "ingest_cpu_core_seconds_per_second": 0.0,
           "multiplier": 1,
           "operator": "SummaryTumblingWindowChain",
           "priced_outside_measured_scale": false,
-          "query_ms_per_step": 143.88,
+          "query_ms_per_step": 143.879999948,
           "refresh_cpu_ms_per_window": 0.0,
           "refresh_wall_ms_per_window": 0.0,
           "timing": "query_time"
@@ -169,25 +169,25 @@
       },
       "source": "analytical-cost-v2 (illustrative statistics)",
       "usage": {
-        "average_memory_bytes": 46792.2225787,
-        "cpu_ops_per_second": 803700.0,
+        "average_memory_bytes": 46792.2225645,
+        "cpu_ops_per_second": 803699.999828,
         "disk_bytes": 12800000,
         "latency_per_query": [
           {
             "allowed_lateness_ms": 0.0,
             "evaluations_per_second": 0.00333333333333,
-            "latency_ms": 196.27,
+            "latency_ms": 196.269999948,
             "precompute_execution_ms": 0.0,
             "precompute_queueing_ms": 0.0,
-            "query_execution_ms": 196.27
+            "query_execution_ms": 196.269999948
           },
           {
             "allowed_lateness_ms": 0.0,
             "evaluations_per_second": 0.00333333333333,
-            "latency_ms": 191.68,
+            "latency_ms": 191.679999948,
             "precompute_execution_ms": 0.0,
             "precompute_queueing_ms": 0.0,
-            "query_execution_ms": 191.68
+            "query_execution_ms": 191.679999948
           }
         ],
         "peak_cpu_cores": 2,
@@ -203,7 +203,7 @@
             "recommended_threads": 1
           },
           "query": {
-            "predicted_busy_thread_seconds_per_second": 0.000807966666667,
+            "predicted_busy_thread_seconds_per_second": 0.000807966666495,
             "recommended_threads": 1
           }
         },
