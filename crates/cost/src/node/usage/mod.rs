@@ -1812,9 +1812,25 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 // values' share of them, however many rows each folds; over
                 // rows, its rows' share.
                 let share_kept = match outputs_states(&node.output_schema) {
-                    true => kept_by_predicate
-                        .as_ref()
-                        .map_or(1.0, |kept| kept.value_share),
+                    true => {
+                        let value_share = kept_by_predicate
+                            .as_ref()
+                            .map_or(1.0, |kept| kept.value_share);
+                        // Each kept state folds the rows of a heavier key:
+                        // the rows' share over the states' (1 without skew).
+                        if share_kept != value_share {
+                            built_state_input_rows = producers
+                                .first()
+                                .and_then(|producer| producer.output_facts.state_input_rows)
+                                .map(|mut rows| {
+                                    rows.folded_rows_per_state = rows
+                                        .folded_rows_per_state
+                                        .map(|folded| folded * share_kept / value_share);
+                                    rows
+                                });
+                        }
+                        value_share
+                    }
                     false => share_kept,
                 };
                 if share_kept < 1.0 {
