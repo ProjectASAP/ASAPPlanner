@@ -960,3 +960,63 @@ async fn binder_of_an_unnamed_expression_is_refused() {
         "{result:?}"
     );
 }
+
+/// The network entropy drill-down with the native `entropy()` aggregate:
+/// q1 binds the 10 lowest-entropy hosts (destination entropy in bits,
+/// `abs <= 0.1`), q2 counts their `auth` rows per user. It plans in every
+/// mode (the plan installs: the executor compiles it) and keeps no UnivMon:
+/// UnivMon's entropy readout has no certified bound, so the abs target is
+/// met exactly.
+#[tokio::test]
+async fn entropy_function_intent_plans_exactly_in_every_mode() {
+    let queries = "q1: ($S, _) := SELECT host, entropy(dst) AS h FROM flows
+        WHERE ts > $now - INTERVAL '1 minute'
+        GROUP BY host HAVING entropy(dst) < 2.0 ORDER BY h ASC LIMIT 10
+        REQUIRE ERROR abs <= 0.1 DELTA 0.05, LATENCY <= 1000ms;
+    q2: SELECT user, count(*) AS c FROM auth
+        WHERE host IN $S AND ts > $now - INTERVAL '1 minute' GROUP BY user
+        REQUIRE EXACT;";
+    for mode in [
+        IntentPlanningMode::QueryAtATime,
+        IntentPlanningMode::IntentOnDemandHoles,
+        IntentPlanningMode::IntentFull,
+    ] {
+        let (planned, cost) = planned_with(
+            queries,
+            &data(300, 1000, 1000.0),
+            &IntentPlanningOptions {
+                mode,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(cost.is_finite() && cost > 0.0, "{mode:?}: {cost}");
+        let q2 = round_query_of(&planned, "q2");
+        assert_eq!(q2.bind_slots.len(), 1, "{mode:?}");
+        assert_eq!(q2.bind_slots[0].planned_value_count, 10, "{mode:?}");
+        let univmon = planned.plan.dag.nodes.iter().any(|node| {
+            node.output_schema.fields.iter().any(|field| {
+                matches!(
+                    field.dtype,
+                    asap_types::ir::schema::FieldDataType::Sketch(
+                        asap_types::summary_type::SketchAlgorithm::UnivMon
+                    )
+                )
+            })
+        });
+        assert!(!univmon, "{mode:?}: UnivMon has no entropy bound");
+    }
+}
+
+/// Query `query_id` in whichever round of `planned` holds it.
+fn round_query_of<'a>(
+    planned: &'a IntentPlan,
+    query_id: &str,
+) -> &'a asap_planner::intent::IntentRoundQuery {
+    planned
+        .intent_rounds
+        .iter()
+        .flat_map(|round| &round.queries)
+        .find(|q| q.query_id == query_id)
+        .unwrap_or_else(|| panic!("no query {query_id}"))
+}

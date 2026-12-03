@@ -530,6 +530,15 @@ mod tests {
         assert_eq!(lookup_clickhouse_builtin("not_a_real_function"), None);
     }
 
+    /// `entropy(col)`: one identity column, no native shape to become; the
+    /// frontend lowers the name itself to a frequency-entropy intent.
+    #[test]
+    fn entropy_is_a_one_argument_pass_through_builtin() {
+        let entropy = lookup_clickhouse_builtin("entropy").expect("entropy is listed");
+        assert_eq!(entropy.arity, Arity::Exact(1));
+        assert_eq!(entropy.rewrite, RewriteKind::PassThrough);
+    }
+
     #[test]
     fn native_and_clickhouse_names_are_lowercase() {
         for f in NATIVE_FUNCTIONS {
