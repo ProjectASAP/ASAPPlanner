@@ -565,7 +565,9 @@ async fn exact_aggregates_of_an_int64_column_are_built_at_ingestion_time() {
         else {
             unreachable!()
         };
-        if *ts >= EVALUATION_MS - 5 * MINUTE_MS {
+        // The window `(T - 5 min, T]`, as the other tests here count it
+        // (`COUNT(*)` over the last 5 minutes is 300).
+        if *ts > EVALUATION_MS - 5 * MINUTE_MS {
             ids.entry(service.to_string()).or_default().push(*id);
         }
     }
