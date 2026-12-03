@@ -1,0 +1,735 @@
+//! The grammar (statements end with `;`):
+//!
+//! ```text
+//! intent  ::= INTENT name [ EVERY duration ]
+//! query   ::= id [ EVERY duration ] ':' [ '(' binder (',' binder)* ')' ':=' ]
+//!             [ WITH RATE number ] [ KEYS '~' integer ]
+//!             sql REQUIRE accuracy [ ',' LATENCY '<=' duration ]
+//! binder  ::= '$' name | '_'
+//! accuracy::= EXACT | ERROR (abs | rel | rank) '<=' number [ DELTA number ]
+//! group   ::= GROUP '(' id (',' id)* ')' LATENCY '<=' duration
+//! duration::= number ('ms' | 's' | 'm' | 'h')
+//! ```
+//!
+//! Then the checks of [`check_intent`]: one binder per variable, every
+//! hole bound, no cycle (the queries are put in round order), each query
+//! on one clock, triggers and groups valid.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use asap_types::accuracy::{AccuracyMetric, AccuracyTarget};
+
+use crate::lex::{statement_ends, tokens, Token, TokenKind, COMPARISONS};
+use crate::{Hole, HolePosition, Intent, IntentGroupLatencyBound, IntentQuery, SilError};
+
+/// The built-in evaluation time.
+pub(crate) const NOW: &str = "now";
+
+pub(crate) fn parse_program(text: &str) -> Result<Vec<Intent>, SilError> {
+    let mut intents: Vec<Intent> = Vec::new();
+    let mut start = 0;
+    let mut ends = statement_ends(text);
+    ends.push(text.len());
+    for end in ends {
+        let statement = &text[start..end];
+        let offset = start;
+        start = end + 1;
+        if statement.trim().is_empty() {
+            continue;
+        }
+        let toks = tokens(statement);
+        let syntax = |at: usize, message: &str| SilError::Syntax {
+            offset: offset + at,
+            message: message.to_string(),
+        };
+        let first = &toks[0];
+        if first.is_word(statement, "INTENT") {
+            let fail = || syntax(0, "expected INTENT name [EVERY duration]");
+            let Some(name) = toks.get(1).filter(|t| t.kind == TokenKind::Word) else {
+                return Err(fail());
+            };
+            let round_interval_ms = match &toks[2..] {
+                [] => None,
+                [every, duration] if every.is_word(statement, "EVERY") => {
+                    Some(interval_ms(statement, duration).map_err(|(at, m)| syntax(at, &m))?)
+                }
+                _ => return Err(fail()),
+            };
+            intents.push(Intent {
+                name: name.text(statement).to_string(),
+                round_interval_ms,
+                queries: Vec::new(),
+                group_latency_bounds: Vec::new(),
+            });
+            continue;
+        }
+        if first.is_word(statement, "PARAM") {
+            let variable = toks
+                .get(1)
+                .filter(|t| t.kind == TokenKind::Variable)
+                .map(|t| t.text(statement)[1..].to_string())
+                .unwrap_or_default();
+            return Err(SilError::ClientParameterNotSupported { variable });
+        }
+        let Some(intent) = intents.last_mut() else {
+            return Err(syntax(0, "a statement before the first INTENT"));
+        };
+        if first.is_word(statement, "GROUP") {
+            intent
+                .group_latency_bounds
+                .push(parse_group(statement, &toks).map_err(|(at, m)| syntax(at, &m))?);
+        } else {
+            intent
+                .queries
+                .push(parse_query(statement, &toks).map_err(|error| match error {
+                    QueryError::Syntax(at, message) => syntax(at, &message),
+                    QueryError::Sil(error) => error,
+                })?);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for query in intents.iter().flat_map(|intent| &intent.queries) {
+        if !seen.insert(query.query_id.clone()) {
+            return Err(SilError::DuplicateQueryId {
+                query_id: query.query_id.clone(),
+            });
+        }
+    }
+    for intent in &mut intents {
+        check_intent(intent)?;
+    }
+    Ok(intents)
+}
+
+/// A positive duration token in whole ms.
+fn interval_ms(statement: &str, duration: &Token) -> Result<u64, Syntax> {
+    duration_ms(duration.text(statement))
+        .filter(|ms| *ms >= 1.0)
+        .map(|ms| ms as u64)
+        .ok_or_else(|| {
+            (
+                duration.range.start,
+                "expected a positive duration".to_string(),
+            )
+        })
+}
+
+/// `"10s"` in ms; `None` when not a number with a unit.
+fn duration_ms(text: &str) -> Option<f64> {
+    let split = text.find(|c: char| c.is_ascii_alphabetic())?;
+    let (number, unit) = text.split_at(split);
+    let factor = match unit.to_ascii_lowercase().as_str() {
+        "ms" => 1.0,
+        "s" => 1_000.0,
+        "m" => 60_000.0,
+        "h" => 3_600_000.0,
+        _ => return None,
+    };
+    let value: f64 = number.parse().ok()?;
+    (value.is_finite() && value >= 0.0).then_some(value * factor)
+}
+
+type Syntax = (usize, String);
+
+fn parse_group(statement: &str, toks: &[Token]) -> Result<IntentGroupLatencyBound, Syntax> {
+    let fail = |at: usize| (at, "expected GROUP (id, …) LATENCY <= duration".to_string());
+    let mut i = 1;
+    if !toks.get(i).is_some_and(|t| t.is(statement, "(")) {
+        return Err(fail(0));
+    }
+    i += 1;
+    let mut query_ids = Vec::new();
+    while let Some(token) = toks.get(i) {
+        if token.is(statement, ")") {
+            break;
+        }
+        if token.kind == TokenKind::Word {
+            query_ids.push(token.text(statement).to_string());
+        } else if !token.is(statement, ",") {
+            return Err(fail(token.range.start));
+        }
+        i += 1;
+    }
+    let rest: Vec<&str> = toks[i + 1..].iter().map(|t| t.text(statement)).collect();
+    match rest.as_slice() {
+        [latency, "<=", duration] if latency.eq_ignore_ascii_case("LATENCY") => {
+            Ok(IntentGroupLatencyBound {
+                query_ids,
+                max_latency_ms: duration_ms(duration).ok_or_else(|| fail(0))?,
+            })
+        }
+        _ => Err(fail(0)),
+    }
+}
+
+enum QueryError {
+    Syntax(usize, String),
+    Sil(SilError),
+}
+
+fn parse_query(statement: &str, toks: &[Token]) -> Result<IntentQuery, QueryError> {
+    let syntax = |at: usize, message: &str| QueryError::Syntax(at, message.to_string());
+    let Some(id) = toks.first().filter(|t| t.kind == TokenKind::Word) else {
+        return Err(syntax(0, "expected `id:`"));
+    };
+    let query_id = id.text(statement).to_string();
+    // Its own interval (`q3 EVERY 60s:`); 0 until `check_intent` resolves it.
+    let (round_interval_ms, mut i) = match (toks.get(1), toks.get(2)) {
+        (Some(every), Some(duration)) if every.is_word(statement, "EVERY") => (
+            interval_ms(statement, duration).map_err(|(at, m)| QueryError::Syntax(at, m))?,
+            3,
+        ),
+        _ => (0, 1),
+    };
+    if !toks.get(i).is_some_and(|t| t.is(statement, ":")) {
+        return Err(syntax(
+            0,
+            "expected a statement: INTENT, GROUP or `id [EVERY d]: … REQUIRE …`",
+        ));
+    }
+    i += 1;
+    // Binders.
+    let mut output_variables = Vec::new();
+    if toks.get(i).is_some_and(|t| t.is(statement, "(")) {
+        i += 1;
+        loop {
+            let token = toks
+                .get(i)
+                .ok_or_else(|| syntax(statement.len(), "unclosed binders"))?;
+            i += 1;
+            match token.kind {
+                TokenKind::Variable => {
+                    let name = token.text(statement)[1..].to_string();
+                    if name.eq_ignore_ascii_case(NOW) {
+                        return Err(QueryError::Sil(SilError::ReservedVariable {
+                            query_id,
+                            variable: name,
+                        }));
+                    }
+                    output_variables.push(Some(name));
+                }
+                TokenKind::Word if token.is(statement, "_") => output_variables.push(None),
+                _ if token.is(statement, ",") => {}
+                _ if token.is(statement, ")") => break,
+                _ => return Err(syntax(token.range.start, "expected $name or _")),
+            }
+        }
+        if !toks.get(i).is_some_and(|t| t.is(statement, ":=")) {
+            return Err(syntax(0, "expected := after the binders"));
+        }
+        i += 1;
+    }
+    // Trigger and KEYS clauses.
+    let mut trigger_rate = None;
+    let mut declared_result_rows = None;
+    let word_at = |at: usize, word: &str| toks.get(at).is_some_and(|t| t.is_word(statement, word));
+    loop {
+        if word_at(i, "WHEN") {
+            return Err(QueryError::Sil(SilError::InvalidTrigger {
+                query_id,
+                message: "WHEN is not supported: the upstream query's WHERE, HAVING or LIMIT \
+                          decides whether it binds anything, and a query runs only when \
+                          its bindings are non-empty"
+                    .into(),
+            }));
+        } else if word_at(i, "WITH") && word_at(i + 1, "RATE") {
+            let rate = toks
+                .get(i + 2)
+                .and_then(|t| t.text(statement).parse::<f64>().ok())
+                .ok_or_else(|| syntax(0, "expected WITH RATE number"))?;
+            trigger_rate = Some(rate);
+            i += 3;
+        } else if word_at(i, "KEYS") && toks.get(i + 1).is_some_and(|t| t.is(statement, "~")) {
+            declared_result_rows = Some(
+                toks.get(i + 2)
+                    .and_then(|t| t.text(statement).parse::<u64>().ok())
+                    .ok_or_else(|| syntax(0, "expected KEYS ~integer"))?,
+            );
+            i += 3;
+        } else {
+            break;
+        }
+    }
+    let rate_given = trigger_rate.is_some();
+    let trigger_rate = trigger_rate.unwrap_or(1.0);
+    if !(trigger_rate > 0.0 && trigger_rate <= 1.0) {
+        return Err(QueryError::Sil(SilError::InvalidTrigger {
+            query_id,
+            message: format!("rate {trigger_rate} is not in (0, 1]"),
+        }));
+    }
+    // SQL up to the last REQUIRE.
+    let require = (i..toks.len())
+        .rev()
+        .find(|&j| word_at(j, "REQUIRE"))
+        .ok_or_else(|| syntax(statement.len(), "expected REQUIRE"))?;
+    if require == i {
+        return Err(syntax(0, "expected a SQL query before REQUIRE"));
+    }
+    let sql_template = statement[toks[i].range.start..toks[require - 1].range.end].to_string();
+    let (accuracy, max_latency_ms) = parse_require(statement, &toks[require + 1..])
+        .map_err(|m| syntax(toks[require].range.start, &m))?;
+    let holes = holes_of(&query_id, &sql_template).map_err(QueryError::Sil)?;
+    if rate_given && holes.is_empty() {
+        return Err(QueryError::Sil(SilError::InvalidTrigger {
+            query_id,
+            message: "WITH RATE is the chance a dependent query is triggered; \
+                      a query reading no variable runs every round of its interval"
+                .into(),
+        }));
+    }
+    Ok(IntentQuery {
+        query_id,
+        round_interval_ms,
+        output_variables,
+        sql_template,
+        holes,
+        accuracy,
+        max_latency_ms,
+        trigger_rate,
+        declared_result_rows,
+    })
+}
+
+fn parse_require(statement: &str, toks: &[Token]) -> Result<(AccuracyTarget, Option<f64>), String> {
+    let texts: Vec<&str> = toks.iter().map(|t| t.text(statement)).collect();
+    let number = |text: &str| {
+        text.parse::<f64>()
+            .map_err(|_| format!("{text} is not a number"))
+    };
+    let (accuracy, rest) = match texts.as_slice() {
+        [exact, rest @ ..] if exact.eq_ignore_ascii_case("EXACT") => {
+            (AccuracyTarget::exact(), rest)
+        }
+        [error, metric, "<=", epsilon, rest @ ..] if error.eq_ignore_ascii_case("ERROR") => {
+            let metric = match metric.to_ascii_lowercase().as_str() {
+                "abs" => AccuracyMetric::ABSOLUTE,
+                "rel" => AccuracyMetric::Relative,
+                "rank" => AccuracyMetric::Rank,
+                other => return Err(format!("unknown error metric {other} (abs, rel, rank)")),
+            };
+            let target = AccuracyTarget::max_error(number(epsilon)?).accuracy_metric(metric);
+            match rest {
+                [delta, value, rest @ ..] if delta.eq_ignore_ascii_case("DELTA") => {
+                    (target.failure_probability(number(value)?), rest)
+                }
+                rest => (target, rest),
+            }
+        }
+        _ => return Err("expected EXACT or ERROR metric <= ε [DELTA δ]".into()),
+    };
+    let latency = match rest {
+        [] => None,
+        [",", latency, "<=", duration] if latency.eq_ignore_ascii_case("LATENCY") => {
+            Some(duration_ms(duration).ok_or_else(|| format!("{duration} is not a duration"))?)
+        }
+        _ => return Err("expected `, LATENCY <= duration`".into()),
+    };
+    Ok((accuracy, latency))
+}
+
+/// The variable holes of `sql`, each in a constant position.
+fn holes_of(query_id: &str, sql: &str) -> Result<Vec<Hole>, SilError> {
+    let toks = tokens(sql);
+    let mut holes = Vec::new();
+    for (index, token) in toks.iter().enumerate() {
+        if token.kind != TokenKind::Variable {
+            continue;
+        }
+        let variable = token.text(sql)[1..].to_string();
+        if variable.eq_ignore_ascii_case(NOW) {
+            continue;
+        }
+        let previous = index.checked_sub(1).map(|p| &toks[p]);
+        let next = toks.get(index + 1);
+        let is_comparison = |t: Option<&Token>| {
+            t.is_some_and(|t| t.kind == TokenKind::Operator && COMPARISONS.contains(&t.text(sql)))
+        };
+        // An operand beside arithmetic or a call is computation.
+        let computes = |t: Option<&Token>| {
+            t.is_some_and(|t| {
+                (t.kind == TokenKind::Operator && !COMPARISONS.contains(&t.text(sql)))
+                    || t.is(sql, "(")
+                    || t.is(sql, ".")
+            })
+        };
+        let position = if previous.is_some_and(|t| t.is_word(sql, "IN")) && !computes(next) {
+            HolePosition::InList
+        } else if (is_comparison(previous) && !computes(next))
+            || (is_comparison(next) && !computes(previous))
+        {
+            HolePosition::Comparison
+        } else {
+            return Err(SilError::HoleInNonConstantPosition {
+                query_id: query_id.to_string(),
+                variable,
+            });
+        };
+        holes.push(Hole {
+            variable,
+            position,
+            byte_range: token.range.clone(),
+        });
+    }
+    Ok(holes)
+}
+
+/// Checks one intent and puts its queries in round order.
+fn check_intent(intent: &mut Intent) -> Result<(), SilError> {
+    let mut binder: BTreeMap<String, String> = BTreeMap::new();
+    for query in &intent.queries {
+        for variable in query.output_variables.iter().flatten() {
+            if let Some(first) = binder.insert(variable.clone(), query.query_id.clone()) {
+                return Err(SilError::VariableBoundTwice {
+                    variable: variable.clone(),
+                    first,
+                    second: query.query_id.clone(),
+                });
+            }
+        }
+    }
+    // Each query's upstream queries, by position.
+    let position: BTreeMap<String, usize> = intent
+        .queries
+        .iter()
+        .enumerate()
+        .map(|(i, q)| (q.query_id.clone(), i))
+        .collect();
+    let mut upstream: Vec<BTreeSet<usize>> = Vec::new();
+    for query in &intent.queries {
+        let mut set = BTreeSet::new();
+        for variable in query.input_variables() {
+            let Some(bound_by) = binder.get(variable) else {
+                return Err(SilError::UnboundVariable {
+                    query_id: query.query_id.clone(),
+                    variable: variable.to_string(),
+                });
+            };
+            set.insert(position[bound_by.as_str()]);
+        }
+        upstream.push(set);
+    }
+    // Round order: repeatedly the first query in source order whose
+    // upstream queries are placed.
+    let mut placed = vec![false; intent.queries.len()];
+    let mut order = Vec::new();
+    while order.len() < intent.queries.len() {
+        let next = (0..intent.queries.len())
+            .find(|&q| !placed[q] && upstream[q].iter().all(|&u| placed[u]));
+        let Some(next) = next else {
+            return Err(SilError::Cycle {
+                intent: intent.name.clone(),
+                queries: (0..intent.queries.len())
+                    .filter(|&q| !placed[q])
+                    .map(|q| intent.queries[q].query_id.clone())
+                    .collect(),
+            });
+        };
+        placed[next] = true;
+        order.push(next);
+    }
+    let mut queries: Vec<Option<IntentQuery>> = intent.queries.drain(..).map(Some).collect();
+    intent.queries = order
+        .into_iter()
+        .map(|q| queries[q].take().unwrap())
+        .collect();
+    resolve_intervals(intent, &binder)?;
+    let interval_of: BTreeMap<&str, u64> = intent
+        .queries
+        .iter()
+        .map(|q| (q.query_id.as_str(), q.round_interval_ms))
+        .collect();
+    for group in &intent.group_latency_bounds {
+        if group.query_ids.is_empty() {
+            return Err(SilError::InvalidGroup {
+                message: "a group names no query".into(),
+            });
+        }
+        if let Some(unknown) = group
+            .query_ids
+            .iter()
+            .find(|id| !position.contains_key(id.as_str()))
+        {
+            return Err(SilError::InvalidGroup {
+                message: format!("{unknown} is no query of intent {}", intent.name),
+            });
+        }
+        let intervals: BTreeSet<u64> = group
+            .query_ids
+            .iter()
+            .map(|id| interval_of[id.as_str()])
+            .collect();
+        if intervals.len() > 1 {
+            return Err(SilError::InvalidGroup {
+                message: format!(
+                    "{:?} run on different intervals ({intervals:?} ms); a group's queries \
+                     must run in one round",
+                    group.query_ids
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Each query's clock, in round order: an independent query's own `EVERY`
+/// (written into `round_interval_ms`, 0 when none) or else the intent's; a
+/// dependent query's upstreams' common interval.
+fn resolve_intervals(
+    intent: &mut Intent,
+    binder: &BTreeMap<String, String>,
+) -> Result<(), SilError> {
+    let invalid = |query_id: &str, message: String| SilError::InvalidInterval {
+        query_id: query_id.to_string(),
+        message,
+    };
+    let mut resolved: BTreeMap<String, u64> = BTreeMap::new();
+    for query in &mut intent.queries {
+        let upstreams: BTreeSet<&str> = query
+            .input_variables()
+            .into_iter()
+            .map(|variable| binder[variable].as_str())
+            .collect();
+        let interval = if upstreams.is_empty() {
+            match (query.round_interval_ms, intent.round_interval_ms) {
+                (0, Some(default)) => default,
+                (0, None) => {
+                    return Err(invalid(
+                        &query.query_id,
+                        "a query reading no variable needs `EVERY d` (or the intent's)".into(),
+                    ))
+                }
+                (own, _) => own,
+            }
+        } else {
+            if query.round_interval_ms != 0 {
+                return Err(invalid(
+                    &query.query_id,
+                    "a query reading a variable runs on its upstream's clock and takes no EVERY"
+                        .into(),
+                ));
+            }
+            let intervals: BTreeSet<u64> = upstreams.iter().map(|u| resolved[*u]).collect();
+            if intervals.len() > 1 {
+                return Err(invalid(
+                    &query.query_id,
+                    format!(
+                        "it reads variables of {upstreams:?}, which run on different \
+                         intervals ({intervals:?} ms)"
+                    ),
+                ));
+            }
+            *intervals.first().expect("an upstream")
+        };
+        query.round_interval_ms = interval;
+        resolved.insert(query.query_id.clone(), interval);
+    }
+    Ok(())
+}
+
+/// `sql` with `$now` as `now()` and each hole as its placeholders.
+pub(crate) fn substitute(
+    sql: &str,
+    holes: &[Hole],
+    placeholders: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    for token in tokens(sql) {
+        if token.kind != TokenKind::Variable {
+            continue;
+        }
+        let name = &token.text(sql)[1..];
+        let replacement = if name.eq_ignore_ascii_case(NOW) {
+            "now()".to_string()
+        } else {
+            let hole = holes
+                .iter()
+                .find(|hole| hole.byte_range == token.range)
+                .expect("every variable token is a hole");
+            let values = placeholders
+                .get(&hole.variable)
+                .unwrap_or_else(|| panic!("no placeholders for ${}", hole.variable));
+            match hole.position {
+                HolePosition::InList => format!("({})", values.join(", ")),
+                HolePosition::Comparison => values[0].clone(),
+            }
+        };
+        out.push_str(&sql[at..token.range.start]);
+        out.push_str(&replacement);
+        at = token.range.end;
+    }
+    out.push_str(&sql[at..]);
+    out
+}
+
+/// The lightcone of a query with one `col IN $x` hole: the same query
+/// without the hole's conjunct, `col` added to its select
+/// list and GROUP BY (when not already a key), its HAVING, ORDER BY and
+/// LIMIT dropped, and `$now` as `now()`. Its states, kept per `col`, answer
+/// the query for every binding of `$x`. `None` for any other shape:
+/// several holes, a comparison hole, `NOT IN`, `SELECT DISTINCT`, a
+/// column that is not a plain (optionally qualified) name, or a hole not
+/// joined to the rest of WHERE by AND.
+pub(crate) fn lightcone(sql: &str, holes: &[Hole]) -> Option<String> {
+    let [hole] = holes else { return None };
+    if hole.position != HolePosition::InList {
+        return None;
+    }
+    let toks = tokens(sql);
+    let at = toks.iter().position(|t| t.range == hole.byte_range)?;
+    // `col IN $x` or `t.col IN $x`.
+    let column = toks.get(at.checked_sub(2)?)?;
+    if !matches!(column.kind, TokenKind::Word | TokenKind::Quoted) || column.is_word(sql, "NOT") {
+        return None;
+    }
+    let column_index = match at.checked_sub(3).map(|i| &toks[i]) {
+        Some(dot) if dot.is(sql, ".") => at.checked_sub(4)?,
+        _ => at - 2,
+    };
+    let column_start = toks[column_index].range.start;
+    let column_text = &sql[column_start..column.range.end];
+    // The text the hole's conjunct spans, with the AND (or WHERE) that
+    // joins it: `host IN $Y AND`, `AND host IN $Y` or `WHERE host IN $Y`.
+    let before = column_index.checked_sub(1).map(|i| &toks[i]);
+    let after = toks.get(at + 1);
+    let (cut_start, cut_end) = if after.is_some_and(|t| t.is_word(sql, "AND")) {
+        (column_start, after?.range.end)
+    } else if before.is_some_and(|t| t.is_word(sql, "AND") || t.is_word(sql, "WHERE")) {
+        (before?.range.start, hole.byte_range.end)
+    } else {
+        return None;
+    };
+    // Top-level clause keywords.
+    let mut depth = 0i32;
+    let (mut select, mut group_by, mut tail) = (None, None, None);
+    for (i, token) in toks.iter().enumerate() {
+        if token.is(sql, "(") {
+            depth += 1;
+        } else if token.is(sql, ")") {
+            depth -= 1;
+        } else if depth == 0 {
+            let next_is_by = toks.get(i + 1).is_some_and(|t| t.is_word(sql, "BY"));
+            if token.is_word(sql, "SELECT") && select.is_none() {
+                if toks.get(i + 1).is_some_and(|t| t.is_word(sql, "DISTINCT")) {
+                    return None;
+                }
+                select = Some(token.range.end);
+            } else if token.is_word(sql, "GROUP") && next_is_by {
+                group_by = Some((i + 1, toks[i + 1].range.end));
+            } else if tail.is_none()
+                && (token.is_word(sql, "HAVING")
+                    || token.is_word(sql, "LIMIT")
+                    || (token.is_word(sql, "ORDER") && next_is_by))
+            {
+                tail = Some(token.range.start);
+            }
+        }
+    }
+    let select = select?;
+    let tail = tail.unwrap_or(sql.len());
+    // Whether `col` is already a group key (a word of the GROUP BY list).
+    let already_key = group_by.is_some_and(|(by, _)| {
+        toks[by + 1..]
+            .iter()
+            .take_while(|t| t.range.start < tail)
+            .any(|t| t.text(sql) == column.text(sql))
+    });
+    let mut out = String::new();
+    out.push_str(&sql[..select]);
+    if !already_key {
+        out.push(' ');
+        out.push_str(column_text);
+        out.push(',');
+    }
+    out.push_str(sql[select..cut_start].trim_end());
+    out.push(' ');
+    let rest_start = cut_end;
+    match group_by {
+        Some((_, by_end)) => {
+            out.push_str(sql[rest_start..by_end].trim_start());
+            if !already_key {
+                out.push(' ');
+                out.push_str(column_text);
+                out.push(',');
+            }
+            out.push_str(sql[by_end..tail].trim_end());
+        }
+        None => {
+            let rest = sql[rest_start..tail].trim();
+            if !rest.is_empty() {
+                out.push_str(rest);
+                out.push(' ');
+            }
+            out.push_str("GROUP BY ");
+            out.push_str(column_text);
+        }
+    }
+    Some(substitute(&out, &[], &BTreeMap::new()))
+}
+
+/// The output name of each top-level select-list item of `sql`: its alias
+/// (`… AS c`), or its column (`host`, `f.host`); `None` for an unnamed
+/// expression.
+pub(crate) fn result_column_names(sql: &str) -> Vec<Option<String>> {
+    let toks = tokens(sql);
+    let Some(select) = toks.iter().position(|t| t.is_word(sql, "SELECT")) else {
+        return Vec::new();
+    };
+    let mut items: Vec<Vec<&Token>> = vec![Vec::new()];
+    let mut depth = 0i32;
+    for token in &toks[select + 1..] {
+        if token.is(sql, "(") {
+            depth += 1;
+        } else if token.is(sql, ")") {
+            depth -= 1;
+        } else if depth == 0 && token.is_word(sql, "FROM") {
+            break;
+        } else if depth == 0 && token.is(sql, ",") {
+            items.push(Vec::new());
+            continue;
+        }
+        items.last_mut().expect("one item at least").push(token);
+    }
+    items
+        .into_iter()
+        .map(|item| {
+            let name = |token: &Token| {
+                let text = token.text(sql);
+                match token.kind {
+                    TokenKind::Quoted if text.starts_with('"') => {
+                        Some(text.trim_matches('"').to_string())
+                    }
+                    TokenKind::Word => Some(text.to_string()),
+                    _ => None,
+                }
+            };
+            match item.as_slice() {
+                [.., as_, alias] if as_.is_word(sql, "AS") => name(alias),
+                [column] => name(column),
+                [_, dot, column] if dot.is(sql, ".") => name(column),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// `sql` cut at its first top-level `ORDER BY` or `LIMIT`.
+pub(crate) fn without_order_by_and_limit(sql: &str) -> String {
+    let toks = tokens(sql);
+    let mut depth = 0i32;
+    for (i, token) in toks.iter().enumerate() {
+        if token.is(sql, "(") {
+            depth += 1;
+        } else if token.is(sql, ")") {
+            depth -= 1;
+        } else if depth == 0
+            && (token.is_word(sql, "LIMIT")
+                || (token.is_word(sql, "ORDER")
+                    && toks.get(i + 1).is_some_and(|t| t.is_word(sql, "BY"))))
+        {
+            return sql[..token.range.start].trim_end().to_string();
+        }
+    }
+    sql.to_string()
+}

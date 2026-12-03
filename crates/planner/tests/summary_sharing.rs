@@ -49,6 +49,7 @@ fn repeating(query: &str, epsilon: f64) -> RepeatingEntry {
         demand: RepeatedDemand::FixedIntervalAt {
             interval: RepetitionInterval(600_000),
             evaluation_phase: TimestampMs(0),
+            requested_fraction: None,
         },
         requirements: requirements(query, epsilon),
         predictability: Predictability::Unknown,
@@ -67,6 +68,7 @@ fn promql_workload(queries: &[(&str, f64)]) -> PlanningWorkload {
                     .map(|(query, epsilon)| repeating(query, *epsilon))
                     .collect(),
             ),
+            group_latency_bounds: Vec::new(),
         },
         data_workload: Some(DataWorkload {
             arrival: DataArrival::Ingesting {
@@ -96,6 +98,7 @@ async fn plan_sql(queries: &[&str]) -> PlanOutput {
             language: QueryLanguage::SQL(SqlDialect::DataFusionSQL),
             query_batch: None,
             repeating_queries: Some(queries.iter().map(|query| repeating(query, 0.01)).collect()),
+            group_latency_bounds: Vec::new(),
         },
         // `lineitem` at rest, holding a million rows.
         data_workload: Some(DataWorkload {

@@ -43,6 +43,7 @@ fn entry(accuracy: &AccuracyTarget, interval_ms: u32) -> QueryWorkloadEntry {
         recurrence: QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
             interval: RepetitionInterval(interval_ms),
             evaluation_phase: TimestampMs(0),
+            requested_fraction: None,
         }),
         range_evaluation: None,
     }
@@ -81,6 +82,7 @@ fn production(
     run_planning(
         roots,
         entries,
+        &[],
         data,
         PlanningModels::builtin().with_cost_inputs(&settings),
         PlanSearchSettings::default(),

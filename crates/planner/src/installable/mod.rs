@@ -305,19 +305,32 @@ pub async fn plan_installable(
     let data = input.workload.data_workload.clone().unwrap_or_default();
     let cost_inputs = input.models.cost_inputs;
     let output = e2e_plan(input).await?;
-    let (cost, _) = asap_cost::plan_cost(&output.plan, &entries, &data, cost_inputs).map_err(
-        |(node_id, error)| {
+    let (installable, mut report) =
+        installable_with_report(output.plan, &entries, &data, cost_inputs)?;
+    report.optimality_gap = output.optimality_gap;
+    Ok((installable, report))
+}
+
+/// `plan` (the selected DAG of a workload whose entries are `entries`)
+/// installable, with its cost report under `cost_inputs`: the last step of
+/// [`plan_installable`], also run on a DAG built from several planner runs
+/// (intent planning's query-at-a-time mode).
+pub(crate) fn installable_with_report(
+    plan: PhysicalASAPDAG,
+    entries: &[QueryWorkloadEntry],
+    data: &DataWorkload,
+    cost_inputs: &asap_cost::CostInputs,
+) -> Result<(InstallablePlan, SelectedPlanReport), PlanError> {
+    let (cost, _) =
+        asap_cost::plan_cost(&plan, entries, data, cost_inputs).map_err(|(node_id, error)| {
             PlanError::Installable(InstallablePlanError::PlanCostFailed {
                 node_id,
                 reason: error.to_string(),
             })
-        },
-    )?;
-    let assumed_data_facts = assumed_data_facts(&output.plan, &cost, &data);
-    let installable = installable_plan_of(output.plan, &entries).map_err(PlanError::Installable)?;
-    let mut report = selected_plan_report(&cost, assumed_data_facts);
-    report.optimality_gap = output.optimality_gap;
-    Ok((installable, report))
+        })?;
+    let assumed_data_facts = assumed_data_facts(&plan, &cost, data);
+    let installable = installable_plan_of(plan, entries).map_err(PlanError::Installable)?;
+    Ok((installable, selected_plan_report(&cost, assumed_data_facts)))
 }
 
 /// The installable plan of `plan`, the plan Stage 3 built for a workload
@@ -471,7 +484,7 @@ impl InstallablePlan {
 
 /// `declared` with `supported_summaries` set to the executor's families
 /// when the caller left them unrestricted (`None`).
-fn executor_summaries_when_unrestricted(
+pub(crate) fn executor_summaries_when_unrestricted(
     declared: &DeploymentCapabilities,
 ) -> DeploymentCapabilities {
     let mut capabilities = declared.clone();

@@ -1141,6 +1141,7 @@ fn batch_lowers_each_entry_and_reads_per_query_accuracy() {
                 },
             ]),
             repeating_queries: None,
+            group_latency_bounds: Vec::new(),
         },
         // Range selectors only: no sample interval is needed.
         data_workload: None,
@@ -1164,6 +1165,7 @@ fn batch_rejects_non_promql_language() {
                 range_evaluation: None,
             }]),
             repeating_queries: None,
+            group_latency_bounds: Vec::new(),
         },
         data_workload: None,
     };

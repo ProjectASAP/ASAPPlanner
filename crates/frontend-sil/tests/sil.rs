@@ -1,0 +1,507 @@
+//! SIL parse and check: the grammar, the hole positions and the
+//! well-formedness rules (one binder per variable, acyclic dependencies,
+//! holes only from query outputs and only in constant positions).
+
+use std::collections::BTreeMap;
+
+use asap_frontend_sil::{parse_intents, HolePosition, Intent, SilError};
+use asap_types::accuracy::{AccuracyMetric, AccuracyTarget};
+
+/// The contract's two-query drill-down: q1 binds the top hosts, q2 counts
+/// users over them.
+const TRIAGE: &str = "
+INTENT triage EVERY 10s;
+q1: ($Y, _) := SELECT host, count(*) AS c FROM flows
+    WHERE ts > $now - INTERVAL '1 hour' GROUP BY host ORDER BY c DESC LIMIT 10
+    REQUIRE ERROR rank <= 0.01 DELTA 0.05, LATENCY <= 50ms;
+q2: SELECT user, count(*) AS c FROM auth
+    WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user
+    REQUIRE EXACT, LATENCY <= 100ms;
+GROUP (q1, q2) LATENCY <= 150ms;
+";
+
+fn one(text: &str) -> Intent {
+    let mut intents = parse_intents(text).expect("a well-formed intent");
+    assert_eq!(intents.len(), 1);
+    intents.remove(0)
+}
+
+fn error(text: &str) -> SilError {
+    parse_intents(text).expect_err("an ill-formed intent")
+}
+
+/// An intent of `queries` (each a full `id: … REQUIRE …;` statement).
+fn intent(queries: &str) -> String {
+    format!("INTENT t EVERY 10s;\n{queries}")
+}
+
+/// Every field of the grammar lands in its place: round interval, binders,
+/// holes, accuracy, latency, default rate, group.
+#[test]
+fn parses_a_two_query_intent() {
+    let intent = one(TRIAGE);
+    assert_eq!(intent.name, "triage");
+    assert_eq!(intent.round_interval_ms, Some(10_000));
+    let ids: Vec<_> = intent.queries.iter().map(|q| q.query_id.as_str()).collect();
+    assert_eq!(ids, ["q1", "q2"]);
+    let (q1, q2) = (&intent.queries[0], &intent.queries[1]);
+    assert_eq!(q1.output_variables, [Some("Y".to_string()), None]);
+    assert!(q1.holes.is_empty(), "$now is not a variable hole");
+    assert_eq!(
+        q1.accuracy,
+        AccuracyTarget::max_error(0.01)
+            .failure_probability(0.05)
+            .accuracy_metric(AccuracyMetric::Rank)
+    );
+    assert_eq!(q1.max_latency_ms, Some(50.0));
+    assert!(q1.sql_template.trim_start().starts_with("SELECT host"));
+    assert!(q1.sql_template.trim_end().ends_with("LIMIT 10"));
+    assert!(q2.output_variables.is_empty());
+    assert_eq!(q2.holes.len(), 1);
+    assert_eq!(q2.holes[0].variable, "Y");
+    assert_eq!(q2.holes[0].position, HolePosition::InList);
+    assert_eq!(&q2.sql_template[q2.holes[0].byte_range.clone()], "$Y");
+    assert_eq!(q2.accuracy, AccuracyTarget::exact());
+    assert_eq!(q2.max_latency_ms, Some(100.0));
+    assert_eq!(q2.trigger_rate, 1.0);
+    // q1 takes the intent's interval; q2, reading $Y, runs on q1's clock.
+    assert_eq!(
+        (q1.round_interval_ms, q2.round_interval_ms),
+        (10_000, 10_000)
+    );
+    assert_eq!(intent.group_latency_bounds.len(), 1);
+    assert_eq!(intent.group_latency_bounds[0].query_ids, ["q1", "q2"]);
+    assert_eq!(intent.group_latency_bounds[0].max_latency_ms, 150.0);
+}
+
+/// Trigger, KEYS and accuracy metric spellings.
+#[test]
+fn parses_trigger_keys_and_metrics() {
+    let intent = one(&intent(
+        "q1: ($Y) := KEYS ~50 SELECT host FROM flows GROUP BY host REQUIRE ERROR abs <= 2 DELTA 0.1;
+         q2: WITH RATE 0.25 SELECT count(*) FROM auth WHERE host IN $Y
+             REQUIRE ERROR rel <= 0.05;",
+    ));
+    let (q1, q2) = (&intent.queries[0], &intent.queries[1]);
+    assert_eq!(q1.declared_result_rows, Some(50));
+    assert_eq!(
+        q1.accuracy,
+        AccuracyTarget::max_error(2.0)
+            .failure_probability(0.1)
+            .accuracy_metric(AccuracyMetric::ABSOLUTE)
+    );
+    assert_eq!(q2.trigger_rate, 0.25);
+    assert_eq!(
+        q2.accuracy,
+        AccuracyTarget::max_error(0.05).accuracy_metric(AccuracyMetric::Relative)
+    );
+    assert_eq!(q2.max_latency_ms, None);
+}
+
+/// A round runs a query after the queries binding what it reads, whatever
+/// the source order.
+#[test]
+fn round_order_is_topological() {
+    let intent = one(&intent(
+        "q2: SELECT count(*) FROM auth WHERE host IN $Y REQUIRE EXACT;
+         q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;",
+    ));
+    let ids: Vec<_> = intent.queries.iter().map(|q| q.query_id.as_str()).collect();
+    assert_eq!(ids, ["q1", "q2"]);
+}
+
+#[test]
+fn rejects_a_cycle() {
+    let error = error(&intent(
+        "q1: ($A) := SELECT host FROM flows WHERE host IN $B REQUIRE EXACT;
+         q2: ($B) := SELECT host FROM auth WHERE host IN $A REQUIRE EXACT;",
+    ));
+    let SilError::Cycle { mut queries, .. } = error else {
+        panic!("{error:?}")
+    };
+    queries.sort();
+    assert_eq!(queries, ["q1", "q2"]);
+}
+
+#[test]
+fn rejects_a_query_reading_its_own_output() {
+    assert!(matches!(
+        error(&intent(
+            "q1: ($A) := SELECT host FROM flows WHERE host IN $A REQUIRE EXACT;"
+        )),
+        SilError::Cycle { .. }
+    ));
+}
+
+#[test]
+fn rejects_an_unbound_variable() {
+    assert_eq!(
+        error(&intent(
+            "q1: SELECT count(*) FROM auth WHERE host IN $Z REQUIRE EXACT;"
+        )),
+        SilError::UnboundVariable {
+            query_id: "q1".into(),
+            variable: "Z".into()
+        }
+    );
+}
+
+#[test]
+fn rejects_a_variable_bound_twice() {
+    assert_eq!(
+        error(&intent(
+            "q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;
+             q2: ($Y) := SELECT host FROM auth GROUP BY host REQUIRE EXACT;"
+        )),
+        SilError::VariableBoundTwice {
+            variable: "Y".into(),
+            first: "q1".into(),
+            second: "q2".into()
+        }
+    );
+}
+
+/// Only data is templated: a hole in LIMIT, the select list, GROUP BY, a
+/// function argument or arithmetic is refused.
+#[test]
+fn rejects_holes_in_non_constant_positions() {
+    let binder = "q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;\n";
+    for query in [
+        "SELECT host FROM auth LIMIT $Y",
+        "SELECT $Y FROM auth",
+        "SELECT count(*) FROM auth GROUP BY $Y",
+        "SELECT approx_percentile_cont(bytes, $Y) FROM auth",
+        "SELECT count(*) FROM auth WHERE $Y + 1 > bytes",
+    ] {
+        let text = intent(&format!("{binder}q2: {query} REQUIRE EXACT;"));
+        assert_eq!(
+            error(&text),
+            SilError::HoleInNonConstantPosition {
+                query_id: "q2".into(),
+                variable: "Y".into()
+            },
+            "{query}"
+        );
+    }
+}
+
+/// No client parameters: a PARAM declaration is refused, and a hole no
+/// query binds is unbound.
+#[test]
+fn rejects_a_client_parameter() {
+    assert_eq!(
+        error("INTENT t EVERY 10s;\nPARAM $theta IN [0, inf);\nq1: SELECT count(*) FROM auth REQUIRE EXACT;"),
+        SilError::ClientParameterNotSupported {
+            variable: "theta".into()
+        }
+    );
+    assert_eq!(
+        error(&intent(
+            "q1: SELECT host FROM flows GROUP BY host HAVING count(*) > $theta REQUIRE EXACT;"
+        )),
+        SilError::UnboundVariable {
+            query_id: "q1".into(),
+            variable: "theta".into()
+        }
+    );
+}
+
+#[test]
+fn rejects_binding_now() {
+    assert!(matches!(
+        error(&intent(
+            "q1: ($now) := SELECT max(ts) FROM flows REQUIRE EXACT;"
+        )),
+        SilError::ReservedVariable { .. }
+    ));
+}
+
+/// `'$Y'` is a string, not a hole.
+#[test]
+fn a_dollar_inside_a_string_is_not_a_hole() {
+    let intent = one(&intent(
+        "q1: SELECT count(*) FROM auth WHERE note = '$Y and REQUIRE' REQUIRE EXACT;",
+    ));
+    assert!(intent.queries[0].holes.is_empty());
+    assert!(intent.queries[0].sql_template.contains("'$Y and REQUIRE'"));
+}
+
+/// Either side of a comparison is a scalar position.
+#[test]
+fn comparison_hole_is_scalar_position() {
+    let intent = one(&intent(
+        "q1: ($T) := SELECT max(bytes) FROM flows REQUIRE EXACT;
+         q2: SELECT count(*) FROM flows WHERE bytes > $T AND $T <= bytes REQUIRE EXACT;",
+    ));
+    let positions: Vec<_> = intent.queries[1].holes.iter().map(|h| h.position).collect();
+    assert_eq!(
+        positions,
+        [HolePosition::Comparison, HolePosition::Comparison]
+    );
+    assert_eq!(intent.queries[1].input_variables(), ["T"]);
+}
+
+#[test]
+fn rejects_bad_rates_when_without_rate_and_bad_groups() {
+    let binder = "q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;\n";
+    for trigger in ["WITH RATE 0", "WITH RATE 1.5", "WHEN busy"] {
+        let text = intent(&format!(
+            "{binder}q2: {trigger} SELECT count(*) FROM auth WHERE host IN $Y REQUIRE EXACT;"
+        ));
+        assert!(
+            matches!(error(&text), SilError::InvalidTrigger { .. }),
+            "{trigger}"
+        );
+    }
+    let text = intent(&format!("{binder}GROUP (q1, q9) LATENCY <= 5ms;"));
+    assert!(matches!(error(&text), SilError::InvalidGroup { .. }));
+    let text = intent(&format!("{binder}GROUP () LATENCY <= 5ms;"));
+    assert!(matches!(error(&text), SilError::InvalidGroup { .. }));
+}
+
+#[test]
+fn rejects_a_duplicate_query_id() {
+    assert!(matches!(
+        error(&intent(
+            "q1: SELECT 1 REQUIRE EXACT;\nq1: SELECT 2 REQUIRE EXACT;"
+        )),
+        SilError::DuplicateQueryId { .. }
+    ));
+}
+
+/// Durations take ms, s, m and h.
+#[test]
+fn durations_take_their_units() {
+    for (text, ms) in [
+        ("250ms", 250),
+        ("10s", 10_000),
+        ("2m", 120_000),
+        ("1h", 3_600_000),
+    ] {
+        let intent = one(&format!(
+            "INTENT t EVERY {text};\nq1: SELECT 1 REQUIRE EXACT;"
+        ));
+        assert_eq!(intent.round_interval_ms, Some(ms), "{text}");
+        assert_eq!(intent.queries[0].round_interval_ms, ms, "{text}");
+    }
+}
+
+/// `$now` becomes `now()`, an IN hole a parenthesized list, a comparison
+/// hole its one literal; nothing else of the text changes.
+#[test]
+fn sql_with_placeholders_substitutes_in_lists_comparisons_and_now() {
+    let intent = one(&intent(
+        "q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;
+         q0: ($T) := SELECT max(bytes) FROM flows REQUIRE EXACT;
+         q2: SELECT count(*) FROM auth WHERE host IN $Y AND bytes > $T AND ts > $now - INTERVAL '1 minute' REQUIRE EXACT;",
+    ));
+    let q2 = intent.queries.iter().find(|q| q.query_id == "q2").unwrap();
+    let placeholders = BTreeMap::from([
+        (
+            "Y".to_string(),
+            vec!["'a'".to_string(), "'b'".into(), "'c'".into()],
+        ),
+        ("T".to_string(), vec!["-1e300".to_string()]),
+    ]);
+    assert_eq!(
+        q2.sql_with_placeholders(&placeholders).trim(),
+        "SELECT count(*) FROM auth WHERE host IN ('a', 'b', 'c') AND bytes > -1e300 AND ts > now() - INTERVAL '1 minute'"
+    );
+}
+
+/// Two intents in one program are two rounds.
+#[test]
+fn parses_several_intents() {
+    let intents = parse_intents(
+        "INTENT a EVERY 10s;\nq1: SELECT 1 REQUIRE EXACT;\nINTENT b EVERY 1m;\nq2: SELECT 2 REQUIRE EXACT;",
+    )
+    .unwrap();
+    let rounds: Vec<_> = intents
+        .iter()
+        .map(|i| {
+            (
+                i.name.as_str(),
+                i.queries[0].round_interval_ms,
+                i.queries.len(),
+            )
+        })
+        .collect();
+    assert_eq!(rounds, [("a", 10_000, 1), ("b", 60_000, 1)]);
+}
+
+/// The lightcone keeps everything but the hole's conjunct, keyed by the hole's
+/// column; it is defined only for one IN-list hole.
+#[test]
+fn lightcone_drops_the_hole_and_keys_by_its_column() {
+    let intent = one(&intent(
+        "q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;
+         q2: SELECT user, count(*) AS c FROM auth WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user ORDER BY c DESC LIMIT 5 REQUIRE EXACT;
+         q3: SELECT host, count(*) FROM auth WHERE host IN $Y GROUP BY host REQUIRE EXACT;
+         q4: SELECT count(*) FROM auth WHERE host IN $Y REQUIRE EXACT;
+         q5: SELECT count(*) FROM auth WHERE host NOT IN $Y REQUIRE EXACT;",
+    ));
+    let lightcone = |id: &str| {
+        intent
+            .queries
+            .iter()
+            .find(|q| q.query_id == id)
+            .unwrap()
+            .lightcone_sql()
+    };
+    assert_eq!(
+        lightcone("q2").as_deref(),
+        Some("SELECT host, user, count(*) AS c FROM auth WHERE ts > now() - INTERVAL '10 minutes' GROUP BY host, user")
+    );
+    assert_eq!(
+        lightcone("q3").as_deref(),
+        Some("SELECT host, count(*) FROM auth GROUP BY host")
+    );
+    assert_eq!(
+        lightcone("q4").as_deref(),
+        Some("SELECT host, count(*) FROM auth GROUP BY host")
+    );
+    assert_eq!(lightcone("q5"), None);
+    assert_eq!(lightcone("q1"), None);
+}
+
+/// A select item's output name is its alias or its column.
+#[test]
+fn result_column_names_are_aliases_or_columns() {
+    let intent = one(&intent(
+        "q1: ($Y, _, _) := SELECT f.host, count(*) AS c, max(bytes) FROM flows f GROUP BY f.host REQUIRE EXACT;",
+    ));
+    assert_eq!(
+        intent.queries[0].result_column_names(),
+        [Some("host".to_string()), Some("c".to_string()), None]
+    );
+}
+
+// ---- Per-query intervals (clocks) ----
+
+/// The contract's example: q1 and q3 read no variable and each run on
+/// their own interval; q2 (and q4 below it) read variables and run on
+/// q1's clock. The intent gives no default.
+const CLOCKS: &str = "
+INTENT triage;
+q1 EVERY 10s: ($Y, _) := SELECT host, count(*) AS c FROM flows
+    WHERE ts > $now - INTERVAL '10 minutes' GROUP BY host HAVING count(*) > 1000
+    ORDER BY c DESC LIMIT 5 REQUIRE EXACT;
+q2: ($U, _) := WITH RATE 0.1 SELECT user, count(*) AS c FROM auth
+    WHERE host IN $Y GROUP BY user ORDER BY c DESC LIMIT 3 REQUIRE EXACT;
+q3 EVERY 60s: SELECT host, count(*) AS c FROM flows
+    WHERE ts > $now - INTERVAL '10 minutes' GROUP BY host REQUIRE EXACT;
+q4: SELECT dst, count(*) FROM flows WHERE user IN $U GROUP BY dst REQUIRE EXACT;
+GROUP (q1, q2) LATENCY <= 150ms;
+";
+
+fn interval_of(intent: &Intent, query_id: &str) -> u64 {
+    intent
+        .queries
+        .iter()
+        .find(|q| q.query_id == query_id)
+        .unwrap_or_else(|| panic!("no query {query_id}"))
+        .round_interval_ms
+}
+
+/// P1: an independent query runs on its own `EVERY`; a dependent query
+/// (directly or through another dependent) on its upstream's.
+#[test]
+fn independent_queries_have_their_own_interval() {
+    let intent = one(CLOCKS);
+    assert_eq!(intent.round_interval_ms, None);
+    let intervals: Vec<_> = ["q1", "q2", "q3", "q4"]
+        .iter()
+        .map(|id| interval_of(&intent, id))
+        .collect();
+    assert_eq!(intervals, [10_000, 10_000, 60_000, 10_000]);
+}
+
+/// P2: the intent's `EVERY` is the default of an independent query that
+/// gives none.
+#[test]
+fn intent_every_is_the_default_for_independent_queries() {
+    let intent = one(&intent(
+        "q1: SELECT count(*) FROM flows REQUIRE EXACT;
+         q3 EVERY 1m: SELECT count(*) FROM auth REQUIRE EXACT;",
+    ));
+    assert_eq!(interval_of(&intent, "q1"), 10_000);
+    assert_eq!(interval_of(&intent, "q3"), 60_000);
+}
+
+/// P3: an independent query needs an interval, its own or the intent's.
+#[test]
+fn rejects_an_independent_query_without_an_interval() {
+    let error = error("INTENT t;\nq1: SELECT count(*) FROM flows REQUIRE EXACT;");
+    assert!(
+        matches!(&error, SilError::InvalidInterval { query_id, .. } if query_id == "q1"),
+        "{error:?}"
+    );
+}
+
+/// P4: a dependent query runs on its upstream's clock and takes no
+/// interval of its own.
+#[test]
+fn rejects_an_interval_on_a_dependent_query() {
+    let error = error(&intent(
+        "q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;
+         q2 EVERY 10s: SELECT count(*) FROM auth WHERE host IN $Y REQUIRE EXACT;",
+    ));
+    assert!(
+        matches!(&error, SilError::InvalidInterval { query_id, .. } if query_id == "q2"),
+        "{error:?}"
+    );
+}
+
+/// P5: a trigger rate is the chance a dependent query is triggered; an
+/// independent query is always run, so a rate there is refused.
+#[test]
+fn rejects_a_rate_on_an_independent_query() {
+    let error = error(&intent(
+        "q1: WITH RATE 0.5 SELECT count(*) FROM flows REQUIRE EXACT;",
+    ));
+    assert!(
+        matches!(&error, SilError::InvalidTrigger { query_id, .. } if query_id == "q1"),
+        "{error:?}"
+    );
+}
+
+/// P6: a query reading variables of queries on different intervals has no
+/// one clock to run on.
+#[test]
+fn rejects_upstreams_on_different_intervals() {
+    let error = error(
+        "INTENT t;
+         q1 EVERY 10s: ($A) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;
+         q2 EVERY 60s: ($B) := SELECT user FROM auth GROUP BY user REQUIRE EXACT;
+         q3: SELECT count(*) FROM auth WHERE host IN $A AND user IN $B REQUIRE EXACT;",
+    );
+    assert!(
+        matches!(&error, SilError::InvalidInterval { query_id, .. } if query_id == "q3"),
+        "{error:?}"
+    );
+}
+
+/// P7: a group latency is measured within one round, so its queries must
+/// run on one clock.
+#[test]
+fn rejects_a_group_across_clocks() {
+    let error = error(&format!("{CLOCKS}GROUP (q1, q3) LATENCY <= 100ms;"));
+    assert!(matches!(error, SilError::InvalidGroup { .. }), "{error:?}");
+}
+
+/// P8: `WHEN` is gone: the upstream query's WHERE/HAVING/LIMIT decides
+/// whether it binds anything, and an empty binding does not trigger the
+/// dependent query.
+#[test]
+fn rejects_when() {
+    let error = error(&intent(
+        "q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;
+         q2: WHEN busy WITH RATE 0.5 SELECT count(*) FROM auth WHERE host IN $Y REQUIRE EXACT;",
+    ));
+    match &error {
+        SilError::InvalidTrigger { message, .. } => {
+            assert!(message.contains("upstream"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
