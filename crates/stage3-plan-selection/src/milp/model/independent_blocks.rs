@@ -20,7 +20,9 @@
 //! cheapest bound; a row that reads no column
 //! ([`MilpBlocks::rows_without_columns`]) is checked against 0.
 
-use good_lp::{Constraint, Expression, ProblemVariables};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use good_lp::{Constraint, Expression, IntoAffineExpression, ProblemVariables};
 use highs::HighsModelStatus;
 
 /// One column of a [`Milp`]: its objective coefficient, bounds and
@@ -59,8 +61,41 @@ impl Milp {
         objective: &Expression,
         constraints: &[Constraint],
     ) -> Self {
-        let _ = (problem, objective, constraints);
-        todo!("Milp::of")
+        let column_of = super::column_of(problem);
+        let mut columns: Vec<MilpColumn> = problem
+            .iter_variables_with_def()
+            .map(|(_, definition)| MilpColumn {
+                cost: 0.0,
+                lower: definition.get_min(),
+                upper: definition.get_max(),
+                integer: definition.is_integer(),
+            })
+            .collect();
+        for (variable, coefficient) in objective.linear_coefficients() {
+            columns[column_of[&variable]].cost += coefficient;
+        }
+        let rows = constraints
+            .iter()
+            .map(|constraint| {
+                let expression = constraint.expression();
+                let upper = -expression.constant();
+                let mut entries: Vec<(usize, f64)> = expression
+                    .linear_coefficients()
+                    .map(|(variable, coefficient)| (column_of[&variable], coefficient))
+                    .collect();
+                entries.sort_unstable_by_key(|&(column, _)| column);
+                MilpRow {
+                    lower: if constraint.is_equality() {
+                        upper
+                    } else {
+                        f64::NEG_INFINITY
+                    },
+                    upper,
+                    entries,
+                }
+            })
+            .collect();
+        Milp { columns, rows }
     }
 }
 
@@ -84,8 +119,64 @@ pub(super) struct MilpBlocks {
 
 /// The independent blocks of `milp`.
 pub(super) fn independent_blocks(milp: &Milp) -> MilpBlocks {
-    let _ = milp;
-    todo!("independent_blocks")
+    let column_count = milp.columns.len();
+    // Union-find over the columns: every row joins its columns.
+    let mut parent: Vec<usize> = (0..column_count).collect();
+    fn root(parent: &mut [usize], mut column: usize) -> usize {
+        while parent[column] != column {
+            parent[column] = parent[parent[column]];
+            column = parent[column];
+        }
+        column
+    }
+    for row in &milp.rows {
+        if let Some(&(first, _)) = row.entries.first() {
+            for &(column, _) in &row.entries[1..] {
+                let (a, b) = (root(&mut parent, first), root(&mut parent, column));
+                if a != b {
+                    parent[a.max(b)] = a.min(b);
+                }
+            }
+        }
+    }
+    let mut has_row = vec![false; column_count];
+    let mut rows_without_columns = Vec::new();
+    for (index, row) in milp.rows.iter().enumerate() {
+        match row.entries.first() {
+            Some(&(first, _)) => has_row[root(&mut parent, first)] = true,
+            None => rows_without_columns.push(index),
+        }
+    }
+    // Blocks in the order of their first column.
+    let mut block_of_root: Vec<Option<usize>> = vec![None; column_count];
+    let mut blocks: Vec<MilpBlock> = Vec::new();
+    let mut loose_columns = Vec::new();
+    for column in 0..column_count {
+        let at = root(&mut parent, column);
+        if !has_row[at] {
+            loose_columns.push(column);
+            continue;
+        }
+        let block = *block_of_root[at].get_or_insert_with(|| {
+            blocks.push(MilpBlock {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            });
+            blocks.len() - 1
+        });
+        blocks[block].columns.push(column);
+    }
+    for (index, row) in milp.rows.iter().enumerate() {
+        if let Some(&(first, _)) = row.entries.first() {
+            let block = block_of_root[root(&mut parent, first)].expect("a block per row's columns");
+            blocks[block].rows.push(index);
+        }
+    }
+    MilpBlocks {
+        blocks,
+        loose_columns,
+        rows_without_columns,
+    }
 }
 
 /// How HiGHS solves each block.
@@ -126,8 +217,72 @@ pub(super) fn solve_by_blocks(
     settings: HighsSettings,
     threads: usize,
 ) -> Result<SolvedMilp, MilpSolveError> {
-    let _ = (milp, blocks, settings, threads);
-    todo!("solve_by_blocks")
+    // The largest blocks first, so a large block does not start last.
+    let mut order: Vec<usize> = (0..blocks.blocks.len()).collect();
+    order.sort_by_key(|&block| std::cmp::Reverse(blocks.blocks[block].columns.len()));
+    let threads = threads.clamp(1, blocks.blocks.len().max(1));
+    let mut solved: Vec<Option<BlockResult>> = vec![None; blocks.blocks.len()];
+    if threads == 1 {
+        for &block in &order {
+            solved[block] = Some(solve_block(milp, &blocks.blocks[block], settings));
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let per_thread: Vec<Vec<(usize, BlockResult)>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        while let Some(&block) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            done.push((block, solve_block(milp, &blocks.blocks[block], settings)));
+                        }
+                        done
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("a block solver thread"))
+                .collect()
+        });
+        for (block, result) in per_thread.into_iter().flatten() {
+            solved[block] = Some(result);
+        }
+    }
+    let mut columns = vec![0.0; milp.columns.len()];
+    let mut objective = 0.0;
+    // Assembled in block order, whichever thread solved a block.
+    for (block, result) in blocks.blocks.iter().zip(solved) {
+        let (values, block_objective) = result.expect("every block solved")?;
+        for (&column, value) in block.columns.iter().zip(values) {
+            columns[column] = value;
+        }
+        objective += block_objective;
+    }
+    for &column in &blocks.loose_columns {
+        let MilpColumn {
+            cost, lower, upper, ..
+        } = milp.columns[column];
+        let value = if cost > 0.0 {
+            lower
+        } else if cost < 0.0 {
+            upper
+        } else {
+            0.0_f64.clamp(lower, upper)
+        };
+        if !value.is_finite() {
+            return Err(MilpSolveError::Status(HighsModelStatus::Unbounded));
+        }
+        columns[column] = value;
+        objective += cost * value;
+    }
+    for &row in &blocks.rows_without_columns {
+        let MilpRow { lower, upper, .. } = milp.rows[row];
+        if lower > HIGHS_PRIMAL_FEASIBILITY_TOLERANCE || upper < -HIGHS_PRIMAL_FEASIBILITY_TOLERANCE {
+            return Err(MilpSolveError::Status(HighsModelStatus::Infeasible));
+        }
+    }
+    Ok(SolvedMilp { columns, objective })
 }
 
 /// `milp` as one HiGHS problem, every column and row in one block: what
@@ -135,8 +290,77 @@ pub(super) fn solve_by_blocks(
 /// two.
 #[cfg(test)]
 pub(super) fn solve_whole(milp: &Milp, settings: HighsSettings) -> Result<SolvedMilp, MilpSolveError> {
-    let _ = (milp, settings);
-    todo!("solve_whole")
+    let block = MilpBlock {
+        columns: (0..milp.columns.len()).collect(),
+        rows: (0..milp.rows.len()).collect(),
+    };
+    let (columns, objective) = solve_block(milp, &block, settings)?;
+    Ok(SolvedMilp { columns, objective })
+}
+
+/// HiGHS's default primal feasibility tolerance (absolute), to which a
+/// row that reads no column is checked against 0.
+const HIGHS_PRIMAL_FEASIBILITY_TOLERANCE: f64 = 1e-7;
+
+/// A solved block's column values (in its column order) and objective.
+type BlockResult = Result<(Vec<f64>, f64), MilpSolveError>;
+
+/// Solves `block` of `milp` as its own HiGHS problem: its columns and rows
+/// in their order in `milp`, at gap 0 on one thread.
+fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings) -> BlockResult {
+    let mut problem = highs::RowProblem::default();
+    let mut position = std::collections::HashMap::with_capacity(block.columns.len());
+    let columns: Vec<highs::Col> = block
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(at, &column)| {
+            position.insert(column, at);
+            let MilpColumn {
+                cost,
+                lower,
+                upper,
+                integer,
+            } = milp.columns[column];
+            problem.add_column_with_integrality(cost, lower..=upper, integer)
+        })
+        .collect();
+    for &row in &block.rows {
+        let MilpRow {
+            lower,
+            upper,
+            ref entries,
+        } = milp.rows[row];
+        problem.add_row(
+            lower..=upper,
+            entries
+                .iter()
+                .map(|&(column, coefficient)| (columns[position[&column]], coefficient)),
+        );
+    }
+    let mut model = problem
+        .try_optimise(highs::Sense::Minimise)
+        .map_err(|status| MilpSolveError::Solver(format!("{status:?}")))?;
+    model.set_option("mip_rel_gap", 0.0);
+    model.set_option("mip_abs_gap", 0.0);
+    model.set_option("output_flag", false);
+    model.set_option("threads", 1);
+    if let Some(tolerance) = settings.feasibility_tolerance {
+        model.set_option("primal_feasibility_tolerance", tolerance);
+        model.set_option("mip_feasibility_tolerance", tolerance);
+    }
+    if settings.relaxation {
+        model.set_option("solve_relaxation", true);
+    }
+    let solved = model
+        .try_solve()
+        .map_err(|status| MilpSolveError::Solver(format!("{status:?}")))?;
+    if settings.relaxation && solved.status() != HighsModelStatus::Optimal {
+        return Err(MilpSolveError::Status(solved.status()));
+    }
+    let values = super::solution_columns(&solved, block.columns.len())
+        .map_err(MilpSolveError::Status)?;
+    Ok((values, solved.objective_value()))
 }
 
 #[cfg(test)]
