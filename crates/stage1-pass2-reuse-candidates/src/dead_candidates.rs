@@ -42,12 +42,19 @@ pub(crate) fn dead_candidate_set(
 
 /// Per dead candidate, why, judged against those dead before it: cut off
 /// from an input (`Some(input)`), or without a live consumer.
+///
+/// Elimination goes in rounds, each judging against the candidates dead
+/// before it. The first round checks every candidate; a later one checks
+/// only the candidates an edge links to one that died in the round before
+/// (a candidate with no such edge is judged against the same dead set as
+/// before, so it stays alive). The rounds, and so the reasons, are those
+/// of rescanning every candidate each round.
 fn dead_candidates(
     memo: &Memo,
     graph: &EdgeGraph<'_>,
 ) -> BTreeMap<CandidateForMemoGroupId, Option<usize>> {
     let outputs = memo.root_groups();
-    let all: Vec<CandidateForMemoGroupId> = memo
+    let mut to_check: BTreeSet<CandidateForMemoGroupId> = memo
         .groups()
         .iter()
         .enumerate()
@@ -59,11 +66,10 @@ fn dead_candidates(
         })
         .collect();
     let mut dead: BTreeMap<CandidateForMemoGroupId, Option<usize>> = BTreeMap::new();
-    loop {
-        let newly_dead: Vec<(CandidateForMemoGroupId, Option<usize>)> = all
+    while !to_check.is_empty() {
+        let newly_dead: Vec<(CandidateForMemoGroupId, Option<usize>)> = to_check
             .iter()
             .copied()
-            .filter(|candidate| !dead.contains_key(candidate))
             .filter_map(|candidate| {
                 if let Some(input) = graph.cut_off_input(memo, candidate, &dead) {
                     Some((candidate, Some(input)))
@@ -76,10 +82,12 @@ fn dead_candidates(
                 }
             })
             .collect();
-        if newly_dead.is_empty() {
-            break;
-        }
-        dead.extend(newly_dead);
+        dead.extend(newly_dead.iter().copied());
+        to_check = newly_dead
+            .iter()
+            .flat_map(|&(candidate, _)| graph.neighbours(candidate))
+            .filter(|neighbour| !dead.contains_key(neighbour))
+            .collect();
     }
     #[cfg(test)]
     assert_eq!(
@@ -140,6 +148,8 @@ fn dead_candidates_by_rescanning(
 struct EdgeGraph<'a> {
     by_producer: HashMap<CandidateForMemoGroupId, Vec<&'a CandidateEdge>>,
     by_consumer_input: HashMap<(CandidateForMemoGroupId, usize), Vec<&'a CandidateEdge>>,
+    /// Per consumer, the producers of its edges, on every input.
+    producers_of: HashMap<CandidateForMemoGroupId, Vec<CandidateForMemoGroupId>>,
 }
 
 impl<'a> EdgeGraph<'a> {
@@ -147,6 +157,7 @@ impl<'a> EdgeGraph<'a> {
         let mut graph = Self {
             by_producer: HashMap::new(),
             by_consumer_input: HashMap::new(),
+            producers_of: HashMap::new(),
         };
         for edge in edges {
             graph
@@ -159,8 +170,34 @@ impl<'a> EdgeGraph<'a> {
                 .entry((edge.consumer, edge.input))
                 .or_default()
                 .push(edge);
+            graph
+                .producers_of
+                .entry(edge.consumer)
+                .or_default()
+                .push(edge.producer);
         }
         graph
+    }
+
+    /// The candidates an edge links to `candidate`: its consumers and its
+    /// producers. Only their judgement can change when `candidate` dies.
+    fn neighbours(
+        &self,
+        candidate: CandidateForMemoGroupId,
+    ) -> impl Iterator<Item = CandidateForMemoGroupId> + '_ {
+        let consumers = self
+            .by_producer
+            .get(&candidate)
+            .into_iter()
+            .flatten()
+            .map(|edge| edge.consumer);
+        let producers = self
+            .producers_of
+            .get(&candidate)
+            .into_iter()
+            .flatten()
+            .copied();
+        consumers.chain(producers)
     }
 
     /// Whether `candidate` has a satisfied edge into a consumer not in `dead`.
