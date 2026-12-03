@@ -47,8 +47,9 @@ pub struct ScheduleGroup {
 }
 
 /// One fixed (interval, phase) schedule's queries: each step in ms they
-/// use with the longest span in ms at that step, and the queries.
-type FixedSchedule = (BTreeMap<u64, u64>, Vec<usize>);
+/// use with the longest span in ms at that step, the queries, and the
+/// largest fraction of the schedule's times any of them is requested at.
+type FixedSchedule = (BTreeMap<u64, u64>, Vec<usize>, f64);
 
 /// The groups of `queries` evaluated together (each a recurrence with its
 /// range evaluation), in the order [`evaluation_rate`] adds them: fixed
@@ -63,6 +64,8 @@ type FixedSchedule = (BTreeMap<u64, u64>, Vec<usize>);
 /// intervals or phases are different groups (an over-estimate for intervals
 /// whose instants coincide, e.g. every 20 s and every 30 s meet every 60 s);
 /// each estimated rate is its own group.
+/// A fixed group is computed at the largest `requested_fraction` of its
+/// queries' times (all of them when none gives one).
 /// One-off, scheduled and unknown queries form one batch group: the most
 /// evaluations among them, spread over `non_repeating_query_horizon_seconds`.
 pub fn schedule_groups<'r>(
@@ -84,7 +87,7 @@ pub fn schedule_groups<'r>(
             QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
                 interval,
                 evaluation_phase,
-                ..
+                requested_fraction,
             }) => {
                 if interval.0 == 0 {
                     return Err(AnalyticalCostError::InvalidRecurrence);
@@ -95,8 +98,13 @@ pub fn schedule_groups<'r>(
                     .map_or((u64::from(interval.0), 0), |range| {
                         (range.step_ms, range.span_ms)
                     });
-                let (longest_span_ms_by_step_ms, members) =
+                let (longest_span_ms_by_step_ms, members, fraction) =
                     by_schedule.entry((interval.0, phase_ms)).or_default();
+                // A node read by queries requested at different fractions of
+                // one schedule's times is computed at the largest: the
+                // others' requests (a dependent query's, below its upstream
+                // requested every time) fall on times it is computed anyway.
+                *fraction = fraction.max(requested_fraction.unwrap_or(1.0));
                 let longest_span_ms = longest_span_ms_by_step_ms.entry(step_ms).or_default();
                 *longest_span_ms = (*longest_span_ms).max(span_ms);
                 members.push(query);
@@ -131,9 +139,10 @@ pub fn schedule_groups<'r>(
     let mut groups: Vec<ScheduleGroup> = by_schedule
         .into_iter()
         .map(
-            |((interval_ms, _), (longest_span_ms_by_step_ms, queries))| ScheduleGroup {
+            |((interval_ms, _), (longest_span_ms_by_step_ms, queries, fraction))| ScheduleGroup {
                 queries,
                 evaluations_per_second: 1_000.0 / f64::from(interval_ms)
+                    * fraction
                     * distinct_instants_per_request(&longest_span_ms_by_step_ms),
                 schedule: Schedule::FixedInterval,
             },

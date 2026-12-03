@@ -64,7 +64,7 @@ pub struct IntentPlanningOptions {
     /// Default [`IntentPlanningMode::IntentFull`].
     pub mode: IntentPlanningMode,
     /// Trigger rates replacing the text's `WITH RATE`, by query id (a
-    /// sensitivity sweep); each in (0, 1].
+    /// sensitivity sweep); each in (0, 1], for a query reading a variable.
     pub trigger_rate_overrides: BTreeMap<String, f64>,
 }
 
@@ -78,11 +78,14 @@ pub struct IntentPlan {
     /// Plan queries the planner added (lightcone queries), which a round
     /// never issues.
     pub lightcone_query_indices: Vec<usize>,
-    /// One per intent, in program order.
+    /// One per clock of each intent (its queries on one interval), in
+    /// program order, an intent's clocks in the order of their first query.
     pub intent_rounds: Vec<IntentRound>,
 }
 
-/// How one intent runs: every `round_interval_ms`, its queries in order.
+/// One clock of an intent: every `round_interval_ms`, its queries on that
+/// interval in order (each query reading no variable with this `EVERY`, and
+/// every query below them). A data plane runs one round loop per clock.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IntentRound {
@@ -93,6 +96,7 @@ pub struct IntentRound {
     pub round_phase_ms: u64,
     /// In the order a round runs them.
     pub queries: Vec<IntentRoundQuery>,
+    /// The intent's groups over these queries (a group is on one clock).
     pub group_latency_ms: Vec<IntentGroupLatencyBound>,
 }
 
@@ -109,12 +113,11 @@ pub struct IntentRoundQuery {
     pub output_variables: Vec<Option<String>>,
     pub depends_on: Vec<VariableDependency>,
     pub bind_slots: Vec<BindSlot>,
-    /// Effective trigger rate: its own times the smallest upstream's.
+    /// Its own trigger rate (`WITH RATE p` or its override; 1 for a query
+    /// reading no variable), for the record: the plan costed its requests
+    /// at `p` times its upstreams' fraction of the rounds. A data plane
+    /// ignores it and runs the query whenever its bindings are non-empty.
     pub rate: f64,
-    /// The rate the plan was costed with: once every `1 / planned_rate`
-    /// rounds.
-    pub planned_rate: f64,
-    pub when_condition: Option<String>,
     /// Whether an empty bound set skips it (true iff it reads a variable).
     pub skip_if_empty: bool,
     pub accuracy: AccuracyTarget,
@@ -206,12 +209,11 @@ pub enum IntentError {
     /// Internal bug: the plan holds none of a slot's placeholders.
     #[error("internal: no plan node holds the placeholders of ${variable} in query {query_id}")]
     PlaceholderNotInPlan { query_id: String, variable: String },
-    /// Bad input: the round interval times `1 / rate` does not fit the
-    /// workload's interval type (ms in a `u32`).
-    #[error("query {query_id}: every {rounds}-th round of {round_interval_ms} ms is too long an interval")]
+    /// Bad input: the round interval does not fit the workload's interval
+    /// type (ms in a `u32`).
+    #[error("query {query_id}: an interval of {round_interval_ms} ms is too long")]
     IntervalTooLong {
         query_id: String,
-        rounds: u64,
         round_interval_ms: u64,
     },
     /// Unsupported: a query-at-a-time plan of a standalone scalar query.
@@ -229,19 +231,21 @@ pub enum IntentError {
 
 /// What a reader of one variable needs of its binder: the binder, the
 /// most rows one round returns (`None`: unknown), the variable's column in
-/// the plan's result and its type, and the binder's effective rate.
+/// the plan's result and its type, and the fraction of its clock's rounds
+/// the binder is requested in.
 struct BinderFacts {
     query_id: String,
     result_rows: Option<u64>,
     output_position: usize,
     column_type: FieldDataType,
-    rate: f64,
+    requested_fraction: f64,
 }
 
 /// Lower `intents` over `catalog`'s tables and `data`'s facts: each query
 /// in round order, its holes replaced by placeholders as many as the
 /// planner bounds its binder's result rows (Stage 0's $n_q$; `KEYS ~n`
-/// when unbounded), its trigger rate as a schedule of every k-th round,
+/// when unbounded), on its clock's interval requested at its trigger rate
+/// times its upstreams' fraction (the smallest),
 /// its requirements carried; in [`IntentPlanningMode::IntentFull`] one
 /// lightcone query per IN-list reader.
 pub async fn lower_intents(
@@ -255,9 +259,13 @@ pub async fn lower_intents(
             .iter()
             .flat_map(|intent| &intent.queries)
             .any(|query| &query.query_id == query_id);
-        if !known || !(*rate > 0.0 && *rate <= 1.0) {
+        let dependent = intents
+            .iter()
+            .flat_map(|intent| &intent.queries)
+            .any(|query| &query.query_id == query_id && !query.holes.is_empty());
+        if !known || !dependent || !(*rate > 0.0 && *rate <= 1.0) {
             return Err(IntentError::InvalidRateOverride(format!(
-                "{query_id}: {rate} (a query of the intent, a rate in (0, 1])"
+                "{query_id}: {rate} (a query of the intent reading a variable, a rate in (0, 1])"
             )));
         }
     }
@@ -283,16 +291,16 @@ pub async fn lower_intents(
                 .get(&query_id)
                 .copied()
                 .unwrap_or(query.trigger_rate);
-            let rate = own_rate
+            // Dependents of one upstream fire together, so the smallest
+            // upstream fraction bounds a query's (decision D7).
+            let requested_fraction = own_rate
                 * upstream
                     .iter()
-                    .map(|binder| binder.rate)
+                    .map(|binder| binder.requested_fraction)
                     .fold(1.0, f64::min);
-            let rounds = (1.0 / rate).round().max(1.0) as u64;
-            let interval_ms = u32::try_from(rounds * query.round_interval_ms).map_err(|_| {
+            let interval_ms = u32::try_from(query.round_interval_ms).map_err(|_| {
                 IntentError::IntervalTooLong {
                     query_id: query_id.clone(),
-                    rounds,
                     round_interval_ms: query.round_interval_ms,
                 }
             })?;
@@ -402,7 +410,7 @@ pub async fn lower_intents(
                             result_rows: estimated.or(query.declared_result_rows),
                             output_position,
                             column_type: fields[output_position].dtype.clone(),
-                            rate,
+                            requested_fraction,
                         },
                     );
                 }
@@ -411,6 +419,7 @@ pub async fn lower_intents(
             entries.push(repeating_entry(
                 sql,
                 interval_ms,
+                (requested_fraction < 1.0).then_some(requested_fraction),
                 QueryRequirements {
                     accuracy: query.accuracy.clone(),
                     max_latency_ms: query.max_latency_ms,
@@ -430,9 +439,7 @@ pub async fn lower_intents(
                 skip_if_empty: !depends_on.is_empty(),
                 depends_on,
                 bind_slots,
-                rate,
-                planned_rate: 1.0 / rounds as f64,
-                when_condition: query.when_condition.clone(),
+                rate: own_rate,
                 accuracy: query.accuracy.clone(),
                 max_latency_ms: query.max_latency_ms,
             });
@@ -453,13 +460,41 @@ pub async fn lower_intents(
                 max_latency_ms: bound.max_latency_ms,
             });
         }
-        intent_rounds.push(IntentRound {
-            intent_name: intent.name.clone(),
-            round_interval_ms: intent.queries.first().map_or(0, |q| q.round_interval_ms),
-            round_phase_ms: 0,
-            queries,
-            group_latency_ms: intent.group_latency_bounds.clone(),
-        });
+        // One entry per clock, in the order of their first query; the
+        // parser put each group's queries on one clock.
+        let mut clocks: Vec<IntentRound> = Vec::new();
+        for (query, round_query) in intent.queries.iter().zip(queries) {
+            let at = match clocks
+                .iter()
+                .position(|clock| clock.round_interval_ms == query.round_interval_ms)
+            {
+                Some(at) => at,
+                None => {
+                    clocks.push(IntentRound {
+                        intent_name: intent.name.clone(),
+                        round_interval_ms: query.round_interval_ms,
+                        round_phase_ms: 0,
+                        queries: Vec::new(),
+                        group_latency_ms: Vec::new(),
+                    });
+                    clocks.len() - 1
+                }
+            };
+            clocks[at].queries.push(round_query);
+        }
+        for bound in &intent.group_latency_bounds {
+            let clock = clocks
+                .iter_mut()
+                .find(|clock| {
+                    clock
+                        .queries
+                        .iter()
+                        .any(|q| q.query_id == bound.query_ids[0])
+                })
+                .expect("checked by the parser");
+            clock.group_latency_ms.push(bound.clone());
+        }
+        intent_rounds.extend(clocks);
     }
     let lightcone_query_indices = (entries.len()..entries.len() + lightcones.len()).collect();
     entries.extend(lightcones);
@@ -479,10 +514,12 @@ pub async fn lower_intents(
     })
 }
 
-/// A query every `interval_ms` at phase 0, known in advance.
+/// A query every `interval_ms` at phase 0, known in advance, requested at
+/// `requested_fraction` of those times (`None`: all).
 fn repeating_entry(
     sql: String,
     interval_ms: u32,
+    requested_fraction: Option<f64>,
     requirements: QueryRequirements,
 ) -> RepeatingEntry {
     RepeatingEntry {
@@ -490,7 +527,7 @@ fn repeating_entry(
         demand: RepeatedDemand::FixedIntervalAt {
             interval: RepetitionInterval(interval_ms),
             evaluation_phase: TimestampMs(0),
-            requested_fraction: None,
+            requested_fraction,
         },
         requirements,
         predictability: Predictability::Predictable { known_at: None },
@@ -513,6 +550,7 @@ async fn lightcone_entry(
     Some(repeating_entry(
         sql,
         interval_ms,
+        None,
         QueryRequirements {
             accuracy: query.accuracy.clone(),
             max_latency_ms: None,

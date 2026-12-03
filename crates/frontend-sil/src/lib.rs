@@ -1,21 +1,28 @@
 //! SIL (Structured Intent Language) front end: parse and check an intent.
 //!
-//! An intent is a set of SQL queries run together every round; a query's
-//! result columns may bind variables (`q1: ($Y, _) := SELECT host, …`) that
-//! later queries read as holes in constant positions (`host IN $Y`,
-//! `bytes > $T`). [`parse_intents`] parses and checks a program; the
-//! planner facade (`asap_planner::intent`) lowers each query to SQL text
-//! with placeholder literals ([`IntentQuery::sql_with_placeholders`]) and
-//! plans the result as an ordinary `PlanningWorkload`.
+//! An intent is a set of SQL queries planned together; a query's result
+//! columns may bind variables (`q1: ($Y, _) := SELECT host, …`) that later
+//! queries read as holes in constant positions (`host IN $Y`,
+//! `bytes > $T`). A query reading no variable runs on its own clock
+//! (`q3 EVERY 60s:`, the intent's `EVERY` being the default); a query
+//! reading a variable runs in its upstreams' rounds, when their results
+//! bind non-empty sets (its `WITH RATE p` estimates how often, for
+//! planning). [`parse_intents`] parses and checks a program; the planner
+//! facade (`asap_planner::intent`) lowers each query to SQL text with
+//! placeholder literals ([`IntentQuery::sql_with_placeholders`]) and plans
+//! the result as an ordinary `PlanningWorkload`.
 //!
 //! ```text
-//! INTENT triage EVERY 10s;
-//! q1: ($Y, _) := SELECT host, count(*) AS c FROM flows
-//!     WHERE ts > $now - INTERVAL '1 hour' GROUP BY host ORDER BY c DESC LIMIT 10
+//! INTENT triage;
+//! q1 EVERY 10s: ($Y, _) := SELECT host, count(*) AS c FROM flows
+//!     WHERE ts > $now - INTERVAL '1 hour' GROUP BY host HAVING count(*) > 1000
+//!     ORDER BY c DESC LIMIT 10
 //!     REQUIRE ERROR rank <= 0.01 DELTA 0.05, LATENCY <= 50ms;
-//! q2: WITH RATE 0.5 SELECT user, count(*) FROM auth
+//! q2: WITH RATE 0.1 SELECT user, count(*) FROM auth
 //!     WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user
 //!     REQUIRE EXACT, LATENCY <= 100ms;
+//! q3 EVERY 60s: SELECT host, count(*) FROM flows
+//!     WHERE ts > $now - INTERVAL '1 hour' GROUP BY host REQUIRE EXACT;
 //! GROUP (q1, q2) LATENCY <= 150ms;
 //! ```
 
@@ -63,10 +70,10 @@ pub struct IntentQuery {
     pub accuracy: AccuracyTarget,
     /// `LATENCY <= d`, in milliseconds; `None` when not given.
     pub max_latency_ms: Option<f64>,
-    /// The opaque condition text of `WHEN cond`, if any.
-    pub when_condition: Option<String>,
-    /// `WITH RATE p`: the fraction of the rounds its inputs are bound in
-    /// that it runs, in (0, 1]; 1 when not given.
+    /// `WITH RATE p` (dependent queries only): the estimated chance, in
+    /// (0, 1], that its upstreams' results trigger it (bind non-empty sets)
+    /// in a round they ran; 1 when not given. A planning input only: a data
+    /// plane runs the query whenever its bindings are non-empty.
     pub trigger_rate: f64,
     /// `KEYS ~n`: the result rows per round the user declares, used only
     /// when the planner cannot bound them.
@@ -134,7 +141,8 @@ pub enum SilError {
     /// A binder named `$now`.
     #[error("query {query_id} binds the built-in ${variable}")]
     ReservedVariable { query_id: String, variable: String },
-    /// A rate outside (0, 1], or `WHEN` without `WITH RATE`.
+    /// A rate outside (0, 1] or on a query reading no variable, or `WHEN`
+    /// (not supported: the trigger is the upstream's result).
     #[error("query {query_id}: {message}")]
     InvalidTrigger { query_id: String, message: String },
     /// An independent query without an interval, a dependent query with

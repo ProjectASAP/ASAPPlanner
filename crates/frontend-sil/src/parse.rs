@@ -1,9 +1,9 @@
 //! The grammar (statements end with `;`):
 //!
 //! ```text
-//! intent  ::= INTENT name EVERY duration
-//! query   ::= id ':' [ '(' binder (',' binder)* ')' ':=' ]
-//!             [ WHEN cond ] [ WITH RATE number ] [ KEYS '~' integer ]
+//! intent  ::= INTENT name [ EVERY duration ]
+//! query   ::= id [ EVERY duration ] ':' [ '(' binder (',' binder)* ')' ':=' ]
+//!             [ WITH RATE number ] [ KEYS '~' integer ]
 //!             sql REQUIRE accuracy [ ',' LATENCY '<=' duration ]
 //! binder  ::= '$' name | '_'
 //! accuracy::= EXACT | ERROR (abs | rel | rank) '<=' number [ DELTA number ]
@@ -12,8 +12,8 @@
 //! ```
 //!
 //! Then the checks of [`check_intent`]: one binder per variable, every
-//! hole bound, no cycle (the queries are put in round order), triggers and
-//! groups valid.
+//! hole bound, no cycle (the queries are put in round order), each query
+//! on one clock, triggers and groups valid.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,19 +44,20 @@ pub(crate) fn parse_program(text: &str) -> Result<Vec<Intent>, SilError> {
         };
         let first = &toks[0];
         if first.is_word(statement, "INTENT") {
-            let name = toks.get(1).filter(|t| t.kind == TokenKind::Word);
-            let every = toks.get(2).filter(|t| t.is_word(statement, "EVERY"));
-            let (Some(name), Some(_), Some(duration), None) =
-                (name, every, toks.get(3), toks.get(4))
-            else {
-                return Err(syntax(0, "expected INTENT name EVERY duration"));
+            let fail = || syntax(0, "expected INTENT name [EVERY duration]");
+            let Some(name) = toks.get(1).filter(|t| t.kind == TokenKind::Word) else {
+                return Err(fail());
             };
-            let round_interval_ms = duration_ms(duration.text(statement))
-                .filter(|ms| *ms >= 1.0)
-                .ok_or_else(|| syntax(duration.range.start, "expected a positive duration"))?;
+            let round_interval_ms = match &toks[2..] {
+                [] => None,
+                [every, duration] if every.is_word(statement, "EVERY") => {
+                    Some(interval_ms(statement, duration).map_err(|(at, m)| syntax(at, &m))?)
+                }
+                _ => return Err(fail()),
+            };
             intents.push(Intent {
                 name: name.text(statement).to_string(),
-                round_interval_ms: Some(round_interval_ms as u64),
+                round_interval_ms,
                 queries: Vec::new(),
                 group_latency_bounds: Vec::new(),
             });
@@ -98,6 +99,19 @@ pub(crate) fn parse_program(text: &str) -> Result<Vec<Intent>, SilError> {
         check_intent(intent)?;
     }
     Ok(intents)
+}
+
+/// A positive duration token in whole ms.
+fn interval_ms(statement: &str, duration: &Token) -> Result<u64, Syntax> {
+    duration_ms(duration.text(statement))
+        .filter(|ms| *ms >= 1.0)
+        .map(|ms| ms as u64)
+        .ok_or_else(|| {
+            (
+                duration.range.start,
+                "expected a positive duration".to_string(),
+            )
+        })
 }
 
 /// `"10s"` in ms; `None` when not a number with a unit.
@@ -155,17 +169,25 @@ enum QueryError {
 
 fn parse_query(statement: &str, toks: &[Token]) -> Result<IntentQuery, QueryError> {
     let syntax = |at: usize, message: &str| QueryError::Syntax(at, message.to_string());
-    let (Some(id), Some(colon)) = (toks.first(), toks.get(1)) else {
+    let Some(id) = toks.first().filter(|t| t.kind == TokenKind::Word) else {
         return Err(syntax(0, "expected `id:`"));
     };
-    if id.kind != TokenKind::Word || !colon.is(statement, ":") {
+    let query_id = id.text(statement).to_string();
+    // Its own interval (`q3 EVERY 60s:`); 0 until `check_intent` resolves it.
+    let (round_interval_ms, mut i) = match (toks.get(1), toks.get(2)) {
+        (Some(every), Some(duration)) if every.is_word(statement, "EVERY") => (
+            interval_ms(statement, duration).map_err(|(at, m)| QueryError::Syntax(at, m))?,
+            3,
+        ),
+        _ => (0, 1),
+    };
+    if !toks.get(i).is_some_and(|t| t.is(statement, ":")) {
         return Err(syntax(
             0,
-            "expected a statement: INTENT, GROUP or `id: … REQUIRE …`",
+            "expected a statement: INTENT, GROUP or `id [EVERY d]: … REQUIRE …`",
         ));
     }
-    let query_id = id.text(statement).to_string();
-    let mut i = 2;
+    i += 1;
     // Binders.
     let mut output_variables = Vec::new();
     if toks.get(i).is_some_and(|t| t.is(statement, "(")) {
@@ -198,26 +220,18 @@ fn parse_query(statement: &str, toks: &[Token]) -> Result<IntentQuery, QueryErro
         i += 1;
     }
     // Trigger and KEYS clauses.
-    let mut when_condition = None;
     let mut trigger_rate = None;
     let mut declared_result_rows = None;
     let word_at = |at: usize, word: &str| toks.get(at).is_some_and(|t| t.is_word(statement, word));
     loop {
         if word_at(i, "WHEN") {
-            let cond_start = i + 1;
-            let mut j = cond_start;
-            while j < toks.len() && !(word_at(j, "WITH") && word_at(j + 1, "RATE")) {
-                j += 1;
-            }
-            if j == toks.len() || j == cond_start {
-                return Err(QueryError::Sil(SilError::InvalidTrigger {
-                    query_id,
-                    message: "WHEN needs a condition and WITH RATE p".into(),
-                }));
-            }
-            when_condition =
-                Some(statement[toks[cond_start].range.start..toks[j - 1].range.end].to_string());
-            i = j;
+            return Err(QueryError::Sil(SilError::InvalidTrigger {
+                query_id,
+                message: "WHEN is not supported: the upstream query's WHERE, HAVING or LIMIT \
+                          decides whether it binds anything, and a query runs only when \
+                          its bindings are non-empty"
+                    .into(),
+            }));
         } else if word_at(i, "WITH") && word_at(i + 1, "RATE") {
             let rate = toks
                 .get(i + 2)
@@ -236,12 +250,7 @@ fn parse_query(statement: &str, toks: &[Token]) -> Result<IntentQuery, QueryErro
             break;
         }
     }
-    if when_condition.is_some() && trigger_rate.is_none() {
-        return Err(QueryError::Sil(SilError::InvalidTrigger {
-            query_id,
-            message: "WHEN needs WITH RATE p".into(),
-        }));
-    }
+    let rate_given = trigger_rate.is_some();
     let trigger_rate = trigger_rate.unwrap_or(1.0);
     if !(trigger_rate > 0.0 && trigger_rate <= 1.0) {
         return Err(QueryError::Sil(SilError::InvalidTrigger {
@@ -261,15 +270,22 @@ fn parse_query(statement: &str, toks: &[Token]) -> Result<IntentQuery, QueryErro
     let (accuracy, max_latency_ms) = parse_require(statement, &toks[require + 1..])
         .map_err(|m| syntax(toks[require].range.start, &m))?;
     let holes = holes_of(&query_id, &sql_template).map_err(QueryError::Sil)?;
+    if rate_given && holes.is_empty() {
+        return Err(QueryError::Sil(SilError::InvalidTrigger {
+            query_id,
+            message: "WITH RATE is the chance a dependent query is triggered; \
+                      a query reading no variable runs every round of its interval"
+                .into(),
+        }));
+    }
     Ok(IntentQuery {
         query_id,
-        round_interval_ms: 0,
+        round_interval_ms,
         output_variables,
         sql_template,
         holes,
         accuracy,
         max_latency_ms,
-        when_condition,
         trigger_rate,
         declared_result_rows,
     })
@@ -360,9 +376,6 @@ fn holes_of(query_id: &str, sql: &str) -> Result<Vec<Hole>, SilError> {
 
 /// Checks one intent and puts its queries in round order.
 fn check_intent(intent: &mut Intent) -> Result<(), SilError> {
-    for query in &mut intent.queries {
-        query.round_interval_ms = intent.round_interval_ms.unwrap_or(0);
-    }
     let mut binder: BTreeMap<String, String> = BTreeMap::new();
     for query in &intent.queries {
         for variable in query.output_variables.iter().flatten() {
@@ -420,6 +433,12 @@ fn check_intent(intent: &mut Intent) -> Result<(), SilError> {
         .into_iter()
         .map(|q| queries[q].take().unwrap())
         .collect();
+    resolve_intervals(intent, &binder)?;
+    let interval_of: BTreeMap<&str, u64> = intent
+        .queries
+        .iter()
+        .map(|q| (q.query_id.as_str(), q.round_interval_ms))
+        .collect();
     for group in &intent.group_latency_bounds {
         if group.query_ids.is_empty() {
             return Err(SilError::InvalidGroup {
@@ -435,6 +454,75 @@ fn check_intent(intent: &mut Intent) -> Result<(), SilError> {
                 message: format!("{unknown} is no query of intent {}", intent.name),
             });
         }
+        let intervals: BTreeSet<u64> = group
+            .query_ids
+            .iter()
+            .map(|id| interval_of[id.as_str()])
+            .collect();
+        if intervals.len() > 1 {
+            return Err(SilError::InvalidGroup {
+                message: format!(
+                    "{:?} run on different intervals ({intervals:?} ms); a group's queries \
+                     must run in one round",
+                    group.query_ids
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Each query's clock, in round order: an independent query's own `EVERY`
+/// (written into `round_interval_ms`, 0 when none) or else the intent's; a
+/// dependent query's upstreams' common interval.
+fn resolve_intervals(
+    intent: &mut Intent,
+    binder: &BTreeMap<String, String>,
+) -> Result<(), SilError> {
+    let invalid = |query_id: &str, message: String| SilError::InvalidInterval {
+        query_id: query_id.to_string(),
+        message,
+    };
+    let mut resolved: BTreeMap<String, u64> = BTreeMap::new();
+    for query in &mut intent.queries {
+        let upstreams: BTreeSet<&str> = query
+            .input_variables()
+            .into_iter()
+            .map(|variable| binder[variable].as_str())
+            .collect();
+        let interval = if upstreams.is_empty() {
+            match (query.round_interval_ms, intent.round_interval_ms) {
+                (0, Some(default)) => default,
+                (0, None) => {
+                    return Err(invalid(
+                        &query.query_id,
+                        "a query reading no variable needs `EVERY d` (or the intent's)".into(),
+                    ))
+                }
+                (own, _) => own,
+            }
+        } else {
+            if query.round_interval_ms != 0 {
+                return Err(invalid(
+                    &query.query_id,
+                    "a query reading a variable runs on its upstream's clock and takes no EVERY"
+                        .into(),
+                ));
+            }
+            let intervals: BTreeSet<u64> = upstreams.iter().map(|u| resolved[*u]).collect();
+            if intervals.len() > 1 {
+                return Err(invalid(
+                    &query.query_id,
+                    format!(
+                        "it reads variables of {upstreams:?}, which run on different \
+                         intervals ({intervals:?} ms)"
+                    ),
+                ));
+            }
+            *intervals.first().expect("an upstream")
+        };
+        query.round_interval_ms = interval;
+        resolved.insert(query.query_id.clone(), interval);
     }
     Ok(())
 }

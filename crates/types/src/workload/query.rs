@@ -159,6 +159,7 @@ pub struct DemandEstimate {
 /// let dashboard = RepeatedDemand::FixedIntervalAt {
 ///     interval: RepetitionInterval(10_000),
 ///     evaluation_phase: TimestampMs(0),
+///     requested_fraction: None,
 /// };
 /// let scheduled = RepeatedDemand::Scheduled(vec![
 ///     TimestampMs(100_000),
@@ -204,6 +205,7 @@ pub enum RepeatedDemand {
 ///     RepeatedDemand::FixedIntervalAt {
 ///         interval: RepetitionInterval(60_000),
 ///         evaluation_phase: TimestampMs(0),
+///         requested_fraction: None,
 ///     },
 /// );
 /// ```
@@ -385,6 +387,7 @@ pub struct BatchEntry {
 ///     demand: RepeatedDemand::FixedIntervalAt {
 ///         interval: RepetitionInterval(10_000),
 ///         evaluation_phase: TimestampMs(0),
+///         requested_fraction: None,
 ///     },
 ///     requirements: QueryRequirements::default(),
 ///     predictability: Predictability::Predictable { known_at: None },
@@ -425,6 +428,7 @@ pub struct RepeatingEntry {
 ///         RepeatedDemand::FixedIntervalAt {
 ///             interval: RepetitionInterval(10_000),
 ///             evaluation_phase: TimestampMs(0),
+///             requested_fraction: None,
 ///         },
 ///     ),
 ///     range_evaluation: None,
@@ -657,6 +661,12 @@ fn validate_entry(entry: &QueryWorkloadEntry) -> Result<(), WorkloadError> {
             interval: RepetitionInterval(0),
             ..
         }) => return Err(WorkloadError::ZeroRepetitionInterval),
+        QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+            requested_fraction: Some(fraction),
+            ..
+        }) if !(*fraction > 0.0 && *fraction <= 1.0) => {
+            return Err(WorkloadError::InvalidRequestedFraction(*fraction))
+        }
         QueryRecurrence::Repeated(RepeatedDemand::Scheduled(schedule)) if schedule.is_empty() => {
             return Err(WorkloadError::EmptySchedule)
         }
