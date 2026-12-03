@@ -258,6 +258,7 @@ impl AggregateCore for UnivMonAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asap_sketchlib::sketch_framework::univmon::UNIVMON_MAX_ROWS;
 
     fn count() -> SketchStatistic {
         SketchStatistic::PointCount {
@@ -284,16 +285,32 @@ mod tests {
             .is_err());
     }
 
-    // A 21-row UnivMon fits the hash budget (21 · (5 + 1) = 126 at 32
-    // columns) and sketchlib builds it, but its ASAPv1 encoding refuses more
-    // than MATRIX_MAX_ROWS rows, so a deployment could not store it: the
+    // Past UNIVMON_MAX_ROWS rows sketchlib still builds a UnivMon but its
+    // ASAPv1 encoding refuses it, so a deployment could not store it: the
     // executor refuses to build it.
     #[test]
     fn rejects_rows_past_what_the_state_encodes() {
-        assert!(UnivMon::new(4, 21, 32, 1).to_asapv1().is_err());
-        assert!(UnivMon::new(4, 20, 32, 1).to_asapv1().is_ok());
-        assert!(UnivMonAccumulator::new(4, 21, 32, 1).is_err());
-        assert!(UnivMonAccumulator::new(4, 20, 32, 1).is_ok());
+        let rows = UNIVMON_MAX_ROWS;
+        assert!(UnivMon::new(4, rows + 1, 32, 1).to_asapv1().is_err());
+        assert!(UnivMon::new(4, rows, 32, 1).to_asapv1().is_ok());
+        assert!(UnivMonAccumulator::new(4, rows + 1, 32, 1).is_err());
+        assert!(UnivMonAccumulator::new(4, rows, 32, 1).is_ok());
+    }
+
+    // 21 rows of 2,367 columns need 21 · (12 + 1) = 273 hash bits, past one
+    // 128-bit key hash: sketchlib hashes each block of 9 rows separately.
+    // The executor builds it, reads its L2, and its state round-trips.
+    #[test]
+    fn builds_rows_past_one_key_hash() {
+        let mut state = UnivMonAccumulator::new(1, 21, 2_367, 1).unwrap();
+        for (key, weight) in [(1u64, 3i64), (2, 4)] {
+            state.inner.update_weighted(&DataInput::U64(key), weight);
+        }
+        let l2 = state.estimate(&SketchStatistic::FrequencyL2).unwrap();
+        assert!((l2 - 5.0).abs() < 1e-9, "{l2}");
+        let bytes = state.sketch().to_asapv1().unwrap();
+        let decoded = UnivMon::from_asapv1(&bytes).unwrap();
+        assert_eq!(decoded.estimate_l2(), state.sketch().estimate_l2());
     }
 
     // Shapes whose hashes are not independent are errors, not library

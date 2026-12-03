@@ -386,7 +386,12 @@ fn univmon_refuses_inconsistent_parts() {
     assert!(UnivMonAccumulator::restore_from_disk(sketch(), 10, 5).is_err());
     assert!(UnivMonAccumulator::restore_from_disk(sketch(), 0, 5).is_err());
     assert!(UnivMonAccumulator::restore_from_disk(sketch(), 0, 0).is_ok());
-    let too_deep = UnivMon::new(16, asap_sketchlib::MATRIX_MAX_ROWS + 1, 2, 4);
+    let too_deep = UnivMon::new(
+        16,
+        asap_sketchlib::sketch_framework::univmon::UNIVMON_MAX_ROWS + 1,
+        2,
+        4,
+    );
     assert!(UnivMonAccumulator::restore_from_disk(too_deep, 0, 0).is_err());
 }
 
