@@ -4,3 +4,4 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
+cc 3e6f0fa350db7ece01d8cb1bcad6268a7e13c59f4858e6b6d927b7f590ee1047 # shrinks to (algorithm, parameters) = (HLL, Hll { precision: 4 }), failure_probability = 1.0, slack = 0.5, looser = 1.0, factor = 1

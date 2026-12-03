@@ -1315,3 +1315,187 @@ async fn structural_free_variables_are_cheaper_planned_jointly() {
         assert!(joint < alone, "{queries}: joint {joint} vs alone {alone}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The E6 drill with distinct counts kept at ingestion time by HLL (test plan
+// `hll-distinct-ingest` §2.5, §2.6, §2.8).
+// ---------------------------------------------------------------------------
+
+/// The drill: q1 the top 10 hosts of `flows` by distinct destinations over
+/// 1 h; q2 the distinct destinations per user of those hosts' `auth` rows
+/// over 10 minutes; both at rel 0.05 δ 0.05.
+const DRILL_DISTINCT: &str = "q1: ($Y, _) := SELECT host, count(DISTINCT dst) AS c FROM flows
+    WHERE ts > $now - INTERVAL '1 hour' GROUP BY host ORDER BY c DESC LIMIT 10
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
+q2: SELECT user, count(DISTINCT dst) AS c FROM auth
+    WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
+GROUP (q1, q2) LATENCY <= 2000ms;";
+
+/// The E6 drill facts scaled to `hosts` hosts (x0.1: 1,000): `flows` 20
+/// rows per second per host, `auth` 10 users per host at one row per 10 s
+/// each, at most `max_distinct` distinct values per evaluation.
+fn drill_data(hosts: u64, max_distinct: u64) -> DataWorkload {
+    serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": (20 * hosts + hosts) as f64, "max_out_of_order_ms": 2000}},
+        "sources": {
+            "flows": {"series_count": hosts, "sample_interval": 50,
+                "distinct_values_per_label": {"host": hosts}, "rows_held": 72_000_000,
+                "max_distinct_per_evaluation": max_distinct},
+            "auth": {"series_count": 10 * hosts, "sample_interval": 10_000,
+                "distinct_values_per_label": {"host": hosts, "user": 10 * hosts}, "rows_held": 6_000_000,
+                "max_distinct_per_evaluation": max_distinct},
+        },
+    }))
+    .unwrap()
+}
+
+async fn drill_planned(mode: IntentPlanningMode, data: &DataWorkload) -> (IntentPlan, f64) {
+    planned_with(
+        DRILL_DISTINCT,
+        data,
+        &IntentPlanningOptions {
+            mode,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Whether `node` keeps an HLL state at ingestion time across evaluations.
+fn is_hll_kept_at_ingestion(
+    node: &asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode,
+) -> bool {
+    node.output_state.timing == ExecutionTiming::IngestionTime
+        && matches!(node.lifetime, Lifetime::AcrossEvaluations(_))
+        && serde_json::to_string(&node.payload)
+            .unwrap()
+            .contains("\"HLL\"")
+}
+
+/// The key columns (among `host`, `user`) of each HLL state `query_id`
+/// reads that is kept at ingestion time.
+fn hll_states_read(planned: &IntentPlan, query_id: &str) -> Vec<Vec<String>> {
+    let q = round_query_of(planned, query_id);
+    let dag = &planned.plan.dag;
+    reached(dag, dag.roots[q.query_index])
+        .into_iter()
+        .filter(|n| is_hll_kept_at_ingestion(n))
+        .map(|n| {
+            n.output_schema
+                .fields
+                .iter()
+                .map(|f| f.name.clone())
+                .filter(|name| name == "host" || name == "user")
+                .collect()
+        })
+        .collect::<BTreeSet<Vec<String>>>()
+        .into_iter()
+        .collect()
+}
+
+fn round_query_of<'a>(
+    planned: &'a IntentPlan,
+    query_id: &str,
+) -> &'a asap_planner::intent::IntentRoundQuery {
+    planned.intent_rounds[0]
+        .queries
+        .iter()
+        .find(|q| q.query_id == query_id)
+        .unwrap()
+}
+
+/// H7 (SIL I6): in the full mode of the drill, every node holding a `$Y`
+/// placeholder runs at query time and is not kept, and no HLL state kept at
+/// ingestion time holds a placeholder (the lightcone's (host, user) chain
+/// is placeholder-free). Holds today vacuously (no HLL is kept).
+#[tokio::test]
+async fn sil_lightcone_filter_stays_query_time() {
+    let (planned, _) =
+        drill_planned(IntentPlanningMode::IntentFull, &drill_data(1_000, 10_000)).await;
+    for node in &planned.plan.dag.nodes {
+        if holds_placeholder(node) {
+            assert_eq!(
+                node.output_state.timing,
+                ExecutionTiming::QueryTime,
+                "node {}",
+                node.id
+            );
+            assert!(
+                !matches!(node.lifetime, Lifetime::AcrossEvaluations(_)),
+                "node {}",
+                node.id
+            );
+        }
+        if is_hll_kept_at_ingestion(node) {
+            assert!(
+                !holds_placeholder(node),
+                "HLL state {} holds a placeholder",
+                node.id
+            );
+        }
+    }
+}
+
+/// SIL I10 on the drill at x0.1: cost(full) ≤ cost(on demand) ≤ cost(query
+/// at a time), and the full mode keeps a (host, user) HLL state at ingestion
+/// time exactly when that makes it cheaper than on demand (the plan without
+/// a lightcone).
+#[tokio::test]
+async fn modes_order_holds_for_drill() {
+    let data = drill_data(1_000, 10_000);
+    let (_, alone) = drill_planned(IntentPlanningMode::QueryAtATime, &data).await;
+    let (_, on_demand) = drill_planned(IntentPlanningMode::IntentOnDemandHoles, &data).await;
+    let (full, full_cost) = drill_planned(IntentPlanningMode::IntentFull, &data).await;
+    let slack = 1e-9 * alone.max(1.0);
+    assert!(
+        full_cost <= on_demand + slack && on_demand <= alone + slack,
+        "full {full_cost} <= on-demand {on_demand} <= alone {alone}"
+    );
+    let keeps_lightcone =
+        hll_states_read(&full, "q2").contains(&vec!["host".to_string(), "user".to_string()]);
+    assert_eq!(
+        keeps_lightcone,
+        full_cost < on_demand - slack,
+        "full {full_cost} vs on-demand {on_demand}; (host, user) HLL kept: {keeps_lightcone}"
+    );
+}
+
+/// §0 / §2.8 at x0.01 (100 hosts): in every mode q1 reads a per-host HLL
+/// state kept at ingestion time (its 10 s chain and wider levels); q2 reads
+/// no ingestion-time state in query-at-a-time and on-demand modes (its
+/// IN-list is a hole), and in the full mode reads the lightcone's
+/// (host, user) HLL state whenever the full mode is cheaper than on demand.
+/// The full mode's plan compiles in the executor. Today q1 scans raw data
+/// (no ranking contract, no HLL certificate).
+#[tokio::test]
+async fn drill_intent_keeps_hll_at_ingestion_per_mode() {
+    let data = drill_data(100, 1_000);
+    let host = || vec!["host".to_string()];
+    let mut costs = BTreeMap::new();
+    for mode in [
+        IntentPlanningMode::QueryAtATime,
+        IntentPlanningMode::IntentOnDemandHoles,
+        IntentPlanningMode::IntentFull,
+    ] {
+        let (planned, cost) = drill_planned(mode, &data).await;
+        costs.insert(format!("{mode:?}"), cost);
+        assert_eq!(hll_states_read(&planned, "q1"), [host()], "{mode:?}: q1");
+        if mode != IntentPlanningMode::IntentFull {
+            assert!(hll_states_read(&planned, "q2").is_empty(), "{mode:?}: q2");
+            continue;
+        }
+        let on_demand = costs["IntentOnDemandHoles"];
+        if cost < on_demand * (1.0 - 1e-9) {
+            assert!(
+                hll_states_read(&planned, "q2")
+                    .contains(&vec!["host".to_string(), "user".to_string()]),
+                "full mode cheaper ({cost} < {on_demand}) without a (host, user) HLL lightcone"
+            );
+        }
+        planned
+            .plan
+            .check_compiles()
+            .expect("the executor compiles the full plan");
+    }
+}

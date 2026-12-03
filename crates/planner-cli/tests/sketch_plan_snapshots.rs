@@ -257,3 +257,52 @@ fn snapshot_keeps_the_queries() {
         json!({"cost_per_second": 0.3})
     );
 }
+
+/// The distinct-count workload kept at ingestion time with HLL (test plan
+/// `hll-distinct-ingest` §2.8): `distinct-ingest-hll-raw-retained` (the E6
+/// drill's q1, top 10 hosts by `count(DISTINCT value)` over 1 h every 10 s
+/// at rel 0.05 δ 0.05, x1 facts) selects a plan that keeps an HLL state at
+/// precision 17 (the least certified for δ 0.05 / 10,000 hosts) at ingestion
+/// time, and its answer is accepted as relative error from HLL. Today: exact
+/// over raw data (the ranking has no error contract and HLL no certificate).
+#[test]
+#[ignore = "runs the planner over an E6-scale workload: see the module docs"]
+fn distinct_ingest_workload_keeps_hll_at_ingestion() {
+    let _serial = super::SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let scratch = std::env::temp_dir().join(format!("distinct_ingest_{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string(snapshots_dir().join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let entry = manifest["workloads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "distinct-ingest-hll-raw-retained")
+        .expect("the manifest lists the workload");
+    let document = asap_planner(&arguments(&manifest, entry), &scratch);
+    std::fs::remove_dir_all(&scratch).unwrap();
+    let selection = &document["stage3_plan_selection"];
+    let hll_at_ingestion = selection["materialized_views"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|view| view["refresh"] == "at_ingestion")
+        .any(|view| {
+            view["view_state_key"]["logical_properties"]["parameters"]
+                == json!({"Hll": {"precision": 17}})
+        });
+    assert!(
+        hll_at_ingestion,
+        "no HLL p17 view at ingestion: {}",
+        selection["materialized_views"]
+    );
+    assert_eq!(
+        selection["accepted_accuracy_per_query"][0]["summary"], "accepted relative (HLL)",
+        "{}",
+        selection["accepted_accuracy_per_query"]
+    );
+}

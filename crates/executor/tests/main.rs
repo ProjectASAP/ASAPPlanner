@@ -10,6 +10,7 @@ mod current_timestamp;
 mod deployment;
 mod deployment_computation;
 mod exact_state_columns;
+mod hll_sparse_chain;
 mod hydra_cms_execution;
 mod kernel_state_round_trip;
 mod keyed_summary_row_weight;

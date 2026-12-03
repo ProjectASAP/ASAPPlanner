@@ -268,6 +268,20 @@
       "covers": "as sign-unknown with the value declared non-negative: sketches that need a value sign",
       "workload": "crates/planner-cli/tests/sketch_plan_snapshots/workloads/sign-non-negative.json",
       "deployment": "raw_retained"
+    },
+    {
+      "id": "distinct-ingest-hll-raw-retained",
+      "covers": "SQL count(DISTINCT value) per host over 1 h every 10 s, top 10 by it, at 5 %: an HLL pane chain kept at ingestion time",
+      "workload": "crates/planner-cli/tests/sketch_plan_snapshots/workloads/distinct-ingest-hll.json",
+      "deployment": "raw_retained",
+      "tables": "crates/planner-cli/tests/sketch_plan_snapshots/workloads/distinct-hll.tables.json"
+    },
+    {
+      "id": "distinct-lightcone-hll-raw-retained",
+      "covers": "SQL count(DISTINCT value) per user over 10 hosts (IN-list) and per (host, user) for every host: the IN-list query filters and merges the (host, user) HLL chain",
+      "workload": "crates/planner-cli/tests/sketch_plan_snapshots/workloads/distinct-lightcone-hll.json",
+      "deployment": "raw_retained",
+      "tables": "crates/planner-cli/tests/sketch_plan_snapshots/workloads/distinct-hll.tables.json"
     }
   ]
 }

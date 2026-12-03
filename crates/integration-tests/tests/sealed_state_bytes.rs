@@ -446,3 +446,69 @@ fn an_open_states_price_is_what_the_executor_holds_before_sealing() {
     }
     assert!(broken.is_empty(), "{broken:#?}");
 }
+
+/// P4 (H6). A sealed HLL's price (`sketch_state_bytes`, the sparse-exact
+/// state's `theoretical_memory_bytes(p, rows)`) bounds what the executor's
+/// column holds per state from above, within 1.25 times it: 50 series × 12 windows at p 14 (T = 2,048) with 1, 20, T and
+/// 10·T distinct values per window, and levels merged from 12 windows of 1,
+/// 20 and T. Once dense the price is the held bytes up to 8 (the column's
+/// own overhead is spread over its states, so exact equality is not
+/// reachable). Fails today: every state is held at 16,403.92 B, priced
+/// 16,400 B (under-priced), and the sparse cases are not within 1.25×.
+#[test]
+fn hll_priced_bytes_cover_sealed_bytes() {
+    let hll = (
+        FieldDataType::Sketch(SketchAlgorithm::HLL),
+        SketchParams::Hll { precision: 14 },
+    );
+    const T: u32 = 2_048;
+    // (case, batch, the price's input rows per state, dense).
+    let cases = [
+        ("HLL window, 1 row", window(&hll.0, &hll.1, 0, 1), 1, false),
+        (
+            "HLL window, 20 rows",
+            window(&hll.0, &hll.1, 0, 20),
+            20,
+            false,
+        ),
+        ("HLL window, T rows", window(&hll.0, &hll.1, 0, T), T, false),
+        (
+            "HLL window, 10 T rows",
+            window(&hll.0, &hll.1, 0, 10 * T),
+            10 * T,
+            true,
+        ),
+        (
+            "HLL level, 12 x 1 rows",
+            level(&hll.0, &hll.1, 1),
+            12,
+            false,
+        ),
+        (
+            "HLL level, 12 x 20 rows",
+            level(&hll.0, &hll.1, 20),
+            240,
+            false,
+        ),
+        (
+            "HLL level, 12 x T rows",
+            level(&hll.0, &hll.1, T),
+            12 * T,
+            true,
+        ),
+    ];
+    let mut broken = Vec::new();
+    for (case, batch, input_rows, dense) in &cases {
+        let states = batch.state_column(1).unwrap();
+        let held = held_per_state(states);
+        let price = sketch_state_bytes(&hll.1, rows(*input_rows)) as f64;
+        let fits = match dense {
+            true => held <= price && price <= held + 8.0,
+            false => held <= price && price <= 1.25 * held,
+        };
+        if !fits {
+            broken.push(format!("{case}: priced {price} B, held {held} B per state"));
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}
