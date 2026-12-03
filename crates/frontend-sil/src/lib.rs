@@ -1,0 +1,165 @@
+//! SIL (Structured Intent Language) front end: parse and check an intent.
+//!
+//! An intent is a set of SQL queries run together every round; a query's
+//! result columns may bind variables (`q1: ($Y, _) := SELECT host, …`) that
+//! later queries read as holes in constant positions (`host IN $Y`,
+//! `bytes > $T`). [`parse_intents`] parses and checks a program; the
+//! planner facade (`asap_planner::intent`) lowers each query to SQL text
+//! with placeholder literals ([`IntentQuery::sql_with_placeholders`]) and
+//! plans the result as an ordinary `PlanningWorkload`.
+//!
+//! ```text
+//! INTENT triage EVERY 10s;
+//! q1: ($Y, _) := SELECT host, count(*) AS c FROM flows
+//!     WHERE ts > $now - INTERVAL '1 hour' GROUP BY host ORDER BY c DESC LIMIT 10
+//!     REQUIRE ERROR rank <= 0.01 DELTA 0.05, LATENCY <= 50ms;
+//! q2: WITH RATE 0.5 SELECT user, count(*) FROM auth
+//!     WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user
+//!     REQUIRE EXACT, LATENCY <= 100ms;
+//! GROUP (q1, q2) LATENCY <= 150ms;
+//! ```
+
+use std::collections::BTreeMap;
+
+use asap_types::accuracy::AccuracyTarget;
+use serde::{Deserialize, Serialize};
+
+/// One intent: its queries in round order and its group latency bounds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Intent {
+    /// The name after `INTENT`.
+    pub name: String,
+    /// Time between two rounds (`EVERY 10s`), in milliseconds; rounds are
+    /// at multiples of it (phase 0).
+    pub round_interval_ms: u64,
+    /// The queries in the order a round runs them: a topological order of
+    /// their dependencies, ties in source order.
+    pub queries: Vec<IntentQuery>,
+    /// `GROUP (…) LATENCY <= d` statements, in source order.
+    pub group_latency_bounds: Vec<IntentGroupLatencyBound>,
+}
+
+/// One query of an intent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntentQuery {
+    /// Its id (`q1`), unique in the program.
+    pub query_id: String,
+    /// The variable each result column binds, by position; `None` for `_`.
+    /// Empty when the query binds nothing.
+    pub output_variables: Vec<Option<String>>,
+    /// The SQL text as written, holes (`$Y`, `$now`) included.
+    pub sql_template: String,
+    /// Each hole reading a variable, in text order (`$now` is not one).
+    pub holes: Vec<Hole>,
+    /// `REQUIRE EXACT` or `REQUIRE ERROR m <= ε [DELTA δ]`.
+    pub accuracy: AccuracyTarget,
+    /// `LATENCY <= d`, in milliseconds; `None` when not given.
+    pub max_latency_ms: Option<f64>,
+    /// The opaque condition text of `WHEN cond`, if any.
+    pub when_condition: Option<String>,
+    /// `WITH RATE p`: the fraction of the rounds its inputs are bound in
+    /// that it runs, in (0, 1]; 1 when not given.
+    pub trigger_rate: f64,
+    /// `KEYS ~n`: the result rows per round the user declares, used only
+    /// when the planner cannot bound them.
+    pub declared_result_rows: Option<u64>,
+}
+
+/// One hole of a query's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hole {
+    /// The variable it reads, without `$`.
+    pub variable: String,
+    /// Where it stands.
+    pub position: HolePosition,
+    /// Its byte range in `sql_template` (`$Y`).
+    pub byte_range: std::ops::Range<usize>,
+}
+
+/// Where a hole stands in its query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HolePosition {
+    /// `col IN $Y`: a set of values.
+    InList,
+    /// One operand of a comparison (`bytes > $T`): exactly one value.
+    Comparison,
+}
+
+/// `GROUP (q1, q2) LATENCY <= 15ms`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntentGroupLatencyBound {
+    /// The queries of the group, as written.
+    pub query_ids: Vec<String>,
+    /// The bound on the sum of their latencies in one round, in ms.
+    pub max_latency_ms: f64,
+}
+
+/// Why a SIL program is rejected. Every variant is bad input.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum SilError {
+    /// The text does not follow the grammar.
+    #[error("SIL syntax error at byte {offset}: {message}")]
+    Syntax { offset: usize, message: String },
+    /// The queries' dependencies form a cycle.
+    #[error("intent {intent}: queries {queries:?} depend on each other in a cycle")]
+    Cycle {
+        intent: String,
+        queries: Vec<String>,
+    },
+    /// A hole reads a variable no query binds.
+    #[error("query {query_id} reads ${variable}, which no query binds")]
+    UnboundVariable { query_id: String, variable: String },
+    /// Two binders of one variable.
+    #[error("${variable} is bound by both {first} and {second}")]
+    VariableBoundTwice {
+        variable: String,
+        first: String,
+        second: String,
+    },
+    /// A hole outside `IN $x` or a comparison operand.
+    #[error("query {query_id}: ${variable} is not in a constant position (IN list or comparison)")]
+    HoleInNonConstantPosition { query_id: String, variable: String },
+    /// A `PARAM` declaration: holes come only from query outputs.
+    #[error("client parameters are not supported (PARAM ${variable}); holes come only from query outputs")]
+    ClientParameterNotSupported { variable: String },
+    /// A binder named `$now`.
+    #[error("query {query_id} binds the built-in ${variable}")]
+    ReservedVariable { query_id: String, variable: String },
+    /// A rate outside (0, 1], or `WHEN` without `WITH RATE`.
+    #[error("query {query_id}: {message}")]
+    InvalidTrigger { query_id: String, message: String },
+    /// A group naming an unknown query, an empty group, or a bad bound.
+    #[error("GROUP: {message}")]
+    InvalidGroup { message: String },
+    /// Two queries with one id.
+    #[error("query id {query_id} is used twice")]
+    DuplicateQueryId { query_id: String },
+}
+
+/// Parse and check a SIL program: one or more intents.
+pub fn parse_intents(text: &str) -> Result<Vec<Intent>, SilError> {
+    let _ = text;
+    unimplemented!("SIL parser: implementation commit")
+}
+
+impl IntentQuery {
+    /// The query's SQL with `$now` as `now()`, each `IN $x` hole as
+    /// `IN (v, …)` and each comparison hole as its one value, the values
+    /// being SQL literal texts from `placeholders[x]`.
+    pub fn sql_with_placeholders(&self, placeholders: &BTreeMap<String, Vec<String>>) -> String {
+        let _ = placeholders;
+        unimplemented!("SIL substitution: implementation commit")
+    }
+
+    /// The variables its holes read, each once, in text order.
+    pub fn input_variables(&self) -> Vec<&str> {
+        let mut seen = Vec::new();
+        for hole in &self.holes {
+            if !seen.contains(&hole.variable.as_str()) {
+                seen.push(hole.variable.as_str());
+            }
+        }
+        seen
+    }
+}
