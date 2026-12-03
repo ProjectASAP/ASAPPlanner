@@ -14,6 +14,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 
 use super::MemoGroupId;
+use crate::canonical_form::{canonical_hash, same_canonical_form, FloatBits};
 use crate::ir::Operator;
 use crate::stages::CandidateForMemoGroup;
 
@@ -22,10 +23,7 @@ use crate::stages::CandidateForMemoGroup;
 /// (`crate::canonical_form`, signed zeros apart, every NaN one value).
 pub(super) fn expression_hash(expression: &Operator<MemoGroupId>) -> u64 {
     let mut hasher = DefaultHasher::new();
-    std::hash::Hash::hash(
-        &serde_json::to_string(expression).expect("an expression over memo groups serializes"),
-        &mut hasher,
-    );
+    canonical_hash(expression, FloatBits::SignedZeros, &mut hasher);
     hasher.finish()
 }
 
@@ -43,11 +41,7 @@ pub(super) fn same_expression(left: &Operator<MemoGroupId>, right: &Operator<Mem
 /// confirmed by equal JSON texts did (`crate::canonical_form`'s policy),
 /// without writing JSON.
 pub(super) fn same_value<T: PartialEq + serde::Serialize>(left: &T, right: &T) -> bool {
-    left == right
-        && match (serde_json::to_string(left), serde_json::to_string(right)) {
-            (Ok(left), Ok(right)) => left == right,
-            _ => false,
-        }
+    left == right && same_canonical_form(left, right, FloatBits::SignedZeros)
 }
 
 /// Whether `left` and `right` are one candidate of a group: the same
@@ -58,12 +52,19 @@ pub(super) fn same_value<T: PartialEq + serde::Serialize>(left: &T, right: &T) -
 /// mostly share their operator and differ in θ, and typed `==` on θ tells
 /// them apart without writing the operator's canonical form.
 pub(super) fn same_candidate(left: &CandidateForMemoGroup, right: &CandidateForMemoGroup) -> bool {
+    let (left_parameters, right_parameters) = (
+        &left.logical_properties.parameters,
+        &right.logical_properties.parameters,
+    );
     left.input_requirements == right.input_requirements
-        && same_value(&left.expression.operator, &right.expression.operator)
-        && same_value(
-            &left.logical_properties.parameters,
-            &right.logical_properties.parameters,
+        && left.expression.operator == right.expression.operator
+        && left_parameters == right_parameters
+        && same_canonical_form(
+            &left.expression.operator,
+            &right.expression.operator,
+            FloatBits::SignedZeros,
         )
+        && same_canonical_form(left_parameters, right_parameters, FloatBits::SignedZeros)
 }
 
 #[cfg(test)]
