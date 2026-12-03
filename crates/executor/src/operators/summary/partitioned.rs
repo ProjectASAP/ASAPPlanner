@@ -15,7 +15,6 @@ use crate::values::arrow_columns::text_dictionary_array;
 use arrow::array::{Int64Array, StringArray, TimestampMillisecondArray};
 use rayon::prelude::*;
 use std::collections::BinaryHeap;
-use std::hash::BuildHasher;
 
 /// Rows of input folded per round of partition tasks: memory is checked
 /// and cancellation seen after each.
