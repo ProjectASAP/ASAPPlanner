@@ -318,3 +318,50 @@ fn parses_several_intents() {
         .collect();
     assert_eq!(rounds, [("a", 10_000, 1), ("b", 60_000, 1)]);
 }
+
+/// The lightcone keeps everything but the hole's conjunct, keyed by the hole's
+/// column; it is defined only for one IN-list hole.
+#[test]
+fn lightcone_drops_the_hole_and_keys_by_its_column() {
+    let intent = one(&intent(
+        "q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;
+         q2: SELECT user, count(*) AS c FROM auth WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user ORDER BY c DESC LIMIT 5 REQUIRE EXACT;
+         q3: SELECT host, count(*) FROM auth WHERE host IN $Y GROUP BY host REQUIRE EXACT;
+         q4: SELECT count(*) FROM auth WHERE host IN $Y REQUIRE EXACT;
+         q5: SELECT count(*) FROM auth WHERE host NOT IN $Y REQUIRE EXACT;",
+    ));
+    let lightcone = |id: &str| {
+        intent
+            .queries
+            .iter()
+            .find(|q| q.query_id == id)
+            .unwrap()
+            .lightcone_sql()
+    };
+    assert_eq!(
+        lightcone("q2").as_deref(),
+        Some("SELECT host, user, count(*) AS c FROM auth WHERE ts > now() - INTERVAL '10 minutes' GROUP BY host, user")
+    );
+    assert_eq!(
+        lightcone("q3").as_deref(),
+        Some("SELECT host, count(*) FROM auth GROUP BY host")
+    );
+    assert_eq!(
+        lightcone("q4").as_deref(),
+        Some("SELECT host, count(*) FROM auth GROUP BY host")
+    );
+    assert_eq!(lightcone("q5"), None);
+    assert_eq!(lightcone("q1"), None);
+}
+
+/// A select item's output name is its alias or its column.
+#[test]
+fn result_column_names_are_aliases_or_columns() {
+    let intent = one(&intent(
+        "q1: ($Y, _, _) := SELECT f.host, count(*) AS c, max(bytes) FROM flows f GROUP BY f.host REQUIRE EXACT;",
+    ));
+    assert_eq!(
+        intent.queries[0].result_column_names(),
+        [Some("host".to_string()), Some("c".to_string()), None]
+    );
+}

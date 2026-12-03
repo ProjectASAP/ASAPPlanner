@@ -153,6 +153,22 @@ impl IntentQuery {
         parse::substitute(&self.sql_template, &self.holes, placeholders)
     }
 
+    /// The query's lightcone (`col IN $x` dropped, `col` added to the keys,
+    /// HAVING/ORDER BY/LIMIT dropped), or `None` when it does not have
+    /// exactly one IN-list hole on a plain column; see the planner's
+    /// `IntentPlanningMode::IntentFull`.
+    pub fn lightcone_sql(&self) -> Option<String> {
+        parse::lightcone(&self.sql_template, &self.holes)
+    }
+
+    /// The output name of each result column, by select-list position:
+    /// its alias or its column name; `None` for an unnamed expression. A
+    /// binder's column is found by this name in the plan's result, whose
+    /// columns a planner may reorder (a top-k returns its value first).
+    pub fn result_column_names(&self) -> Vec<Option<String>> {
+        parse::result_column_names(&self.sql_template)
+    }
+
     /// The variables its holes read, each once, in text order.
     pub fn input_variables(&self) -> Vec<&str> {
         let mut seen = Vec::new();

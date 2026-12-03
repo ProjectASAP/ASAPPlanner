@@ -687,6 +687,21 @@ pub(super) fn build_and_solve(
     })
 }
 
+/// The summed latency of the queries at `query_indices` (workload
+/// positions): their latency variables, by their shapes' queries.
+fn group_latency(
+    shapes: &[QueryShape],
+    latencies: &[Variable],
+    query_indices: &[usize],
+) -> Expression {
+    shapes
+        .iter()
+        .zip(latencies)
+        .filter(|(shape, _)| query_indices.contains(&shape.query.0))
+        .map(|(_, &latency)| Expression::from(latency))
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,19 +848,4 @@ mod tests {
             }
         }
     }
-}
-
-/// The summed latency of the queries at `query_indices` (workload
-/// positions): their latency variables, by their shapes' queries.
-fn group_latency(
-    shapes: &[QueryShape],
-    latencies: &[Variable],
-    query_indices: &[usize],
-) -> Expression {
-    shapes
-        .iter()
-        .zip(latencies)
-        .filter(|(shape, _)| query_indices.contains(&shape.query.0))
-        .map(|(_, &latency)| Expression::from(latency))
-        .sum()
 }

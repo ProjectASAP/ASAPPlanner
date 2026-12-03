@@ -275,8 +275,26 @@ impl Memo {
                     .and_then(|n| u64::try_from(n).ok());
                 smaller_known(kept, rows(child))
             }
-            // A global aggregate returns one row even over no rows.
-            NonASAPOp::Aggregate { child, .. } => rows(child).map(|rows| rows.max(1)),
+            // A global aggregate returns one row even over no rows; a global
+            // top-k (SQL `ORDER BY … LIMIT k` over its input) at most k.
+            NonASAPOp::Aggregate {
+                child,
+                reduction,
+                measures,
+                ..
+            } => {
+                let global = reduction
+                    .group_keys()
+                    .is_some_and(|by| !by.is_without() && by.keys().is_empty());
+                let top_k = measures.iter().find_map(|measure| match measure {
+                    AggIntent::TopK { k } => u64::try_from(*k).ok(),
+                    _ => None,
+                });
+                match (global, top_k) {
+                    (true, Some(k)) => smaller_known(Some(k), rows(child)),
+                    _ => rows(child).map(|rows| rows.max(1)),
+                }
+            }
             NonASAPOp::Join {
                 kind, left, right, ..
             } => {

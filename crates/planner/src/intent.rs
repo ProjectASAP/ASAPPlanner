@@ -5,14 +5,38 @@
 
 use std::collections::BTreeMap;
 
-use asap_frontend_sil::{HolePosition, Intent, IntentGroupLatencyBound, SilError};
+use asap_frontend_sil::{HolePosition, Intent, IntentGroupLatencyBound, IntentQuery, SilError};
+use asap_frontend_sql::lower_sql;
+use asap_stage0_memo::memo_of_queries;
 use asap_types::accuracy::AccuracyTarget;
+use asap_types::deployment_capabilities::{CandidateDescription, CandidateExclusion};
+use asap_types::ir::properties::ExecutionTiming;
 use asap_types::ir::scalar::expr_ir::ScalarValue;
-use asap_types::plan::physical_asap_dag::PhysicalASAPNodeId;
-use asap_types::workload::{DataWorkload, PlanningWorkload};
+use asap_types::ir::schema::{DataType, FieldDataType};
+use asap_types::ir::QueryRoot;
+use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
+use asap_types::stages::{Lifetime, PhysicalProperties};
+use asap_types::workload::{
+    DataWorkload, GroupLatencyBound, PlanningWorkload, Predictability, Query, QueryLanguage,
+    QueryRequirements, QueryWorkload, QueryWorkloadEntry, RepeatedDemand, RepeatingEntry,
+    RepetitionInterval, SqlDialect, TimestampMs,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::{InstallablePlan, PlanError, PlanningModels, SelectedPlanReport, SqlCatalog};
+use crate::installable::{executor_summaries_when_unrestricted, installable_with_report};
+use crate::{
+    e2e_plan, plan_installable, FrontendInput, InstallablePlan, PlanError, PlanningModels,
+    SelectedPlanReport, SqlCatalog, UserInput,
+};
+
+/// The most values one binding is planned with: a larger IN-list is
+/// refused ([`IntentError::BindingTooLarge`]).
+pub const MAX_PLACEHOLDERS_PER_BINDING: u64 = 10_000;
+
+/// The interval a lightcone query is planned with, in ms (about 46 days,
+/// the largest `u32`): it is never issued, so it adds almost no request
+/// cost, and it keeps a state's need decided by its readers.
+pub const LIGHTCONE_INTERVAL_MS: u32 = u32::MAX;
 
 /// How much of the intent the planner sees at once (the "value of the
 /// intent" comparison).
@@ -27,7 +51,9 @@ pub enum IntentPlanningMode {
     /// value a hole may take.
     IntentOnDemandHoles,
     /// The queries planned together, and a state covering every value a
-    /// hole may take (its lightcone) may be kept when cheaper.
+    /// hole may take (its lightcone) may be kept when cheaper: planned
+    /// with one lightcone query per IN-list reader and without, the
+    /// cheaper plan kept.
     #[default]
     IntentFull,
 }
@@ -101,7 +127,10 @@ pub struct IntentRoundQuery {
 pub struct VariableDependency {
     pub variable: String,
     pub upstream_query_id: String,
-    /// The upstream result column it binds.
+    /// The column of the upstream's result, as the executor returns it
+    /// (`output_schema` of its plan root), that binds the variable: found
+    /// by the select item's name, since a plan may reorder columns (SQL's
+    /// `ORDER BY c DESC LIMIT 10` is a top-k returning `[topk_10, host]`).
     pub output_position: usize,
 }
 
@@ -126,6 +155,9 @@ pub struct LoweredIntents {
     pub workload: PlanningWorkload,
     pub lightcone_query_indices: Vec<usize>,
     pub intent_rounds: Vec<IntentRound>,
+    /// The hole guard: for each bind slot, no candidate holding its first
+    /// placeholder runs at ingestion time or is kept across evaluations.
+    pub hole_exclusions: Vec<CandidateExclusion>,
 }
 
 /// Why an intent cannot be planned.
@@ -167,6 +199,26 @@ pub enum IntentError {
     /// Planning failed.
     #[error(transparent)]
     Plan(#[from] PlanError),
+    /// Unsupported: the plan's result has no column named as the binder's
+    /// select item, nor the select list's columns in order.
+    #[error("query {query_id}: no result column binds ${variable}; name it with AS")]
+    BindingColumnNotFound { query_id: String, variable: String },
+    /// Internal bug: the plan holds none of a slot's placeholders.
+    #[error("internal: no plan node holds the placeholders of ${variable} in query {query_id}")]
+    PlaceholderNotInPlan { query_id: String, variable: String },
+    /// Bad input: the round interval times `1 / rate` does not fit the
+    /// workload's interval type (ms in a `u32`).
+    #[error("query {query_id}: every {rounds}-th round of {round_interval_ms} ms is too long an interval")]
+    IntervalTooLong {
+        query_id: String,
+        rounds: u64,
+        round_interval_ms: u64,
+    },
+    /// Unsupported: a query-at-a-time plan of a standalone scalar query.
+    #[error(
+        "query {query_id} is a standalone scalar query, which a query-at-a-time plan cannot hold"
+    )]
+    ScalarQueryAtATime { query_id: String },
     /// Internal bug: a placeholder is read before query time.
     #[error("internal: plan node {node} reads a placeholder of ${variable} before query time")]
     HoleReadBeforeQueryTime {
@@ -175,19 +227,336 @@ pub enum IntentError {
     },
 }
 
-/// Lower `intents` over `catalog`'s tables and `data`'s facts.
+/// What a reader of one variable needs of its binder: the binder, the
+/// most rows one round returns (`None`: unknown), the variable's column in
+/// the plan's result and its type, and the binder's effective rate.
+struct BinderFacts {
+    query_id: String,
+    result_rows: Option<u64>,
+    output_position: usize,
+    column_type: FieldDataType,
+    rate: f64,
+}
+
+/// Lower `intents` over `catalog`'s tables and `data`'s facts: each query
+/// in round order, its holes replaced by placeholders as many as the
+/// planner bounds its binder's result rows (Stage 0's $n_q$; `KEYS ~n`
+/// when unbounded), its trigger rate as a schedule of every k-th round,
+/// its requirements carried; in [`IntentPlanningMode::IntentFull`] one
+/// lightcone query per IN-list reader.
 pub async fn lower_intents(
     intents: &[Intent],
     catalog: &SqlCatalog,
     data: &DataWorkload,
     options: &IntentPlanningOptions,
 ) -> Result<LoweredIntents, IntentError> {
-    let _ = (intents, catalog, data, options);
-    unimplemented!("intent lowering: implementation commit")
+    for (query_id, rate) in &options.trigger_rate_overrides {
+        let known = intents
+            .iter()
+            .flat_map(|intent| &intent.queries)
+            .any(|query| &query.query_id == query_id);
+        if !known || !(*rate > 0.0 && *rate <= 1.0) {
+            return Err(IntentError::InvalidRateOverride(format!(
+                "{query_id}: {rate} (a query of the intent, a rate in (0, 1])"
+            )));
+        }
+    }
+    let mut entries: Vec<RepeatingEntry> = Vec::new();
+    let mut lightcones: Vec<RepeatingEntry> = Vec::new();
+    let mut intent_rounds = Vec::new();
+    let mut group_latency_bounds = Vec::new();
+    let mut hole_exclusions = Vec::new();
+    for intent in intents {
+        // Each variable's binder, by variable name.
+        let mut binders: BTreeMap<String, BinderFacts> = BTreeMap::new();
+        let mut queries = Vec::new();
+        for query in &intent.queries {
+            let query_id = query.query_id.clone();
+            // Its variables' upstream binders.
+            let upstream: Vec<&BinderFacts> = query
+                .input_variables()
+                .into_iter()
+                .map(|variable| &binders[variable])
+                .collect();
+            let own_rate = options
+                .trigger_rate_overrides
+                .get(&query_id)
+                .copied()
+                .unwrap_or(query.trigger_rate);
+            let rate = own_rate
+                * upstream
+                    .iter()
+                    .map(|binder| binder.rate)
+                    .fold(1.0, f64::min);
+            let rounds = (1.0 / rate).round().max(1.0) as u64;
+            let interval_ms = u32::try_from(rounds * intent.round_interval_ms).map_err(|_| {
+                IntentError::IntervalTooLong {
+                    query_id: query_id.clone(),
+                    rounds,
+                    round_interval_ms: intent.round_interval_ms,
+                }
+            })?;
+            // Placeholders and bind slots.
+            let mut placeholder_texts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut bind_slots = Vec::new();
+            let mut depends_on = Vec::new();
+            for hole in &query.holes {
+                let binder = &binders[&hole.variable];
+                let position = binder.output_position;
+                let values = binder
+                    .result_rows
+                    .ok_or_else(|| IntentError::BindingSizeUnknown {
+                        variable: hole.variable.clone(),
+                    })?;
+                if values > MAX_PLACEHOLDERS_PER_BINDING {
+                    return Err(IntentError::BindingTooLarge {
+                        variable: hole.variable.clone(),
+                        values,
+                        max: MAX_PLACEHOLDERS_PER_BINDING,
+                    });
+                }
+                if hole.position == HolePosition::Comparison && values != 1 {
+                    return Err(IntentError::ScalarHoleNeedsOneRow {
+                        query_id,
+                        variable: hole.variable.clone(),
+                        values,
+                    });
+                }
+                let column_type = Some(binder.column_type.clone());
+                let (texts, placeholder_values) =
+                    placeholders(&hole.variable, column_type.as_ref(), values)?;
+                if !depends_on
+                    .iter()
+                    .any(|d: &VariableDependency| d.variable == hole.variable)
+                {
+                    depends_on.push(VariableDependency {
+                        variable: hole.variable.clone(),
+                        upstream_query_id: binder.query_id.clone(),
+                        output_position: position,
+                    });
+                }
+                for timing_or_kept in [
+                    CandidateExclusion {
+                        timing: Some(ExecutionTiming::IngestionTime),
+                        reads_constant: Some(placeholder_values[0].clone()),
+                        ..CandidateExclusion::default()
+                    },
+                    CandidateExclusion {
+                        kept_across_evaluations: Some(true),
+                        reads_constant: Some(placeholder_values[0].clone()),
+                        ..CandidateExclusion::default()
+                    },
+                ] {
+                    if !hole_exclusions.contains(&timing_or_kept) {
+                        hole_exclusions.push(timing_or_kept);
+                    }
+                }
+                placeholder_texts.insert(hole.variable.clone(), texts);
+                if !bind_slots
+                    .iter()
+                    .any(|s: &BindSlot| s.variable == hole.variable && s.position == hole.position)
+                {
+                    bind_slots.push(BindSlot {
+                        variable: hole.variable.clone(),
+                        position: hole.position,
+                        planned_value_count: values,
+                        placeholder_values,
+                        plan_node_ids: Vec::new(),
+                    });
+                }
+            }
+            let sql = query.sql_with_placeholders(&placeholder_texts);
+            let root = lower_sql(&sql, catalog)
+                .await
+                .map_err(|source| IntentError::Lowering {
+                    query_id: query_id.clone(),
+                    source,
+                })?;
+            if query.output_variables.iter().any(Option::is_some) {
+                let estimated =
+                    memo_of_queries(&[QueryRoot::Operator(root.clone())], &[None], data)
+                        .ok()
+                        .and_then(|memo| memo.queries()[0].number_of_values_per_query_evaluation);
+                let names = query.result_column_names();
+                let fields = &root.schema.fields;
+                for (select_position, variable) in query.output_variables.iter().enumerate() {
+                    let Some(variable) = variable else { continue };
+                    // Its column in the plan's result: by its output name (a
+                    // top-k returns its value first), else by position when
+                    // the result has the select list's columns.
+                    let by_name = names
+                        .get(select_position)
+                        .cloned()
+                        .flatten()
+                        .and_then(|name| fields.iter().position(|f| f.name == name));
+                    let output_position = by_name
+                        .or((fields.len() == names.len()).then_some(select_position))
+                        .ok_or_else(|| IntentError::BindingColumnNotFound {
+                            query_id: query_id.clone(),
+                            variable: variable.clone(),
+                        })?;
+                    binders.insert(
+                        variable.clone(),
+                        BinderFacts {
+                            query_id: query_id.clone(),
+                            result_rows: estimated.or(query.declared_result_rows),
+                            output_position,
+                            column_type: fields[output_position].dtype.clone(),
+                            rate,
+                        },
+                    );
+                }
+            }
+            let query_index = entries.len();
+            entries.push(repeating_entry(
+                sql,
+                interval_ms,
+                QueryRequirements {
+                    accuracy: query.accuracy.clone(),
+                    max_latency_ms: query.max_latency_ms,
+                },
+            ));
+            if options.mode == IntentPlanningMode::IntentFull {
+                if let Some(entry) = lightcone_entry(query, intent.round_interval_ms, catalog).await
+                {
+                    lightcones.push(entry);
+                }
+            }
+            queries.push(IntentRoundQuery {
+                query_id: query_id.clone(),
+                query_index,
+                plan_root: None,
+                output_variables: query.output_variables.clone(),
+                skip_if_empty: !depends_on.is_empty(),
+                depends_on,
+                bind_slots,
+                rate,
+                planned_rate: 1.0 / rounds as f64,
+                when_condition: query.when_condition.clone(),
+                accuracy: query.accuracy.clone(),
+                max_latency_ms: query.max_latency_ms,
+            });
+        }
+        for bound in &intent.group_latency_bounds {
+            group_latency_bounds.push(GroupLatencyBound {
+                query_indices: bound
+                    .query_ids
+                    .iter()
+                    .map(|id| {
+                        queries
+                            .iter()
+                            .find(|q: &&IntentRoundQuery| &q.query_id == id)
+                            .expect("checked by the parser")
+                            .query_index
+                    })
+                    .collect(),
+                max_latency_ms: bound.max_latency_ms,
+            });
+        }
+        intent_rounds.push(IntentRound {
+            intent_name: intent.name.clone(),
+            round_interval_ms: intent.round_interval_ms,
+            round_phase_ms: 0,
+            queries,
+            group_latency_ms: intent.group_latency_bounds.clone(),
+        });
+    }
+    let lightcone_query_indices = (entries.len()..entries.len() + lightcones.len()).collect();
+    entries.extend(lightcones);
+    Ok(LoweredIntents {
+        workload: PlanningWorkload {
+            query_workload: QueryWorkload {
+                language: QueryLanguage::SQL(SqlDialect::DataFusionSQL),
+                query_batch: None,
+                repeating_queries: Some(entries),
+                group_latency_bounds,
+            },
+            data_workload: Some(data.clone()),
+        },
+        lightcone_query_indices,
+        intent_rounds,
+        hole_exclusions,
+    })
 }
 
-/// Lower and plan `intents` (see the module doc); the report is
-/// `selected_plan_report`'s.
+/// A query every `interval_ms` at phase 0, known in advance.
+fn repeating_entry(
+    sql: String,
+    interval_ms: u32,
+    requirements: QueryRequirements,
+) -> RepeatingEntry {
+    RepeatingEntry {
+        query: Query(sql),
+        demand: RepeatedDemand::FixedIntervalAt {
+            interval: RepetitionInterval(interval_ms),
+            evaluation_phase: TimestampMs(0),
+        },
+        requirements,
+        predictability: Predictability::Predictable { known_at: None },
+        range_evaluation: None,
+    }
+}
+
+/// `query`'s lightcone as a workload entry, when it has one that lowers.
+async fn lightcone_entry(
+    query: &IntentQuery,
+    round_interval_ms: u64,
+    catalog: &SqlCatalog,
+) -> Option<RepeatingEntry> {
+    let sql = query.lightcone_sql()?;
+    lower_sql(&sql, catalog).await.ok()?;
+    // The largest multiple of the round interval that fits, so its
+    // evaluations stay on the rounds' grid.
+    let round = u32::try_from(round_interval_ms).ok()?;
+    let interval_ms = LIGHTCONE_INTERVAL_MS / round * round;
+    Some(repeating_entry(
+        sql,
+        interval_ms,
+        QueryRequirements {
+            accuracy: query.accuracy.clone(),
+            max_latency_ms: None,
+        },
+    ))
+}
+
+/// `values` distinct placeholders of `$variable` for a column of
+/// `column_type`: their SQL literal texts and their values as the plan
+/// holds them. Utf8 `'__sil_Y_0'`, …; Int64 from `i64::MAX` down; Float64
+/// from `1e300` up by `1e290`.
+fn placeholders(
+    variable: &str,
+    column_type: Option<&FieldDataType>,
+    values: u64,
+) -> Result<(Vec<String>, Vec<ScalarValue>), IntentError> {
+    let unsupported = || IntentError::UnsupportedVariableType {
+        variable: variable.to_string(),
+        data_type: format!("{column_type:?}"),
+    };
+    let Some(FieldDataType::Plain(data_type)) = column_type else {
+        return Err(unsupported());
+    };
+    let pairs: Vec<(String, ScalarValue)> = (0..values.max(1))
+        .map(|i| match data_type {
+            DataType::Utf8 => {
+                let text = format!("__sil_{variable}_{i}");
+                Ok((format!("'{text}'"), ScalarValue::Utf8(text)))
+            }
+            DataType::Int64 => {
+                let value = i64::MAX - i as i64;
+                Ok((value.to_string(), ScalarValue::Int64(value)))
+            }
+            DataType::Float64 => {
+                let value = 1e300 + i as f64 * 1e290;
+                Ok((format!("{value:e}"), ScalarValue::Float64(value)))
+            }
+            _ => Err(unsupported()),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(pairs.into_iter().unzip())
+}
+
+/// Lower and plan `intents` (see the module doc) under `models`, in
+/// `options.mode`; the report is `selected_plan_report`'s of the plan.
 pub async fn plan_intents(
     intents: &[Intent],
     catalog: &SqlCatalog,
@@ -195,6 +564,229 @@ pub async fn plan_intents(
     models: PlanningModels<'_>,
     options: &IntentPlanningOptions,
 ) -> Result<(IntentPlan, SelectedPlanReport), IntentError> {
-    let _ = (intents, catalog, data, models, options);
-    unimplemented!("intent planning: implementation commit")
+    let lowered = lower_intents(intents, catalog, data, options).await?;
+    let plan_joint = |lowered: &LoweredIntents| {
+        let mut capabilities = models.deployment_capabilities.clone();
+        capabilities
+            .excluded_candidates
+            .extend(lowered.hole_exclusions.iter().cloned());
+        let workload = lowered.workload.clone();
+        async move {
+            plan_installable(UserInput::new(
+                &workload,
+                FrontendInput::Sql { catalog },
+                models.with_deployment_capabilities(&capabilities),
+            ))
+            .await
+        }
+    };
+    let (lowered, (plan, report)) = match options.mode {
+        IntentPlanningMode::QueryAtATime => {
+            let mut capabilities = models.deployment_capabilities.clone();
+            capabilities
+                .excluded_candidates
+                .extend(lowered.hole_exclusions.iter().cloned());
+            let planned =
+                plan_query_at_a_time(&lowered, catalog, data, models, &capabilities).await?;
+            (lowered, planned)
+        }
+        IntentPlanningMode::IntentOnDemandHoles => {
+            let planned = plan_joint(&lowered).await?;
+            (lowered, planned)
+        }
+        // With the lightcone queries and without, the better plan: a
+        // lightcone query is a root with its own (small) request cost, so
+        // the plan with them is kept only when their states pay off.
+        IntentPlanningMode::IntentFull => {
+            let without = lower_intents(
+                intents,
+                catalog,
+                data,
+                &IntentPlanningOptions {
+                    mode: IntentPlanningMode::IntentOnDemandHoles,
+                    ..options.clone()
+                },
+            )
+            .await?;
+            let planned_without = plan_joint(&without).await?;
+            if lowered.lightcone_query_indices.is_empty() {
+                (without, planned_without)
+            } else {
+                match plan_joint(&lowered).await {
+                    Ok(planned_with) if better(&planned_with.1, &planned_without.1, &lowered) => {
+                        (lowered, planned_with)
+                    }
+                    _ => (without, planned_without),
+                }
+            }
+        }
+    };
+    let mut intent_rounds = lowered.intent_rounds;
+    for round in &mut intent_rounds {
+        for query in &mut round.queries {
+            query.plan_root = plan.dag.roots.get(query.query_index).copied();
+            for slot in &mut query.bind_slots {
+                slot.plan_node_ids = nodes_holding(&plan.dag, &slot.placeholder_values)?;
+                if slot.plan_node_ids.is_empty() {
+                    return Err(IntentError::PlaceholderNotInPlan {
+                        query_id: query.query_id.clone(),
+                        variable: slot.variable.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Ok((
+        IntentPlan {
+            planning_mode: options.mode,
+            plan,
+            lightcone_query_indices: lowered.lightcone_query_indices,
+            intent_rounds,
+        },
+        report,
+    ))
+}
+
+/// Whether `with` (the plan with lightcone queries) is better than
+/// `without`: a lower cost per second, or under cost model 3 (no prices) a
+/// lower mean latency of the intent's queries (lightcone queries left out).
+fn better(
+    with: &SelectedPlanReport,
+    without: &SelectedPlanReport,
+    lowered: &LoweredIntents,
+) -> bool {
+    if let (Some(with), Some(without)) = (with.cost_per_second, without.cost_per_second) {
+        return with < without;
+    }
+    let mean = |report: &SelectedPlanReport| {
+        let (weighted, weights) = report
+            .predicted_usage
+            .per_query
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !lowered.lightcone_query_indices.contains(index))
+            .fold((0.0, 0.0), |(sum, total), (_, query)| {
+                (
+                    sum + query.latency_ms * query.evaluations_per_second,
+                    total + query.evaluations_per_second,
+                )
+            });
+        weighted / f64::max(weights, f64::MIN_POSITIVE)
+    };
+    mean(with) < mean(without)
+}
+
+/// Each query planned alone (no state shared across queries), the plans
+/// concatenated into one DAG and costed together.
+async fn plan_query_at_a_time(
+    lowered: &LoweredIntents,
+    catalog: &SqlCatalog,
+    data: &DataWorkload,
+    models: PlanningModels<'_>,
+    capabilities: &asap_types::deployment_capabilities::DeploymentCapabilities,
+) -> Result<(InstallablePlan, SelectedPlanReport), IntentError> {
+    let capabilities = executor_summaries_when_unrestricted(capabilities);
+    let entries: Vec<RepeatingEntry> = lowered
+        .workload
+        .query_workload
+        .repeating_queries
+        .clone()
+        .unwrap_or_default();
+    let mut dags = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let workload = PlanningWorkload {
+            query_workload: QueryWorkload {
+                language: lowered.workload.query_workload.language.clone(),
+                query_batch: None,
+                repeating_queries: Some(vec![entry.clone()]),
+                group_latency_bounds: Vec::new(),
+            },
+            data_workload: Some(data.clone()),
+        };
+        let output = e2e_plan(UserInput::new(
+            &workload,
+            FrontendInput::Sql { catalog },
+            models.with_deployment_capabilities(&capabilities),
+        ))
+        .await?;
+        if !output.plan.scalar_roots.is_empty() {
+            return Err(IntentError::ScalarQueryAtATime {
+                query_id: format!("#{index}"),
+            });
+        }
+        dags.push(output.plan);
+    }
+    let all: Vec<QueryWorkloadEntry> = entries.iter().map(QueryWorkloadEntry::from).collect();
+    Ok(installable_with_report(
+        concatenated(dags),
+        &all,
+        data,
+        models.cost_inputs,
+    )?)
+}
+
+/// One DAG holding each of `dags`, node ids renumbered past the previous
+/// ones: their roots in order, nothing shared.
+fn concatenated(dags: Vec<PhysicalASAPDAG>) -> PhysicalASAPDAG {
+    let mut out = PhysicalASAPDAG {
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        roots: Vec::new(),
+        scalar_roots: Vec::new(),
+    };
+    for mut dag in dags {
+        let offset = out.nodes.iter().map(|n| n.id + 1).max().unwrap_or(0);
+        for node in &mut dag.nodes {
+            node.id += offset;
+            node.payload = node.payload.map_children(|&child| child + offset);
+        }
+        for edge in &mut dag.edges {
+            edge.producer += offset;
+            edge.consumer += offset;
+        }
+        out.nodes.extend(dag.nodes);
+        out.edges.extend(dag.edges);
+        out.roots.extend(dag.roots.iter().map(|root| root + offset));
+    }
+    out
+}
+
+/// The nodes of `dag` whose own scalar expressions hold one of `values`;
+/// Err when one of them runs before query time or is kept across
+/// evaluations (the hole guard failed: an internal bug).
+fn nodes_holding(
+    dag: &PhysicalASAPDAG,
+    values: &[ScalarValue],
+) -> Result<Vec<PhysicalASAPNodeId>, IntentError> {
+    let mut held = Vec::new();
+    for node in &dag.nodes {
+        let properties = PhysicalProperties::new(node.output_state.timing, node.lifetime)
+            .expect("a plan node's timing and lifetime go together");
+        let description = CandidateDescription {
+            operator: &node.payload,
+            parameters: node.parameters.as_ref(),
+            physical_properties: properties,
+            read_summary_type: None,
+        };
+        let holds = values.iter().any(|value| {
+            CandidateExclusion {
+                reads_constant: Some(value.clone()),
+                ..CandidateExclusion::default()
+            }
+            .matches(&description)
+        });
+        if !holds {
+            continue;
+        }
+        if node.output_state.timing != ExecutionTiming::QueryTime
+            || matches!(node.lifetime, Lifetime::AcrossEvaluations(_))
+        {
+            return Err(IntentError::HoleReadBeforeQueryTime {
+                node: node.id,
+                variable: format!("{:?}", values[0]),
+            });
+        }
+        held.push(node.id);
+    }
+    Ok(held)
 }
