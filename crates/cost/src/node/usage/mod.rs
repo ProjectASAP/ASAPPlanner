@@ -2415,9 +2415,28 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         ) => input.rows,
     };
     // The series a scan visits in one computation: each series its sources
-    // declare, at most one per row read; none for any other node.
+    // declare, at query time only those its label predicates select (a
+    // label kept to k of its N values keeps k/N of the series), at most one
+    // per row read; none for any other node.
     let series_visited = match &node.payload {
-        Payload::NonASAP(NonASAPOp::Scan { .. }) => series.map_or(0, |series| series.min(out.rows)),
+        Payload::NonASAP(NonASAPOp::Scan { .. }) => {
+            let selected_share: f64 = match (ingestion, kept_by_predicate.as_ref()) {
+                (false, Some(kept)) => kept
+                    .kept_values_per_column
+                    .iter()
+                    .filter_map(|(&column, &values)| {
+                        declared_distinct_values(Some(column))
+                            .map(|declared| (values as f64 / declared.max(1) as f64).min(1.0))
+                    })
+                    .product(),
+                (true, _) | (false, None) => 1.0,
+            };
+            series.map_or(0, |series| {
+                ((series as f64 * selected_share).round() as u64)
+                    .max(1)
+                    .min(out.rows)
+            })
+        }
         Payload::NonASAP(_) | Payload::ASAP(_) => 0,
     };
     let mut detail = detail;

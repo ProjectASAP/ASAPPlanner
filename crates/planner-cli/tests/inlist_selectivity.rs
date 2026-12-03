@@ -585,13 +585,15 @@ fn the_compensation_filter_runs_before_the_time_merge() {
 /// (host, user) chain (≈53.8/s) plus q2's query time over the kept hosts'
 /// windows (≈7.4/s): at most the ≈97.0/s the test plan estimated for a
 /// filter over the cover levels (the selection found a cheaper shape: one
-/// 10 s level, no wider levels to maintain, 89.03/s). Without Q5 (filter
+/// 10 s level, no wider levels to maintain, 89.03/s; 78.37/s once a chain
+/// keeps states only for the 63% of groups its windows reach, so the chain
+/// costs above 30/s, not 53.8). Without Q5 (filter
 /// above the time merge) ≈130.9/s; before the IN-list rule 169.2572/s.
 #[test]
 fn filtering_before_the_time_merge_cuts_the_forced_lightcone_cost() {
     let planned = full(10, &[no_query_time_scan()]);
     assert!(
-        planned.cost_per_second <= 97.0 && planned.cost_per_second > 27.85 + 53.7,
+        planned.cost_per_second <= 97.0 && planned.cost_per_second > 27.85 + 30.0,
         "{} (at most ≈97.0/s expected)",
         planned.cost_per_second
     );

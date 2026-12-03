@@ -3386,31 +3386,33 @@ fn a_scan_charges_each_row_it_reads_by_a_named_constant() {
 /// A scan's predicates are evaluated on each row it reads, as a filter's:
 /// `FILTER_OPERATIONS_PER_ROW` per row and
 /// `FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE` per value each row is
-/// compared with (an IN-list's values, an equality's one). 10 s of `auth`
-/// (100,000 rows) under `host IN (10 values)`: 100,000 units of
-/// `ScanOperationsPerRow` and of `FilterOperationsPerRow`, 1,000,000 of
-/// `FilterOperationsPerRowPerComparedValue`.
+/// compared with (an IN-list's values, an equality's one). An
+/// ingestion-time scan of `auth` under `host IN (10 values)` reads every
+/// arriving row, 10,000 a second: 10,000 units of `ScanOperationsPerRow`
+/// and of `FilterOperationsPerRow`, 100,000 of
+/// `FilterOperationsPerRowPerComparedValue`. (At query time a series store
+/// reads only the selected series' rows, and the terms follow those.)
 #[test]
 fn a_scan_charges_its_predicates_per_row_and_compared_value() {
     let settings = CostInputs::default();
     let data = auth_data(true);
-    let scan = auth_scan(vec![in_list(HOST, "h", 10)], ExecutionTiming::QueryTime);
-    let terms = crate::node_cost_terms(&scan, &[], Some(10_000), &data, &settings).unwrap();
+    let scan = auth_scan(vec![in_list(HOST, "h", 10)], ExecutionTiming::IngestionTime);
+    let terms = crate::node_cost_terms(&scan, &[], None, &data, &settings).unwrap();
     assert_eq!(
         terms.units_per_constant,
         [
-            (CostConstant::ScanOperationsPerRow, 100_000.0),
-            (CostConstant::FilterOperationsPerRow, 100_000.0),
+            (CostConstant::ScanOperationsPerRow, 10_000.0),
+            (CostConstant::FilterOperationsPerRow, 10_000.0),
             (
                 CostConstant::FilterOperationsPerRowPerComparedValue,
-                1_000_000.0
+                100_000.0
             ),
         ]
         .into()
     );
     assert_close(
         charged_by_terms(&terms),
-        formula_cpu_per_execution(&scan, &[], Some(10_000), &data, &settings),
+        formula_cpu_per_execution(&scan, &[], None, &data, &settings),
         1e-9,
         "the formula",
     );
@@ -5304,8 +5306,9 @@ fn a_query_time_scan_keeps_its_predicates_share() {
 }
 
 /// U5. An ingestion-time scan under `host IN (10 values)` sees every
-/// arriving row (10,000 a second, the CPU of an unfiltered scan) and
-/// passes on the 10 a second of the selected hosts, at 0.01 rows per ms.
+/// arriving row (10,000 a second, the CPU of an unfiltered scan plus its
+/// predicate on each, 1 + 10 x 2.4 operations) and passes on the 10 a
+/// second of the selected hosts, at 0.01 rows per ms.
 #[test]
 fn an_ingestion_time_scan_reads_every_arriving_row() {
     let settings = CostInputs::default();
@@ -5320,7 +5323,12 @@ fn an_ingestion_time_scan_reads_every_arriving_row() {
             .unwrap();
     assert_eq!(usage.output_facts.statistics.rows, 10);
     assert_eq!(usage.output_facts.raw_rows_per_ms, Some(0.01));
-    assert_eq!(usage.cpu_ops_per_second, all.cpu_ops_per_second);
+    assert_close(
+        usage.cpu_ops_per_second,
+        all.cpu_ops_per_second + 10_000.0 * (1.0 + 10.0 * 2.4),
+        1e-9,
+        "every arriving row and its predicate",
+    );
 }
 
 /// U6. A 10 s count-by-user chain at ingestion time over U5's scan counts
@@ -5933,4 +5941,26 @@ fn a_dense_chain_emits_a_state_for_every_group() {
         "{}",
         usage.cost.detail
     );
+}
+
+/// T2 over a selecting scan: at query time a series store reads only the
+/// series its label predicates select. 10 min of `auth` under `host IN (10
+/// of 10,000)` reads 6,000 rows of 100 of its 100,000 series: 6,000 x 41
+/// + 100 x 8,700 ns = 1.116 ms.
+#[test]
+fn a_measured_scan_visits_only_the_series_its_predicates_select() {
+    let scan = auth_scan(vec![in_list(HOST, "h", 10)], ExecutionTiming::QueryTime);
+    let settings = measured_scan(41.0, 8_700.0);
+    let usage = node_resource_usage_and_cost(
+        &scan,
+        &[],
+        (1, 1.0),
+        Some(600_000),
+        None,
+        &auth_data_with_series(100_000),
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(usage.output_facts.statistics.rows, 6_000);
+    assert_close(usage.work_ms_per_execution, 1.116, 1e-9, "100 series");
 }
