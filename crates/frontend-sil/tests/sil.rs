@@ -513,8 +513,15 @@ fn alternatives(intent: &Intent) -> Vec<(String, f64, String)> {
         .iter()
         .map(|q| {
             let choice = q.exclusive_choice.as_ref().expect("an alternative");
-            assert_eq!(q.query_id, format!("{}#{}", choice.choice_query_id, choice.alternative_index));
-            (q.query_id.clone(), choice.probability, q.sql_template.clone())
+            assert_eq!(
+                q.query_id,
+                format!("{}#{}", choice.choice_query_id, choice.alternative_index)
+            );
+            (
+                q.query_id.clone(),
+                choice.probability,
+                q.sql_template.clone(),
+            )
         })
         .collect()
 }
@@ -544,7 +551,10 @@ fn an_aggregate_choice_lowers_to_one_query_per_alternative() {
         ]
     );
     for query in &intent.queries {
-        assert_eq!(query.exclusive_choice.as_ref().unwrap().choice_query_id, "q1");
+        assert_eq!(
+            query.exclusive_choice.as_ref().unwrap().choice_query_id,
+            "q1"
+        );
         assert_eq!(query.max_latency_ms, Some(50.0));
         assert_eq!(
             query.accuracy,
@@ -569,16 +579,37 @@ fn constant_choices_combine_and_alternatives_may_hold_commas() {
     ));
     let got = alternatives(&intent);
     assert_eq!(got.len(), 6);
-    let q1: Vec<_> = got.iter().filter(|(id, ..)| id.starts_with("q1#")).collect();
+    let q1: Vec<_> = got
+        .iter()
+        .filter(|(id, ..)| id.starts_with("q1#"))
+        .collect();
     let probabilities: Vec<f64> = q1.iter().map(|(_, p, _)| *p).collect();
     assert_eq!(probabilities, [0.15, 0.15, 0.35, 0.35]);
-    assert!(q1[0].2.contains("approx_percentile_cont(bytes, 0.5)"), "{}", q1[0].2);
-    assert!(q1[0].2.contains("$now - INTERVAL '1 minute'"), "{}", q1[0].2);
+    assert!(
+        q1[0].2.contains("approx_percentile_cont(bytes, 0.5)"),
+        "{}",
+        q1[0].2
+    );
+    assert!(
+        q1[0].2.contains("$now - INTERVAL '1 minute'"),
+        "{}",
+        q1[0].2
+    );
     assert!(q1[1].2.contains("$now - INTERVAL '1 hour'"), "{}", q1[1].2);
-    assert!(q1[2].2.contains("approx_percentile_cont(bytes, 0.99)"), "{}", q1[2].2);
-    let q2: Vec<_> = got.iter().filter(|(id, ..)| id.starts_with("q2#")).collect();
+    assert!(
+        q1[2].2.contains("approx_percentile_cont(bytes, 0.99)"),
+        "{}",
+        q1[2].2
+    );
+    let q2: Vec<_> = got
+        .iter()
+        .filter(|(id, ..)| id.starts_with("q2#"))
+        .collect();
     assert_eq!(q2[0].2, "SELECT count(DISTINCT dst) FROM flows");
-    assert_eq!(q2[1].2, "SELECT approx_percentile_cont(bytes, 0.9) FROM flows");
+    assert_eq!(
+        q2[1].2,
+        "SELECT approx_percentile_cont(bytes, 0.9) FROM flows"
+    );
 }
 
 /// An alternative with probability 0 is never asked and not planned; a
@@ -590,7 +621,11 @@ fn an_alternative_never_asked_is_dropped() {
     ));
     assert_eq!(
         alternatives(&intent),
-        [("q1#0".to_string(), 1.0, "SELECT sum(bytes) FROM flows".to_string())]
+        [(
+            "q1#0".to_string(),
+            1.0,
+            "SELECT sum(bytes) FROM flows".to_string()
+        )]
     );
 }
 
@@ -602,7 +637,11 @@ fn a_dependent_query_may_carry_a_choice() {
         "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows GROUP BY host ORDER BY c DESC LIMIT 5 REQUIRE EXACT;
          q2: WITH RATE 0.5 SELECT {count: 0.5, sum: 0.5}(bytes) FROM auth WHERE host IN $Y REQUIRE EXACT;",
     ));
-    let dependents: Vec<_> = intent.queries.iter().filter(|q| q.query_id.starts_with("q2#")).collect();
+    let dependents: Vec<_> = intent
+        .queries
+        .iter()
+        .filter(|q| q.query_id.starts_with("q2#"))
+        .collect();
     assert_eq!(dependents.len(), 2);
     for query in dependents {
         assert_eq!(query.trigger_rate, 0.5);

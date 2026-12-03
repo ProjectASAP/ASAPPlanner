@@ -323,6 +323,11 @@ fn parse_query(statement: &str, toks: &[Token]) -> Result<Vec<IntentQuery>, Quer
     Ok(queries)
 }
 
+/// One weighted choice of a query's text: its byte range (`{` to `}`) and
+/// each alternative asked with a positive probability, its text and
+/// probability.
+type Choice = (std::ops::Range<usize>, Vec<(String, f64)>);
+
 /// The most alternatives the choices of one query make, combined.
 const MAX_ALTERNATIVES_PER_QUERY: usize = 1_000;
 
@@ -336,10 +341,7 @@ const MAX_ALTERNATIVES_PER_QUERY: usize = 1_000;
 /// hold `f(a, b)`. Refused: an unclosed, nested or empty choice, a
 /// probability that is not a number in [0, 1], a choice whose
 /// probabilities add to more than 1, or no alternative asked.
-fn alternatives_of(
-    query_id: &str,
-    sql: &str,
-) -> Result<Vec<(String, Option<f64>)>, QueryError> {
+fn alternatives_of(query_id: &str, sql: &str) -> Result<Vec<(String, Option<f64>)>, QueryError> {
     let toks = tokens(sql);
     let syntax = |at: usize| {
         QueryError::Syntax(
@@ -354,7 +356,7 @@ fn alternatives_of(
         })
     };
     // Each choice's byte range and alternatives.
-    let mut choices: Vec<(std::ops::Range<usize>, Vec<(String, f64)>)> = Vec::new();
+    let mut choices: Vec<Choice> = Vec::new();
     let mut i = 0;
     while i < toks.len() {
         if toks[i].is(sql, "}") {
@@ -399,7 +401,9 @@ fn alternatives_of(
             let at = entry
                 .first()
                 .map_or(toks[open].range.start, |t| t.range.start);
-            let colon = colon.filter(|&j| j > 0 && j + 1 < entry.len()).ok_or_else(|| syntax(at))?;
+            let colon = colon
+                .filter(|&j| j > 0 && j + 1 < entry.len())
+                .ok_or_else(|| syntax(at))?;
             let text = &sql[entry[0].range.start..entry[colon - 1].range.end];
             let probability_text =
                 sql[entry[colon].range.end..entry[entry.len() - 1].range.end].trim();

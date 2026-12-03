@@ -266,11 +266,9 @@ impl SelectableExecutions {
                 for &edge in physical.admissible_edges_into(c, input) {
                     let u = physical.edge(edge).producer_candidate_id;
                     let off_the_grid = physical.operator(c).reads_input_off_the_grid(input);
-                    let copy = only_reader
-                        .filter(|_| !off_the_grid)
-                        .and_then(|query| {
-                            selectable.streamed_copy_context(physical, entries, context, query, u)
-                        });
+                    let copy = only_reader.filter(|_| !off_the_grid).and_then(|query| {
+                        selectable.streamed_copy_context(physical, entries, context, query, u)
+                    });
                     for context in std::iter::once(context).chain(copy) {
                         if let Some(producer) =
                             selectable.execution_reading(physical, context, u, off_the_grid)

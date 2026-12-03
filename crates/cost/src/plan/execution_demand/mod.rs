@@ -150,7 +150,10 @@ pub fn schedule_groups<'r>(
     let mut groups: Vec<ScheduleGroup> = by_schedule
         .into_iter()
         .map(
-            |((interval_ms, _), (longest_span_ms_by_step_ms, queries, fraction, exclusive_sums))| {
+            |(
+                (interval_ms, _),
+                (longest_span_ms_by_step_ms, queries, fraction, exclusive_sums),
+            )| {
                 let fraction = exclusive_sums
                     .values()
                     .fold(fraction, |largest, &sum| largest.max(sum.min(1.0)));

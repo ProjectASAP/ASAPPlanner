@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use asap_frontend_sil::{
-    sql_without_order_by_and_limit, ExclusiveChoice, HolePosition, Intent,
-    IntentGroupLatencyBound, IntentQuery, SilError,
+    sql_without_order_by_and_limit, ExclusiveChoice, HolePosition, Intent, IntentGroupLatencyBound,
+    IntentQuery, SilError,
 };
 use asap_frontend_sql::lower_sql;
 use asap_stage0_memo::memo_of_queries;
@@ -273,10 +273,10 @@ pub async fn lower_intents(
     // A query with a choice is overridden by its written id (`q3` for
     // `q3#0`, `q3#1`).
     let written_id = |query: &IntentQuery| -> String {
-        query
-            .exclusive_choice
-            .as_ref()
-            .map_or_else(|| query.query_id.clone(), |choice| choice.choice_query_id.clone())
+        query.exclusive_choice.as_ref().map_or_else(
+            || query.query_id.clone(),
+            |choice| choice.choice_query_id.clone(),
+        )
     };
     for (query_id, rate) in &options.trigger_rate_overrides {
         let known = intents

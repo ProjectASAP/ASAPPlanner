@@ -992,8 +992,14 @@ async fn a_choice_lowers_to_exclusive_alternatives() {
         ("q3#0", "q3", 0.25),
         ("q3#1", "q3", 0.25),
     ] {
-        assert_eq!(exclusive_group_of(&lowered, query_id).as_deref(), Some(choice));
-        assert!(close(schedule_of(&lowered, query_id).1, Some(fraction)), "{query_id}");
+        assert_eq!(
+            exclusive_group_of(&lowered, query_id).as_deref(),
+            Some(choice)
+        );
+        assert!(
+            close(schedule_of(&lowered, query_id).1, Some(fraction)),
+            "{query_id}"
+        );
         let round = round_query(&lowered, query_id);
         let alternative = round.exclusive_choice.as_ref().expect("an alternative");
         assert_eq!(alternative.choice_query_id, choice);

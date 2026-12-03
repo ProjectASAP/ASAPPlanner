@@ -1191,7 +1191,10 @@ mod tests {
                 alternative(10_000, 0, Some(0.6)),
                 alternative(10_000, 0, Some(0.6)),
             ],
-            vec![alternative(10_000, 0, None), alternative(10_000, 0, Some(0.1))],
+            vec![
+                alternative(10_000, 0, None),
+                alternative(10_000, 0, Some(0.1)),
+            ],
             vec![
                 alternative(10_000, 0, Some(0.4)),
                 alternative(60_000, 0, Some(0.6)),
