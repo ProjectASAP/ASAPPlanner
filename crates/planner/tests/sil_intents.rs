@@ -960,3 +960,272 @@ async fn binder_of_an_unnamed_expression_is_refused() {
         "{result:?}"
     );
 }
+
+// IN-list selectivity (test plan `sil-inlist-selectivity`, section 4.3):
+// the cost of a dependent query reads |$Y| from its IN-list.
+
+/// `intent` (full statements) planned in `mode` over `data` under the
+/// built-in models with `excluded` candidates added: the plan, its report.
+async fn planned_excluding(
+    queries: &str,
+    data: &DataWorkload,
+    mode: IntentPlanningMode,
+    excluded: serde_json::Value,
+) -> (IntentPlan, asap_planner::SelectedPlanReport) {
+    let mut capabilities = PlanningModels::builtin().deployment_capabilities.clone();
+    capabilities
+        .excluded_candidates
+        .extend(serde_json::from_value::<Vec<_>>(excluded).unwrap());
+    let intents = parse_intents(&intent_text(queries)).expect("a well-formed intent");
+    plan_intents(
+        &intents,
+        &catalog(),
+        data,
+        PlanningModels::builtin().with_deployment_capabilities(&capabilities),
+        &IntentPlanningOptions {
+            mode,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the intent plans")
+}
+
+/// The cost per second of each node `query_id` reads that no other query
+/// of the intent reads, with its operator.
+fn own_costs(
+    plan: &IntentPlan,
+    report: &asap_planner::SelectedPlanReport,
+    query_id: &str,
+) -> Vec<(asap_planner::OperatorKind, f64)> {
+    let dag = &plan.plan.dag;
+    let root_of = |q: &asap_planner::intent::IntentRoundQuery| dag.roots[q.query_index];
+    let queries = &plan.intent_rounds[0].queries;
+    let own: BTreeSet<usize> = queries
+        .iter()
+        .filter(|q| q.query_id == query_id)
+        .flat_map(|q| reached(dag, root_of(q)).into_iter().map(|n| n.id))
+        .collect();
+    let others: BTreeSet<usize> = queries
+        .iter()
+        .filter(|q| q.query_id != query_id)
+        .flat_map(|q| reached(dag, root_of(q)).into_iter().map(|n| n.id))
+        .collect();
+    report
+        .predicted_usage
+        .per_node
+        .iter()
+        .filter(|node| own.contains(&node.node_id) && !others.contains(&node.node_id))
+        .map(|node| (node.operator, node.cost_per_second.expect("cost model 1")))
+        .collect()
+}
+
+/// q1 the top `k` of 1,000 hosts, q2 the users of those hosts' `auth`
+/// rows over 10 minutes.
+fn top_k_hosts_then_their_users(k: usize) -> String {
+    format!(
+        "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows
+            WHERE ts > $now - INTERVAL '10 minutes' GROUP BY host ORDER BY c DESC LIMIT {k} REQUIRE EXACT;
+         {Q2_COUNT_BY_USER}"
+    )
+}
+
+/// S1. With the hole read at query time (on-demand holes), q2 reads the
+/// rows of the |$Y| bound hosts: binding 50 of 1,000 hosts costs it more
+/// than binding 5, and its time range over the rows read costs 10x as
+/// much (the scan's raw data kept on disk, the per-request cost and the
+/// aggregate's per-group work do not scale with |$Y|). Before the IN-list
+/// rule both cost the same.
+#[tokio::test]
+async fn dependent_query_cost_grows_with_the_binding_size() {
+    let data = data(1_000, 1_000, 10_000.0);
+    let q2_costs = |k| {
+        let queries = top_k_hosts_then_their_users(k);
+        let data = data.clone();
+        async move {
+            let (plan, report) = planned_excluding(
+                &queries,
+                &data,
+                IntentPlanningMode::IntentOnDemandHoles,
+                serde_json::json!([]),
+            )
+            .await;
+            assert_eq!(slot_size_of(&plan, "q2"), k as u64);
+            own_costs(&plan, &report, "q2")
+        }
+    };
+    let total =
+        |costs: &[(asap_planner::OperatorKind, f64)]| costs.iter().map(|(_, c)| c).sum::<f64>();
+    let range = |costs: &[(asap_planner::OperatorKind, f64)]| {
+        costs
+            .iter()
+            .filter(|(operator, _)| *operator == asap_planner::OperatorKind::TimeRange)
+            .map(|(_, c)| c)
+            .sum::<f64>()
+    };
+    let five = q2_costs(5).await;
+    let fifty = q2_costs(50).await;
+    assert!(total(&fifty) > total(&five), "{fifty:?} vs {five:?}");
+    let ratio = range(&fifty) / range(&five);
+    assert!(
+        (ratio - 10.0).abs() < 0.1,
+        "time range {ratio}x: {fifty:?} vs {five:?}"
+    );
+}
+
+/// The planned value count of `query_id`'s only bind slot in a plan.
+fn slot_size_of(plan: &IntentPlan, query_id: &str) -> u64 {
+    plan.intent_rounds[0]
+        .queries
+        .iter()
+        .find(|q| q.query_id == query_id)
+        .unwrap()
+        .bind_slots[0]
+        .planned_value_count
+}
+
+/// S2. The lightcone's state is kept for every host whatever the binding
+/// (the hole guard keeps the IN-list at query time): the full-mode
+/// workload planned with the hole guard and no query-time scan (so q2
+/// reads the lightcone) builds the same chains at the same costs for
+/// |$Y| = 5 and 50 (the wider levels kept over them may differ: they trade
+/// off against the query-time merge, which shrinks with |$Y|). (`plan_intents` cannot force it: its plan without
+/// the lightcone must be feasible too.)
+#[tokio::test]
+async fn the_lightcone_build_does_not_shrink_with_the_binding_size() {
+    let data = data(60, 1_000, 10_000.0);
+    let ingestion_costs = |k| {
+        let queries = top_k_hosts_then_their_users(k);
+        let data = data.clone();
+        async move {
+            let full = IntentPlanningOptions {
+                mode: IntentPlanningMode::IntentFull,
+                ..Default::default()
+            };
+            let lowered = lowered_with(&queries, &data, &full).await.unwrap();
+            assert!(!lowered.lightcone_query_indices.is_empty(), "|$Y| = {k}");
+            let mut capabilities = PlanningModels::builtin().deployment_capabilities.clone();
+            capabilities
+                .excluded_candidates
+                .extend(lowered.hole_exclusions.iter().cloned());
+            capabilities.excluded_candidates.push(
+                serde_json::from_value(
+                    serde_json::json!({"timing": "query_time", "operator": "Scan"}),
+                )
+                .unwrap(),
+            );
+            let catalog = catalog();
+            let (plan, report) = asap_planner::plan_installable(asap_planner::UserInput::new(
+                &lowered.workload,
+                asap_planner::FrontendInput::Sql { catalog: &catalog },
+                PlanningModels::builtin().with_deployment_capabilities(&capabilities),
+            ))
+            .await
+            .expect("the full-mode workload plans");
+            let q2 = plan.dag.roots[query_index(&lowered, "q2")];
+            assert!(
+                reached(&plan.dag, q2).iter().any(|node| {
+                    node.output_state.timing == ExecutionTiming::IngestionTime
+                        && node.output_schema.fields.iter().any(|f| f.name == "user")
+                        && node.output_schema.fields.iter().any(|f| f.name == "host")
+                }),
+                "|$Y| = {k}: q2 reads the (host, user) lightcone"
+            );
+            let mut costs: Vec<String> = report
+                .predicted_usage
+                .per_node
+                .iter()
+                .filter(|node| {
+                    node.timing == ExecutionTiming::IngestionTime
+                        && node.operator == asap_planner::OperatorKind::SummaryTumblingWindowChain
+                })
+                .map(|node| format!("{:?} {:.9e}", node.operator, node.cost_per_second.unwrap()))
+                .collect();
+            costs.sort();
+            costs
+        }
+    };
+    assert_eq!(ingestion_costs(5).await, ingestion_costs(50).await);
+}
+
+/// E6's `drill_cnt` x1 facts: `flows` 20,000 rows/s over 10,000 hosts,
+/// `auth` 10,000 rows/s over 10,000 hosts and 100,000 users.
+fn drill_cnt_x1_data() -> DataWorkload {
+    serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 30_000, "max_out_of_order_ms": 2_000}},
+        "sources": {
+            "flows": {"series_count": 10_000, "sample_interval": 500,
+                "distinct_values_per_label": {"host": 10_000}, "rows_held": 72_000_000,
+                "max_distinct_per_evaluation": 100_000},
+            "auth": {"series_count": 100_000, "sample_interval": 10_000,
+                "distinct_values_per_label": {"host": 10_000, "user": 100_000},
+                "rows_held": 6_000_000, "max_distinct_per_evaluation": 100_000},
+        },
+    }))
+    .unwrap()
+}
+
+/// E6's `drill_cnt` intent (q1 the top 10 hosts of `flows` over 1 h, q2
+/// their users' `auth` rows over 10 min).
+const DRILL_CNT: &str = "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows
+    WHERE ts > $now - INTERVAL '1 hour' GROUP BY host ORDER BY c DESC LIMIT 10
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05;
+q2: SELECT user, count(*) AS c FROM auth WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes'
+    GROUP BY user REQUIRE ERROR rel <= 0.05 DELTA 0.05;";
+
+/// S3. At `drill_cnt` x1, 10 of 10,000 hosts bound, q2 reading them at
+/// query time (≈0.15/s) is far cheaper than keeping the (host, user)
+/// lightcone (≈68/s): the full intent keeps no lightcone query and costs
+/// what the on-demand plan costs. Today it keeps the lightcone.
+#[tokio::test]
+async fn full_intent_drops_the_lightcone_for_a_small_binding() {
+    let data = drill_cnt_x1_data();
+    let (full, full_report) = planned_excluding(
+        DRILL_CNT,
+        &data,
+        IntentPlanningMode::IntentFull,
+        serde_json::json!([]),
+    )
+    .await;
+    let (_, on_demand_report) = planned_excluding(
+        DRILL_CNT,
+        &data,
+        IntentPlanningMode::IntentOnDemandHoles,
+        serde_json::json!([]),
+    )
+    .await;
+    assert!(full.lightcone_query_indices.is_empty());
+    assert_eq!(
+        full_report.cost_per_second,
+        on_demand_report.cost_per_second
+    );
+}
+
+/// A count-ranked `ORDER BY … DESC LIMIT k` binds the heaviest hosts: the
+/// lowering lists its binding's first placeholder in the data workload's
+/// `heaviest_value_placeholders`, which the cost model reads with a
+/// declared skew; a `GROUP BY` without a ranking binds no heaviest values.
+#[tokio::test]
+async fn a_count_ranked_binding_marks_its_placeholders_heaviest() {
+    use asap_types::ir::scalar::ScalarValue;
+    let top = lowered(&format!("{Q1_TOP_10_HOSTS}\n{Q2_USERS_OF_Y}")).await;
+    assert_eq!(
+        top.workload
+            .data_workload
+            .as_ref()
+            .unwrap()
+            .heaviest_value_placeholders,
+        [ScalarValue::Utf8("__sil_Y_0".into())]
+    );
+    let all = lowered(&format!(
+        "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows WHERE ts > $now - INTERVAL '1 hour' GROUP BY host REQUIRE EXACT;\n{Q2_USERS_OF_Y}"
+    ))
+    .await;
+    assert!(all
+        .workload
+        .data_workload
+        .as_ref()
+        .unwrap()
+        .heaviest_value_placeholders
+        .is_empty());
+}

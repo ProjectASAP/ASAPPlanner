@@ -151,6 +151,7 @@ pub mod planning {
                 max_out_of_order_ms: None,
             },
             sources,
+            heaviest_value_placeholders: Vec::new(),
         }
     }
 

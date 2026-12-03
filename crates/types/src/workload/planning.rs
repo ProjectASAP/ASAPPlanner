@@ -237,8 +237,10 @@ mod tests {
                             distinct_values: 1_000,
                         }],
                         rows_held: Some(1_000_000),
+                        zipf_exponent_per_label: BTreeMap::new(),
                     },
                 )]),
+                heaviest_value_placeholders: Vec::new(),
             }),
         };
 
