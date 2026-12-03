@@ -355,11 +355,11 @@ fn a_measured_entry_supplies_a_guarantee_where_theory_states_no_failure_probabil
     assert_eq!(parts(&guarantee), (0.02, 0.01, AccuracyMetric::Relative));
 }
 
-/// A readout with no metric of its own (UnivMon's distinct count has no
-/// listed guarantee) never gets a measured one: there is no readout metric
-/// for the entry's to match.
+/// UnivMon's distinct count has no theoretical guarantee, yet it reads a
+/// relative error, so a measured entry supplies its guarantee: (0.05, 0.01,
+/// Relative) from an entry at δ 0.01.
 #[test]
-fn an_entry_for_a_readout_with_no_metric_is_never_returned() {
+fn a_measured_entry_supplies_univmons_distinct_count() {
     let univmon = FieldDataType::Sketch(SketchAlgorithm::UnivMon);
     let parameters = SketchParams::UnivMon {
         heap_size: 32,
@@ -376,10 +376,10 @@ fn an_entry_for_a_readout_with_no_metric_is_never_returned() {
             error_at: vec![point(0.01, 0.05)],
         }],
     };
-    assert_eq!(
-        table.measured_guarantee(&univmon, &parameters, &SketchStatistic::Cardinality, 0.01),
-        None
-    );
+    let guarantee = table
+        .measured_guarantee(&univmon, &parameters, &SketchStatistic::Cardinality, 0.01)
+        .unwrap();
+    assert_eq!(parts(&guarantee), (0.05, 0.01, AccuracyMetric::Relative));
 }
 
 /// An entry for a DDSketch α outside (0, 1) is rejected: no sketch is

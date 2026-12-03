@@ -12,9 +12,12 @@ use crate::guarantee::guarantee_before_failure_probability_check;
 /// The metric of the error reading `statistic` from a state of
 /// `summary_type` has: its first listed θ's guarantee's, whatever that
 /// guarantee's failure probability (HLL's distinct count reads a relative
-/// error although its failure probability is unknown). `None` for an exact
-/// state and for a summary type with no listed θ or no guarantee for the
-/// statistic (UnivMon's distinct count).
+/// error although its failure probability is unknown). A listed readout
+/// with no theoretical guarantee (UnivMon's distinct count and entropy)
+/// reads in its statistic's own metric ([`measured_only_metric`]), so a
+/// measured entry can supply its guarantee; without one it stays
+/// unguaranteed. `None` for an exact state, a summary type with no listed
+/// θ, and any other statistic without a guarantee.
 pub(crate) fn readout_error_metric(
     summary_type: &FieldDataType,
     statistic: &SketchStatistic,
@@ -23,18 +26,19 @@ pub(crate) fn readout_error_metric(
         return None;
     };
     let parameters = parameter_list(*algorithm).first()?;
-    Some(
-        guarantee_before_failure_probability_check(
-            summary_type,
-            parameters,
-            statistic,
-            1.0,
-            None,
-            None,
-        )?
-        .spec
-        .accuracy_metric,
-    )
+    guarantee_before_failure_probability_check(summary_type, parameters, statistic, 1.0, None, None)
+        .map(|guarantee| guarantee.spec.accuracy_metric)
+        .or_else(|| measured_only_metric(statistic))
+}
+
+/// The metric a readout with no theoretical guarantee is measured in: a
+/// distinct count's relative error, an entropy's absolute error (bits).
+fn measured_only_metric(statistic: &SketchStatistic) -> Option<AccuracyMetric> {
+    match statistic {
+        SketchStatistic::Cardinality => Some(AccuracyMetric::Relative),
+        SketchStatistic::FrequencyEntropy => Some(AccuracyMetric::ABSOLUTE),
+        _ => None,
+    }
 }
 
 /// The metric of `candidate`'s error when it is a readout

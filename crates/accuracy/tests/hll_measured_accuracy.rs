@@ -1,0 +1,140 @@
+//! HLL's measured accuracy table (`measured/hll_distinct.json`): the
+//! per-value relative error of the executor's HLL state at each precision
+//! 12..=18, measured by ASAPBench's `study_saturation.py --phase hll-tail`
+//! (the worst over distinct counts 1..=100,000 and over states merged from
+//! 1, 6, 60 and 360 panes). HLL's theoretical guarantee states no failure
+//! probability without a small distinct bound, so the table is what lets
+//! Pass 2 keep an HLL under an accuracy target.
+
+use asap_accuracy::{
+    theoretical_guarantee, AccuracyEvidence, MeasuredSketchAccuracy, NoMeasuredGuarantees,
+};
+use asap_types::accuracy::{AccuracyGuarantee, AccuracyMetric};
+use asap_types::ir::schema::FieldDataType;
+use asap_types::stages::ValueSign;
+use asap_types::summary_type::{SketchAlgorithm, SketchParams, SketchStatistic};
+
+const TABLE: &str = include_str!("../measured/hll_distinct.json");
+
+fn table() -> MeasuredSketchAccuracy {
+    MeasuredSketchAccuracy::from_json(TABLE).expect("the committed table loads")
+}
+
+fn hll() -> FieldDataType {
+    FieldDataType::Sketch(SketchAlgorithm::HLL)
+}
+
+fn measured(
+    evidence: &dyn AccuracyEvidence,
+    precision: u8,
+    failure_probability: f64,
+) -> Option<AccuracyGuarantee> {
+    evidence.measured_guarantee(
+        &hll(),
+        &SketchParams::Hll { precision },
+        &SketchStatistic::Cardinality,
+        failure_probability,
+    )
+}
+
+fn error_and_delta(guarantee: &AccuracyGuarantee) -> (f64, f64) {
+    (
+        guarantee.spec.error.evaluate().unwrap(),
+        guarantee.spec.failure_probability.evaluate().unwrap(),
+    )
+}
+
+/// The committed table parses and validates, and holds one entry per
+/// precision 12..=18, read for the distinct count in relative error, each
+/// recording δ 0.05 from at least 3 / 0.05 = 60 trials.
+#[test]
+fn table_loads() {
+    let table = table();
+    let precisions: Vec<u8> = table
+        .entries
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry.statistic, SketchStatistic::Cardinality);
+            assert_eq!(entry.accuracy_metric, AccuracyMetric::Relative);
+            assert!(entry.trials >= 60, "{entry:?}");
+            assert!(
+                entry
+                    .error_at
+                    .iter()
+                    .any(|point| point.failure_probability == 0.05),
+                "{entry:?}"
+            );
+            match entry.sketch {
+                SketchParams::Hll { precision } => precision,
+                ref other => panic!("{other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(precisions, [12, 13, 14, 15, 16, 17, 18]);
+}
+
+/// Precision 14 meets relative error 0.05 at failure probability 0.05 per
+/// value: its measured guarantee at δ 0.05 is in relative error, at most
+/// 0.05, at a recorded failure probability at most 0.05.
+#[test]
+fn p14_meets_relative_five_percent_at_delta_five_percent_per_value() {
+    let guarantee = measured(&table(), 14, 0.05).expect("p 14 is measured at δ 0.05");
+    assert_eq!(guarantee.spec.accuracy_metric, AccuracyMetric::Relative);
+    let (error, delta) = error_and_delta(&guarantee);
+    assert!(error <= 0.05, "{error}");
+    assert!(delta <= 0.05, "{delta}");
+}
+
+/// The measured error does not grow with the precision, at every recorded
+/// failure probability: the least listed precision meeting a target is a
+/// threshold, as Pass 2 assumes when it keeps the least one.
+#[test]
+fn measured_error_does_not_grow_with_precision() {
+    let table = table();
+    for delta in [0.005, 0.01, 0.02, 0.05, 0.1] {
+        let errors: Vec<f64> = (12..=18)
+            .filter_map(|precision| measured(&table, precision, delta))
+            .map(|guarantee| error_and_delta(&guarantee).0)
+            .collect();
+        assert_eq!(errors.len(), 7, "δ {delta}");
+        assert!(
+            errors.windows(2).all(|pair| pair[1] <= pair[0] * 1.05),
+            "δ {delta}: {errors:?}"
+        );
+    }
+}
+
+/// Without a table HLL has no guarantee at δ 0.05 and no distinct bound
+/// (the relative standard error states no failure probability), so Pass 2
+/// prunes it under a target; with the table, the same request is answered.
+#[test]
+fn hll_has_no_guarantee_without_a_table() {
+    for precision in 12..=18 {
+        assert_eq!(measured(&NoMeasuredGuarantees, precision, 0.05), None);
+        assert_eq!(
+            theoretical_guarantee(
+                &hll(),
+                &SketchParams::Hll { precision },
+                &SketchStatistic::Cardinality,
+                0.05,
+                Some(ValueSign::NonNegative),
+                None,
+            ),
+            None,
+            "p {precision}"
+        );
+        assert!(
+            measured(&table(), precision, 0.05).is_some(),
+            "p {precision}"
+        );
+    }
+}
+
+/// A request below the smallest recorded failure probability (the table
+/// records nothing under 3 / trials) gets no measured guarantee: the
+/// measurement is never extrapolated to the δ a whole-result target splits
+/// over many groups (0.05 / 10,000 hosts).
+#[test]
+fn no_measured_guarantee_below_the_recorded_failure_probabilities() {
+    assert_eq!(measured(&table(), 18, 5e-6), None);
+}

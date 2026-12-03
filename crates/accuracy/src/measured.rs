@@ -89,6 +89,16 @@ pub enum MeasuredSketchAccuracyError {
 }
 
 impl MeasuredSketchAccuracy {
+    /// The table in `json` (the serde form of this type, e.g. a
+    /// calibration's output file), validated ([`Self::validate`]): the
+    /// loader to call before handing a table to the planner. The error
+    /// names what failed to parse or which check an entry fails.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let table: Self = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        table.validate().map_err(|e| format!("{e:?}"))?;
+        Ok(table)
+    }
+
     /// Check every entry: a DDSketch α in (0, 1), at least one point, failure probabilities in
     /// (0, 1] and at least 3 / trials, errors finite and non-negative, ascending failure
     /// probability with non-increasing error, and no two entries for one

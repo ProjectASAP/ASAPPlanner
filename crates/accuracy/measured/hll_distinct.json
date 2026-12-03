@@ -1,0 +1,228 @@
+{
+  "entries": [
+    {
+      "sketch": {
+        "Hll": {
+          "precision": 12
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 2000,
+      "error_at": [
+        {
+          "failure_probability": 0.005,
+          "error": 0.125
+        },
+        {
+          "failure_probability": 0.01,
+          "error": 0.1
+        },
+        {
+          "failure_probability": 0.02,
+          "error": 0.07692307692307693
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.0477
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.0428
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "Hll": {
+          "precision": 13
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 2000,
+      "error_at": [
+        {
+          "failure_probability": 0.005,
+          "error": 0.1
+        },
+        {
+          "failure_probability": 0.01,
+          "error": 0.07692307692307693
+        },
+        {
+          "failure_probability": 0.02,
+          "error": 0.0459580013030622
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.042098932491354685
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.038390217009973436
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "Hll": {
+          "precision": 14
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 2000,
+      "error_at": [
+        {
+          "failure_probability": 0.005,
+          "error": 0.0625
+        },
+        {
+          "failure_probability": 0.01,
+          "error": 0.04044108412247871
+        },
+        {
+          "failure_probability": 0.02,
+          "error": 0.03953681143402577
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.03694958679761875
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.03461354901911532
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "Hll": {
+          "precision": 15
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 2000,
+      "error_at": [
+        {
+          "failure_probability": 0.005,
+          "error": 0.04
+        },
+        {
+          "failure_probability": 0.01,
+          "error": 0.04
+        },
+        {
+          "failure_probability": 0.02,
+          "error": 0.03596741908274898
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.03423010587539184
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.0326564526078582
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "Hll": {
+          "precision": 16
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 2000,
+      "error_at": [
+        {
+          "failure_probability": 0.005,
+          "error": 0.04
+        },
+        {
+          "failure_probability": 0.01,
+          "error": 0.025
+        },
+        {
+          "failure_probability": 0.02,
+          "error": 0.02
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.012658227848101266
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.007936507936507936
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "Hll": {
+          "precision": 17
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 2000,
+      "error_at": [
+        {
+          "failure_probability": 0.005,
+          "error": 0.025
+        },
+        {
+          "failure_probability": 0.01,
+          "error": 0.02
+        },
+        {
+          "failure_probability": 0.02,
+          "error": 0.012658227848101266
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.007936507936507936
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.005025125628140704
+        }
+      ]
+    },
+    {
+      "sketch": {
+        "Hll": {
+          "precision": 18
+        }
+      },
+      "statistic": "Cardinality",
+      "accuracy_metric": "relative",
+      "trials": 2000,
+      "error_at": [
+        {
+          "failure_probability": 0.005,
+          "error": 0.02
+        },
+        {
+          "failure_probability": 0.01,
+          "error": 0.012658227848101266
+        },
+        {
+          "failure_probability": 0.02,
+          "error": 0.01
+        },
+        {
+          "failure_probability": 0.05,
+          "error": 0.005
+        },
+        {
+          "failure_probability": 0.1,
+          "error": 0.00398406374501992
+        }
+      ]
+    }
+  ]
+}
