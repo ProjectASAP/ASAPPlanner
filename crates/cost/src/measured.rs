@@ -483,6 +483,7 @@ pub(crate) fn aggregate_lookup(
         }
         let entry = priced(entries)?;
         total.ns_per_unit += entry.ns_per_unit;
+        total.ns_per_series += entry.ns_per_series;
         total.ns_per_invocation += entry.ns_per_invocation;
         total.ns_per_state_emitted += entry.ns_per_state_emitted;
         total.outside_measured_scale |= entry.outside_measured_scale;
@@ -550,6 +551,10 @@ pub(crate) fn validate(
     }
     for (index, entry) in table.operators.iter().enumerate() {
         check("measured_operation_costs.ns_per_unit", entry.ns_per_unit)?;
+        check(
+            "measured_operation_costs.ns_per_series",
+            entry.ns_per_series,
+        )?;
         check(
             "measured_operation_costs.ns_per_invocation",
             entry.ns_per_invocation,

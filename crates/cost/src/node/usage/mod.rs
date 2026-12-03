@@ -2371,6 +2371,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             | ASAPOp::Extension { .. },
         ) => input.rows,
     };
+    // The series a scan visits in one computation: each series its sources
+    // declare, at most one per row read; none for any other node.
+    let series_visited = match &node.payload {
+        Payload::NonASAP(NonASAPOp::Scan { .. }) => series.map_or(0, |series| series.min(out.rows)),
+        _ => 0,
+    };
     let mut detail = detail;
     // A node with an entry takes its measured time, scanning included;
     // any other node its formulas' CPU operations times the calibration
@@ -2382,6 +2388,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             // At ingestion time, the states emitted at window closes too:
             // the formula's emit term, plus the measured cost per state.
             let measured_ms = (units as f64 * unit.ns_per_unit
+                + series_visited as f64 * unit.ns_per_series
                 + unit.ns_per_invocation
                 + states_emitted_per_second * unit.ns_per_state_emitted)
                 * 1e-6
@@ -2391,6 +2398,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 "; measured {units} x {:.3} ns + {:.3} ns",
                 unit.ns_per_unit, unit.ns_per_invocation
             );
+            if unit.ns_per_series > 0.0 {
+                detail += &format!(" + {series_visited} series x {:.3} ns", unit.ns_per_series);
+            }
             ResourceEstimate::new(
                 measured_ms / speed.ms_per_cpu_op,
                 estimate.peak_memory_bytes(),

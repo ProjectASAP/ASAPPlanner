@@ -3401,7 +3401,10 @@ fn a_scan_charges_its_predicates_per_row_and_compared_value() {
         [
             (CostConstant::ScanOperationsPerRow, 100_000.0),
             (CostConstant::FilterOperationsPerRow, 100_000.0),
-            (CostConstant::FilterOperationsPerRowPerComparedValue, 1_000_000.0),
+            (
+                CostConstant::FilterOperationsPerRowPerComparedValue,
+                1_000_000.0
+            ),
         ]
         .into()
     );
@@ -3434,15 +3437,24 @@ fn a_filter_charges_each_row_and_each_value_it_compares() {
     };
     let terms_of = |pred: ScalarExpr<usize>| {
         let filter = filter_node(pred, auth_schema());
-        crate::node_cost_terms(&filter, &[auth_rows(&rows, 100_000)], None, &data, &settings)
-            .unwrap()
-            .units_per_constant
+        crate::node_cost_terms(
+            &filter,
+            &[auth_rows(&rows, 100_000)],
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap()
+        .units_per_constant
     };
     assert_eq!(
         terms_of(in_list(HOST, "h", 10)),
         [
             (CostConstant::FilterOperationsPerRow, 100_000.0),
-            (CostConstant::FilterOperationsPerRowPerComparedValue, 1_000_000.0),
+            (
+                CostConstant::FilterOperationsPerRowPerComparedValue,
+                1_000_000.0
+            ),
         ]
         .into()
     );
@@ -5739,11 +5751,13 @@ fn measured_scan(ns_per_row: f64, ns_per_series: f64) -> CostInputs {
     }
 }
 
-/// `auth` declaring `series` series, 10,000 rows per second.
+/// `auth` declaring `series` series, each sampled so that the source
+/// receives 10,000 rows per second.
 fn auth_data_with_series(series: u64) -> DataWorkload {
     let mut data = auth_data(true);
     for facts in data.sources.values_mut() {
         facts.series_count = Some(series);
+        facts.sample_interval = Some(asap_types::workload::DurationMs(series / 10));
     }
     data
 }
@@ -5770,7 +5784,12 @@ fn a_measured_scan_charges_each_series_it_visits() {
         .work_ms_per_execution
     };
     let with_series = measured_scan(41.0, 8_700.0);
-    assert_close(work_ms(&with_series, 100_000), 1_116.0, 1e-9, "100,000 series");
+    assert_close(
+        work_ms(&with_series, 100_000),
+        1_116.0,
+        1e-9,
+        "100,000 series",
+    );
     assert_close(work_ms(&with_series, 10_000), 333.0, 1e-9, "10,000 series");
     let rows_only = measured_scan(41.0, 0.0);
     assert_close(work_ms(&rows_only, 100_000), 246.0, 1e-9, "per row only");
