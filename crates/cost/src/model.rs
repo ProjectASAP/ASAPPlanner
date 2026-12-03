@@ -393,6 +393,14 @@ impl DataPlaneExecution {
 
     /// Bad input: a thread count of 0, or a utilisation outside (0, 1].
     fn validate(&self) -> Result<(), AnalyticalCostError> {
+        if let Some(bytes) = self.raw_data_bytes_per_row {
+            if !(bytes.is_finite() && bytes > 0.0) {
+                return Err(AnalyticalCostError::InvalidCalibration(
+                    "data_plane_execution.raw_data_bytes_per_row",
+                    bytes,
+                ));
+            }
+        }
         for (name, threads) in [
             (
                 "data_plane_execution.ingest_threads",

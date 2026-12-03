@@ -507,7 +507,8 @@ pub struct NodeResourceUsageAndCost<'a> {
     /// average and peak memory and its cost; 0 for any other node.
     pub kept_result_bytes: f64,
     /// A query-time scan's source and the raw bytes it keeps, by their exact
-    /// rate (fractional rows; linear in its retention).
+    /// rate (fractional rows; linear in its retention), at the deployment's
+    /// `raw_data_bytes_per_row` when given.
     pub raw_scan: Option<(&'a Source, f64)>,
     /// Its calibration fit.
     pub fit: CalibrationFit,
@@ -2677,6 +2678,11 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             let retained = match retained_raw_bytes(raw_retained_rows) {
                 Some(bytes) => bytes,
                 None => out.bytes as f64,
+            };
+            // At the deployment's measured bytes per raw row, when given.
+            let retained = match data_plane_execution.raw_data_bytes_per_row {
+                Some(bytes_per_row) if width > 0 => retained / width as f64 * bytes_per_row,
+                Some(_) | None => retained,
             };
             raw_scan = Some((source, retained));
         }
