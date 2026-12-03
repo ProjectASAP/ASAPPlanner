@@ -6,6 +6,7 @@
 //!             [ WITH RATE number ] [ KEYS '~' integer ]
 //!             sql REQUIRE accuracy [ ',' LATENCY '<=' duration ]
 //! binder  ::= '$' name | '_'
+//! choice  ::= '{' text ':' number (',' text ':' number)* '}'   (anywhere in sql)
 //! accuracy::= EXACT | ERROR (abs | rel | rank) '<=' number [ DELTA number ]
 //! group   ::= GROUP '(' id (',' id)* ')' LATENCY '<=' duration
 //! duration::= number ('ms' | 's' | 'm' | 'h')
@@ -13,14 +14,17 @@
 //!
 //! Then the checks of [`check_intent`]: one binder per variable, every
 //! hole bound, no cycle (the queries are put in round order), each query
-//! on one clock, triggers and groups valid.
+//! on one clock, triggers and groups valid. A query with choices is first
+//! made one query per combination of alternatives ([`alternatives_of`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use asap_types::accuracy::{AccuracyMetric, AccuracyTarget};
 
 use crate::lex::{statement_ends, tokens, Token, TokenKind, COMPARISONS};
-use crate::{Hole, HolePosition, Intent, IntentGroupLatencyBound, IntentQuery, SilError};
+use crate::{
+    ExclusiveChoice, Hole, HolePosition, Intent, IntentGroupLatencyBound, IntentQuery, SilError,
+};
 
 /// The built-in evaluation time.
 pub(crate) const NOW: &str = "now";
@@ -81,7 +85,7 @@ pub(crate) fn parse_program(text: &str) -> Result<Vec<Intent>, SilError> {
         } else {
             intent
                 .queries
-                .push(parse_query(statement, &toks).map_err(|error| match error {
+                .extend(parse_query(statement, &toks).map_err(|error| match error {
                     QueryError::Syntax(at, message) => syntax(at, &message),
                     QueryError::Sil(error) => error,
                 })?);
@@ -167,7 +171,9 @@ enum QueryError {
     Sil(SilError),
 }
 
-fn parse_query(statement: &str, toks: &[Token]) -> Result<IntentQuery, QueryError> {
+/// The query of one statement, or one per combination of the alternatives
+/// of its choices ([`alternatives_of`]).
+fn parse_query(statement: &str, toks: &[Token]) -> Result<Vec<IntentQuery>, QueryError> {
     let syntax = |at: usize, message: &str| QueryError::Syntax(at, message.to_string());
     let Some(id) = toks.first().filter(|t| t.kind == TokenKind::Word) else {
         return Err(syntax(0, "expected `id:`"));
@@ -266,30 +272,189 @@ fn parse_query(statement: &str, toks: &[Token]) -> Result<IntentQuery, QueryErro
     if require == i {
         return Err(syntax(0, "expected a SQL query before REQUIRE"));
     }
-    let sql_template = statement[toks[i].range.start..toks[require - 1].range.end].to_string();
+    let sql_start = toks[i].range.start;
+    let sql_template = &statement[sql_start..toks[require - 1].range.end];
     let (accuracy, max_latency_ms) = parse_require(statement, &toks[require + 1..])
         .map_err(|m| syntax(toks[require].range.start, &m))?;
-    let holes = holes_of(&query_id, &sql_template).map_err(QueryError::Sil)?;
-    if rate_given && holes.is_empty() {
-        return Err(QueryError::Sil(SilError::InvalidTrigger {
+    let alternatives = alternatives_of(&query_id, sql_template).map_err(|error| match error {
+        QueryError::Syntax(at, message) => QueryError::Syntax(sql_start + at, message),
+        error => error,
+    })?;
+    if alternatives[0].1.is_some() && !output_variables.is_empty() {
+        return Err(QueryError::Sil(SilError::InvalidChoice {
             query_id,
-            message: "WITH RATE is the chance a dependent query is triggered; \
-                      a query reading no variable runs every round of its interval"
+            message: "a query with a choice binds no variable: its readers would not \
+                      know which alternative's result they read"
                 .into(),
         }));
     }
-    Ok(IntentQuery {
-        query_id,
-        round_interval_ms,
-        output_variables,
-        sql_template,
-        holes,
-        accuracy,
-        max_latency_ms,
-        trigger_rate,
-        declared_result_rows,
-        exclusive_choice: None,
-    })
+    let mut queries = Vec::with_capacity(alternatives.len());
+    for (index, (sql_template, probability)) in alternatives.into_iter().enumerate() {
+        let holes = holes_of(&query_id, &sql_template).map_err(QueryError::Sil)?;
+        if rate_given && holes.is_empty() {
+            return Err(QueryError::Sil(SilError::InvalidTrigger {
+                query_id,
+                message: "WITH RATE is the chance a dependent query is triggered; \
+                          a query reading no variable runs every round of its interval"
+                    .into(),
+            }));
+        }
+        let exclusive_choice = probability.map(|probability| ExclusiveChoice {
+            choice_query_id: query_id.clone(),
+            alternative_index: index,
+            probability,
+        });
+        queries.push(IntentQuery {
+            query_id: match &exclusive_choice {
+                Some(_) => format!("{query_id}#{index}"),
+                None => query_id.clone(),
+            },
+            round_interval_ms,
+            output_variables: output_variables.clone(),
+            sql_template,
+            holes,
+            accuracy: accuracy.clone(),
+            max_latency_ms,
+            trigger_rate,
+            declared_result_rows,
+            exclusive_choice,
+        });
+    }
+    Ok(queries)
+}
+
+/// The most alternatives the choices of one query make, combined.
+const MAX_ALTERNATIVES_PER_QUERY: usize = 1_000;
+
+/// `sql` with each combination of its choices' alternatives asked with a
+/// positive probability (`{count: 0.4, approx_distinct: 0.6}(dst)`, the
+/// first choice varying slowest), each choice replaced by the
+/// alternative's text, with the combination's probability (the product);
+/// `sql` itself with `None` when it has no choice. An alternative is the
+/// text before an entry's last top-level `:`, its probability the number
+/// after it; entries are split at top-level commas, so an alternative may
+/// hold `f(a, b)`. Refused: an unclosed, nested or empty choice, a
+/// probability that is not a number in [0, 1], a choice whose
+/// probabilities add to more than 1, or no alternative asked.
+fn alternatives_of(
+    query_id: &str,
+    sql: &str,
+) -> Result<Vec<(String, Option<f64>)>, QueryError> {
+    let toks = tokens(sql);
+    let syntax = |at: usize| {
+        QueryError::Syntax(
+            at,
+            "expected a choice {alternative: probability, …}".to_string(),
+        )
+    };
+    let invalid = |message: String| {
+        QueryError::Sil(SilError::InvalidChoice {
+            query_id: query_id.to_string(),
+            message,
+        })
+    };
+    // Each choice's byte range and alternatives.
+    let mut choices: Vec<(std::ops::Range<usize>, Vec<(String, f64)>)> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i].is(sql, "}") {
+            return Err(syntax(toks[i].range.start));
+        }
+        if !toks[i].is(sql, "{") {
+            i += 1;
+            continue;
+        }
+        let open = i;
+        let close = (open + 1..toks.len())
+            .find(|&j| toks[j].is(sql, "}") || toks[j].is(sql, "{"))
+            .filter(|&j| toks[j].is(sql, "}"))
+            .ok_or_else(|| syntax(toks[open].range.start))?;
+        // Entries split at commas outside parentheses and brackets.
+        let mut entries: Vec<&[Token]> = Vec::new();
+        let (mut depth, mut start) = (0i32, open + 1);
+        for j in open + 1..=close {
+            let token = &toks[j];
+            if token.is(sql, "(") || token.is(sql, "[") {
+                depth += 1;
+            } else if token.is(sql, ")") || token.is(sql, "]") {
+                depth -= 1;
+            } else if j == close || (depth == 0 && token.is(sql, ",")) {
+                entries.push(&toks[start..j]);
+                start = j + 1;
+            }
+        }
+        let mut alternatives = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut depth = 0i32;
+            let mut colon = None;
+            for (j, token) in entry.iter().enumerate() {
+                if token.is(sql, "(") || token.is(sql, "[") {
+                    depth += 1;
+                } else if token.is(sql, ")") || token.is(sql, "]") {
+                    depth -= 1;
+                } else if depth == 0 && token.kind == TokenKind::Punctuation && token.is(sql, ":") {
+                    colon = Some(j);
+                }
+            }
+            let at = entry
+                .first()
+                .map_or(toks[open].range.start, |t| t.range.start);
+            let colon = colon.filter(|&j| j > 0 && j + 1 < entry.len()).ok_or_else(|| syntax(at))?;
+            let text = &sql[entry[0].range.start..entry[colon - 1].range.end];
+            let probability_text =
+                sql[entry[colon].range.end..entry[entry.len() - 1].range.end].trim();
+            let probability: f64 = probability_text.parse().map_err(|_| syntax(at))?;
+            if !(0.0..=1.0).contains(&probability) {
+                return Err(invalid(format!(
+                    "the probability {probability_text} of `{text}` is not in [0, 1]"
+                )));
+            }
+            alternatives.push((text.to_string(), probability));
+        }
+        let total: f64 = alternatives.iter().map(|(_, p)| p).sum();
+        if total > 1.0 + 1e-9 {
+            return Err(invalid(format!(
+                "the probabilities of a choice add to {total}, more than 1"
+            )));
+        }
+        alternatives.retain(|(_, p)| *p > 0.0);
+        if alternatives.is_empty() {
+            return Err(invalid("no alternative of a choice is ever asked".into()));
+        }
+        choices.push((toks[open].range.start..toks[close].range.end, alternatives));
+        i = close + 1;
+    }
+    if choices.is_empty() {
+        return Ok(vec![(sql.to_string(), None)]);
+    }
+    let combinations: usize = choices.iter().map(|(_, a)| a.len()).product();
+    if combinations > MAX_ALTERNATIVES_PER_QUERY {
+        return Err(invalid(format!(
+            "its choices make {combinations} alternatives, more than {MAX_ALTERNATIVES_PER_QUERY}"
+        )));
+    }
+    // Every combination, the first choice varying slowest.
+    let mut out = vec![(String::new(), 1.0, 0usize)];
+    for (range, alternatives) in &choices {
+        out = out
+            .into_iter()
+            .flat_map(|(text, probability, at)| {
+                alternatives.iter().map(move |(alternative, p)| {
+                    let mut text = text.clone();
+                    text.push_str(&sql[at..range.start]);
+                    text.push_str(alternative);
+                    (text, probability * p, range.end)
+                })
+            })
+            .collect();
+    }
+    Ok(out
+        .into_iter()
+        .map(|(mut text, probability, at)| {
+            text.push_str(&sql[at..]);
+            (text, Some(probability))
+        })
+        .collect())
 }
 
 fn parse_require(statement: &str, toks: &[Token]) -> Result<(AccuracyTarget, Option<f64>), String> {
@@ -451,8 +616,19 @@ fn check_intent(intent: &mut Intent) -> Result<(), SilError> {
             .iter()
             .find(|id| !position.contains_key(id.as_str()))
         {
+            let has_a_choice = intent.queries.iter().any(|q| {
+                q.exclusive_choice
+                    .as_ref()
+                    .is_some_and(|choice| &choice.choice_query_id == unknown)
+            });
             return Err(SilError::InvalidGroup {
-                message: format!("{unknown} is no query of intent {}", intent.name),
+                message: match has_a_choice {
+                    true => format!(
+                        "{unknown} has a choice, of which one alternative runs a round; \
+                         a group over it is not supported"
+                    ),
+                    false => format!("{unknown} is no query of intent {}", intent.name),
+                },
             });
         }
         let intervals: BTreeSet<u64> = group
