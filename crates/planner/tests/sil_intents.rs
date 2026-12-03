@@ -1275,3 +1275,41 @@ async fn a_choice_lowers_to_exclusive_alternatives() {
     assert_eq!(round_query(&lowered, "q3#1").rate, 0.5);
     assert!(round_query(&lowered, "q1").exclusive_choice.is_none());
 }
+
+/// Structural free variables planned jointly: a free GROUP BY over
+/// {host}, {host, user} and a free window over {10 min, 1 h} each lower
+/// to exclusive alternatives, and planning them together costs less than
+/// planning each alternative alone (the coarser grouping rolls up from the
+/// finer one, the windows share a chain).
+#[tokio::test]
+async fn structural_free_variables_are_cheaper_planned_jointly() {
+    for queries in [
+        "q1: SELECT {host: 0.7, (host, user): 0.3}, sum(bytes) AS b FROM flows
+             WHERE ts > $now - INTERVAL '1 hour' GROUP BY {host: 0.7, (host, user): 0.3} REQUIRE EXACT;",
+        "q1: SELECT host, sum(bytes) AS b FROM flows
+             WHERE ts > $now - {INTERVAL '10 minutes': 0.5, INTERVAL '1 hour': 0.5} GROUP BY host REQUIRE EXACT;",
+    ] {
+        let lowered = lowered(queries).await;
+        assert_eq!(exclusive_group_of(&lowered, "q1#0").as_deref(), Some("q1"));
+        assert_eq!(exclusive_group_of(&lowered, "q1#1").as_deref(), Some("q1"));
+        let data = data(20, 50, 10_000.0);
+        let cost = |mode| {
+            let data = data.clone();
+            async move {
+                planned_with(
+                    queries,
+                    &data,
+                    &IntentPlanningOptions {
+                        mode,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .1
+            }
+        };
+        let alone = cost(IntentPlanningMode::QueryAtATime).await;
+        let joint = cost(IntentPlanningMode::IntentOnDemandHoles).await;
+        assert!(joint < alone, "{queries}: joint {joint} vs alone {alone}");
+    }
+}
