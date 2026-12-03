@@ -68,6 +68,31 @@ pub mod hll_registers {
                         $(Self::$variant(hll) => hll.registers_as_slice(),)*
                     }
                 }
+
+                /// Whether the state still holds the exact set of item
+                /// hashes (the sparse phase). STUB (test-first): always dense.
+                pub fn is_sparse(&self) -> bool {
+                    false
+                }
+
+                /// The state in `asap_sketchlib`'s ASAPv1 encoding, either
+                /// phase.
+                pub fn to_asapv1(&self) -> Result<Vec<u8>, String> {
+                    match self {
+                        $(Self::$variant(hll) => hll.to_asapv1().map_err(|e| e.to_string()),)*
+                    }
+                }
+
+                /// The state at `precision` decoded from [`Self::to_asapv1`]'s
+                /// bytes.
+                pub fn from_asapv1(precision: u8, bytes: &[u8]) -> Result<Self, String> {
+                    match precision {
+                        $($precision => HyperLogLogImpl::<Classic, $storage>::from_asapv1(bytes)
+                            .map(Self::$variant)
+                            .map_err(|e| e.to_string()),)*
+                        _ => Err(format!("HLL precision {precision} is outside 4..=18")),
+                    }
+                }
             }
         };
     }

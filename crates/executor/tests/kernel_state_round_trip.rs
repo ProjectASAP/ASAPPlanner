@@ -557,3 +557,49 @@ fn hydra_cms_refuses_grid_rows_with_different_totals() {
     cell.as_storage_mut().as_mut_slice()[0] = i32::MAX;
     assert!(HydraCms::restore_from_disk(grid).is_err());
 }
+
+// The sparse-exact HLL state round-trips through ASAPv1 in either phase
+// (test plan `hll-distinct-ingest` §2.7): 20 items (sparse) and 100,000
+// (dense) at p 12 and p 17 decode to a state with the same phase, bytes and
+// answers, and the accumulator holds no more than the library prices the
+// state at (`theoretical_memory_bytes(p, items)`), so a sparse state holds
+// far less than the 2^p registers. Today every state is dense.
+#[test]
+fn hll_sparse_and_dense_states_restore() {
+    use asap_executor::summary_kernels::hll_sketch::hll_registers::HllRegistersP17;
+    use asap_sketchlib::HyperLogLogSparse;
+    fn priced(precision: u8, items: u64) -> usize {
+        let library = match precision {
+            12 => HyperLogLogSparse::<HllRegistersP12>::theoretical_memory_bytes(12, items),
+            17 => HyperLogLogSparse::<HllRegistersP17>::theoretical_memory_bytes(17, items),
+            _ => unreachable!(),
+        };
+        std::mem::size_of::<HllSketchAccumulator>() + library
+    }
+    for precision in [12u8, 17] {
+        for (items, sparse) in [(20u32, true), (100_000, false)] {
+            let mut state = HllSketchAccumulator::new(precision).unwrap();
+            for v in 0..items {
+                state.update(&v.to_le_bytes());
+            }
+            let case = format!("p {precision}, {items} items");
+            assert_eq!(state.sketch().is_sparse(), sparse, "{case}");
+            let bytes = state.sketch().to_asapv1().unwrap();
+            let decoded = HllRegisters::from_asapv1(precision, &bytes).unwrap();
+            assert_eq!(decoded.is_sparse(), sparse, "{case}: phase after decode");
+            assert_eq!(decoded.to_asapv1().unwrap(), bytes, "{case}");
+            let restored = HllSketchAccumulator::restore_from_disk(decoded).unwrap();
+            assert_eq!(
+                answer(restored.estimate(&SketchStatistic::Cardinality)),
+                answer(state.estimate(&SketchStatistic::Cardinality)),
+                "{case}"
+            );
+            assert!(
+                state.approx_memory_bytes() <= priced(precision, u64::from(items)),
+                "{case}: holds {} B, priced {} B",
+                state.approx_memory_bytes(),
+                priced(precision, u64::from(items))
+            );
+        }
+    }
+}
