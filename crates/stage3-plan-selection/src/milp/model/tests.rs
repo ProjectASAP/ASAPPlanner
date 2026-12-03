@@ -347,8 +347,11 @@ fn selects_the_producer_whose_own_and_edge_costs_are_lowest() {
 
 /// `m[5m]` and `m[1m]` both read the scan, both queries every 10 s: one
 /// context. Its candidate that is not materialized (cost 1) may have one
-/// consumer there, so the optimum reads the scan's `OneEvaluation`
-/// candidate (cost 10) twice rather than both; without it no plan exists.
+/// consumer there; each query may instead read its own streamed copy of
+/// it (cost 1 each, in the query's copy context). So the optimum streams
+/// the scan twice (2) rather than read its `OneEvaluation` candidate
+/// (cost 10) twice, holds it when that costs 1.5, and without it still
+/// streams twice.
 #[test]
 fn a_query_time_result_that_is_not_materialized_has_one_consumer_per_context() {
     let mut memo = empty_memo();
@@ -367,6 +370,8 @@ fn a_query_time_result_that_is_not_materialized_has_one_consumer_per_context() {
         ],
     );
     let (solved, _) = solve(&physical, &every_10s(2), &[1.0, 1.0, 1.0, 10.0], &[], &[]);
+    assert_eq!(candidates(&solved.unwrap()), vec![0, 0, 1, 2]);
+    let (solved, _) = solve(&physical, &every_10s(2), &[1.0, 1.0, 1.0, 1.5], &[], &[]);
     assert_eq!(candidates(&solved.unwrap()), vec![1, 2, 3]);
 
     let without_one_evaluation = PhysicalASAPMemoCandidates::new(
@@ -386,7 +391,7 @@ fn a_query_time_result_that_is_not_materialized_has_one_consumer_per_context() {
         &[],
         &[],
     );
-    assert_eq!(solved.unwrap_err(), SelectionMilpError::Infeasible);
+    assert_eq!(candidates(&solved.unwrap()), vec![0, 0, 1, 2]);
 }
 
 /// The same two queries every 10 s and every 15 s: two contexts, each
@@ -1200,9 +1205,10 @@ fn a_none_execution_its_one_evaluation_twin_dominates_is_left_out() {
 /// is left out when its ℓ = None twin does all it does at no more of any
 /// cost: a None execution is read exactly once (F), which is all the
 /// `OneEvaluation` one can be. `m[5m]` every 10 s over a scan offered with
-/// ℓ = None (v0, cost 1) and `OneEvaluation` (v1, cost 2): v1 is left out.
-/// With a second reader of the scan (`m[10m]`), v1 may be read twice, which
-/// v0 cannot be: v1 is kept, and the optimum reads it from both.
+/// ℓ = None (v0, cost 1) and `OneEvaluation` (v1, cost 1.5): v1 is left
+/// out. With a second reader of the scan (`m[10m]`), v1 may be read twice,
+/// which v0 cannot be (each reader would stream its own copy, 1 + 1): v1
+/// is kept, and the optimum reads it from both.
 #[test]
 fn a_one_evaluation_execution_read_at_most_once_is_left_out_for_its_cheaper_none_twin() {
     let left_out_and_selected = |second_reader: bool| {
@@ -1215,7 +1221,7 @@ fn a_one_evaluation_execution_read_at_most_once_is_left_out_for_its_cheaper_none
             (own_candidate(m), ONE_EVALUATION),
             (own_candidate(last_5m), NONE),
         ];
-        let mut weights = vec![1.0, 2.0, 1.0];
+        let mut weights = vec![1.0, 1.5, 1.0];
         if second_reader {
             let last_10m = range(&mut memo, 600, m);
             query(&mut memo, last_10m, None);
