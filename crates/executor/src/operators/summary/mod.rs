@@ -8,6 +8,8 @@ use arrow::array::{Array, BooleanArray, UInt32Array};
 use planner_types::summary_type::{MergeInputRule, SummaryTypeCapability};
 use std::num::NonZeroU32;
 
+mod partitioned;
+
 /// What each input row adds to its item's count in a keyed summary build
 /// ([`Operator::per_group_keyed_summary_build`] or
 /// [`Operator::all_groups_summary_build`]). Produced by the physical planner
@@ -636,6 +638,16 @@ async fn build_per_group_summary(
     output: &SchemaRef,
     context: &RunContext,
 ) -> Result<Batch, Error> {
+    if partitioned::splits_build(&build, context)? {
+        return partitioned::build_per_group_summary_split(
+            input,
+            build,
+            input_schema,
+            output,
+            context,
+        )
+        .await;
+    }
     // `now()` in the filter is this run's evaluation time.
     let filter = build
         .filter
@@ -660,58 +672,73 @@ async fn build_per_group_summary(
         // chunk's new groups, so one large batch cannot overshoot the limit
         // by more than a chunk's states.
         for batch in row_chunks(&whole) {
-            let groups = table.group_ids(&batch)?;
-            updater.ensure_groups(table.len())?;
-            workspace.set_bytes(updater.memory_bytes() + table.memory_bytes())?;
-            let mask = filter_mask(filter.as_deref(), &batch)?;
-            let times = build.time.map(|time| {
-                timestamp_array(batch.column(time))
-                    .expect("summary time columns are timestamps")
-                    .clone()
-            });
-            let time_at = |row: usize| times.as_ref().map_or(0, |times| times.value(row));
-            let values = batch.column(build.value);
-            if let Some(values) = float64_array(values) {
-                for (row, &group) in groups.iter().enumerate() {
-                    // SQL aggregates ignore NULL samples while retaining the group.
-                    if !kept(&mask, row) || values.is_null(row) {
-                        continue;
-                    }
-                    updater.update(group, values.value(row), time_at(row))?;
-                }
-            } else if let Some(values) = values.as_any().downcast_ref::<arrow::array::Int64Array>()
-            {
-                // Int64 ids or numbers, without decoding the column.
-                for (row, &group) in groups.iter().enumerate() {
-                    if !kept(&mask, row) || values.is_null(row) {
-                        continue;
-                    }
-                    updater.update_value(group, &Value::Int64(values.value(row)), time_at(row))?;
-                }
-            } else {
-                // Typed values: Utf8 items of a distinct count (KMV, HLL)
-                // or of UnivMon, and Bool items of UnivMon.
-                let SummaryFamilyType::Plain(dtype) = &input_schema.fields[build.value].dtype
-                else {
-                    return Err(invalid("summary values are plain"));
-                };
-                let values = crate::values::arrow_columns::decode(
-                    values.as_ref(),
-                    dtype,
-                    ColumnDepth::BatchColumn,
-                );
-                for (row, &group) in groups.iter().enumerate() {
-                    if !kept(&mask, row) || matches!(values[row], Value::Null) {
-                        continue;
-                    }
-                    updater.update_value(group, &values[row], time_at(row))?;
-                }
-            }
+            fold_build_rows(
+                &mut table,
+                &mut updater,
+                &batch,
+                &build,
+                filter.as_deref(),
+                input_schema,
+            )?;
             work.checkpoint_rows(batch.num_rows()).await?;
             workspace.set_bytes(updater.memory_bytes() + table.memory_bytes())?;
         }
     }
     grouped_states(&table, updater.seal(), input_schema, output)
+}
+
+/// Fold `batch`'s rows into `table`'s groups and `updater`'s states, as a
+/// per-group build does with each chunk of its input.
+fn fold_build_rows(
+    table: &mut GroupTable,
+    updater: &mut StateColumnUpdater,
+    batch: &Batch,
+    build: &PerGroupBuild<'_>,
+    filter: Option<&Expression>,
+    input_schema: &SchemaRef,
+) -> Result<(), Error> {
+    let groups = table.group_ids(batch)?;
+    updater.ensure_groups(table.len())?;
+    let mask = filter_mask(filter, batch)?;
+    let times = build.time.map(|time| {
+        timestamp_array(batch.column(time))
+            .expect("summary time columns are timestamps")
+            .clone()
+    });
+    let time_at = |row: usize| times.as_ref().map_or(0, |times| times.value(row));
+    let values = batch.column(build.value);
+    if let Some(values) = float64_array(values) {
+        for (row, &group) in groups.iter().enumerate() {
+            // SQL aggregates ignore NULL samples while retaining the group.
+            if !kept(&mask, row) || values.is_null(row) {
+                continue;
+            }
+            updater.update(group, values.value(row), time_at(row))?;
+        }
+    } else if let Some(values) = values.as_any().downcast_ref::<arrow::array::Int64Array>() {
+        // Int64 ids or numbers, without decoding the column.
+        for (row, &group) in groups.iter().enumerate() {
+            if !kept(&mask, row) || values.is_null(row) {
+                continue;
+            }
+            updater.update_value(group, &Value::Int64(values.value(row)), time_at(row))?;
+        }
+    } else {
+        // Typed values: Utf8 items of a distinct count (KMV, HLL)
+        // or of UnivMon, and Bool items of UnivMon.
+        let SummaryFamilyType::Plain(dtype) = &input_schema.fields[build.value].dtype else {
+            return Err(invalid("summary values are plain"));
+        };
+        let values =
+            crate::values::arrow_columns::decode(values.as_ref(), dtype, ColumnDepth::BatchColumn);
+        for (row, &group) in groups.iter().enumerate() {
+            if !kept(&mask, row) || matches!(values[row], Value::Null) {
+                continue;
+            }
+            updater.update_value(group, &values[row], time_at(row))?;
+        }
+    }
+    Ok(())
 }
 
 /// A `PerGroupKeyedSummaryBuild`'s parameters.
@@ -1305,6 +1332,64 @@ impl ObjectMerger {
 /// so the merge holds one input batch at a time plus its accumulators.
 async fn merge_summary_streaming(
     mut input: Input<'_, Batch>,
+    state_column: usize,
+    groups: &[usize],
+    shape: MergeOutput<'_>,
+    input_schema: &SchemaRef,
+    output: &SchemaRef,
+    context: &RunContext,
+) -> Result<Batch, Error> {
+    let family = &input_schema.fields[state_column].dtype;
+    if context.parallelism() < 2
+        || groups.is_empty()
+        || !matches!(family, SummaryFamilyType::ExactAggregate(..))
+    {
+        return fold_merge_input(
+            input,
+            state_column,
+            groups,
+            shape,
+            input_schema,
+            output,
+            context,
+        )
+        .await;
+    }
+    // Split by group key: the whole input is held (the store's batches,
+    // charged as they arrive), then merged on the worker threads.
+    let mut batches = Vec::new();
+    let mut reservations = Vec::new();
+    let mut work = Cooperative::new(context);
+    while let Some(batch) = input.next().await {
+        let batch = batch?;
+        reservations.push(context.reserve(batch.memory_bytes())?);
+        work.checkpoint_rows(batch.num_rows()).await?;
+        batches.push(batch);
+    }
+    let held: Vec<&Batch> = batches.iter().map(|batch| &**batch).collect();
+    if let Some(merged) =
+        partitioned::merge_exact_split(&held, state_column, groups, input_schema, output, context)?
+    {
+        return Ok(merged);
+    }
+    // A keyed exact state merges as an object: one thread, as streamed.
+    drop(reservations);
+    fold_merge_input(
+        futures::stream::iter(batches.into_iter().map(Ok)),
+        state_column,
+        groups,
+        shape,
+        input_schema,
+        output,
+        context,
+    )
+    .await
+}
+
+/// [`merge_summary_streaming`] on one thread, folding each input batch as
+/// it arrives.
+async fn fold_merge_input<B: std::ops::Deref<Target = Batch>>(
+    mut input: impl futures::Stream<Item = Result<B, Error>> + Unpin,
     state_column: usize,
     groups: &[usize],
     shape: MergeOutput<'_>,

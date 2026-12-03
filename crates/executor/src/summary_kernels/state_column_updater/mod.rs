@@ -516,6 +516,111 @@ impl StateColumnUpdater {
         Ok(())
     }
 
+    /// Whether each group's state is built and sealed independently of the
+    /// other groups': no counter reorder buffer and no grid shared by all
+    /// groups. Its groups can then be built by separate updaters and
+    /// gathered into one ([`Self::gather`]).
+    pub(crate) fn groups_are_independent(&self) -> bool {
+        self.counter.is_none() && !matches!(self.states, GroupStates::Hydra { .. })
+    }
+
+    /// One updater whose group `i` is `order[i]` = `(part, group)`: that
+    /// group of updater `parts[part]`. Every part has the same family and
+    /// θ and independent groups ([`Self::groups_are_independent`]); each
+    /// group is taken once.
+    pub(crate) fn gather(parts: Vec<Self>, order: &[(usize, u32)]) -> Result<Self, Error> {
+        let mut parts = parts.into_iter();
+        let Some(first) = parts.next() else {
+            return Err(Error::Invalid("no updater to gather".into()));
+        };
+        let rest: Vec<Self> = parts.collect();
+        if !first.groups_are_independent()
+            || rest.iter().any(|part| {
+                part.family != first.family
+                    || part.parameters != first.parameters
+                    || !part.groups_are_independent()
+            })
+        {
+            return Err(Error::Invalid(
+                "only updaters of one family with independent groups gather".into(),
+            ));
+        }
+        let memory_bytes =
+            rest.iter().map(|part| part.memory_bytes).sum::<usize>() + first.memory_bytes;
+        let Self {
+            family,
+            parameters,
+            states,
+            key_types,
+            ..
+        } = first;
+        let mut all = vec![states];
+        all.extend(rest.into_iter().map(|part| part.states));
+        fn take<T>(parts: Vec<Vec<T>>, order: &[(usize, u32)]) -> Result<Vec<T>, Error> {
+            let mut parts: Vec<Vec<Option<T>>> = parts
+                .into_iter()
+                .map(|part| part.into_iter().map(Some).collect())
+                .collect();
+            order
+                .iter()
+                .map(|&(part, group)| {
+                    parts
+                        .get_mut(part)
+                        .and_then(|states| states.get_mut(group as usize))
+                        .and_then(Option::take)
+                        .ok_or_else(|| Error::Invalid(format!("no group {group} in part {part}")))
+                })
+                .collect()
+        }
+        let states = match all.remove(0) {
+            GroupStates::Exact { empty, states } => {
+                let mut parts = vec![states];
+                for other in all {
+                    let GroupStates::Exact { states, .. } = other else {
+                        unreachable!("one family has one kind of states")
+                    };
+                    parts.push(states);
+                }
+                GroupStates::Exact {
+                    empty,
+                    states: take(parts, order)?,
+                }
+            }
+            GroupStates::Sketches(states) => {
+                let mut parts = vec![states];
+                for other in all {
+                    let GroupStates::Sketches(states) = other else {
+                        unreachable!("one family has one kind of states")
+                    };
+                    parts.push(states);
+                }
+                GroupStates::Sketches(take(parts, order)?)
+            }
+            GroupStates::Keyed { empty, states } => {
+                let mut parts = vec![states];
+                for other in all {
+                    let GroupStates::Keyed { states, .. } = other else {
+                        unreachable!("one family has one kind of states")
+                    };
+                    parts.push(states);
+                }
+                GroupStates::Keyed {
+                    empty,
+                    states: take(parts, order)?,
+                }
+            }
+            GroupStates::Hydra { .. } => unreachable!("checked: independent groups"),
+        };
+        Ok(Self {
+            family,
+            parameters,
+            states,
+            counter: None,
+            memory_bytes,
+            key_types,
+        })
+    }
+
     /// Memory the open states hold, in bytes.
     pub fn memory_bytes(&self) -> usize {
         self.memory_bytes

@@ -435,6 +435,25 @@ impl GroupTable {
         groups
     }
 
+    /// Per group column, each part id's key bytes ([`Value::key`]).
+    pub(crate) fn part_keys(&self) -> Vec<Vec<&[u8]>> {
+        self.parts
+            .iter()
+            .map(|column| {
+                let mut keys: Vec<&[u8]> = vec![&[]; column.first_values.len()];
+                for (key, &part) in &column.part_of_key {
+                    keys[part as usize] = key;
+                }
+                keys
+            })
+            .collect()
+    }
+
+    /// Group `group`'s part ids, one per group column.
+    pub(crate) fn parts_of(&self, group: u32) -> &[u32] {
+        &self.parts_of_group[group as usize]
+    }
+
     /// The group columns of the groups `order`, in the input's types.
     pub(crate) fn label_arrays(
         &self,
@@ -456,6 +475,33 @@ impl GroupTable {
             })
             .collect()
     }
+}
+
+/// The group columns of the groups `order` of several tables over the
+/// same group columns, each `(table, group)`, in the input's types.
+pub(crate) fn label_arrays_of(
+    tables: &[&GroupTable],
+    order: &[(usize, u32)],
+    input: &crate::values::SchemaRef,
+) -> Result<Vec<ArrayRef>, Error> {
+    let Some(first) = tables.first() else {
+        return Ok(Vec::new());
+    };
+    first
+        .group_columns
+        .iter()
+        .enumerate()
+        .map(|(index, &column)| {
+            let FieldDataType::Plain(dtype) = &input.fields[column].dtype else {
+                return Err(Error::Invalid("group columns are plain".into()));
+            };
+            let values = order
+                .iter()
+                .map(|&(table, group)| tables[table].label(group, index))
+                .collect::<Vec<_>>();
+            arrow_columns::encode(dtype, ColumnDepth::BatchColumn, &values)
+        })
+        .collect()
 }
 
 #[cfg(test)]
