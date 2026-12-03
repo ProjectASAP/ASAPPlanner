@@ -7,6 +7,8 @@
 //!             sql REQUIRE accuracy [ ',' LATENCY '<=' duration ]
 //! binder  ::= '$' name | '_'
 //! choice  ::= '{' text ':' number (',' text ':' number)* '}'   (anywhere in sql)
+//!             -- a free variable over a declared set; written twice (same
+//!             -- text) it is one variable; `(a, b)` stands for `a, b`
 //! accuracy::= EXACT | ERROR (abs | rel | rank) '<=' number [ DELTA number ]
 //! group   ::= GROUP '(' id (',' id)* ')' LATENCY '<=' duration
 //! duration::= number ('ms' | 's' | 'm' | 'h')
@@ -344,7 +346,10 @@ const MAX_ALTERNATIVES_PER_QUERY: usize = 1_000;
 /// `sql` itself with `None` when it has no choice. An alternative is the
 /// text before an entry's last top-level `:`, its probability the number
 /// after it; entries are split at top-level commas, so an alternative may
-/// hold `f(a, b)`. Refused: an unclosed, nested or empty choice, a
+/// hold `f(a, b)`, and one in parentheses is substituted without them
+/// (`(region, service)`). Equal choices are one free variable, taking one
+/// alternative everywhere they are written (a free GROUP BY in the select
+/// list and in GROUP BY). Refused: an unclosed, nested or empty choice, a
 /// probability that is not a number in [0, 1], a choice whose
 /// probabilities add to more than 1, or no alternative asked.
 fn alternatives_of(query_id: &str, sql: &str) -> Result<Vec<(String, Option<f64>)>, QueryError> {
@@ -419,7 +424,7 @@ fn alternatives_of(query_id: &str, sql: &str) -> Result<Vec<(String, Option<f64>
                     "the probability {probability_text} of `{text}` is not in [0, 1]"
                 )));
             }
-            alternatives.push((text.to_string(), probability));
+            alternatives.push((without_enclosing_parentheses(text).to_string(), probability));
         }
         let total: f64 = alternatives.iter().map(|(_, p)| p).sum();
         if total > 1.0 + 1e-9 {
@@ -437,34 +442,86 @@ fn alternatives_of(query_id: &str, sql: &str) -> Result<Vec<(String, Option<f64>
     if choices.is_empty() {
         return Ok(vec![(sql.to_string(), None)]);
     }
-    let combinations: usize = choices.iter().map(|(_, a)| a.len()).product();
+    // One free variable may be written several times (a free GROUP BY in
+    // the select list and in GROUP BY): equal choices are one, taking one
+    // alternative everywhere. The same alternatives with other
+    // probabilities are refused.
+    let mut distinct: Vec<&Vec<(String, f64)>> = Vec::new();
+    let mut choice_of_occurrence = Vec::with_capacity(choices.len());
+    for (_, alternatives) in &choices {
+        let texts = |a: &Vec<(String, f64)>| a.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>();
+        let index = match distinct
+            .iter()
+            .position(|known| texts(known) == texts(alternatives))
+        {
+            Some(index) if distinct[index] == alternatives => index,
+            Some(_) => {
+                return Err(invalid(
+                    "one choice is written twice with different probabilities".into(),
+                ))
+            }
+            None => {
+                distinct.push(alternatives);
+                distinct.len() - 1
+            }
+        };
+        choice_of_occurrence.push(index);
+    }
+    let combinations: usize = distinct.iter().map(|a| a.len()).product();
     if combinations > MAX_ALTERNATIVES_PER_QUERY {
         return Err(invalid(format!(
             "its choices make {combinations} alternatives, more than {MAX_ALTERNATIVES_PER_QUERY}"
         )));
     }
-    // Every combination, the first choice varying slowest.
-    let mut out = vec![(String::new(), 1.0, 0usize)];
-    for (range, alternatives) in &choices {
-        out = out
+    // Every combination (an alternative per distinct choice), the first
+    // choice varying slowest.
+    let mut picks: Vec<(Vec<usize>, f64)> = vec![(Vec::new(), 1.0)];
+    for alternatives in &distinct {
+        picks = picks
             .into_iter()
-            .flat_map(|(text, probability, at)| {
-                alternatives.iter().map(move |(alternative, p)| {
-                    let mut text = text.clone();
-                    text.push_str(&sql[at..range.start]);
-                    text.push_str(alternative);
-                    (text, probability * p, range.end)
+            .flat_map(|(pick, probability)| {
+                alternatives.iter().enumerate().map(move |(index, (_, p))| {
+                    let mut pick = pick.clone();
+                    pick.push(index);
+                    (pick, probability * p)
                 })
             })
             .collect();
     }
-    Ok(out
+    Ok(picks
         .into_iter()
-        .map(|(mut text, probability, at)| {
+        .map(|(pick, probability)| {
+            let mut text = String::new();
+            let mut at = 0;
+            for ((range, _), &choice) in choices.iter().zip(&choice_of_occurrence) {
+                text.push_str(&sql[at..range.start]);
+                text.push_str(&distinct[choice][pick[choice]].0);
+                at = range.end;
+            }
             text.push_str(&sql[at..]);
             (text, Some(probability))
         })
         .collect())
+}
+
+/// `text` without one pair of parentheses enclosing all of it
+/// (`(region, service)` is `region, service`), so an alternative may hold
+/// a list; any other text unchanged.
+fn without_enclosing_parentheses(text: &str) -> &str {
+    let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
+        return text;
+    };
+    // The first `(` must close at the end, not earlier (`(a) + (b)`).
+    let mut depth = 0i32;
+    for c in inner.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return text,
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    inner.trim()
 }
 
 fn parse_require(statement: &str, toks: &[Token]) -> Result<(AccuracyTarget, Option<f64>), String> {
