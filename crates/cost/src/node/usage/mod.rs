@@ -410,6 +410,11 @@ pub struct OutputFacts<'a> {
     /// them needs rows held this far back plus its range. Example: `m[5m]
     /// offset 5m` reads the 5 min that end 5 min ago.
     pub raw_rows_shifted_back_ms: u64,
+    /// The distinct values left of each source column an IN-list below it
+    /// restricts (`kept_share`), for the columns it passes on unchanged; a
+    /// column absent is unrestricted. Example: `host IN (10 values)` over
+    /// `auth` leaves `{host: 10}`, which a merge or grouping above keeps.
+    pub kept_values_per_column: BTreeMap<&'a str, u64>,
 }
 
 /// Raw rows fewer than arrive over the range they are read for
@@ -825,6 +830,31 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             .map(|p| (p.output_schema, &p.output_facts.unchanged_columns))
             .collect::<Vec<_>>(),
     );
+    // The restricted columns' values left below it: a column restricted in
+    // every input, at its most values over them.
+    let input_kept_values: BTreeMap<&'a str, u64> = match producers {
+        [] => BTreeMap::new(),
+        [first, rest @ ..] => first
+            .output_facts
+            .kept_values_per_column
+            .iter()
+            .filter_map(|(&column, &values)| {
+                rest.iter()
+                    .try_fold(values, |most, producer| {
+                        producer
+                            .output_facts
+                            .kept_values_per_column
+                            .get(column)
+                            .map(|&other| most.max(other))
+                    })
+                    .map(|values| (column, values))
+            })
+            .collect(),
+    };
+    // The share of rows a `Scan`'s predicates or a `Filter`'s keeps, and
+    // the restricted columns' values it leaves (`kept_share`); `None` for
+    // any other node.
+    let mut kept_by_predicate: Option<kept_share::KeptShare<'a>> = None;
     let operator = OperatorKind::of(&node.payload);
     let measured_unit_cost = match &node.payload {
         Payload::NonASAP(NonASAPOp::Aggregate { measures, .. }) => {
@@ -945,6 +975,78 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             )
         })
     };
+    // The share of the declared series its input keeps: each series has
+    // one value per label, so a label restricted to k of its N values
+    // keeps k/N of them.
+    let kept_series_share: f64 = input_kept_values
+        .iter()
+        .filter_map(|(&column, &values)| {
+            declared_distinct_values(Some(column))
+                .map(|declared| (values as f64 / declared.max(1) as f64).min(1.0))
+        })
+        .product();
+    let kept_series = |series: u64| ((series as f64 * kept_series_share).round() as u64).max(1);
+    // What the sources declare about a column's values: its distinct
+    // values and, when every source declares the same one, its skew.
+    let declared_values = |column: &str| -> Option<kept_share::DeclaredValues> {
+        let distinct = declared_distinct_values(Some(column))?;
+        let mut exponents = sources.iter().map(|source| {
+            data.sources
+                .get(*source)
+                .and_then(|facts| facts.zipf_exponent_per_label.get(column).copied())
+        });
+        let first = exponents.next().flatten();
+        let zipf_exponent = first.filter(|&s| exponents.all(|other| other == Some(s)));
+        Some(kept_share::DeclaredValues {
+            distinct,
+            zipf_exponent,
+        })
+    };
+    // The predicate's share of its input, for a `Scan` (over its own
+    // schema) or a `Filter` (over its input's); the restricted columns and
+    // their values are the input's, IN-lists applied.
+    match &node.payload {
+        Payload::NonASAP(NonASAPOp::Scan {
+            predicates, schema, ..
+        }) if !predicates.is_empty() => {
+            let conjuncts: Vec<_> = predicates.iter().map(|p| &p.0).collect();
+            kept_by_predicate = Some(kept_share::share_of_rows_kept(
+                &conjuncts,
+                schema,
+                &unchanged_columns,
+                &BTreeMap::new(),
+                declared_values,
+                &data.heaviest_value_placeholders,
+            ));
+        }
+        Payload::NonASAP(NonASAPOp::Filter { pred, .. }) => {
+            if let Some(producer) = producers.first() {
+                kept_by_predicate = Some(kept_share::share_of_rows_kept(
+                    &[&pred.0],
+                    producer.output_schema,
+                    &producer.output_facts.unchanged_columns,
+                    &input_kept_values,
+                    declared_values,
+                    &data.heaviest_value_placeholders,
+                ));
+            }
+        }
+        Payload::NonASAP(_) | Payload::ASAP(_) => {}
+    }
+    // Rows per value are assumed uniform where no skew is declared: one
+    // warning per column a predicate narrows so.
+    for column in kept_by_predicate
+        .iter()
+        .flat_map(|kept| kept.assumed_uniform_columns.iter())
+    {
+        assumed_data_facts.push(AssumedDataFact {
+            sources: sources.iter().map(|source| source.to_string()).collect(),
+            assumption: DataFactAssumption::UniformRowsPerValue {
+                column: column.to_string(),
+            },
+        });
+    }
+    let share_kept = kept_by_predicate.as_ref().map_or(1.0, |kept| kept.share);
     // The distinct items one output row's state holds at most per
     // evaluation (`max_distinct_per_evaluation`, summed over the sources).
     let distinct_items_per_group = || -> Option<u64> {
@@ -1072,7 +1174,13 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         false => Ok(input.rows.max(1)),
         true => {
             let window_ms = window_ms.ok_or(AnalyticalCostError::IngestionGroupingWithoutWindow)?;
-            // Name a source with no rate of its own.
+            // Its input's rate (a filter below keeps a share of the
+            // sources'), else the sources'; name a source with no rate of
+            // its own.
+            let rows_per_ms = producers
+                .first()
+                .and_then(|producer| producer.output_facts.raw_rows_per_ms)
+                .or(rows_per_ms);
             let rows_per_ms = rows_per_ms.ok_or_else(|| {
                 let unrated = sources
                     .iter()
@@ -1093,7 +1201,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             }),
             data,
             rows_read,
-            &BTreeMap::new(),
+            &input_kept_values,
         ))
     };
     let groups = |reduction: &Reduction| match reduction {
@@ -1103,8 +1211,8 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         // most the rows read), else the rows read, each series having at
         // least one.
         Reduction::PerEntity => match (ingestion, series) {
-            (true, Some(series)) => Ok(series.max(1)),
-            (false, Some(series)) => Ok(series.min(input.rows).max(1)),
+            (true, Some(series)) => Ok(kept_series(series)),
+            (false, Some(series)) => Ok(kept_series(series).min(input.rows).max(1)),
             (_, None) => rows_read(),
         },
     };
@@ -1190,6 +1298,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 if !ingestion || raw_rows_materialized_at_ingestion {
                     raw_retained_rows = raw_rows_back(node.retention_ms);
                 }
+                // Raw rows materialized at ingestion keep only the rows its
+                // predicates select.
+                if raw_rows_materialized_at_ingestion {
+                    raw_retained_rows =
+                        raw_retained_rows.map(|rows| kept_share::rows_kept(rows, share_kept));
+                }
                 let rows = match ingestion {
                     true => raw_rows(lookback).0.ok_or_else(|| missing_rate(source))?,
                     false => raw_rows_back(lookback).ok_or_else(|| {
@@ -1206,7 +1320,15 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         }
                     })?,
                 };
-                let out = edge(rows.max(1))?;
+                // At ingestion time it sees every arriving row; at query
+                // time a series store selects the series its label
+                // predicates name before reading their rows, so it reads
+                // only the rows they keep.
+                let selected_rows = kept_share::rows_kept(rows.max(1), share_kept);
+                let out = edge(match ingestion {
+                    true => rows.max(1),
+                    false => selected_rows,
+                })?;
                 let estimate = estimate_operator_with_terms(
                     PhysicalOperator::Scan,
                     OperatorStatistics::Scan {
@@ -1222,7 +1344,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 // read the rows it retains, not one second of them.
                 let out = match raw_rows_materialized_at_ingestion {
                     true => edge(raw_retained_rows.ok_or(retained_without_a_bound(source))?)?,
-                    false => out,
+                    false => edge(selected_rows)?,
                 };
                 // The time those rows span: one second at ingestion time,
                 // the retention of raw data materialized there, at query
@@ -1246,6 +1368,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     (_, true) => node.retention_ms,
                     (true, false) => Some(ONE_SECOND_MS),
                     (false, false) => rows_per_ms
+                        .map(|rows_per_ms| rows_per_ms * share_kept)
                         .filter(|rows_per_ms| *rows_per_ms > 0.0)
                         .map(|rows_per_ms| (out.rows as f64 / rows_per_ms).round() as u64)
                         .or(lookback),
@@ -1674,7 +1797,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     _ => input,
                 };
                 // It reads and passes on the same rows, each as it outputs
-                // it.
+                // it; a filter evaluates its predicate on each row it reads.
                 let estimate = estimate_operator_with_terms(
                     PhysicalOperator::PassThrough,
                     OperatorStatistics::PassThrough {
@@ -1685,7 +1808,32 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         },
                     },
                 );
-                (out, estimate, format!("operator: pass {} rows", input.rows))
+                if share_kept < 1.0 {
+                    // Its raw rows at their exact rate when they are that
+                    // rate over their span (no rounding twice), else its
+                    // input rows at the share.
+                    let exact = input_raw_rows_per_ms
+                        .zip(input_raw_rows_span_ms)
+                        .map(|(rows_per_ms, span_ms)| rows_per_ms * span_ms as f64)
+                        .filter(|rows| out.rows == (rows.round() as u64).max(1));
+                    let rows = match exact {
+                        Some(rows) if out.rows > 0 => {
+                            ((rows * share_kept).round() as u64).clamp(1, out.rows)
+                        }
+                        _ => kept_share::rows_kept(out.rows, share_kept),
+                    };
+                    let bytes = match out.rows {
+                        0 => 0,
+                        all => (out.bytes as f64 * rows as f64 / all as f64).round() as u64,
+                    };
+                    (
+                        EdgeStatistics { rows, bytes },
+                        estimate,
+                        format!("filter: keep {rows} of {} rows", input.rows),
+                    )
+                } else {
+                    (out, estimate, format!("operator: pass {} rows", input.rows))
+                }
             }
         },
         Payload::ASAP(ASAPOp::SummaryAgg {
@@ -2583,9 +2731,15 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             .then_some(input_raw_rows_span_ms)
             .flatten()
     });
+    // The restricted columns' values left: the predicate's, else its
+    // inputs', for the columns it passes on unchanged.
+    let mut kept_values_per_column =
+        kept_by_predicate.map_or(input_kept_values, |kept| kept.kept_values_per_column);
+    kept_values_per_column.retain(|column, _| unchanged_columns.contains(column));
     // A scan's rows arrive at its sources' rate; a time range and the
-    // operators that keep each row's window pass on their input's. The
-    // rate holds while its rows are that rate over their span.
+    // operators that keep each row's window pass on their input's; a
+    // scan's or filter's predicates keep their share of it. The rate holds
+    // while its rows are that rate over their span.
     let raw_rows_per_ms = if matches!(node.payload, Payload::NonASAP(NonASAPOp::Scan { .. })) {
         rows_per_ms
     } else if matches!(node.payload, Payload::NonASAP(NonASAPOp::TimeRange { .. }))
@@ -2595,6 +2749,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     } else {
         None
     }
+    .map(|rows_per_ms| rows_per_ms * share_kept)
     .filter(|&rows_per_ms| {
         raw_rows_span_ms.is_some_and(|span_ms| {
             out.rows == ((rows_per_ms * span_ms as f64).round() as u64).max(1)
@@ -2673,6 +2828,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             raw_rows_short_of_range,
             state_data_span_ms,
             raw_rows_shifted_back_ms,
+            kept_values_per_column,
         },
         work_ms_per_execution: node_ms,
         cpu_ops_per_second: estimate.cpu_ops() * per_second,
@@ -3068,5 +3224,6 @@ fn split(input: EdgeStatistics, partitions: u64) -> PartitionStatistics {
     }
 }
 
+mod kept_share;
 #[cfg(test)]
 mod tests;

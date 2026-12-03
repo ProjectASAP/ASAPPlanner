@@ -420,7 +420,8 @@ pub fn unchanged_source_columns<'a>(
             | NonASAPOp::Limit { .. }
             | NonASAPOp::Dedup { .. }
             | NonASAPOp::TimeRange { .. }
-            | NonASAPOp::TimeShift { .. } => kept(),
+            | NonASAPOp::TimeShift { .. }
+            | NonASAPOp::TimeRangeCover { .. } => kept(),
             NonASAPOp::Project { cols, .. } => {
                 passed_on(&mut cols.iter().map(|col| match col.expr {
                     ScalarExpr::Column(input) => Some(input),
@@ -480,6 +481,7 @@ pub fn unchanged_source_columns<'a>(
             ASAPOp::SummaryAgg { .. }
             | ASAPOp::SummaryTumblingWindowChain { .. }
             | ASAPOp::SummaryMerge { .. }
+            | ASAPOp::SummaryMergeWindows { .. }
             | ASAPOp::SummaryEstimate { .. }
             | ASAPOp::FinalizeExactAccumulator { .. },
         ) => kept(),
@@ -507,10 +509,11 @@ pub fn unchanged_source_columns<'a>(
 /// - `rows_read`, the rows the grouping reads per evaluation: each row is
 ///   in at most one group.
 ///
-/// `kept_values_per_column` (column -> distinct values left after the
-/// IN-lists below the grouping) is not read yet: test-first placeholder of
-/// the IN-list selectivity rule (a restricted key counts its kept values;
-/// the declared series scale by the restricted columns' shares).
+/// `kept_values_per_column` holds the distinct values left of each column
+/// IN-lists below the grouping restrict: a restricted key counts its kept
+/// share of its declared values (`GROUP BY host` under `host IN (10 of
+/// 10,000)` is 10 groups), and the declared series keep the product of
+/// the restricted columns' shares (each series has one value per label).
 pub fn group_count_bound(
     keys: &GroupKeys,
     input: Option<&Schema>,
@@ -518,7 +521,7 @@ pub fn group_count_bound(
     unchanged_input_columns: &BTreeSet<&str>,
     data: &DataWorkload,
     rows_read: u64,
-    _kept_values_per_column: &BTreeMap<&str, u64>,
+    kept_values_per_column: &BTreeMap<&str, u64>,
 ) -> u64 {
     let labels = || -> Option<Vec<&str>> {
         keys.keys()
@@ -536,11 +539,23 @@ pub fn group_count_bound(
             Some(total.saturating_add(*count))
         })
     };
+    // A restricted column's share of its declared values, 1 when
+    // unrestricted or undeclared.
+    let kept_share = |label: &str| -> f64 {
+        kept_values_per_column
+            .get(label)
+            .zip(label_count(label))
+            .map_or(1.0, |(&kept, declared)| {
+                (kept as f64 / declared.max(1) as f64).min(1.0)
+            })
+    };
+    let scaled = |count: u64, share: f64| ((count as f64 * share).round() as u64).max(1);
     let declared = || -> Option<u64> {
         if keys.is_without() || sources.is_empty() {
             return None;
         }
         let labels = labels()?;
+        let keys_share: f64 = labels.iter().map(|label| kept_share(label)).product();
         // Keys that are one source row's unchanged labels: the source's
         // declared label sets bound their combinations.
         if let (1, Some(source)) = (sources.len(), sources.first()) {
@@ -551,21 +566,34 @@ pub fn group_count_bound(
                 return data
                     .sources
                     .get(*source)?
-                    .declared_distinct_combinations(&labels);
+                    .declared_distinct_combinations(&labels)
+                    .map(|combinations| scaled(combinations, keys_share));
             }
         }
-        labels.into_iter().try_fold(1u64, |product, label| {
-            Some(product.saturating_mul(label_count(label)?))
-        })
+        labels
+            .into_iter()
+            .try_fold(1u64, |product, label| {
+                Some(product.saturating_mul(label_count(label)?))
+            })
+            .map(|product| scaled(product, keys_share))
     };
     // Over several sources a group combines one series (or group of rows)
     // of each at most, as a join does; a union's groups are fewer.
     let declared_series = if sources.is_empty() {
         None
     } else {
-        sources.iter().try_fold(1u64, |product, source| {
-            Some(product.saturating_mul(data.sources.get(*source)?.series_count?))
-        })
+        sources
+            .iter()
+            .try_fold(1u64, |product, source| {
+                Some(product.saturating_mul(data.sources.get(*source)?.series_count?))
+            })
+            .map(|series| {
+                let share: f64 = kept_values_per_column
+                    .keys()
+                    .map(|label| kept_share(label))
+                    .product();
+                scaled(series, share)
+            })
     };
     [declared(), declared_series, Some(rows_read)]
         .into_iter()
@@ -690,6 +718,7 @@ mod tests {
                     (metric.to_string(), facts)
                 })
                 .collect(),
+            heaviest_value_placeholders: Vec::new(),
         };
         // 1 000 series every 100 ms; 3 000 series every 300 ms.
         assert_eq!(source_rows_per_ms(&["a"].into(), &data), Some(10.0));

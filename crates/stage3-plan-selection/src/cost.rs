@@ -1171,6 +1171,19 @@ fn logical_output<'a: 'b, 'b, 'c>(
             .output_facts
             .unchanged_columns
             .retain(|column| usage.output_facts.unchanged_columns.contains(column));
+        // A column restricted by every candidate, at the most values any
+        // keeps: the baseline is the most any outputs.
+        let kept_values = &usage.output_facts.kept_values_per_column;
+        known
+            .output_facts
+            .kept_values_per_column
+            .retain(|column, values| match kept_values.get(column) {
+                Some(&other) => {
+                    *values = (*values).max(other);
+                    true
+                }
+                None => false,
+            });
     }
     output
 }
