@@ -453,7 +453,7 @@ fn cache_miss_fraction(entries: f64, entries_in_cache: f64) -> f64 {
 /// The expected distinct values among `draws` uniform draws from a column
 /// of `values` values: `values · (1 − e^(−draws / values))`. Example:
 /// 12,000 rows of 1,000,000 users hold 11,929 distinct users.
-fn expected_distinct_values(draws: f64, values: f64) -> f64 {
+pub(crate) fn expected_distinct_values(draws: f64, values: f64) -> f64 {
     -values * (-draws / values).exp_m1()
 }
 
