@@ -78,12 +78,22 @@ fn l2_failure_probability_falls_with_the_listed_rows() {
         .into_iter()
         .map(|rows| l2_delta(&univmon(1, rows, 2_367, 1)))
         .collect();
-    assert!(deltas.windows(2).all(|pair| pair[1] < pair[0]), "{deltas:?}");
+    assert!(
+        deltas.windows(2).all(|pair| pair[1] < pair[0]),
+        "{deltas:?}"
+    );
     assert!((deltas[0] - 0.00856).abs() < 1e-6, "{deltas:?}");
     assert!(deltas[4] < 1.4e-6, "{deltas:?}");
     let errors: Vec<f64> = [5, 21]
         .into_iter()
-        .map(|rows| l2(&univmon(1, rows, 2_367, 1)).unwrap().spec.error.evaluate().unwrap())
+        .map(|rows| {
+            l2(&univmon(1, rows, 2_367, 1))
+                .unwrap()
+                .spec
+                .error
+                .evaluate()
+                .unwrap()
+        })
         .collect();
     assert_eq!(errors[0], errors[1]);
 }
