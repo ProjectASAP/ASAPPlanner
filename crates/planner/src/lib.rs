@@ -39,6 +39,7 @@ mod models;
 mod pass;
 mod run;
 pub mod tutorials;
+pub use asap_accuracy::MeasuredSketchAccuracy;
 pub use models::PlanningModels;
 pub use pass::{
     optimize, OptimizationInput, OptimizationInputError, OptimizationPass, OptimizeError,

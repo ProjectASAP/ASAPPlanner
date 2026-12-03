@@ -96,8 +96,8 @@ fn univmon_lists_each_l2_shape_at_every_row_count() {
     }
 }
 
-/// HLL lists every precision 12..=18, so Pass 2 keeps the least certified
-/// one for the reader's target (no 2× gaps between listed precisions).
+/// HLL lists every precision 12..=18, so Pass 2 keeps the least one
+/// meeting the reader's target (no 2× gaps between listed precisions).
 #[test]
 fn hll_list_is_every_precision_12_to_18() {
     let precisions: Vec<u8> = parameter_list(SketchAlgorithm::HLL)

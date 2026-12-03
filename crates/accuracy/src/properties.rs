@@ -431,7 +431,10 @@ proptest! {
     /// fixed by its depth.
     #[test]
     fn meeting_a_readout_level_is_monotone(
-        (algorithm, parameters) in valid_parameters(),
+        (algorithm, parameters) in valid_parameters()
+            .prop_filter("HLL needs a declared distinct bound", |(algorithm, _)| {
+                *algorithm != SketchAlgorithm::HLL
+            }),
         failure_probability in probability(),
         slack in 0.5..2.0f64,
         looser in 1.0..10.0f64,
