@@ -92,6 +92,9 @@ pub enum WorkloadError {
     /// `rows_per_second`) that is negative or not finite.
     #[error("rate must be finite and non-negative, got {0}")]
     InvalidRate(f64),
+    /// Bad input: a fixed interval's `requested_fraction` outside (0, 1].
+    #[error("requested fraction must be in (0, 1], got {0}")]
+    InvalidRequestedFraction(f64),
     /// Bad input: a query's `max_latency_ms` that is negative or not
     /// finite.
     #[error("response latency must be finite and non-negative, got {0} ms")]
@@ -187,6 +190,7 @@ mod tests {
                     demand: RepeatedDemand::FixedIntervalAt {
                         interval: RepetitionInterval(10_000),
                         evaluation_phase: TimestampMs(0),
+                        requested_fraction: None,
                     },
                     requirements: QueryRequirements {
                         accuracy: AccuracyTarget::max_error(0.01).failure_probability(0.001),

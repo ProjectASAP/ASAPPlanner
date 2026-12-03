@@ -41,7 +41,7 @@ fn intent(queries: &str) -> String {
 fn parses_a_two_query_intent() {
     let intent = one(TRIAGE);
     assert_eq!(intent.name, "triage");
-    assert_eq!(intent.round_interval_ms, 10_000);
+    assert_eq!(intent.round_interval_ms, Some(10_000));
     let ids: Vec<_> = intent.queries.iter().map(|q| q.query_id.as_str()).collect();
     assert_eq!(ids, ["q1", "q2"]);
     let (q1, q2) = (&intent.queries[0], &intent.queries[1]);
@@ -64,7 +64,11 @@ fn parses_a_two_query_intent() {
     assert_eq!(q2.accuracy, AccuracyTarget::exact());
     assert_eq!(q2.max_latency_ms, Some(100.0));
     assert_eq!(q2.trigger_rate, 1.0);
-    assert_eq!(q2.when_condition, None);
+    // q1 takes the intent's interval; q2, reading $Y, runs on q1's clock.
+    assert_eq!(
+        (q1.round_interval_ms, q2.round_interval_ms),
+        (10_000, 10_000)
+    );
     assert_eq!(intent.group_latency_bounds.len(), 1);
     assert_eq!(intent.group_latency_bounds[0].query_ids, ["q1", "q2"]);
     assert_eq!(intent.group_latency_bounds[0].max_latency_ms, 150.0);
@@ -75,7 +79,7 @@ fn parses_a_two_query_intent() {
 fn parses_trigger_keys_and_metrics() {
     let intent = one(&intent(
         "q1: ($Y) := KEYS ~50 SELECT host FROM flows GROUP BY host REQUIRE ERROR abs <= 2 DELTA 0.1;
-         q2: WHEN load is high WITH RATE 0.25 SELECT count(*) FROM auth WHERE host IN $Y
+         q2: WITH RATE 0.25 SELECT count(*) FROM auth WHERE host IN $Y
              REQUIRE ERROR rel <= 0.05;",
     ));
     let (q1, q2) = (&intent.queries[0], &intent.queries[1]);
@@ -86,7 +90,6 @@ fn parses_trigger_keys_and_metrics() {
             .failure_probability(0.1)
             .accuracy_metric(AccuracyMetric::ABSOLUTE)
     );
-    assert_eq!(q2.when_condition.as_deref(), Some("load is high"));
     assert_eq!(q2.trigger_rate, 0.25);
     assert_eq!(
         q2.accuracy,
@@ -278,7 +281,8 @@ fn durations_take_their_units() {
         let intent = one(&format!(
             "INTENT t EVERY {text};\nq1: SELECT 1 REQUIRE EXACT;"
         ));
-        assert_eq!(intent.round_interval_ms, ms, "{text}");
+        assert_eq!(intent.round_interval_ms, Some(ms), "{text}");
+        assert_eq!(intent.queries[0].round_interval_ms, ms, "{text}");
     }
 }
 
@@ -314,7 +318,13 @@ fn parses_several_intents() {
     .unwrap();
     let rounds: Vec<_> = intents
         .iter()
-        .map(|i| (i.name.as_str(), i.round_interval_ms, i.queries.len()))
+        .map(|i| {
+            (
+                i.name.as_str(),
+                i.queries[0].round_interval_ms,
+                i.queries.len(),
+            )
+        })
         .collect();
     assert_eq!(rounds, [("a", 10_000, 1), ("b", 60_000, 1)]);
 }
@@ -364,4 +374,134 @@ fn result_column_names_are_aliases_or_columns() {
         intent.queries[0].result_column_names(),
         [Some("host".to_string()), Some("c".to_string()), None]
     );
+}
+
+// ---- Per-query intervals (clocks) ----
+
+/// The contract's example: q1 and q3 read no variable and each run on
+/// their own interval; q2 (and q4 below it) read variables and run on
+/// q1's clock. The intent gives no default.
+const CLOCKS: &str = "
+INTENT triage;
+q1 EVERY 10s: ($Y, _) := SELECT host, count(*) AS c FROM flows
+    WHERE ts > $now - INTERVAL '10 minutes' GROUP BY host HAVING count(*) > 1000
+    ORDER BY c DESC LIMIT 5 REQUIRE EXACT;
+q2: ($U, _) := WITH RATE 0.1 SELECT user, count(*) AS c FROM auth
+    WHERE host IN $Y GROUP BY user ORDER BY c DESC LIMIT 3 REQUIRE EXACT;
+q3 EVERY 60s: SELECT host, count(*) AS c FROM flows
+    WHERE ts > $now - INTERVAL '10 minutes' GROUP BY host REQUIRE EXACT;
+q4: SELECT dst, count(*) FROM flows WHERE user IN $U GROUP BY dst REQUIRE EXACT;
+GROUP (q1, q2) LATENCY <= 150ms;
+";
+
+fn interval_of(intent: &Intent, query_id: &str) -> u64 {
+    intent
+        .queries
+        .iter()
+        .find(|q| q.query_id == query_id)
+        .unwrap_or_else(|| panic!("no query {query_id}"))
+        .round_interval_ms
+}
+
+/// P1: an independent query runs on its own `EVERY`; a dependent query
+/// (directly or through another dependent) on its upstream's.
+#[test]
+fn independent_queries_have_their_own_interval() {
+    let intent = one(CLOCKS);
+    assert_eq!(intent.round_interval_ms, None);
+    let intervals: Vec<_> = ["q1", "q2", "q3", "q4"]
+        .iter()
+        .map(|id| interval_of(&intent, id))
+        .collect();
+    assert_eq!(intervals, [10_000, 10_000, 60_000, 10_000]);
+}
+
+/// P2: the intent's `EVERY` is the default of an independent query that
+/// gives none.
+#[test]
+fn intent_every_is_the_default_for_independent_queries() {
+    let intent = one(&intent(
+        "q1: SELECT count(*) FROM flows REQUIRE EXACT;
+         q3 EVERY 1m: SELECT count(*) FROM auth REQUIRE EXACT;",
+    ));
+    assert_eq!(interval_of(&intent, "q1"), 10_000);
+    assert_eq!(interval_of(&intent, "q3"), 60_000);
+}
+
+/// P3: an independent query needs an interval, its own or the intent's.
+#[test]
+fn rejects_an_independent_query_without_an_interval() {
+    let error = error("INTENT t;\nq1: SELECT count(*) FROM flows REQUIRE EXACT;");
+    assert!(
+        matches!(&error, SilError::InvalidInterval { query_id, .. } if query_id == "q1"),
+        "{error:?}"
+    );
+}
+
+/// P4: a dependent query runs on its upstream's clock and takes no
+/// interval of its own.
+#[test]
+fn rejects_an_interval_on_a_dependent_query() {
+    let error = error(&intent(
+        "q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;
+         q2 EVERY 10s: SELECT count(*) FROM auth WHERE host IN $Y REQUIRE EXACT;",
+    ));
+    assert!(
+        matches!(&error, SilError::InvalidInterval { query_id, .. } if query_id == "q2"),
+        "{error:?}"
+    );
+}
+
+/// P5: a trigger rate is the chance a dependent query is triggered; an
+/// independent query is always run, so a rate there is refused.
+#[test]
+fn rejects_a_rate_on_an_independent_query() {
+    let error = error(&intent(
+        "q1: WITH RATE 0.5 SELECT count(*) FROM flows REQUIRE EXACT;",
+    ));
+    assert!(
+        matches!(&error, SilError::InvalidTrigger { query_id, .. } if query_id == "q1"),
+        "{error:?}"
+    );
+}
+
+/// P6: a query reading variables of queries on different intervals has no
+/// one clock to run on.
+#[test]
+fn rejects_upstreams_on_different_intervals() {
+    let error = error(
+        "INTENT t;
+         q1 EVERY 10s: ($A) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;
+         q2 EVERY 60s: ($B) := SELECT user FROM auth GROUP BY user REQUIRE EXACT;
+         q3: SELECT count(*) FROM auth WHERE host IN $A AND user IN $B REQUIRE EXACT;",
+    );
+    assert!(
+        matches!(&error, SilError::InvalidInterval { query_id, .. } if query_id == "q3"),
+        "{error:?}"
+    );
+}
+
+/// P7: a group latency is measured within one round, so its queries must
+/// run on one clock.
+#[test]
+fn rejects_a_group_across_clocks() {
+    let error = error(&format!("{CLOCKS}GROUP (q1, q3) LATENCY <= 100ms;"));
+    assert!(matches!(error, SilError::InvalidGroup { .. }), "{error:?}");
+}
+
+/// P8: `WHEN` is gone: the upstream query's WHERE/HAVING/LIMIT decides
+/// whether it binds anything, and an empty binding does not trigger the
+/// dependent query.
+#[test]
+fn rejects_when() {
+    let error = error(&intent(
+        "q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;
+         q2: WHEN busy WITH RATE 0.5 SELECT count(*) FROM auth WHERE host IN $Y REQUIRE EXACT;",
+    ));
+    match &error {
+        SilError::InvalidTrigger { message, .. } => {
+            assert!(message.contains("upstream"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
 }

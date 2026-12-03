@@ -37,6 +37,7 @@ fn workload_of(queries: &[(&str, u32)], accuracy: AccuracyTarget) -> PlanningWor
                         demand: RepeatedDemand::FixedIntervalAt {
                             interval: RepetitionInterval(interval),
                             evaluation_phase: TimestampMs(0),
+                            requested_fraction: None,
                         },
                         requirements: QueryRequirements {
                             accuracy: accuracy.clone(),
@@ -268,6 +269,7 @@ fn example2() -> (PlanningWorkload, asap_frontend_sql::SqlCatalog) {
                         demand: RepeatedDemand::FixedIntervalAt {
                             interval: RepetitionInterval(10_000),
                             evaluation_phase: TimestampMs(0),
+                            requested_fraction: None,
                         },
                         requirements: QueryRequirements {
                             accuracy: AccuracyTarget::max_error(epsilon).failure_probability(delta),

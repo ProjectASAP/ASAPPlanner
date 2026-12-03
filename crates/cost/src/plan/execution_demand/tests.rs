@@ -6,6 +6,7 @@ fn fixed(interval: u32, phase: u64) -> QueryRecurrence {
     QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
         interval: RepetitionInterval(interval),
         evaluation_phase: TimestampMs(phase),
+        requested_fraction: None,
     })
 }
 
@@ -556,4 +557,25 @@ fn a_query_time_node_runs_at_the_steps_a_request_computes() {
     close(rate(one_evaluation, answers), 4.0 / 20.0);
     close(rate(across, None), 1.0 / 20.0);
     close(rate(across, answers), 1.0 / 20.0);
+}
+
+/// K1: a fixed interval requested at a fraction of its evaluation times
+/// is evaluated at that fraction of the interval's rate; on one schedule
+/// with a query requested every time, every time (the larger).
+#[test]
+fn requested_fraction_scales_the_evaluation_rate() {
+    let sampled = QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+        interval: RepetitionInterval(10_000),
+        evaluation_phase: TimestampMs(0),
+        requested_fraction: Some(0.1),
+    });
+    close(
+        evaluation_rate([(&sampled, None)], 3600.0).unwrap(),
+        0.1 / 10.0,
+    );
+    let every = fixed(10_000, 0);
+    close(
+        evaluation_rate([(&sampled, None), (&every, None)], 3600.0).unwrap(),
+        1.0 / 10.0,
+    );
 }

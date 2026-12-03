@@ -188,6 +188,7 @@ async fn lowers_repeating_sql_entries_too() {
             demand: RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(60_000),
                 evaluation_phase: TimestampMs(0),
+                requested_fraction: None,
             },
             requirements: approximate_for("approx_percentile_cont"),
             predictability: Predictability::Unknown,
@@ -313,6 +314,7 @@ async fn each_plan_carries_its_selected_root() {
                 demand: RepeatedDemand::FixedIntervalAt {
                     interval: RepetitionInterval(60_000),
                     evaluation_phase: TimestampMs(0),
+                    requested_fraction: None,
                 },
                 requirements: approximate(),
                 predictability: Predictability::Unknown,

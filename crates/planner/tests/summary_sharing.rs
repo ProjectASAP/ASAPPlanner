@@ -49,6 +49,7 @@ fn repeating(query: &str, epsilon: f64) -> RepeatingEntry {
         demand: RepeatedDemand::FixedIntervalAt {
             interval: RepetitionInterval(600_000),
             evaluation_phase: TimestampMs(0),
+            requested_fraction: None,
         },
         requirements: requirements(query, epsilon),
         predictability: Predictability::Unknown,

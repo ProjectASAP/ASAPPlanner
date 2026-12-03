@@ -43,6 +43,7 @@ fn entry(accuracy: &AccuracyTarget, interval_ms: u32) -> QueryWorkloadEntry {
         recurrence: QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
             interval: RepetitionInterval(interval_ms),
             evaluation_phase: TimestampMs(0),
+            requested_fraction: None,
         }),
         range_evaluation: None,
     }

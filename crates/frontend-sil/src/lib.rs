@@ -32,9 +32,9 @@ use serde::{Deserialize, Serialize};
 pub struct Intent {
     /// The name after `INTENT`.
     pub name: String,
-    /// Time between two rounds (`EVERY 10s`), in milliseconds; rounds are
-    /// at multiples of it (phase 0).
-    pub round_interval_ms: u64,
+    /// `INTENT name EVERY d`: the interval of an independent query that
+    /// gives none of its own, in milliseconds; `None` when not given.
+    pub round_interval_ms: Option<u64>,
     /// The queries in the order a round runs them: a topological order of
     /// their dependencies, ties in source order.
     pub queries: Vec<IntentQuery>,
@@ -47,6 +47,11 @@ pub struct Intent {
 pub struct IntentQuery {
     /// Its id (`q1`), unique in the program.
     pub query_id: String,
+    /// The interval of the clock it runs on, in milliseconds (rounds at
+    /// its multiples, phase 0): its own `EVERY` or the intent's for an
+    /// independent query (one reading no variable); its upstreams' for a
+    /// dependent one.
+    pub round_interval_ms: u64,
     /// The variable each result column binds, by position; `None` for `_`.
     /// Empty when the query binds nothing.
     pub output_variables: Vec<Option<String>>,
@@ -132,6 +137,10 @@ pub enum SilError {
     /// A rate outside (0, 1], or `WHEN` without `WITH RATE`.
     #[error("query {query_id}: {message}")]
     InvalidTrigger { query_id: String, message: String },
+    /// An independent query without an interval, a dependent query with
+    /// one, or a dependent query whose upstreams run on different intervals.
+    #[error("query {query_id}: {message}")]
+    InvalidInterval { query_id: String, message: String },
     /// A group naming an unknown query, an empty group, or a bad bound.
     #[error("GROUP: {message}")]
     InvalidGroup { message: String },

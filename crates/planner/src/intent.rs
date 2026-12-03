@@ -289,11 +289,11 @@ pub async fn lower_intents(
                     .map(|binder| binder.rate)
                     .fold(1.0, f64::min);
             let rounds = (1.0 / rate).round().max(1.0) as u64;
-            let interval_ms = u32::try_from(rounds * intent.round_interval_ms).map_err(|_| {
+            let interval_ms = u32::try_from(rounds * query.round_interval_ms).map_err(|_| {
                 IntentError::IntervalTooLong {
                     query_id: query_id.clone(),
                     rounds,
-                    round_interval_ms: intent.round_interval_ms,
+                    round_interval_ms: query.round_interval_ms,
                 }
             })?;
             // Placeholders and bind slots.
@@ -417,7 +417,7 @@ pub async fn lower_intents(
                 },
             ));
             if options.mode == IntentPlanningMode::IntentFull {
-                if let Some(entry) = lightcone_entry(query, intent.round_interval_ms, catalog).await
+                if let Some(entry) = lightcone_entry(query, query.round_interval_ms, catalog).await
                 {
                     lightcones.push(entry);
                 }
@@ -455,7 +455,7 @@ pub async fn lower_intents(
         }
         intent_rounds.push(IntentRound {
             intent_name: intent.name.clone(),
-            round_interval_ms: intent.round_interval_ms,
+            round_interval_ms: intent.queries.first().map_or(0, |q| q.round_interval_ms),
             round_phase_ms: 0,
             queries,
             group_latency_ms: intent.group_latency_bounds.clone(),
@@ -490,6 +490,7 @@ fn repeating_entry(
         demand: RepeatedDemand::FixedIntervalAt {
             interval: RepetitionInterval(interval_ms),
             evaluation_phase: TimestampMs(0),
+            requested_fraction: None,
         },
         requirements,
         predictability: Predictability::Predictable { known_at: None },

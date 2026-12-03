@@ -109,23 +109,20 @@ fn text_of<'a>(lowered: &'a LoweredIntents, query_id: &str) -> &'a str {
 }
 
 fn query_index(lowered: &LoweredIntents, query_id: &str) -> usize {
-    lowered.intent_rounds[0]
-        .queries
-        .iter()
-        .find(|q| q.query_id == query_id)
-        .unwrap_or_else(|| panic!("no query {query_id}"))
-        .query_index
+    round_query(lowered, query_id).query_index
 }
 
+/// Query `query_id` in whichever clock's entry holds it.
 fn round_query<'a>(
     lowered: &'a LoweredIntents,
     query_id: &str,
 ) -> &'a asap_planner::intent::IntentRoundQuery {
-    lowered.intent_rounds[0]
-        .queries
+    lowered
+        .intent_rounds
         .iter()
+        .flat_map(|round| &round.queries)
         .find(|q| q.query_id == query_id)
-        .unwrap()
+        .unwrap_or_else(|| panic!("no query {query_id}"))
 }
 
 /// The planned value count of `query_id`'s only bind slot.
@@ -297,44 +294,61 @@ async fn binding_size_propagates_down_a_chain() {
     assert_eq!(slot_size(&lowered, "q3"), 20);
 }
 
-/// The interval (ms) of `query_id`'s lowered entry.
-fn interval_of(lowered: &LoweredIntents, query_id: &str) -> u32 {
+/// The interval (ms) and requested fraction of `query_id`'s lowered entry.
+fn schedule_of(lowered: &LoweredIntents, query_id: &str) -> (u32, Option<f64>) {
     let entries: Vec<_> = lowered.workload.query_workload.entries().collect();
     match &entries[query_index(lowered, query_id)].recurrence {
         QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
             interval: RepetitionInterval(ms),
             evaluation_phase,
+            requested_fraction,
         }) => {
             assert_eq!(evaluation_phase.0, 0);
-            *ms
+            (*ms, *requested_fraction)
         }
         other => panic!("{other:?}"),
     }
 }
 
-/// q2 runs in half of q1's rounds and q3 in half of q2's: rates 1, 0.5,
-/// 0.25, planned as every round, every 2nd and every 4th (decision D6).
+/// Fractions compared to 1e-12 (`p · min f_u` is a float product).
+fn close(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() < 1e-12,
+        (a, b) => a == b,
+    }
+}
+
+/// L2: q2 is triggered in 40% of q1's rounds and q3 in 40% of q2's: all
+/// on q1's 10 s clock, requested at fractions 1, 0.4, 0.16 (no rounding to
+/// every k-th round); `rate` is each query's own trigger rate.
 #[tokio::test]
 async fn rate_propagates_and_sets_the_schedule() {
     let lowered = lowered(
         "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows GROUP BY host ORDER BY c DESC LIMIT 5 REQUIRE EXACT;
-         q2: ($U, _) := WITH RATE 0.5 SELECT user, count(*) AS c FROM auth WHERE host IN $Y GROUP BY user ORDER BY c DESC LIMIT 20 REQUIRE EXACT;
-         q3: WITH RATE 0.5 SELECT dst, count(*) FROM flows WHERE user IN $U GROUP BY dst REQUIRE EXACT;",
+         q2: ($U, _) := WITH RATE 0.4 SELECT user, count(*) AS c FROM auth WHERE host IN $Y GROUP BY user ORDER BY c DESC LIMIT 20 REQUIRE EXACT;
+         q3: WITH RATE 0.4 SELECT dst, count(*) FROM flows WHERE user IN $U GROUP BY dst REQUIRE EXACT;",
     )
     .await;
     let rates: Vec<_> = ["q1", "q2", "q3"]
         .iter()
-        .map(|id| {
-            let q = round_query(&lowered, id);
-            (q.rate, q.planned_rate)
-        })
+        .map(|id| round_query(&lowered, id).rate)
         .collect();
-    assert_eq!(rates, [(1.0, 1.0), (0.5, 0.5), (0.25, 0.25)]);
-    let intervals: Vec<_> = ["q1", "q2", "q3"]
+    assert_eq!(rates, [1.0, 0.4, 0.4]);
+    let schedules: Vec<_> = ["q1", "q2", "q3"]
         .iter()
-        .map(|id| interval_of(&lowered, id))
+        .map(|id| schedule_of(&lowered, id))
         .collect();
-    assert_eq!(intervals, [10_000, 20_000, 40_000]);
+    assert_eq!(
+        schedules.iter().map(|s| s.0).collect::<Vec<_>>(),
+        [10_000, 10_000, 10_000]
+    );
+    for (got, want) in schedules
+        .iter()
+        .map(|s| s.1)
+        .zip([None, Some(0.4), Some(0.16)])
+    {
+        assert!(close(got, want), "{schedules:?}");
+    }
 }
 
 /// A rate override replaces the text's rate (the sensitivity sweep).
@@ -352,7 +366,7 @@ async fn rate_overrides_replace_the_texts_rate() {
     .await
     .unwrap();
     assert_eq!(round_query(&lowered, "q2").rate, 0.1);
-    assert_eq!(interval_of(&lowered, "q2"), 100_000);
+    assert_eq!(schedule_of(&lowered, "q2"), (10_000, Some(0.1)));
     let bad = IntentPlanningOptions {
         trigger_rate_overrides: BTreeMap::from([("q9".to_string(), 0.5)]),
         ..Default::default()
@@ -661,5 +675,175 @@ async fn intent_plan_json_round_trips() {
     assert_eq!(
         planned.plan.query_texts.len(),
         2 + planned.lightcone_query_indices.len()
+    );
+}
+
+// ---- Per-query intervals (clocks) and the trigger rate as a cost input ----
+
+/// The contract's example: q1 (10 s) and q3 (60 s) independent, q2 on
+/// q1's clock, triggered in about 10% of its rounds (q1's HAVING).
+const CLOCKS: &str = "INTENT triage;
+q1 EVERY 10s: ($Y, _) := SELECT host, count(*) AS c FROM flows
+    WHERE ts > $now - INTERVAL '10 minutes' GROUP BY host HAVING count(*) > 1000
+    ORDER BY c DESC LIMIT 5 REQUIRE EXACT;
+q2: WITH RATE 0.1 SELECT user, count(*) AS c FROM auth
+    WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user REQUIRE EXACT;
+q3 EVERY 60s: SELECT host, count(*) AS c FROM flows
+    WHERE ts > $now - INTERVAL '10 minutes' GROUP BY host REQUIRE EXACT;
+GROUP (q1, q2) LATENCY <= 150ms;";
+
+async fn lowered_program(
+    text: &str,
+    options: &IntentPlanningOptions,
+) -> Result<LoweredIntents, IntentError> {
+    let intents = parse_intents(text).expect("a well-formed intent");
+    lower_intents(&intents, &catalog(), &data(300, 1000, 1000.0), options).await
+}
+
+/// L1: each query is lowered on its own clock: q1 every 10 s, q3 every
+/// 60 s, q2 every 10 s (q1's) requested at its trigger rate.
+#[tokio::test]
+async fn per_query_intervals_lower_to_their_own_schedules() {
+    let lowered = lowered_program(CLOCKS, &IntentPlanningOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(schedule_of(&lowered, "q1"), (10_000, None));
+    assert_eq!(schedule_of(&lowered, "q2"), (10_000, Some(0.1)));
+    assert_eq!(schedule_of(&lowered, "q3"), (60_000, None));
+}
+
+/// L3: one `intent_rounds` entry per clock, each with its queries in round
+/// order and the groups over them.
+#[tokio::test]
+async fn intent_rounds_has_one_entry_per_clock() {
+    let lowered = lowered_program(CLOCKS, &IntentPlanningOptions::default())
+        .await
+        .unwrap();
+    let clocks: Vec<_> = lowered
+        .intent_rounds
+        .iter()
+        .map(|round| {
+            (
+                round.intent_name.as_str(),
+                round.round_interval_ms,
+                round.round_phase_ms,
+                round
+                    .queries
+                    .iter()
+                    .map(|q| q.query_id.as_str())
+                    .collect::<Vec<_>>(),
+                round
+                    .group_latency_ms
+                    .iter()
+                    .map(|g| g.query_ids.clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        clocks,
+        [
+            (
+                "triage",
+                10_000,
+                0,
+                vec!["q1", "q2"],
+                vec![vec!["q1".to_string(), "q2".to_string()]]
+            ),
+            ("triage", 60_000, 0, vec!["q3"], vec![]),
+        ]
+    );
+    let indices: BTreeSet<usize> = ["q1", "q2", "q3"]
+        .iter()
+        .map(|id| query_index(&lowered, id))
+        .collect();
+    assert_eq!(indices.len(), 3);
+}
+
+/// L4: a rate override applies to dependent queries only, as a rate in
+/// the text does.
+#[tokio::test]
+async fn rate_override_on_an_independent_query_is_refused() {
+    let options = IntentPlanningOptions {
+        trigger_rate_overrides: BTreeMap::from([("q1".to_string(), 0.5)]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        lowered_program(CLOCKS, &options).await,
+        Err(IntentError::InvalidRateOverride(_))
+    ));
+}
+
+/// L5: the example plans; each clock's queries name their roots in the
+/// one plan.
+#[tokio::test]
+async fn per_clock_intent_plans() {
+    let intents = parse_intents(CLOCKS).unwrap();
+    let (planned, _) = plan_intents(
+        &intents,
+        &catalog(),
+        &data(20, 50, 10_000.0),
+        PlanningModels::builtin(),
+        &IntentPlanningOptions::default(),
+    )
+    .await
+    .expect("the intent plans");
+    assert_eq!(planned.intent_rounds.len(), 2);
+    for query in planned.intent_rounds.iter().flat_map(|r| &r.queries) {
+        assert_eq!(
+            query.plan_root,
+            planned.plan.dag.roots.get(query.query_index).copied(),
+            "{}",
+            query.query_id
+        );
+    }
+}
+
+/// L6: the dependent query's requests are costed at its trigger rate
+/// exactly (0.3, not every round(1/0.3) = 3rd round), and a lower rate
+/// makes the plan cheaper.
+#[tokio::test]
+async fn trigger_rate_lowers_the_dependents_cost() {
+    let queries = format!("{Q1_TOP_5_HOSTS_EXACT}\n{Q2_COUNT_BY_USER}");
+    let intents = parse_intents(&intent_text(&queries)).unwrap();
+    let plan = |rate: f64| {
+        let intents = intents.clone();
+        async move {
+            plan_intents(
+                &intents,
+                &catalog(),
+                &data(20, 50, 10_000.0),
+                PlanningModels::builtin(),
+                &IntentPlanningOptions {
+                    mode: IntentPlanningMode::IntentOnDemandHoles,
+                    trigger_rate_overrides: BTreeMap::from([("q2".to_string(), rate)]),
+                },
+            )
+            .await
+            .expect("the intent plans")
+        }
+    };
+    let (every_round, every_round_report) = plan(1.0).await;
+    let (sampled, sampled_report) = plan(0.3).await;
+    let per_second = |plan: &IntentPlan, report: &asap_planner::SelectedPlanReport, id: &str| {
+        let q = plan
+            .intent_rounds
+            .iter()
+            .flat_map(|r| &r.queries)
+            .find(|q| q.query_id == id)
+            .unwrap();
+        report.predicted_usage.per_query[q.query_index].evaluations_per_second
+    };
+    let q1 = per_second(&sampled, &sampled_report, "q1");
+    let q2 = per_second(&sampled, &sampled_report, "q2");
+    assert!((q2 / q1 - 0.3).abs() < 1e-9, "q2 {q2} / q1 {q1}");
+    let q2_every_round = per_second(&every_round, &every_round_report, "q2");
+    assert!((q2_every_round - q1).abs() < 1e-9);
+    let cost = |report: &asap_planner::SelectedPlanReport| report.cost_per_second.unwrap();
+    assert!(
+        cost(&sampled_report) < cost(&every_round_report),
+        "{} < {}",
+        cost(&sampled_report),
+        cost(&every_round_report)
     );
 }

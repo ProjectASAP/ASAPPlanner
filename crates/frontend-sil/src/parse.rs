@@ -56,7 +56,7 @@ pub(crate) fn parse_program(text: &str) -> Result<Vec<Intent>, SilError> {
                 .ok_or_else(|| syntax(duration.range.start, "expected a positive duration"))?;
             intents.push(Intent {
                 name: name.text(statement).to_string(),
-                round_interval_ms: round_interval_ms as u64,
+                round_interval_ms: Some(round_interval_ms as u64),
                 queries: Vec::new(),
                 group_latency_bounds: Vec::new(),
             });
@@ -263,6 +263,7 @@ fn parse_query(statement: &str, toks: &[Token]) -> Result<IntentQuery, QueryErro
     let holes = holes_of(&query_id, &sql_template).map_err(QueryError::Sil)?;
     Ok(IntentQuery {
         query_id,
+        round_interval_ms: 0,
         output_variables,
         sql_template,
         holes,
@@ -359,6 +360,9 @@ fn holes_of(query_id: &str, sql: &str) -> Result<Vec<Hole>, SilError> {
 
 /// Checks one intent and puts its queries in round order.
 fn check_intent(intent: &mut Intent) -> Result<(), SilError> {
+    for query in &mut intent.queries {
+        query.round_interval_ms = intent.round_interval_ms.unwrap_or(0);
+    }
     let mut binder: BTreeMap<String, String> = BTreeMap::new();
     for query in &intent.queries {
         for variable in query.output_variables.iter().flatten() {

@@ -176,6 +176,12 @@ pub enum RepeatedDemand {
     FixedIntervalAt {
         interval: RepetitionInterval,
         evaluation_phase: TimestampMs,
+        /// The fraction of these evaluation times at which a request comes
+        /// (an estimate in (0, 1], e.g. a SIL dependent query's trigger
+        /// rate); `None`: every one. Request work is costed at this
+        /// fraction; the evaluation times (the grid) are unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_fraction: Option<f64>,
     },
     Scheduled(Vec<TimestampMs>),
     EstimatedRate(DemandEstimate),
@@ -692,6 +698,7 @@ mod tests {
             repeated(RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(10_000),
                 evaluation_phase: TimestampMs(0),
+                requested_fraction: None
             })
             .fixed_interval_ms(),
             Some(10_000)
@@ -700,6 +707,7 @@ mod tests {
             repeated(RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(60_000),
                 evaluation_phase: TimestampMs(5_000),
+                requested_fraction: None
             })
             .fixed_interval_ms(),
             Some(60_000)
@@ -708,6 +716,7 @@ mod tests {
             repeated(RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(0),
                 evaluation_phase: TimestampMs(0),
+                requested_fraction: None
             })
             .fixed_interval_ms(),
             None
@@ -775,6 +784,7 @@ mod tests {
             demand: RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(0),
                 evaluation_phase: TimestampMs(0),
+                requested_fraction: None,
             },
             requirements: QueryRequirements::default(),
             predictability: Predictability::Predictable { known_at: None },
@@ -829,6 +839,7 @@ mod tests {
             QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(interval_ms),
                 evaluation_phase: TimestampMs(phase_ms),
+                requested_fraction: None,
             })
         };
         // Refreshes every 30 s at phase 0 and steps every 60 s: evaluations
@@ -933,6 +944,7 @@ mod tests {
             demand: RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(10_000),
                 evaluation_phase: TimestampMs(0),
+                requested_fraction: None,
             },
             requirements: QueryRequirements::default(),
             predictability: Predictability::Predictable { known_at: None },
@@ -1034,6 +1046,63 @@ mod tests {
         assert_eq!(workload.validate(), Err(WorkloadError::InvalidRate(-1.0)));
     }
 
+    /// A requested fraction keeps the interval's evaluation grid and is
+    /// left out of the JSON when `None`, so other workloads read and write
+    /// as before.
+    #[test]
+    fn requested_fraction_keeps_the_grid_and_the_json() {
+        let sampled = QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+            interval: RepetitionInterval(10_000),
+            evaluation_phase: TimestampMs(0),
+            requested_fraction: Some(0.1),
+        });
+        assert_eq!(sampled.fixed_interval_ms(), Some(10_000));
+        assert_eq!(sampled.evaluation_grid_ms(None), Some(10_000));
+        let every = RepeatedDemand::FixedIntervalAt {
+            interval: RepetitionInterval(10_000),
+            evaluation_phase: TimestampMs(0),
+            requested_fraction: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&every).unwrap(),
+            serde_json::json!({"fixed_interval_at": {"interval": 10_000, "evaluation_phase": 0}})
+        );
+        let read: RepeatedDemand = serde_json::from_value(serde_json::json!(
+            {"fixed_interval_at": {"interval": 10_000, "evaluation_phase": 0, "requested_fraction": 0.1}}
+        ))
+        .unwrap();
+        assert!(matches!(
+            read,
+            RepeatedDemand::FixedIntervalAt { requested_fraction: Some(f), .. } if f == 0.1
+        ));
+    }
+
+    /// K3: a requested fraction outside (0, 1] is refused.
+    #[test]
+    fn requested_fraction_out_of_range_is_refused() {
+        for fraction in [0.0, 1.5, f64::NAN] {
+            let mut workload = base_workload();
+            workload.repeating_queries = Some(vec![RepeatingEntry {
+                query: Query("sampled".into()),
+                demand: RepeatedDemand::FixedIntervalAt {
+                    interval: RepetitionInterval(10_000),
+                    evaluation_phase: TimestampMs(0),
+                    requested_fraction: Some(fraction),
+                },
+                requirements: QueryRequirements::default(),
+                predictability: Predictability::Unknown,
+                range_evaluation: None,
+            }]);
+            assert!(
+                matches!(
+                    workload.validate(),
+                    Err(WorkloadError::InvalidRequestedFraction(_))
+                ),
+                "{fraction}"
+            );
+        }
+    }
+
     /// With final query results cached, a range evaluation repeating at a
     /// whole number of steps keeps its inputs for its refresh interval
     /// beyond their look-back, not for its whole span; otherwise, for the
@@ -1055,6 +1124,7 @@ mod tests {
             QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(interval_ms),
                 evaluation_phase: TimestampMs(0),
+                requested_fraction: None,
             })
         };
         let dashboard = entry(every(15_000), Some(hour_at_15s));
