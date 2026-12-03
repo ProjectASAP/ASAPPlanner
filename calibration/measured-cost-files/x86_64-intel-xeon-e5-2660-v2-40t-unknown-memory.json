@@ -55,6 +55,28 @@
     "ns_per_state_emitted": 1750.0
    },
    {
+    "operator": "SummaryTumblingWindowChain",
+    "phase": "query_time",
+    "exact": "Count",
+    "ns_per_unit": 68.75
+   },
+   {
+    "operator": "SummaryTumblingWindowChain",
+    "phase": "query_time",
+    "exact": "Max",
+    "ns_per_unit": 68.75
+   },
+   {
+    "operator": "SummaryTumblingWindowChain",
+    "phase": "query_time",
+    "sketch": {
+     "DDSketch": {
+      "alpha": 0.05
+     }
+    },
+    "ns_per_unit": 145.0
+   },
+   {
     "operator": "SummaryMergeWindows",
     "phase": "ingestion_time",
     "exact": "Count",
