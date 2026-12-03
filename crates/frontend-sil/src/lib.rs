@@ -21,6 +21,9 @@
 
 use std::collections::BTreeMap;
 
+mod lex;
+mod parse;
+
 use asap_types::accuracy::AccuracyTarget;
 use serde::{Deserialize, Serialize};
 
@@ -139,8 +142,7 @@ pub enum SilError {
 
 /// Parse and check a SIL program: one or more intents.
 pub fn parse_intents(text: &str) -> Result<Vec<Intent>, SilError> {
-    let _ = text;
-    unimplemented!("SIL parser: implementation commit")
+    parse::parse_program(text)
 }
 
 impl IntentQuery {
@@ -148,8 +150,7 @@ impl IntentQuery {
     /// `IN (v, …)` and each comparison hole as its one value, the values
     /// being SQL literal texts from `placeholders[x]`.
     pub fn sql_with_placeholders(&self, placeholders: &BTreeMap<String, Vec<String>>) -> String {
-        let _ = placeholders;
-        unimplemented!("SIL substitution: implementation commit")
+        parse::substitute(&self.sql_template, &self.holes, placeholders)
     }
 
     /// The variables its holes read, each once, in text order.
