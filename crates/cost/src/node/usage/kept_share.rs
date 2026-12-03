@@ -28,6 +28,10 @@ pub(super) struct DeclaredValues {
 pub(super) struct KeptShare<'a> {
     /// The share of rows kept, in (0, 1].
     pub(super) share: f64,
+    /// The share of the restricted columns' values kept (k/N per column,
+    /// multiplied), in (0, 1]: what it keeps of per-key states, one per
+    /// group, whatever rows each folds. Equals `share` without skew.
+    pub(super) value_share: f64,
     /// Each restricted column's distinct values left: the input's entries
     /// with the predicate's IN-lists applied.
     pub(super) kept_values_per_column: BTreeMap<&'a str, u64>,
@@ -54,6 +58,7 @@ pub(super) fn share_of_rows_kept<'a, C>(
 ) -> KeptShare<'a> {
     let mut kept = kept_values_per_column.clone();
     let mut share = 1.0;
+    let mut value_share = 1.0;
     let mut assumed_uniform_columns = Vec::new();
     for conjunct in conjuncts.iter().flat_map(|c| flattened(c)) {
         let Some((column, Constraint::In(values))) = constraint_of(conjunct) else {
@@ -76,6 +81,7 @@ pub(super) fn share_of_rows_kept<'a, C>(
             .any(|value| heaviest_value_placeholders.contains(value));
         let zipf_exponent = declared.zipf_exponent.filter(|_| heaviest);
         share *= share_of_rows_of_values(after, before, zipf_exponent);
+        value_share *= share_of_rows_of_values(after, before, None);
         kept.insert(name, after);
         if after < before
             && declared.zipf_exponent.is_none()
@@ -86,6 +92,7 @@ pub(super) fn share_of_rows_kept<'a, C>(
     }
     KeptShare {
         share,
+        value_share,
         kept_values_per_column: kept,
         assumed_uniform_columns,
     }

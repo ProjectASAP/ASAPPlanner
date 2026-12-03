@@ -701,3 +701,27 @@ fn a_single_bound_host_merges_its_windows_exactly() {
     assert!(planned.cost_per_second.is_finite());
     assert_eq!(planned.reached_of(1, "Filter").len(), 1);
 }
+
+/// E9 (skew, lightcone). The heaviest 10 hosts hold 0.2993 of `auth`'s
+/// rows but only 10 of its 10,000 hosts' (host, user) states, one per key
+/// and window: forced onto the lightcone, the compensation filter keeps
+/// 10/10,000 of the windows' states (its values' share), not 0.2993.
+#[test]
+fn a_skewed_binding_keeps_its_values_share_of_the_lightcone_states() {
+    let mut workload = workload(10, Values::Placeholders, true, true);
+    workload["data_workload"]["sources"]["auth"]["zipf_exponent_per_label"] = json!({"host": 1.0});
+    workload["data_workload"]["heaviest_value_placeholders"] =
+        json!([{"Utf8": Values::Placeholders.value(0)}]);
+    let planned = plan(
+        &workload,
+        &capabilities(Values::Placeholders, true, &[no_query_time_scan()]),
+    );
+    let filters = planned.reached_of(1, "Filter");
+    assert_eq!(filters.len(), 1);
+    let detail = &filters[0].detail;
+    let (kept, read) = (
+        number_after(detail, "filter: keep "),
+        number_after(detail, " of "),
+    );
+    assert_eq!(kept, (read as f64 / 1_000.0).round() as u64, "{detail}");
+}
