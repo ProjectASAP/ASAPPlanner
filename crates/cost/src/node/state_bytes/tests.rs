@@ -1357,3 +1357,55 @@ fn a_grouped_state_row_keeps_its_group_keys() {
     };
     assert_eq!(state_row_bytes_beside_state(&schema, &execution), 24);
 }
+
+fn rows_per_state(rows: Option<u64>) -> StateInputRows {
+    StateInputRows {
+        folded_rows_per_state: rows.map(|rows| rows as f64),
+        non_negative: true,
+        value_magnitude_range: None,
+        distinct_values: None,
+    }
+}
+
+/// H6: an HLL state is priced at the sparse-exact state's bytes, the
+/// library's `theoretical_memory_bytes(p, rows)`: the header plus 8 bytes per
+/// row up to the 2^p registers (T = 2,048 rows at p 14), and dense when the
+/// rows are unknown. Today every HLL is priced dense.
+#[test]
+fn hll_state_bytes_grow_with_rows_until_dense() {
+    asap_sketchlib::impl_hll_registers!(HllRegistersP14Test, 14, 1_usize << 14);
+    let header =
+        asap_sketchlib::HyperLogLogSparse::<HllRegistersP14Test>::theoretical_memory_bytes(14, 0)
+            as u64;
+    let hll = SketchParams::Hll { precision: 14 };
+    for (rows, extra) in [
+        (Some(1u64), 8u64),
+        (Some(20), 160),
+        (Some(2_048), 16_384),
+        (Some(1_000_000), 16_384),
+        (None, 16_384),
+    ] {
+        assert_eq!(
+            sketch_state_bytes(&hll, rows_per_state(rows)),
+            header + extra,
+            "{rows:?} rows"
+        );
+    }
+}
+
+/// H8: KMV prices are unchanged by the HLL work (values pinned from main at
+/// 3ef265d: k 1,024 over 10 and 1,000,000 rows).
+#[test]
+fn kmv_prices_unchanged() {
+    let kmv = SketchParams::Kmv { k: 1_024 };
+    assert_eq!(
+        sketch_state_bytes(&kmv, rows_per_state(Some(10))),
+        KMV_1024_OVER_10_ROWS
+    );
+    assert_eq!(
+        sketch_state_bytes(&kmv, rows_per_state(Some(1_000_000))),
+        KMV_1024_OVER_A_MILLION_ROWS
+    );
+}
+const KMV_1024_OVER_10_ROWS: u64 = 8_232;
+const KMV_1024_OVER_A_MILLION_ROWS: u64 = 8_232;
