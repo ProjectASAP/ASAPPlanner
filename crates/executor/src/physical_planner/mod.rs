@@ -1251,7 +1251,9 @@ fn bind_operation(
     };
     match &node.payload {
         Payload::ASAP(ASAPOp::FinalizeExactAccumulator {
-            counter_readout, ..
+            counter_readout,
+            variance_readout,
+            ..
         }) => {
             let state = summary_column(input)?;
             let statistic = match &input.fields[state].dtype {
@@ -1264,6 +1266,7 @@ fn bind_operation(
                 SummaryEvaluation::Exact(ExactEvaluation {
                     statistic,
                     counter_readout: *counter_readout,
+                    variance_readout: *variance_readout,
                     lookback_ms: None,
                     offset_ms: 0,
                 }),
@@ -1273,6 +1276,11 @@ fn bind_operation(
             // the state column in place.
             let declared_whole = node.output_schema.fields.get(state).map(|f| &f.dtype)
                 == Some(&FieldDataType::Plain(DataType::Int64));
+            let declared_nullable = node
+                .output_schema
+                .fields
+                .get(state)
+                .is_some_and(|f| f.nullable);
             match statistic {
                 planner_types::summary_type::ExactKind::Sum
                 | planner_types::summary_type::ExactKind::Min
@@ -1280,6 +1288,11 @@ fn bind_operation(
                     if declared_whole =>
                 {
                     evaluation.with_whole_exact_value()
+                }
+                planner_types::summary_type::ExactKind::SumOfSquaredDeviations
+                    if declared_nullable =>
+                {
+                    evaluation.with_nullable_value()
                 }
                 _ => Ok(evaluation),
             }
@@ -1561,6 +1574,11 @@ fn bind_operation(
             // declared value is at the state's index.
             let declared_whole = node.output_schema.fields.get(state).map(|f| &f.dtype)
                 == Some(&FieldDataType::Plain(DataType::Int64));
+            let declared_nullable = node
+                .output_schema
+                .fields
+                .get(state)
+                .is_some_and(|f| f.nullable);
             match query {
                 SketchStatistic::Cardinality if declared_whole => {
                     evaluation.with_whole_distinct_count()

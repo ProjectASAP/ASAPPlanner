@@ -204,6 +204,7 @@ fn summary_construction_merge_and_evaluation_at_both_phases() {
                 asap_executor::summary_kernels::exact::ExactEvaluation {
                     statistic: ExactKind::Sum,
                     counter_readout: None,
+                    variance_readout: None,
                     lookback_ms: None,
                     offset_ms: 0,
                 },
@@ -543,6 +544,7 @@ fn exact_state_and_family_validation() {
                 asap_executor::summary_kernels::exact::ExactEvaluation {
                     statistic: ExactKind::Sum,
                     counter_readout: None,
+                    variance_readout: None,
                     lookback_ms: None,
                     offset_ms: 0,
                 },
@@ -674,6 +676,7 @@ fn empty_exact_count_is_an_integer_state_evaluation() {
             asap_executor::summary_kernels::exact::ExactEvaluation {
                 statistic: ExactKind::Count,
                 counter_readout: None,
+                variance_readout: None,
                 lookback_ms: None,
                 offset_ms: 0,
             },

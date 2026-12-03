@@ -8,6 +8,7 @@ pub mod hydra_cms;
 pub mod hydra_kll;
 pub mod increase;
 pub mod kmv;
+pub(crate) mod moments;
 pub mod univmon;
 
 pub use count_min_sketch::*;

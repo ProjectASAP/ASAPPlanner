@@ -93,11 +93,12 @@ pub(crate) fn finite_input(value: f64) -> Result<(), String> {
     }
 }
 
-/// The input rule of an exact accumulator of `kind`. A sum, count, min
-/// or max takes any value with PromQL's semantics, since a division by
-/// zero upstream gives one (`q / 0` is +Inf, `0 / 0` NaN): a sum that sees
-/// NaN, or +Inf and -Inf, is NaN; a count counts the value; min and max
-/// skip NaN unless every value is NaN. A stale marker is not a value
+/// The input rule of an exact accumulator of `kind`. A sum, count, min,
+/// max or sum of squared deviations takes any value with PromQL's
+/// semantics, since a division by zero upstream gives one (`q / 0` is +Inf,
+/// `0 / 0` NaN): a sum that sees NaN, or +Inf and -Inf, is NaN; a count
+/// counts the value; min and max skip NaN unless every value is NaN; a
+/// variance that sees NaN or an infinity is NaN. A stale marker is not a value
 /// ([`not_a_stale_marker`]). A counter's rate or increase needs finite
 /// samples ([`finite_input`]).
 pub(crate) fn exact_accumulator_input(
@@ -106,9 +107,11 @@ pub(crate) fn exact_accumulator_input(
 ) -> Result<(), String> {
     use planner_types::summary_type::ExactKind;
     match kind {
-        ExactKind::Sum | ExactKind::Count | ExactKind::Min | ExactKind::Max => {
-            not_a_stale_marker(value)
-        }
+        ExactKind::Sum
+        | ExactKind::Count
+        | ExactKind::Min
+        | ExactKind::Max
+        | ExactKind::SumOfSquaredDeviations => not_a_stale_marker(value),
         ExactKind::Counter | ExactKind::IRate => finite_input(value),
     }
 }
