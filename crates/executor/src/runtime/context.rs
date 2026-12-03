@@ -124,10 +124,11 @@ impl RunContext {
     pub fn parallel_tasks(&self) -> usize {
         self.control.parallel_tasks.get()
     }
-    #[allow(dead_code)]
     pub(crate) fn count_parallel_tasks(&self, tasks: usize) {
         let control = &self.control;
-        control.parallel_tasks.set(control.parallel_tasks.get() + tasks);
+        control
+            .parallel_tasks
+            .set(control.parallel_tasks.get() + tasks);
     }
     /// This run's context, evaluated at `evaluation_time_ms` instead: the
     /// same limits, cancellation, query range and `max_out_of_order_ms`.
