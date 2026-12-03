@@ -148,6 +148,12 @@ pub struct OperatorCost {
     /// per-group output row as a 360th of it per state; at 5 states per
     /// group that row is under-charged.
     pub ns_per_unit: f64,
+    /// For a `Scan`: CPU nanoseconds per series it visits in one
+    /// computation, beside `ns_per_unit` per sample: a store holding raw
+    /// rows by series finds and decodes each series it reads once per
+    /// read. Default 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ns_per_series: f64,
     /// CPU nanoseconds per computation of the node, whatever its units:
     /// per evaluation at query time, per second of arriving rows at
     /// ingestion time. Default 0.
@@ -203,6 +209,8 @@ pub enum StateFamily<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UnitPrice {
     pub ns_per_unit: f64,
+    /// CPU ns per series a scan visits (`OperatorCost::ns_per_series`).
+    pub ns_per_series: f64,
     pub ns_per_invocation: f64,
     pub memory_bytes_per_state: Option<f64>,
     /// File bytes per state's row (`OperatorCost::stored_bytes_per_state`).
@@ -319,6 +327,7 @@ pub fn lookup_at_scale(
             let mix = |a: f64, b: f64| a + (b - a) * at;
             Some(UnitPrice {
                 ns_per_unit: mix(low.ns_per_unit, high.ns_per_unit),
+                ns_per_series: mix(low.ns_per_series, high.ns_per_series),
                 ns_per_invocation: mix(low.ns_per_invocation, high.ns_per_invocation),
                 memory_bytes_per_state: low
                     .memory_bytes_per_state
@@ -377,6 +386,7 @@ fn at_series_count(entries: &[&OperatorCost], series: Option<u64>) -> Option<Uni
             let (low, high) = (price_of(low), price_of(high));
             Some(UnitPrice {
                 ns_per_unit: mix(low.ns_per_unit, high.ns_per_unit),
+                ns_per_series: mix(low.ns_per_series, high.ns_per_series),
                 ns_per_invocation: mix(low.ns_per_invocation, high.ns_per_invocation),
                 memory_bytes_per_state: low
                     .memory_bytes_per_state
@@ -447,6 +457,7 @@ pub(crate) fn aggregate_lookup(
     }
     let mut total = UnitPrice {
         ns_per_unit: 0.0,
+        ns_per_series: 0.0,
         ns_per_invocation: 0.0,
         memory_bytes_per_state: None,
         stored_bytes_per_state: None,
@@ -482,6 +493,7 @@ pub(crate) fn aggregate_lookup(
 fn price_of(entry: &OperatorCost) -> UnitPrice {
     UnitPrice {
         ns_per_unit: entry.ns_per_unit,
+        ns_per_series: entry.ns_per_series,
         ns_per_invocation: entry.ns_per_invocation,
         memory_bytes_per_state: entry.memory_bytes_per_state,
         stored_bytes_per_state: entry.stored_bytes_per_state,
