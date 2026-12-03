@@ -5,15 +5,19 @@
 
 use std::collections::BTreeMap;
 
-use asap_frontend_sil::{HolePosition, Intent, IntentGroupLatencyBound, IntentQuery, SilError};
+use asap_frontend_sil::{
+    sql_without_order_by_and_limit, HolePosition, Intent, IntentGroupLatencyBound, IntentQuery,
+    SilError,
+};
 use asap_frontend_sql::lower_sql;
 use asap_stage0_memo::memo_of_queries;
 use asap_types::accuracy::AccuracyTarget;
 use asap_types::deployment_capabilities::{CandidateDescription, CandidateExclusion};
+use asap_types::ir::operator::AggIntent;
 use asap_types::ir::properties::ExecutionTiming;
 use asap_types::ir::scalar::expr_ir::ScalarValue;
 use asap_types::ir::schema::{DataType, FieldDataType};
-use asap_types::ir::QueryRoot;
+use asap_types::ir::{NonASAPOp, OperatorNode, QueryRoot, ScalarExpr};
 use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_types::stages::{Lifetime, PhysicalProperties};
 use asap_types::workload::{
@@ -132,8 +136,9 @@ pub struct VariableDependency {
     pub upstream_query_id: String,
     /// The column of the upstream's result, as the executor returns it
     /// (`output_schema` of its plan root), that binds the variable: found
-    /// by the select item's name, since a plan may reorder columns (SQL's
-    /// `ORDER BY c DESC LIMIT 10` is a top-k returning `[topk_10, host]`).
+    /// by the select item's name, since a plan may reorder and rename
+    /// columns (SQL's `ORDER BY c DESC LIMIT 10` is a top-k returning
+    /// `[topk_10, host]`, a computed key named by its expression).
     pub output_position: usize,
 }
 
@@ -202,8 +207,10 @@ pub enum IntentError {
     /// Planning failed.
     #[error(transparent)]
     Plan(#[from] PlanError),
-    /// Unsupported: the plan's result has no column named as the binder's
-    /// select item, nor the select list's columns in order.
+    /// Unsupported: no one column of the plan's result can be shown to hold
+    /// the binder's select item (an unnamed item in a select list of more
+    /// than one, or a name found in no column or in several). Never bound
+    /// by select position.
     #[error("query {query_id}: no result column binds ${variable}; name it with AS")]
     BindingColumnNotFound { query_id: String, variable: String },
     /// Internal bug: the plan holds none of a slot's placeholders.
@@ -386,23 +393,28 @@ pub async fn lower_intents(
                         .ok()
                         .and_then(|memo| memo.queries()[0].number_of_values_per_query_evaluation);
                 let names = query.result_column_names();
+                // A top-k result keeps no select aliases; the query unranked
+                // (same select list over the same inner aggregate) gives them.
+                let unranked = match top_k_parts(&root) {
+                    Some(_) => lower_sql(&sql_without_order_by_and_limit(&sql), catalog)
+                        .await
+                        .ok(),
+                    None => None,
+                };
                 let fields = &root.schema.fields;
                 for (select_position, variable) in query.output_variables.iter().enumerate() {
                     let Some(variable) = variable else { continue };
-                    // Its column in the plan's result: by its output name (a
-                    // top-k returns its value first), else by position when
-                    // the result has the select list's columns.
-                    let by_name = names
-                        .get(select_position)
-                        .cloned()
-                        .flatten()
-                        .and_then(|name| fields.iter().position(|f| f.name == name));
-                    let output_position = by_name
-                        .or((fields.len() == names.len()).then_some(select_position))
-                        .ok_or_else(|| IntentError::BindingColumnNotFound {
-                            query_id: query_id.clone(),
-                            variable: variable.clone(),
-                        })?;
+                    let output_position = match names.get(select_position).cloned().flatten() {
+                        Some(name) => binder_column(&root, unranked.as_deref(), &name),
+                        // An unnamed item is bound only when it is the one
+                        // column of a one-item select list (`SELECT max(x)`).
+                        None => (names.len() == 1 && fields.len() == 1 && unranked.is_none())
+                            .then_some(0),
+                    }
+                    .ok_or_else(|| IntentError::BindingColumnNotFound {
+                        query_id: query_id.clone(),
+                        variable: variable.clone(),
+                    })?;
                     binders.insert(
                         variable.clone(),
                         BinderFacts {
@@ -512,6 +524,91 @@ pub async fn lower_intents(
         intent_rounds,
         hole_exclusions,
     })
+}
+
+/// The index of the ranked value column of a top-k result and the
+/// aggregate it ranks, when `root` is one (SQL `ORDER BY agg DESC LIMIT k`
+/// over a grouped aggregate): its columns are the ranking's partition keys,
+/// the ranked value, then the inner aggregate's keys.
+fn top_k_parts(root: &OperatorNode) -> Option<(usize, &OperatorNode)> {
+    match root.non_asap()? {
+        NonASAPOp::Aggregate {
+            reduction,
+            measures,
+            child,
+            ..
+        } if matches!(measures.as_slice(), [AggIntent::TopK { .. }]) => Some((
+            reduction.group_keys().map_or(0, |keys| keys.keys().len()),
+            child,
+        )),
+        _ => None,
+    }
+}
+
+/// The one column of `root`'s result named `name`; `None` when none or
+/// several are.
+fn unique_column(root: &OperatorNode, name: &str) -> Option<usize> {
+    let mut matches = root
+        .schema
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| field.name == name);
+    let (position, _) = matches.next()?;
+    matches.next().is_none().then_some(position)
+}
+
+/// The column of `root`'s result that holds the select item named `name`;
+/// `None` (the binder is refused) unless exactly one column does. A plan
+/// that is not a top-k keeps the select list's names. A top-k does not
+/// (its key columns are named by the inner aggregate's input): the item is
+/// found in `unranked` (the query without ORDER BY / LIMIT, whose select
+/// list reads the same inner aggregate), traced to that aggregate's column,
+/// and that column found in the top-k's result: a key by its name, the
+/// ranked measure as the ranked value.
+fn binder_column(
+    root: &OperatorNode,
+    unranked: Option<&OperatorNode>,
+    name: &str,
+) -> Option<usize> {
+    let Some((ranked_value, inner)) = top_k_parts(root) else {
+        return unique_column(root, name);
+    };
+    let unranked = unranked?;
+    let item = unique_column(unranked, name)?;
+    let (aggregate, column) = match unranked.non_asap()? {
+        NonASAPOp::Project { cols, child, .. } => match cols.get(item)?.expr {
+            ScalarExpr::Column(column) => (child.as_ref(), column),
+            _ => return None,
+        },
+        NonASAPOp::Aggregate { .. } => (unranked, item),
+        _ => return None,
+    };
+    let names = |node: &OperatorNode| -> Vec<String> {
+        node.schema.fields.iter().map(|f| f.name.clone()).collect()
+    };
+    if names(aggregate) != names(inner) {
+        return None;
+    }
+    let keys = match inner.non_asap()? {
+        NonASAPOp::Aggregate { reduction, .. } => {
+            reduction.group_keys().map_or(0, |keys| keys.keys().len())
+        }
+        _ => return None,
+    };
+    if column >= keys {
+        // The one measure past the keys is the ranked one.
+        return (column == keys).then_some(ranked_value);
+    }
+    let key_name = &inner.schema.fields[column].name;
+    let mut matches = root
+        .schema
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(position, field)| *position != ranked_value && &field.name == key_name);
+    let (position, _) = matches.next()?;
+    matches.next().is_none().then_some(position)
 }
 
 /// A query every `interval_ms` at phase 0, known in advance, requested at

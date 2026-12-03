@@ -896,6 +896,15 @@ async fn binder_of_an_aliased_computed_key_in_a_top_k() {
     .await
     .unwrap();
     assert_eq!(bound_position(&lowered, "q2", "P"), 1);
+    // The network workload's spelling, a cast key, binds the same column.
+    let cast = lowered_packets(&format!(
+        "q1: ($P, _) := SELECT CAST(src_ip / 256 AS BIGINT) AS p24, sum(bytes) AS b FROM packets
+             GROUP BY p24 ORDER BY b DESC LIMIT 5 REQUIRE EXACT;
+         {Q2_PACKETS_OF_P}"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(bound_position(&cast, "q2", "P"), 1);
     let slot = &round_query(&lowered, "q2").bind_slots[0];
     assert!(
         matches!(slot.placeholder_values[0], ScalarValue::Int64(_)),
