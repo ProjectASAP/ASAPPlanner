@@ -24,9 +24,9 @@ use crate::node::analytical::{
 };
 use crate::node::cost_terms::{CostConstant, NodeCostTerms};
 use crate::node::operations_per_unit::{
-    chain_emit_terms_per_state, estimate_terms_per_group, hash_aggregate_terms_per_row,
-    merge_output_terms, merge_terms_per_state, pass_through_merge_terms, state_allocation_terms,
-    update_terms_per_row, StateLastWrittenBy,
+    chain_emit_terms_per_state, estimate_terms_per_group, filter_terms_per_row,
+    hash_aggregate_terms_per_row, merge_output_terms, merge_terms_per_state,
+    pass_through_merge_terms, state_allocation_terms, update_terms_per_row, StateLastWrittenBy,
 };
 use crate::node::operator_statistics::{
     EdgeStatistics, OperatorStatistics, PartitionStatistics, UnaryEdgeStatistics,
@@ -1277,7 +1277,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     };
     let (out, estimate, detail) = match &node.payload {
         Payload::NonASAP(operator) => match operator {
-            NonASAPOp::Scan { source, .. } => {
+            NonASAPOp::Scan {
+                source, predicates, ..
+            } => {
                 // At ingestion time, one second of arriving rows; at
                 // query time, the arriving rows of the window read above
                 // it, at most the rows the source holds (all of them
@@ -1329,6 +1331,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     true => rows.max(1),
                     false => selected_rows,
                 })?;
+                // Its predicates are evaluated on each row it reads.
                 let estimate = estimate_operator_with_terms(
                     PhysicalOperator::Scan,
                     OperatorStatistics::Scan {
@@ -1339,7 +1342,17 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         },
                         source_read_bytes: out.bytes,
                     },
-                );
+                )
+                .map(|(estimate, terms)| {
+                    charged(
+                        terms.plus_terms(
+                            &filter_terms_per_row(predicates.iter().map(|p| &p.0))
+                                .times(out.rows as f64),
+                        ),
+                        estimate.peak_memory_bytes(),
+                        estimate.scan_bytes(),
+                    )
+                });
                 // Raw data materialized at ingestion time: its consumers
                 // read the rows it retains, not one second of them.
                 let out = match raw_rows_materialized_at_ingestion {
@@ -1807,7 +1820,18 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                             promql: None,
                         },
                     },
-                );
+                )
+                .map(|(estimate, terms)| {
+                    if let NonASAPOp::Filter { pred, .. } = operator {
+                        charged(
+                            filter_terms_per_row([&pred.0]).times(input.rows as f64),
+                            estimate.peak_memory_bytes(),
+                            estimate.scan_bytes(),
+                        )
+                    } else {
+                        (estimate, terms)
+                    }
+                });
                 // Over states (one per key and window) it keeps its
                 // values' share of them, however many rows each folds; over
                 // rows, its rows' share.
