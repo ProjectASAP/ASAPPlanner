@@ -477,7 +477,11 @@ fn a_literal_in_list_shrinks_its_ingestion_time_state() {
 
 /// E6 (anchor). Without `host` declared, an IN-list on it keeps every row:
 /// mode 2, full intent and plain literal SQL cost exactly today's
-/// 177.9132, 169.2572 and 140.9361 per second.
+/// 192.9132, 149.6450 and 125.8274 per second (177.9132, 169.2572 and
+/// 140.9361 before the cost calibration: q2's scan now evaluates its
+/// 10-value IN-list on each of its 6,000,000 rows, +15.0 per second, and a
+/// chain over `auth` keeps and emits states only for the groups its 10 s
+/// windows reach, 63% of them).
 #[test]
 fn an_undeclared_label_reproduces_todays_costs() {
     let rounded = |cost: f64| (cost * 1e4).round() / 1e4;
@@ -485,17 +489,17 @@ fn an_undeclared_label_reproduces_todays_costs() {
         &workload(10, Values::Placeholders, false, false),
         &capabilities(Values::Placeholders, true, &[]),
     );
-    assert_eq!(rounded(mode2.cost_per_second), 177.9132);
+    assert_eq!(rounded(mode2.cost_per_second), 192.9132);
     let lightcone = plan(
         &workload(10, Values::Placeholders, true, false),
         &capabilities(Values::Placeholders, true, &[]),
     );
-    assert_eq!(rounded(lightcone.cost_per_second), 169.2572);
+    assert_eq!(rounded(lightcone.cost_per_second), 149.645);
     let literal = plan(
         &workload(10, Values::Literals, false, false),
         &capabilities(Values::Literals, false, &[]),
     );
-    assert_eq!(rounded(literal.cost_per_second), 140.9361);
+    assert_eq!(rounded(literal.cost_per_second), 125.8274);
 }
 
 /// `sum(rate(m{job="a"}[5m]))` once, `m` 1,000 series every 15 s holding

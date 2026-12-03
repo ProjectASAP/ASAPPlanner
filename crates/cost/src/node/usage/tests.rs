@@ -5569,8 +5569,11 @@ fn more_values_than_the_column_takes_keep_every_row() {
 }
 
 /// U13 (anchor). Without `host` in `distinct_values_per_label`, an IN-list
-/// on it keeps every row: a filter, a query-time scan and a grouping cost
-/// what they cost without the predicate.
+/// on it keeps every row: a filter, a query-time scan and a grouping see
+/// what they see without the predicate, and cost that plus evaluating it,
+/// 10 compared values per row read
+/// (`FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE`; a scan's predicates
+/// also `FILTER_OPERATIONS_PER_ROW`).
 #[test]
 fn an_undeclared_column_keeps_every_row() {
     let settings = CostInputs::default();
@@ -5594,7 +5597,16 @@ fn an_undeclared_column_keeps_every_row() {
         selected.output_facts.statistics,
         every.output_facts.statistics
     );
-    assert_eq!(selected.cost.cost_per_second, every.cost.cost_per_second);
+    use crate::node::operations_per_unit::{
+        FILTER_OPERATIONS_PER_ROW, FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE,
+    };
+    let cost_per_op = crate::ResourceUnitCost::illustrative().cost_per_cpu_op;
+    assert_close(
+        selected.cost.cost_per_second.unwrap() - every.cost.cost_per_second.unwrap(),
+        100_000.0 * 10.0 * FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE * cost_per_op,
+        1e-6,
+        "the filter's compared values",
+    );
     let scan = |predicates| {
         let scan = auth_scan(predicates, ExecutionTiming::QueryTime);
         let usage = node_resource_usage_and_cost(
@@ -5610,10 +5622,20 @@ fn an_undeclared_column_keeps_every_row() {
         (
             usage.output_facts.statistics,
             usage.output_facts.raw_rows_per_ms,
-            usage.cost.cost_per_second,
+            usage.cost.cost_per_second.unwrap(),
         )
     };
-    assert_eq!(scan(vec![in_list(HOST, "h", 10)]), scan(vec![]));
+    let (selected_rows, selected_rate, selected_cost) = scan(vec![in_list(HOST, "h", 10)]);
+    let (every_rows, every_rate, every_cost) = scan(vec![]);
+    assert_eq!((selected_rows, selected_rate), (every_rows, every_rate));
+    assert_close(
+        selected_cost - every_cost,
+        6_000_000.0
+            * (FILTER_OPERATIONS_PER_ROW + 10.0 * FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE)
+            * cost_per_op,
+        1e-6,
+        "the scan's predicate",
+    );
 }
 
 /// U14 (anchor, Q3). Only `In` constraints have a share: `host NOT IN
