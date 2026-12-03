@@ -16,6 +16,7 @@ use asap_planner::{PlanningModels, SqlCatalog};
 use asap_types::accuracy::{AccuracyMetric, AccuracyTarget};
 use asap_types::ir::properties::selection::{constraint_of, Constraint};
 use asap_types::ir::properties::ExecutionTiming;
+use asap_types::ir::scalar::expr_ir::ScalarValue;
 use asap_types::ir::schema::{DataType, Field, Schema};
 use asap_types::ir::{NonASAPOp, Operator, OperatorNode};
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAG;
@@ -845,5 +846,108 @@ async fn trigger_rate_lowers_the_dependents_cost() {
         "{} < {}",
         cost(&sampled_report),
         cost(&every_round_report)
+    );
+}
+
+// ---- Binder column resolution ----
+
+/// `packets`: the table schema plus an Int64 `src_ip`.
+fn packets_catalog() -> SqlCatalog {
+    let mut fields = table_schema().fields.clone();
+    fields.push(Field::plain("src_ip", DataType::Int64, false));
+    catalog().with_table("packets", Schema::with_time_index(fields, 0, vec![]))
+}
+
+async fn lowered_packets(queries: &str) -> Result<LoweredIntents, IntentError> {
+    let intents = parse_intents(&intent_text(queries)).expect("a well-formed intent");
+    lower_intents(
+        &intents,
+        &packets_catalog(),
+        &data(300, 1000, 1000.0),
+        &IntentPlanningOptions::default(),
+    )
+    .await
+}
+
+/// `variable`'s column in its binder's result, as q2's dependency names it.
+fn bound_position(lowered: &LoweredIntents, reader: &str, variable: &str) -> usize {
+    round_query(lowered, reader)
+        .depends_on
+        .iter()
+        .find(|d| d.variable == variable)
+        .unwrap_or_else(|| panic!("{reader} does not read ${variable}"))
+        .output_position
+}
+
+const Q2_PACKETS_OF_P: &str =
+    "q2: SELECT count(*) AS n FROM packets WHERE src_ip / 256 IN $P REQUIRE EXACT;";
+
+/// An aliased computed group key ranked by a top-k: the result is
+/// `[topk_5, <key>]` and the plan does not keep the alias, so `$P` is
+/// column 1 (the prefix), not column 0 (the byte sums), and its
+/// placeholders have the key's type (Int64).
+#[tokio::test]
+async fn binder_of_an_aliased_computed_key_in_a_top_k() {
+    let lowered = lowered_packets(&format!(
+        "q1: ($P, _) := SELECT src_ip / 256 AS p24, sum(bytes) AS b FROM packets
+             WHERE ts > $now - INTERVAL '10 minutes' GROUP BY p24 ORDER BY b DESC LIMIT 5 REQUIRE EXACT;
+         {Q2_PACKETS_OF_P}"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(bound_position(&lowered, "q2", "P"), 1);
+    let slot = &round_query(&lowered, "q2").bind_slots[0];
+    assert!(
+        matches!(slot.placeholder_values[0], ScalarValue::Int64(_)),
+        "{:?}",
+        slot.placeholder_values[0]
+    );
+}
+
+/// The same key ordered by the aggregate without a LIMIT (no top-k): the
+/// result keeps the select list, so `$P` is column 0 and `$B` column 1.
+#[tokio::test]
+async fn binder_of_an_aliased_computed_key_without_limit() {
+    let lowered = lowered_packets(&format!(
+        "q1: ($P, $B) := KEYS ~50 SELECT src_ip / 256 AS p24, sum(bytes) AS b FROM packets
+             GROUP BY p24 ORDER BY b DESC REQUIRE EXACT;
+         {Q2_PACKETS_OF_P}
+         q3: SELECT count(*) AS n FROM packets WHERE bytes IN $B REQUIRE EXACT;"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(bound_position(&lowered, "q2", "P"), 0);
+    assert_eq!(bound_position(&lowered, "q3", "B"), 1);
+}
+
+/// An aliased plain key and the ranked measure of a top-k: `$H` (host,
+/// aliased `h`) is column 1, `$C` (the ranked count) column 0.
+#[tokio::test]
+async fn binder_of_an_aliased_key_and_the_ranked_measure_in_a_top_k() {
+    let lowered = lowered_packets(
+        "q1: ($H, $C) := SELECT host AS h, count(*) AS c FROM flows
+             GROUP BY host ORDER BY c DESC LIMIT 5 REQUIRE EXACT;
+         q2: SELECT count(*) AS n FROM auth WHERE host IN $H REQUIRE EXACT;
+         q3: SELECT count(*) AS n FROM auth WHERE bytes IN $C REQUIRE EXACT;",
+    )
+    .await
+    .unwrap();
+    assert_eq!(bound_position(&lowered, "q2", "H"), 1);
+    assert_eq!(bound_position(&lowered, "q3", "C"), 0);
+}
+
+/// A binder whose column has no name (an unaliased expression) is refused
+/// rather than bound by select position.
+#[tokio::test]
+async fn binder_of_an_unnamed_expression_is_refused() {
+    let result = lowered_packets(&format!(
+        "q1: ($P, _) := KEYS ~50 SELECT src_ip / 256, sum(bytes) AS b FROM packets
+             GROUP BY src_ip / 256 REQUIRE EXACT;
+         {Q2_PACKETS_OF_P}"
+    ))
+    .await;
+    assert!(
+        matches!(result, Err(IntentError::BindingColumnNotFound { ref variable, .. }) if variable == "P"),
+        "{result:?}"
     );
 }
