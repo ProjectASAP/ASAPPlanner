@@ -288,6 +288,7 @@ fn parse_query(statement: &str, toks: &[Token]) -> Result<IntentQuery, QueryErro
         max_latency_ms,
         trigger_rate,
         declared_result_rows,
+        exclusive_choice: None,
     })
 }
 

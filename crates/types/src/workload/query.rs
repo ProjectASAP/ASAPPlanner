@@ -160,6 +160,7 @@ pub struct DemandEstimate {
 ///     interval: RepetitionInterval(10_000),
 ///     evaluation_phase: TimestampMs(0),
 ///     requested_fraction: None,
+///     exclusive_group: None,
 /// };
 /// let scheduled = RepeatedDemand::Scheduled(vec![
 ///     TimestampMs(100_000),
@@ -183,6 +184,16 @@ pub enum RepeatedDemand {
         /// fraction; the evaluation times (the grid) are unchanged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_fraction: Option<f64>,
+        /// The name of the exclusive choice this query is one alternative
+        /// of; `None`: none. At each evaluation time at most one query of
+        /// a choice is requested (an uncertain operator mined from
+        /// history: `count` or `distinct` or `quantile(0.99)`), each with
+        /// probability its `requested_fraction`, so a node several of them
+        /// read is computed at the sum of their fractions (at most 1),
+        /// not the largest. The queries of one choice share their interval
+        /// and phase, and their fractions add to at most 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exclusive_group: Option<String>,
     },
     Scheduled(Vec<TimestampMs>),
     EstimatedRate(DemandEstimate),
@@ -206,6 +217,7 @@ pub enum RepeatedDemand {
 ///         interval: RepetitionInterval(60_000),
 ///         evaluation_phase: TimestampMs(0),
 ///         requested_fraction: None,
+///         exclusive_group: None,
 ///     },
 /// );
 /// ```
@@ -388,6 +400,7 @@ pub struct BatchEntry {
 ///         interval: RepetitionInterval(10_000),
 ///         evaluation_phase: TimestampMs(0),
 ///         requested_fraction: None,
+///         exclusive_group: None,
 ///     },
 ///     requirements: QueryRequirements::default(),
 ///     predictability: Predictability::Predictable { known_at: None },
@@ -429,6 +442,7 @@ pub struct RepeatingEntry {
 ///             interval: RepetitionInterval(10_000),
 ///             evaluation_phase: TimestampMs(0),
 ///             requested_fraction: None,
+///             exclusive_group: None,
 ///         },
 ///     ),
 ///     range_evaluation: None,
@@ -708,7 +722,8 @@ mod tests {
             repeated(RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(10_000),
                 evaluation_phase: TimestampMs(0),
-                requested_fraction: None
+                requested_fraction: None,
+                exclusive_group: None,
             })
             .fixed_interval_ms(),
             Some(10_000)
@@ -717,7 +732,8 @@ mod tests {
             repeated(RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(60_000),
                 evaluation_phase: TimestampMs(5_000),
-                requested_fraction: None
+                requested_fraction: None,
+                exclusive_group: None,
             })
             .fixed_interval_ms(),
             Some(60_000)
@@ -726,7 +742,8 @@ mod tests {
             repeated(RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(0),
                 evaluation_phase: TimestampMs(0),
-                requested_fraction: None
+                requested_fraction: None,
+                exclusive_group: None,
             })
             .fixed_interval_ms(),
             None
@@ -795,6 +812,7 @@ mod tests {
                 interval: RepetitionInterval(0),
                 evaluation_phase: TimestampMs(0),
                 requested_fraction: None,
+                exclusive_group: None,
             },
             requirements: QueryRequirements::default(),
             predictability: Predictability::Predictable { known_at: None },
@@ -850,6 +868,7 @@ mod tests {
                 interval: RepetitionInterval(interval_ms),
                 evaluation_phase: TimestampMs(phase_ms),
                 requested_fraction: None,
+                exclusive_group: None,
             })
         };
         // Refreshes every 30 s at phase 0 and steps every 60 s: evaluations
@@ -955,6 +974,7 @@ mod tests {
                 interval: RepetitionInterval(10_000),
                 evaluation_phase: TimestampMs(0),
                 requested_fraction: None,
+                exclusive_group: None,
             },
             requirements: QueryRequirements::default(),
             predictability: Predictability::Predictable { known_at: None },
@@ -1065,6 +1085,7 @@ mod tests {
             interval: RepetitionInterval(10_000),
             evaluation_phase: TimestampMs(0),
             requested_fraction: Some(0.1),
+            exclusive_group: None,
         });
         assert_eq!(sampled.fixed_interval_ms(), Some(10_000));
         assert_eq!(sampled.evaluation_grid_ms(None), Some(10_000));
@@ -1072,6 +1093,7 @@ mod tests {
             interval: RepetitionInterval(10_000),
             evaluation_phase: TimestampMs(0),
             requested_fraction: None,
+            exclusive_group: None,
         };
         assert_eq!(
             serde_json::to_value(&every).unwrap(),
@@ -1087,6 +1109,69 @@ mod tests {
         ));
     }
 
+    /// An exclusive choice's marker reads and writes in a fixed interval's
+    /// JSON, left out when `None`.
+    #[test]
+    fn exclusive_group_reads_and_writes_in_the_json() {
+        let json = serde_json::json!({"fixed_interval_at": {
+            "interval": 10_000, "evaluation_phase": 0,
+            "requested_fraction": 0.3, "exclusive_group": "q1"}});
+        let read: RepeatedDemand = serde_json::from_value(json.clone()).unwrap();
+        assert!(matches!(
+            &read,
+            RepeatedDemand::FixedIntervalAt { exclusive_group: Some(group), .. } if group == "q1"
+        ));
+        assert_eq!(serde_json::to_value(&read).unwrap(), json);
+    }
+
+    /// The alternatives of one exclusive choice: refused when their
+    /// fractions add to more than 1 (an omitted fraction is 1) or when
+    /// they are on different intervals or phases; accepted otherwise.
+    #[test]
+    fn an_exclusive_choice_is_refused_above_one_or_across_schedules() {
+        let alternative = |interval: u32, phase: u64, fraction: Option<f64>| RepeatingEntry {
+            query: Query("alternative".into()),
+            demand: RepeatedDemand::FixedIntervalAt {
+                interval: RepetitionInterval(interval),
+                evaluation_phase: TimestampMs(phase),
+                requested_fraction: fraction,
+                exclusive_group: Some("q1".into()),
+            },
+            requirements: QueryRequirements::default(),
+            predictability: Predictability::Unknown,
+            range_evaluation: None,
+        };
+        let validate = |entries: Vec<RepeatingEntry>| {
+            let mut workload = base_workload();
+            workload.repeating_queries = Some(entries);
+            workload.validate()
+        };
+        assert_eq!(
+            validate(vec![
+                alternative(10_000, 0, Some(0.4)),
+                alternative(10_000, 0, Some(0.6)),
+            ]),
+            Ok(())
+        );
+        for refused in [
+            vec![
+                alternative(10_000, 0, Some(0.6)),
+                alternative(10_000, 0, Some(0.6)),
+            ],
+            vec![alternative(10_000, 0, None), alternative(10_000, 0, Some(0.1))],
+            vec![
+                alternative(10_000, 0, Some(0.4)),
+                alternative(60_000, 0, Some(0.6)),
+            ],
+            vec![
+                alternative(10_000, 0, Some(0.4)),
+                alternative(10_000, 5_000, Some(0.6)),
+            ],
+        ] {
+            assert!(validate(refused.clone()).is_err(), "{refused:?}");
+        }
+    }
+
     /// K3: a requested fraction outside (0, 1] is refused.
     #[test]
     fn requested_fraction_out_of_range_is_refused() {
@@ -1098,6 +1183,7 @@ mod tests {
                     interval: RepetitionInterval(10_000),
                     evaluation_phase: TimestampMs(0),
                     requested_fraction: Some(fraction),
+                    exclusive_group: None,
                 },
                 requirements: QueryRequirements::default(),
                 predictability: Predictability::Unknown,
@@ -1135,6 +1221,7 @@ mod tests {
                 interval: RepetitionInterval(interval_ms),
                 evaluation_phase: TimestampMs(0),
                 requested_fraction: None,
+                exclusive_group: None,
             })
         };
         let dashboard = entry(every(15_000), Some(hour_at_15s));

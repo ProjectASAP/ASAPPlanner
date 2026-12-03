@@ -162,6 +162,7 @@ fn every(interval_ms: u32) -> QueryWorkloadEntry {
             interval: RepetitionInterval(interval_ms),
             evaluation_phase: TimestampMs(0),
             requested_fraction: None,
+            exclusive_group: None,
         }),
         range_evaluation: None,
     }

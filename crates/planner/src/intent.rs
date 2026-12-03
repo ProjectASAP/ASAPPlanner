@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use asap_frontend_sil::{
-    sql_without_order_by_and_limit, HolePosition, Intent, IntentGroupLatencyBound, IntentQuery,
-    SilError,
+    sql_without_order_by_and_limit, ExclusiveChoice, HolePosition, Intent,
+    IntentGroupLatencyBound, IntentQuery, SilError,
 };
 use asap_frontend_sql::lower_sql;
 use asap_stage0_memo::memo_of_queries;
@@ -126,6 +126,10 @@ pub struct IntentRoundQuery {
     pub skip_if_empty: bool,
     pub accuracy: AccuracyTarget,
     pub max_latency_ms: Option<f64>,
+    /// The weighted choice it is one alternative of; `None` for a query
+    /// without a choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_choice: Option<ExclusiveChoice>,
 }
 
 /// A variable a query reads and where it comes from.
@@ -454,6 +458,7 @@ pub async fn lower_intents(
                 rate: own_rate,
                 accuracy: query.accuracy.clone(),
                 max_latency_ms: query.max_latency_ms,
+                exclusive_choice: None,
             });
         }
         for bound in &intent.group_latency_bounds {
@@ -625,6 +630,7 @@ fn repeating_entry(
             interval: RepetitionInterval(interval_ms),
             evaluation_phase: TimestampMs(0),
             requested_fraction,
+            exclusive_group: None,
         },
         requirements,
         predictability: Predictability::Predictable { known_at: None },

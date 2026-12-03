@@ -24,6 +24,7 @@ mod promql_binary;
 mod promql_values;
 mod raw_scan;
 mod sql_relational_operators;
+mod streamed_copies;
 mod state_column_updater;
 mod stored_tumbling_window_memory_limit;
 mod summary_projection;

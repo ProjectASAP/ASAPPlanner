@@ -191,6 +191,7 @@ mod tests {
                         interval: RepetitionInterval(10_000),
                         evaluation_phase: TimestampMs(0),
                         requested_fraction: None,
+                        exclusive_group: None,
                     },
                     requirements: QueryRequirements {
                         accuracy: AccuracyTarget::max_error(0.01).failure_probability(0.001),

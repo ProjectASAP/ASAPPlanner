@@ -88,6 +88,7 @@ pub fn schedule_groups<'r>(
                 interval,
                 evaluation_phase,
                 requested_fraction,
+                ..
             }) => {
                 if interval.0 == 0 {
                     return Err(AnalyticalCostError::InvalidRecurrence);
