@@ -505,3 +505,186 @@ fn rejects_when() {
         other => panic!("{other:?}"),
     }
 }
+
+/// The alternatives' (query id, probability, SQL) of `intent`'s queries.
+fn alternatives(intent: &Intent) -> Vec<(String, f64, String)> {
+    intent
+        .queries
+        .iter()
+        .map(|q| {
+            let choice = q.exclusive_choice.as_ref().expect("an alternative");
+            assert_eq!(
+                q.query_id,
+                format!("{}#{}", choice.choice_query_id, choice.alternative_index)
+            );
+            (
+                q.query_id.clone(),
+                choice.probability,
+                q.sql_template.clone(),
+            )
+        })
+        .collect()
+}
+
+/// An aggregate choice `{count: 0.4, approx_distinct: 0.6}(dst)` is two
+/// alternative queries `q1#0` and `q1#1`, the choice replaced by each
+/// alternative, each with its probability and the query's requirements.
+#[test]
+fn an_aggregate_choice_lowers_to_one_query_per_alternative() {
+    let intent = one(&intent(
+        "q1: SELECT host, {count: 0.4, approx_distinct: 0.6}(dst) AS v FROM flows GROUP BY host
+             REQUIRE ERROR rel <= 0.05 DELTA 0.01, LATENCY <= 50ms;",
+    ));
+    assert_eq!(
+        alternatives(&intent),
+        [
+            (
+                "q1#0".to_string(),
+                0.4,
+                "SELECT host, count(dst) AS v FROM flows GROUP BY host".to_string()
+            ),
+            (
+                "q1#1".to_string(),
+                0.6,
+                "SELECT host, approx_distinct(dst) AS v FROM flows GROUP BY host".to_string()
+            ),
+        ]
+    );
+    for query in &intent.queries {
+        assert_eq!(
+            query.exclusive_choice.as_ref().unwrap().choice_query_id,
+            "q1"
+        );
+        assert_eq!(query.max_latency_ms, Some(50.0));
+        assert_eq!(
+            query.accuracy,
+            AccuracyTarget::max_error(0.05)
+                .failure_probability(0.01)
+                .accuracy_metric(AccuracyMetric::Relative)
+        );
+    }
+}
+
+/// A choice in a constant position (`{0.5: 0.3, 0.99: 0.7}`), an
+/// alternative with commas inside parentheses, and a second choice in one
+/// query: every combination, its probability the product.
+#[test]
+fn constant_choices_combine_and_alternatives_may_hold_commas() {
+    let intent = one(&intent(
+        "q1: SELECT host, approx_percentile_cont(bytes, {0.5: 0.3, 0.99: 0.7}) AS v FROM flows
+             WHERE ts > $now - {INTERVAL '1 minute': 0.5, INTERVAL '1 hour': 0.5} GROUP BY host
+             REQUIRE EXACT;
+         q2: SELECT {count(DISTINCT dst): 0.25, approx_percentile_cont(bytes, 0.9): 0.75} FROM flows
+             REQUIRE EXACT;",
+    ));
+    let got = alternatives(&intent);
+    assert_eq!(got.len(), 6);
+    let q1: Vec<_> = got
+        .iter()
+        .filter(|(id, ..)| id.starts_with("q1#"))
+        .collect();
+    let probabilities: Vec<f64> = q1.iter().map(|(_, p, _)| *p).collect();
+    assert_eq!(probabilities, [0.15, 0.15, 0.35, 0.35]);
+    assert!(
+        q1[0].2.contains("approx_percentile_cont(bytes, 0.5)"),
+        "{}",
+        q1[0].2
+    );
+    assert!(
+        q1[0].2.contains("$now - INTERVAL '1 minute'"),
+        "{}",
+        q1[0].2
+    );
+    assert!(q1[1].2.contains("$now - INTERVAL '1 hour'"), "{}", q1[1].2);
+    assert!(
+        q1[2].2.contains("approx_percentile_cont(bytes, 0.99)"),
+        "{}",
+        q1[2].2
+    );
+    let q2: Vec<_> = got
+        .iter()
+        .filter(|(id, ..)| id.starts_with("q2#"))
+        .collect();
+    assert_eq!(q2[0].2, "SELECT count(DISTINCT dst) FROM flows");
+    assert_eq!(
+        q2[1].2,
+        "SELECT approx_percentile_cont(bytes, 0.9) FROM flows"
+    );
+}
+
+/// An alternative with probability 0 is never asked and not planned; a
+/// choice with one alternative left is still marked.
+#[test]
+fn an_alternative_never_asked_is_dropped() {
+    let intent = one(&intent(
+        "q1: SELECT {count: 0, sum: 1}(bytes) FROM flows REQUIRE EXACT;",
+    ));
+    assert_eq!(
+        alternatives(&intent),
+        [(
+            "q1#0".to_string(),
+            1.0,
+            "SELECT sum(bytes) FROM flows".to_string()
+        )]
+    );
+}
+
+/// A dependent query may carry a choice: each alternative reads the
+/// variable and keeps the query's trigger rate.
+#[test]
+fn a_dependent_query_may_carry_a_choice() {
+    let intent = one(&intent(
+        "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows GROUP BY host ORDER BY c DESC LIMIT 5 REQUIRE EXACT;
+         q2: WITH RATE 0.5 SELECT {count: 0.5, sum: 0.5}(bytes) FROM auth WHERE host IN $Y REQUIRE EXACT;",
+    ));
+    let dependents: Vec<_> = intent
+        .queries
+        .iter()
+        .filter(|q| q.query_id.starts_with("q2#"))
+        .collect();
+    assert_eq!(dependents.len(), 2);
+    for query in dependents {
+        assert_eq!(query.trigger_rate, 0.5);
+        assert_eq!(query.input_variables(), ["Y"]);
+        assert_eq!(query.holes.len(), 1);
+    }
+}
+
+/// Refused: probabilities adding to more than 1, a probability that is
+/// not a number in [0, 1], no alternative asked, a choice in a query that
+/// binds variables (which alternative's result would bind them), and a
+/// group over a query with a choice (only one alternative runs a round).
+#[test]
+fn ill_formed_choices_are_refused() {
+    for text in [
+        "q1: SELECT {count: 0.6, sum: 0.6}(bytes) FROM flows REQUIRE EXACT;",
+        "q1: SELECT {count: 1.5}(bytes) FROM flows REQUIRE EXACT;",
+        "q1: SELECT {count: -0.5, sum: 0.5}(bytes) FROM flows REQUIRE EXACT;",
+        "q1: SELECT {count: 0}(bytes) FROM flows REQUIRE EXACT;",
+        "q1: ($Y) := SELECT {max: 0.5, min: 0.5}(host) AS h FROM flows REQUIRE EXACT;",
+    ] {
+        assert!(
+            matches!(error(&intent(text)), SilError::InvalidChoice { .. }),
+            "{text}: {:?}",
+            parse_intents(&intent(text))
+        );
+    }
+    for text in [
+        "q1: SELECT {count 0.5, sum: 0.5}(bytes) FROM flows REQUIRE EXACT;",
+        "q1: SELECT {count: 0.5, sum: 0.5(bytes) FROM flows REQUIRE EXACT;",
+    ] {
+        assert!(
+            matches!(error(&intent(text)), SilError::Syntax { .. }),
+            "{text}: {:?}",
+            parse_intents(&intent(text))
+        );
+    }
+    assert!(matches!(
+        error(&intent(
+            "q1: SELECT {count: 0.5, sum: 0.5}(bytes) FROM flows REQUIRE EXACT;
+             q2: SELECT count(*) FROM auth REQUIRE EXACT;
+             GROUP (q1, q2) LATENCY <= 10ms;"
+        )),
+        SilError::InvalidGroup { .. }
+    ));
+}
