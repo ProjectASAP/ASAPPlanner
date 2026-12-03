@@ -2158,13 +2158,24 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 )
             };
             // Each input's states per group, every one folding its rows.
+            // A regrouping merge keeping each window's groups (by all the
+            // windows' keys, as below a key filter) merges one state per
+            // window into each: its input's windows, exact, as the merge of
+            // the unfiltered windows does (the filter rounds its states).
             let merged_input_rows = StateInputRows::merged(producers.iter().map(|producer| {
-                producer.output_facts.state_input_rows.map(|rows| {
-                    (
-                        rows,
-                        producer.output_facts.statistics.rows as f64 / group_count.max(1) as f64,
-                    )
-                })
+                let rows = producer.output_facts.statistics.rows as f64;
+                let windows = producer.output_facts.tumbling_windows;
+                let states_per_group = match group_by.is_some()
+                    && windows > 1.0
+                    && (rows / windows).round() as u64 == group_count
+                {
+                    true => windows,
+                    false => rows / group_count.max(1) as f64,
+                };
+                producer
+                    .output_facts
+                    .state_input_rows
+                    .map(|input_rows| (input_rows, states_per_group))
             }));
             built_state_input_rows = merged_input_rows;
             // A merge target receives its inputs' states: priced open.

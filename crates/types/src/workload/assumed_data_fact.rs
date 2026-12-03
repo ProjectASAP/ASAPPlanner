@@ -50,10 +50,11 @@ pub enum DataFactAssumption {
     /// order, a counter at 100 after 120 looks like a reset and adds 100
     /// to an `increase`), or ingestion may reject the sample and fail.
     InOrderArrival,
-    /// The sources declare no per-value row counts for `column`, so an
-    /// IN-list keeping k of its N declared values is costed as keeping
-    /// k/N of the rows. A binding chosen by a top-k selects heavy values,
-    /// which hold more. Cost only.
+    /// The sources declare no skew for `column`
+    /// (`SourceFacts::zipf_exponent_per_label`), so an IN-list keeping k of
+    /// its N declared values is costed as keeping k/N of the rows. A
+    /// binding chosen by a top-k selects heavy values, which hold more.
+    /// Cost only.
     UniformRowsPerValue { column: String },
 }
 
@@ -113,8 +114,8 @@ impl fmt::Display for AssumedDataFact {
             )?,
             DataFactAssumption::UniformRowsPerValue { column } => write!(
                 f,
-                "{sources} declares no per-value row counts for {column}, so an IN-list keeping \
-                 k of its N values is costed as keeping k/N of the rows"
+                "{sources} declares no zipf_exponent_per_label for {column}, so an IN-list \
+                 keeping k of its N values is costed as keeping k/N of the rows"
             )?,
         }
         if self.accuracy_target_depends_on_it() {
@@ -218,8 +219,8 @@ mod tests {
         assert!(!uniform.accuracy_target_depends_on_it());
         assert_eq!(
             uniform.to_string(),
-            "assumed data fact: source auth declares no per-value row counts for host, so an \
-             IN-list keeping k of its N values is costed as keeping k/N of the rows; this \
+            "assumed data fact: source auth declares no zipf_exponent_per_label for host, so \
+             an IN-list keeping k of its N values is costed as keeping k/N of the rows; this \
              affects cost only, the accuracy guarantee does not depend on it"
         );
         assert_eq!(

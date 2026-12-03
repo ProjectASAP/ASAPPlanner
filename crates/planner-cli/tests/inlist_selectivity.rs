@@ -689,3 +689,15 @@ fn the_heaviest_bound_values_keep_their_zipf_share() {
     let scans = literal.reached_of(1, "Scan");
     assert_eq!(number_after(&scans[0].detail, "scan "), 6_000);
 }
+
+/// A single bound host: the filter below the window merge keeps 10 of
+/// the windows' 1,003,333 states, which rounds their count far more than
+/// the merge of all windows does; the merge still folds what the merge of
+/// all windows folds per state (Stage 3 checks candidates of one group
+/// fold the same rows), so the forced lightcone plans.
+#[test]
+fn a_single_bound_host_merges_its_windows_exactly() {
+    let planned = full(1, &[no_query_time_scan()]);
+    assert!(planned.cost_per_second.is_finite());
+    assert_eq!(planned.reached_of(1, "Filter").len(), 1);
+}
