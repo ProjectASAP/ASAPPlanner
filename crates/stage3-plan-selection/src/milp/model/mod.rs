@@ -46,6 +46,7 @@ use crate::cost::ExecutionCosts;
 use crate::selectable::{Execution, QueryId, SelectableExecutions};
 
 pub(crate) mod cluster;
+mod independent_blocks;
 
 /// What the MILP is built over.
 #[derive(Clone, Copy)]
