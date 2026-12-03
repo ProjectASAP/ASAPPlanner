@@ -292,6 +292,15 @@ pub const CLICKHOUSE_BUILTINS: &[ClickHouseBuiltin] = &[
         arity: Arity::Exact(2),
         rewrite: RewriteKind::PassThrough,
     },
+    // entropy(col) -- Shannon entropy in bits of the value frequencies of
+    // `col` (ClickHouse's `entropy`; NULL values skipped). No native
+    // DataFusion aggregate computes it, so `lower_agg_intent` builds
+    // `AggIntent::FrequencyEntropy` from the name directly.
+    ClickHouseBuiltin {
+        name: "entropy",
+        arity: Arity::Exact(1),
+        rewrite: RewriteKind::PassThrough,
+    },
 ];
 
 /// Aggregate function names DataFusion's own planner resolves out of the box
