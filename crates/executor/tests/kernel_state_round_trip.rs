@@ -16,9 +16,9 @@ use asap_executor::summary_kernels::{
 use asap_executor::values::Value;
 use asap_executor::AggregateCore;
 use asap_sketchlib::input::HydraCounter;
-use asap_sketchlib::sketches::hll::HyperLogLogImpl;
+use asap_sketchlib::sketches::hll::HyperLogLogSparse;
 use asap_sketchlib::{
-    Classic, CountMinF64, CountMinSketch, CountMinSketchWithHeap, CountSketch, CountSketchWithHeap,
+    CountMinF64, CountMinSketch, CountMinSketchWithHeap, CountSketch, CountSketchWithHeap,
     DataInput, DdSketch, FastPath, Hydra, Kll, Kmv, RegularPath, UnivMon, Vector2D,
 };
 use planner_types::ir::scalar::ColumnRef;
@@ -95,7 +95,7 @@ fn hll_restores() {
                 unreachable!("built at precision 12")
             };
             let bytes = hll.to_asapv1().unwrap();
-            let decoded = HyperLogLogImpl::<Classic, HllRegistersP12>::from_asapv1(&bytes);
+            let decoded = HyperLogLogSparse::<HllRegistersP12>::from_asapv1(&bytes);
             HllSketchAccumulator::restore_from_disk(HllRegisters::P12(decoded.unwrap())).unwrap()
         },
         |state| statistics(state, &[SketchStatistic::Cardinality]),
@@ -567,7 +567,6 @@ fn hydra_cms_refuses_grid_rows_with_different_totals() {
 #[test]
 fn hll_sparse_and_dense_states_restore() {
     use asap_executor::summary_kernels::hll_sketch::hll_registers::HllRegistersP17;
-    use asap_sketchlib::HyperLogLogSparse;
     fn priced(precision: u8, items: u64) -> usize {
         let library = match precision {
             12 => HyperLogLogSparse::<HllRegistersP12>::theoretical_memory_bytes(12, items),

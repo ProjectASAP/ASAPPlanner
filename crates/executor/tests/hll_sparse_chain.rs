@@ -2,7 +2,8 @@
 //! `hll-distinct-ingest` §2.7, part E): states built per 10 s pane, merged
 //! into 60 s and 300 s levels and over 1 h, as a chain and its levels merge
 //! them (`AggregateCore::merge_with`), answer every distinct count up to
-//! T = m/8 exactly and the rest within the certified relative error; any
+//! T = m/8 exactly and the rest within relative 0.1 (about six classic HLL
+//! standard errors at p 12); any
 //! split and merge order gives the same state; a lightcone's (host, user)
 //! states filtered to a few hosts and merged per user equal the state built
 //! from those rows.
@@ -14,7 +15,6 @@ use std::collections::{BTreeMap, HashSet};
 
 use asap_executor::summary_kernels::HllSketchAccumulator;
 use asap_executor::AggregateCore;
-use asap_sketchlib::sketches::hll::certified_failure_probability;
 use planner_types::summary_type::SketchStatistic;
 
 const PRECISION: u8 = 12;
@@ -89,16 +89,16 @@ fn chain(rows: &[(u64, Vec<u8>)]) -> HllSketchAccumulator {
     merge_all(&five_minutes)
 }
 
-/// H2, H3: 200 groups with true distinct counts 1, 10, T, T + 1, m and 10m
-/// at p 12, through the chain: every count up to T is exact; above it, at
-/// most δ* · n + 3σ of the n groups miss relative 0.1, where δ* is the
-/// certified failure probability at p 12, ε 0.1 (oracle 0.078). The exact
-/// answer is a `HashSet` of the items. Today the dense state is inexact at
-/// small counts.
+/// H2: 200 groups with true distinct counts 1, 10, T, T + 1, m and 10m at
+/// p 12, through the chain: every count up to T is exact; above it no group
+/// misses relative 0.1, about six standard errors of the classic estimate
+/// (1.04/√m ≈ 0.016 at p 12). This is a gross-error guard, not an accuracy
+/// claim: the planner's accuracy for HLL above T comes from the measured
+/// accuracy study (the measured route, 2026-12-03; the certificate this test
+/// first read is dropped). The exact answer is a `HashSet` of the items.
 #[test]
-fn hll_chain_answers_within_certificate() {
+fn hll_chain_answers_exact_while_sparse() {
     let relative_error = 0.1;
-    let delta = certified_failure_probability(u32::from(PRECISION), relative_error, None);
     let sizes = [1, 10, T, T + 1, M, 10 * M];
     let mut inexact_small = Vec::new();
     let (mut large, mut misses) = (0u64, 0u64);
@@ -123,12 +123,7 @@ fn hll_chain_answers_within_certificate() {
         inexact_small.is_empty(),
         "inexact up to T: {inexact_small:?}"
     );
-    let n = large as f64;
-    let allowed = delta * n + 3.0 * (delta * (1.0 - delta) * n).sqrt();
-    assert!(
-        misses as f64 <= allowed,
-        "{misses} of {large} groups miss ε 0.1 (allowed {allowed}, δ* {delta})"
-    );
+    assert_eq!(misses, 0, "{misses} of {large} groups miss ε 0.1");
 }
 
 /// H1: the same rows split into panes three ways (10 s panes merged left to
