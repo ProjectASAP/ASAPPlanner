@@ -688,3 +688,223 @@ async fn a_key_filter_over_chain_windows_regrouped_answers_exactly() {
         .collect();
     assert_eq!(got, expected);
 }
+
+/// Per service, the `latency` of each row of [`rows`] whose `ts` lies in
+/// `(T - from_ms, T - to_ms]` at the evaluation time `T`: what a raw scan of
+/// that window reads.
+fn latencies_in_window(from_ms: i64, to_ms: i64) -> BTreeMap<String, Vec<f64>> {
+    let mut by_service: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for row in rows() {
+        let (Value::Timestamp(ts), Value::Utf8(service), Value::Float64(latency)) =
+            (&row[0], &row[1], &row[3])
+        else {
+            unreachable!()
+        };
+        if EVALUATION_MS - from_ms < *ts && *ts <= EVALUATION_MS - to_ms {
+            by_service
+                .entry(service.to_string())
+                .or_default()
+                .push(*latency);
+        }
+    }
+    by_service
+}
+
+/// The answer rows of one query as `service -> value` (a number).
+fn numbers_by_key(rows: &[Vec<Value>]) -> BTreeMap<String, f64> {
+    rows.iter()
+        .map(|row| {
+            let Value::Utf8(key) = &row[0] else {
+                panic!("key {:?}", row[0])
+            };
+            let value = match &row[1] {
+                Value::Int64(n) => *n as f64,
+                Value::Float64(x) => *x,
+                other => panic!("value {other:?}"),
+            };
+            (key.to_string(), value)
+        })
+        .collect()
+}
+
+/// Whether some node of `plan` reads tumbling windows earlier than the
+/// evaluation time: a cover with an offset, or a `TimeShift`.
+fn reads_shifted_windows(plan: &InstallablePlan) -> bool {
+    plan.dag.nodes.iter().any(|node| {
+        matches!(
+            node.payload,
+            PhysicalASAPOperatorPayload::NonASAP(
+                NonASAPOp::TimeRangeCover { offset_ms: 1.., .. } | NonASAPOp::TimeShift { .. }
+            )
+        )
+    })
+}
+
+const COUNT_10_TO_15_MINUTES_AGO: &str = "SELECT service, COUNT(*) AS value FROM http \
+     WHERE ts > now() - INTERVAL '15 minutes' AND ts <= now() - INTERVAL '10 minutes' \
+     GROUP BY service";
+const COUNT_LAST_10_MINUTES: &str = "SELECT service, COUNT(*) AS value FROM http \
+     WHERE ts > now() - INTERVAL '10 minutes' GROUP BY service";
+
+/// A window 10 to 15 minutes ago next to the last 10 minutes, on a
+/// deployment that keeps no raw data: the shifted window reads the tumbling
+/// windows the plan keeps (kept back far enough for it), and both answer the
+/// exact counts a raw scan of each window gives, as the plan on a
+/// deployment that keeps raw data does.
+#[tokio::test]
+async fn a_shifted_window_reads_kept_windows_and_counts_exactly() {
+    let queries = [COUNT_10_TO_15_MINUTES_AGO, COUNT_LAST_10_MINUTES];
+    let kept = plan_without_raw_data(&queries, EXACT).await;
+    assert!(reads_shifted_windows(&kept), "{:#?}", kept.dag.nodes);
+    let raw = plan_for(
+        &queries,
+        EXACT,
+        MINUTE_MS as u64,
+        &DeploymentCapabilities::default(),
+    )
+    .await;
+    for plan in [&kept, &raw] {
+        let answers = run_data_plane(plan);
+        for (query, (from_ms, to_ms)) in [(15 * MINUTE_MS, 10 * MINUTE_MS), (10 * MINUTE_MS, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let expected: BTreeMap<String, f64> = latencies_in_window(from_ms, to_ms)
+                .into_iter()
+                .map(|(service, rows)| (service, rows.len() as f64))
+                .collect();
+            assert_eq!(numbers_by_key(&answers[query]), expected, "query {query}");
+        }
+    }
+}
+
+/// The p99 latency 10 to 15 minutes ago next to the last 10 minutes' at
+/// relative error 0.05, on a deployment that keeps no raw data: the shifted
+/// window reads the kept tumbling windows, and each answer lies within the
+/// error bound of the window's exact p99 (nearest rank over the raw rows).
+#[tokio::test]
+async fn a_shifted_quantile_reads_kept_windows_within_its_error_bound() {
+    let p99 = |window: &str| {
+        format!(
+            "SELECT service, approx_percentile_cont(latency, 0.99) AS value FROM http \
+             WHERE {window} GROUP BY service"
+        )
+    };
+    let shifted = p99("ts > now() - INTERVAL '15 minutes' AND ts <= now() - INTERVAL '10 minutes'");
+    let recent = p99("ts > now() - INTERVAL '10 minutes'");
+    // A DDSketch needs the latencies' sign and magnitude declared.
+    let mut workload = serde_json::to_value(workload(
+        &[&shifted, &recent],
+        APPROXIMATE,
+        MINUTE_MS as u64,
+    ))
+    .unwrap();
+    workload["data_workload"]["sources"]["http"]["column_signs"] =
+        serde_json::json!({"latency": "non_negative"});
+    workload["data_workload"]["sources"]["http"]["column_magnitudes"] =
+        serde_json::json!({"latency": {"min_abs": 1.0, "max_abs": 100_000.0}});
+    let workload: PlanningWorkload = serde_json::from_value(workload).unwrap();
+    let deployment = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let catalog = SqlCatalog::new().with_table("http", http_schema());
+    let plan = plan_installable(UserInput::new(
+        &workload,
+        FrontendInput::Sql { catalog: &catalog },
+        PlanningModels::builtin().with_deployment_capabilities(&deployment),
+    ))
+    .await
+    .expect("the p99 workload plans")
+    .0;
+    assert!(reads_shifted_windows(&plan), "{:#?}", plan.dag.nodes);
+    let answers = run_data_plane(&plan);
+    for (query, (from_ms, to_ms)) in [(15 * MINUTE_MS, 10 * MINUTE_MS), (10 * MINUTE_MS, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let got = numbers_by_key(&answers[query]);
+        let expected = latencies_in_window(from_ms, to_ms);
+        assert_eq!(
+            got.keys().collect::<Vec<_>>(),
+            expected.keys().collect::<Vec<_>>()
+        );
+        for (service, mut latencies) in expected {
+            latencies.sort_by(f64::total_cmp);
+            let rank = ((0.99 * latencies.len() as f64).ceil() as usize).max(1) - 1;
+            let exact = latencies[rank];
+            let error = (got[&service] - exact).abs() / exact;
+            assert!(
+                error <= 0.05 + 1e-9,
+                "query {query} {service}: {} vs {exact}",
+                got[&service]
+            );
+        }
+    }
+}
+
+/// The share of the last 20 minutes' rows (count and latency) that lies in
+/// the last 7, as a window ratio: `sum(CASE WHEN ts > now() - 7 min THEN …
+/// ELSE 0 END)` over the 20-minute window. On a deployment that keeps no
+/// raw data it is answered from two kept windows of the same rows; on one
+/// that keeps raw data, from whatever the planner picks. Both answer what
+/// the raw rows give.
+#[tokio::test]
+async fn a_window_ratio_answers_from_two_windows_as_the_raw_rows_do() {
+    let ratio = "SELECT service, \
+                 sum(CASE WHEN ts > now() - INTERVAL '7 minutes' THEN 1.0 ELSE 0.0 END) * 4.0 \
+                 / count(*) AS value FROM http \
+                 WHERE ts > now() - INTERVAL '20 minutes' GROUP BY service";
+    let latency_share = "SELECT service, \
+                 sum(CASE WHEN ts > now() - INTERVAL '7 minutes' THEN latency ELSE 0.0 END) \
+                 / sum(latency) AS value FROM http \
+                 WHERE ts > now() - INTERVAL '20 minutes' GROUP BY service";
+    let queries = [ratio, latency_share];
+    let kept = plan_without_raw_data(&queries, EXACT).await;
+    let raw = plan_for(
+        &queries,
+        EXACT,
+        MINUTE_MS as u64,
+        &DeploymentCapabilities::default(),
+    )
+    .await;
+    let (recent, all) = (
+        latencies_in_window(7 * MINUTE_MS, 0),
+        latencies_in_window(20 * MINUTE_MS, 0),
+    );
+    let expected_ratio: BTreeMap<String, f64> = all
+        .iter()
+        .map(|(service, rows)| {
+            let recent_rows = recent.get(service).map_or(0, Vec::len);
+            (
+                service.clone(),
+                recent_rows as f64 * 4.0 / rows.len() as f64,
+            )
+        })
+        .collect();
+    let expected_share: BTreeMap<String, f64> = all
+        .iter()
+        .map(|(service, rows)| {
+            let recent_sum: f64 = recent.get(service).map_or(0.0, |r| r.iter().sum());
+            (service.clone(), recent_sum / rows.iter().sum::<f64>())
+        })
+        .collect();
+    for (name, plan) in [("kept", &kept), ("raw", &raw)] {
+        let answers = run_data_plane(plan);
+        for (query, expected) in [(0, &expected_ratio), (1, &expected_share)] {
+            let got = numbers_by_key(&answers[query]);
+            assert_eq!(
+                got.keys().collect::<Vec<_>>(),
+                expected.keys().collect::<Vec<_>>(),
+                "{name} query {query}"
+            );
+            for (service, value) in expected {
+                assert!(
+                    (got[service] - value).abs() <= 1e-9 * value.abs(),
+                    "{name} query {query} {service}: {} vs {value}",
+                    got[service]
+                );
+            }
+        }
+    }
+}

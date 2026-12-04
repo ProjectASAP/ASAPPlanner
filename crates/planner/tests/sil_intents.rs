@@ -1832,3 +1832,159 @@ async fn scope_per_value_keeps_measured_hll() {
         "{cost} vs {whole_result_cost} whole result"
     );
 }
+
+/// The eval intent OE: the p99 latency per service now, the same 5 minutes
+/// an hour ago, and over the hour; the services whose last 5 minutes hold a
+/// surge of requests over their hour (a window ratio); and their nodes.
+const OE: &str = "INTENT OE EVERY 10s;
+p99_now: SELECT service, approx_percentile_cont(value, 0.99) AS v FROM latency WHERE ts > $now - INTERVAL '5 minutes' GROUP BY service
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
+p99_ago: SELECT service, approx_percentile_cont(value, 0.99) AS v FROM latency WHERE ts > $now - INTERVAL '3900 seconds' AND ts <= $now - INTERVAL '1 hour' GROUP BY service
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
+p99_base: SELECT service, approx_percentile_cont(value, 0.99) AS v FROM latency WHERE ts > $now - INTERVAL '1 hour' GROUP BY service
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
+surge: ($S, _) := SELECT service, sum(CASE WHEN ts > $now - INTERVAL '5 minutes' THEN 1.0 ELSE 0.0 END) * 12.0 / count(*) AS v FROM requests WHERE ts > $now - INTERVAL '1 hour' GROUP BY service HAVING sum(CASE WHEN ts > $now - INTERVAL '5 minutes' THEN 1.0 ELSE 0.0 END) * 12.0 / count(*) > 1.5 ORDER BY v DESC LIMIT 10
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
+nodes: WITH RATE 0.3 SELECT node, approx_percentile_cont(value, 0.99) AS v FROM latency WHERE service IN $S AND ts > $now - INTERVAL '5 minutes' GROUP BY node ORDER BY v DESC LIMIT 10
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
+GROUP (p99_now, p99_ago, p99_base, surge, nodes) LATENCY <= 2000ms;";
+
+/// OE's tables `latency` and `requests`: `(ts, region, service, node, value)`.
+fn oe_catalog() -> SqlCatalog {
+    let schema = Schema::with_time_index(
+        vec![
+            Field::plain("ts", DataType::Timestamp, false),
+            Field::plain("region", DataType::Utf8, false),
+            Field::plain("service", DataType::Utf8, false),
+            Field::plain("node", DataType::Utf8, false),
+            Field::plain("value", DataType::Float64, false),
+        ],
+        0,
+        vec![],
+    );
+    SqlCatalog::new()
+        .with_table("latency", schema.clone())
+        .with_table("requests", schema)
+}
+
+/// OE's data as the eval declares it: each table 10,000 series every 0.5 s
+/// (40,000 rows a second together), 500 services, 80 M rows held.
+fn oe_data() -> DataWorkload {
+    let source = serde_json::json!({
+        "series_count": 10_000, "sample_interval": 500, "rows_held": 80_000_000,
+        "distinct_values_per_label": {"region": 10, "service": 500, "node": 10_000},
+        "column_signs": {"value": "non_negative"},
+        "column_magnitudes": {"value": {"min_abs": 1.0, "max_abs": 100_000.0}},
+    });
+    serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 40_000, "max_out_of_order_ms": 2_000}},
+        "sources": {"latency": source, "requests": source},
+    }))
+    .unwrap()
+}
+
+/// The nodes `query_id`'s plan root reaches in `planned`, itself included.
+fn nodes_of<'a>(
+    planned: &'a IntentPlan,
+    query_id: &str,
+) -> Vec<&'a asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode> {
+    let dag = &planned.plan.dag;
+    let query = planned
+        .intent_rounds
+        .iter()
+        .flat_map(|round| &round.queries)
+        .find(|q| q.query_id == query_id)
+        .unwrap_or_else(|| panic!("no query {query_id}"));
+    let mut pending = vec![query.plan_root.expect("a planned root")];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if seen.insert(id) {
+            pending.extend(
+                dag.edges
+                    .iter()
+                    .filter(|edge| edge.consumer == id)
+                    .map(|edge| edge.producer),
+            );
+        }
+    }
+    dag.nodes.iter().filter(|n| seen.contains(&n.id)).collect()
+}
+
+/// The tumbling-window chains (by node id) among `nodes`.
+fn chains_among(
+    nodes: &[&asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode],
+) -> BTreeSet<usize> {
+    nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.payload,
+                Operator::ASAP(asap_types::ir::ASAPOp::SummaryTumblingWindowChain { .. })
+            )
+        })
+        .map(|n| n.id)
+        .collect()
+}
+
+/// Whether any of `nodes` scans a table at query time.
+fn scans_at_query_time(
+    nodes: &[&asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode],
+) -> bool {
+    nodes.iter().any(|n| {
+        matches!(n.payload, Operator::NonASAP(NonASAPOp::Scan { .. }))
+            && n.output_state.timing == ExecutionTiming::QueryTime
+    })
+}
+
+/// The window lengths (ms) `nodes` read: each `TimeRange`'s and
+/// `TimeRangeCover`'s range.
+fn windows_read(
+    nodes: &[&asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode],
+) -> BTreeSet<u128> {
+    nodes
+        .iter()
+        .filter_map(|n| match &n.payload {
+            Operator::NonASAP(NonASAPOp::TimeRange { range, .. })
+            | Operator::NonASAP(NonASAPOp::TimeRangeCover { range, .. }) => Some(range.as_millis()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// OE planned as one intent: the shifted window `p99_ago` reads the
+/// DDSketch chain that `p99_base` keeps (the windows of (T - 65 min, T -
+/// 60 min] are kept for it too) instead of scanning an hour-old 5 minutes
+/// of raw rows at query time, and the window ratio `surge` reads a
+/// 5-minute and a 1-hour count from one kept count chain of `requests`
+/// instead of scanning the hour of rows at query time.
+#[tokio::test]
+async fn oe_reads_its_shifted_window_and_window_ratio_from_kept_chains() {
+    let intents = parse_intents(OE).expect("OE parses");
+    let options = IntentPlanningOptions {
+        mode: IntentPlanningMode::IntentFull,
+        ..Default::default()
+    };
+    let (planned, _) = plan_intents(
+        &intents,
+        &oe_catalog(),
+        &oe_data(),
+        PlanningModels::builtin(),
+        &options,
+    )
+    .await
+    .expect("OE plans");
+    let ago = nodes_of(&planned, "p99_ago");
+    assert!(!scans_at_query_time(&ago), "p99_ago scans: {ago:#?}");
+    let shared = chains_among(&ago);
+    assert!(
+        !shared.is_empty() && shared.is_subset(&chains_among(&nodes_of(&planned, "p99_base"))),
+        "p99_ago reads p99_base's chain: {ago:#?}"
+    );
+    let surge = nodes_of(&planned, "surge");
+    assert!(!scans_at_query_time(&surge), "surge scans: {surge:#?}");
+    assert_eq!(chains_among(&surge).len(), 1, "one count chain: {surge:#?}");
+    assert!(
+        windows_read(&surge).is_superset(&BTreeSet::from([300_000, 3_600_000])),
+        "surge reads a 5-minute and a 1-hour window: {surge:#?}"
+    );
+}
