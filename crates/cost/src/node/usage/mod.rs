@@ -415,17 +415,13 @@ pub struct OutputFacts<'a> {
     /// column absent is unrestricted. Example: `host IN (10 values)` over
     /// `auth` leaves `{host: 10}`, which a merge or grouping above keeps.
     pub kept_values_per_column: BTreeMap<&'a str, u64>,
-    /// A chain's or window merge's groups and how a window's rows reach
-    /// them (a window merge sizes its wider window from them); `None` for
-    /// any other node.
-    pub window_groups: Option<WindowGroups>,
 }
 
 /// How the rows of one window spread over a chain's groups, which sets
 /// how many of them the window holds a state for
 /// ([`groups_reached_share`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GroupReach {
+enum GroupReach {
     /// Every series is sampled at its declared interval
     /// (`sample_interval`): a window of r rows over G groups reaches
     /// min(1, r/G) of them.
@@ -435,15 +431,6 @@ pub enum GroupReach {
     /// A key column's `values` values hold the rows by Zipf(`exponent`)
     /// (`zipf_exponent_per_label`), each value's groups uniformly.
     Zipf { values: u64, exponent: f64 },
-}
-
-/// A chain's or window merge's groups ([`OutputFacts::window_groups`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct WindowGroups {
-    /// Every group it keys states by.
-    pub groups: u64,
-    /// How a window's rows reach them.
-    pub reach: GroupReach,
 }
 
 /// Raw rows fewer than arrive over the range they are read for
@@ -715,8 +702,6 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     let mut open_output_bytes: Option<u64> = None;
     // The narrower states a `SummaryMergeWindows` merges per execution.
     let mut narrower_states_merged_per_execution: u64 = 0;
-    // A chain's or window merge's groups and how its windows reach them.
-    let mut built_window_groups: Option<WindowGroups> = None;
     // The share of its groups one window of a chain or window merge holds a
     // state for: what its memory and emitted states count; 1 for any other
     // node.
@@ -1037,6 +1022,27 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             distinct,
             zipf_exponent,
         })
+    };
+    // How a window of a chain or window merge spreads its rows over its
+    // groups: under a key column (named in its output) with a declared
+    // Zipf skew the heavy values' groups take most of them; periodic series
+    // are each sampled every interval; otherwise rows fall at random.
+    let window_reach = || -> GroupReach {
+        let skewed_key = node.output_schema.fields.iter().find_map(|field| {
+            let declared = declared_values(field.name.as_str())?;
+            Some((declared.distinct, declared.zipf_exponent?))
+        });
+        let periodic = !sources.is_empty()
+            && sources.iter().all(|source| {
+                data.sources
+                    .get(*source)
+                    .is_some_and(|facts| facts.sample_interval.is_some())
+            });
+        match (skewed_key, periodic) {
+            (Some((values, exponent)), _) => GroupReach::Zipf { values, exponent },
+            (None, true) => GroupReach::Periodic,
+            (None, false) => GroupReach::Uniform,
+        }
     };
     // The predicate's share of its input, for a `Scan` (over its own
     // schema) or a `Filter` (over its input's); the restricted columns and
@@ -2045,33 +2051,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 Some(rows_per_tumbling_window / group_count.max(1) as f64),
             )?;
             built_state_input_rows = Some(input_rows);
-            // A window holds a state for each group its rows reach: under a
-            // key column with a declared Zipf skew the heavy values' groups
-            // take most of its rows; periodic series are each sampled every
-            // interval; otherwise rows fall at random.
-            let skewed_key = match reduction {
-                Reduction::Reduce(keys) => keys.keys().iter().find_map(|&column| {
-                    let name = input_schema?.fields.get(column)?.name.as_str();
-                    let declared = declared_values(name)?;
-                    Some((declared.distinct, declared.zipf_exponent?))
-                }),
-                Reduction::PerEntity => None,
-            };
-            let periodic = !sources.is_empty()
-                && sources.iter().all(|source| {
-                    data.sources
-                        .get(*source)
-                        .is_some_and(|facts| facts.sample_interval.is_some())
-                });
-            let reach = match (skewed_key, periodic) {
-                (Some((values, exponent)), _) => GroupReach::Zipf { values, exponent },
-                (None, true) => GroupReach::Periodic,
-                (None, false) => GroupReach::Uniform,
-            };
-            built_window_groups = Some(WindowGroups {
-                groups: group_count,
-                reach,
-            });
+            let reach = window_reach();
             window_group_share = groups_reached_share(rows_per_tumbling_window, group_count, reach);
             let window_groups = group_count as f64 * window_group_share;
             open_output_bytes = Some(
@@ -2172,29 +2152,26 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             let windows_per_window = (width_ms / narrower_width_ms).max(1);
             // Every group, and the narrower windows' states: the groups one
             // narrower window reaches.
-            let window_groups = narrower.output_facts.window_groups;
             let group_count = narrower.output_facts.statistics.rows.max(1);
             // Stage 2 offers it at ingestion time only.
             if !ingestion {
                 return Err(AnalyticalCostError::UnsupportedCandidate);
             }
-            // A wider window reaches the groups the rows of its
-            // `windows_per_window` narrower windows reach.
+            // A narrower window reaches the groups its rows reach, a wider
+            // one those of its `windows_per_window` narrower windows' rows.
             let narrower_rows = narrower
                 .output_facts
                 .state_input_rows
                 .and_then(|rows| rows.folded_rows_per_state)
                 .map(|per_state| per_state * group_count as f64);
-            let share = |rows: f64| {
-                window_groups.map_or(1.0, |groups| {
-                    groups_reached_share(rows, group_count, groups.reach)
-                })
-            };
-            let narrower_share = narrower_rows.map_or(1.0, share);
+            let reach = window_reach();
+            let narrower_share =
+                narrower_rows.map_or(1.0, |rows| groups_reached_share(rows, group_count, reach));
             window_group_share = narrower_rows
-                .map_or(1.0, |rows| share(rows * windows_per_window as f64))
+                .map_or(1.0, |rows| {
+                    groups_reached_share(rows * windows_per_window as f64, group_count, reach)
+                })
                 .max(narrower_share);
-            built_window_groups = window_groups;
             let merged = group_count as f64 * narrower_share * ONE_SECOND_MS as f64
                 / narrower_width_ms as f64;
             let emitted =
@@ -2602,7 +2579,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         Some(bytes)
             if outputs_states(&node.output_schema) && !raw_rows_materialized_at_ingestion =>
         {
-            (out.rows as f64 * window_group_share * bytes).round() as u64
+            (out.rows as f64 * bytes).round() as u64
         }
         _ => state,
     };
@@ -3014,7 +2991,6 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             state_data_span_ms,
             raw_rows_shifted_back_ms,
             kept_values_per_column,
-            window_groups: built_window_groups,
         },
         work_ms_per_execution: node_ms,
         cpu_ops_per_second: estimate.cpu_ops() * per_second,

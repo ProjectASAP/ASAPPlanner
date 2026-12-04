@@ -70,7 +70,6 @@ fn a_merge_over_a_chain_s_windows_outputs_one_state_per_group() {
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let windows = node(Payload::NonASAP(NonASAPOp::TimeRange {
@@ -189,7 +188,6 @@ fn an_operator_keeping_its_input_window_over_a_chain_or_its_windows_selects_what
                 states_last_merged: false,
                 state_input_rows: None,
                 kept_values_per_column: BTreeMap::new(),
-                window_groups: None,
             },
         };
         for &step in path {
@@ -258,7 +256,6 @@ fn a_merge_over_a_chain_s_windows_is_costed_by_the_chain_s_family() {
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let mut merge = node(Payload::ASAP(ASAPOp::SummaryMerge {
@@ -341,7 +338,6 @@ fn a_project_or_filter_over_states_passes_their_family_on() {
             states_last_merged: true,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     for passing in [
@@ -428,7 +424,6 @@ fn a_merge_over_a_rate_chain_s_windows_is_costed_by_the_rate_accumulator() {
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let mut merge = node(Payload::ASAP(ASAPOp::SummaryMerge {
@@ -510,7 +505,6 @@ fn raw_rows<'a>(
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     }
 }
@@ -787,7 +781,6 @@ fn a_query_time_chain_pays_the_time_range_over_the_rows_it_reads() {
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let chain = PhysicalASAPDAGNode {
@@ -1056,7 +1049,6 @@ fn a_merge_reading_one_state_per_group_passes_it_through() {
                     distinct_values: None,
                 }),
                 kept_values_per_column: BTreeMap::new(),
-                window_groups: None,
             },
         };
         let merge = PhysicalASAPDAGNode {
@@ -1703,7 +1695,6 @@ fn a_kmv_rollup_merge_costs_per_hash_it_inserts() {
             states_last_merged: false,
             state_input_rows: Some(rows),
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let rollup = PhysicalASAPDAGNode {
@@ -1785,7 +1776,6 @@ fn a_rollup_merges_its_states_when_its_group_estimate_ties_its_input() {
             states_last_merged: false,
             state_input_rows: Some(rows),
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let merge_ms = |group_by: Option<Vec<usize>>| {
@@ -1860,7 +1850,6 @@ fn query_time_memory_is_held_only_while_the_node_computes() {
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let merge = PhysicalASAPDAGNode {
@@ -2006,7 +1995,6 @@ fn an_ingestion_time_view_of_raw_rows_keeps_the_rows_its_retention_covers() {
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let row_schema = Schema::new(vec![
@@ -2083,7 +2071,6 @@ fn a_view_without_retention_is_not_costed() {
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let shift = PhysicalASAPDAGNode {
@@ -2168,7 +2155,6 @@ fn a_view_over_an_ingestion_time_chain_keeps_one_output_per_chain_window() {
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let usage = node_resource_usage_and_cost(
@@ -2246,7 +2232,6 @@ fn ddsketch_build_cost(
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let settings = CostInputs::default();
@@ -2480,7 +2465,6 @@ fn ddsketch_assumed_facts_over_sources(
             raw_rows_shifted_back_ms: 0,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let settings = CostInputs::default();
@@ -2682,7 +2666,6 @@ fn kll_merge_cpu_ops_over(k: u32, window_ms: u64, range_s: u64) -> f64 {
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let mut chain = node(Payload::ASAP(ASAPOp::SummaryTumblingWindowChain {
@@ -2813,7 +2796,6 @@ fn a_finalize_charges_each_group_its_measured_time() {
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let finalize = node(Payload::ASAP(ASAPOp::FinalizeExactAccumulator {
@@ -2874,7 +2856,6 @@ fn a_per_series_aggregate_charges_the_labels_it_carries() {
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let ms_per_row = |labels: &[&str]| {
@@ -3001,7 +2982,6 @@ fn a_merge_over_several_inputs_sizes_its_state_for_all_of_them() {
             states_last_merged: false,
             state_input_rows: Some(rows),
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let wider = ProducerOutput {
@@ -3110,7 +3090,6 @@ fn kll_estimate_us_per_group(producer: Payload, rows_per_state: u64, state_bytes
                 distinct_values: None,
             }),
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let estimate = node(Payload::ASAP(ASAPOp::SummaryEstimate {
@@ -3670,7 +3649,6 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                 states_last_merged: false,
                 state_input_rows: Some(rows_per_state),
                 kept_values_per_column: BTreeMap::new(),
-                window_groups: None,
             },
         };
         let windows = PhysicalASAPDAGNode {
@@ -3823,7 +3801,6 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                 states_last_merged: false,
                 state_input_rows: Some(kmv_rows),
                 kept_values_per_column: BTreeMap::new(),
-                window_groups: None,
             },
         }],
         None,
@@ -3908,7 +3885,6 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                         distinct_values: None,
                     }),
                     kept_values_per_column: BTreeMap::new(),
-                    window_groups: None,
                 },
             }],
             None,
@@ -3946,7 +3922,6 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                 states_last_merged: false,
                 state_input_rows: None,
                 kept_values_per_column: BTreeMap::new(),
-                window_groups: None,
             },
         }],
         None,
@@ -4202,7 +4177,6 @@ fn rows_of<'a>(producer: &'a PhysicalASAPDAGNode, rows: u64) -> ProducerOutput<'
             raw_rows_shifted_back_ms: 0,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     }
 }
@@ -4441,7 +4415,6 @@ fn counter_sketch_charges_ms(shape: &CounterSketchShape) -> CounterSketchCharges
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let family = FieldDataType::Sketch(algorithm);
@@ -4735,7 +4708,6 @@ fn a_ddsketch_build_holds_open_states_and_keeps_sealed_ones() {
             raw_rows_shifted_back_ms: 0,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let rows = StateInputRows {
@@ -4823,7 +4795,6 @@ fn a_measured_ddsketch_state_size_replaces_the_estimate() {
             raw_rows_shifted_back_ms: 0,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let build = PhysicalASAPDAGNode {
@@ -5510,7 +5481,6 @@ fn a_merge_by_key_over_a_filtered_state_merges_the_kept_states() {
             states_last_merged: true,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
-            window_groups: None,
         },
     };
     let compensation = filter_node(
