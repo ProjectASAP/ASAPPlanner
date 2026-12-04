@@ -20,9 +20,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
-use good_lp::{
-    constraint, variable, Constraint, Expression, ProblemVariables, Variable,
-};
+use good_lp::{constraint, variable, Constraint, Expression, ProblemVariables, Variable};
 
 use asap_cost::{AnswerCache, KeptQueryTimeResults};
 use asap_types::accuracy::FailureProbabilityBound;
@@ -41,12 +39,12 @@ use super::retention::{
     retention_variables, RetentionShare,
 };
 use super::upper_bound::dearer_than_a_feasible_plan;
+use crate::cost::ExecutionCosts;
+use crate::selectable::{Execution, QueryId, SelectableExecutions};
 use independent_blocks::{
     independent_blocks, solve_by_blocks, HighsSettings, Milp, MilpSolveError,
     MOST_BLOCK_SOLVER_THREADS,
 };
-use crate::cost::ExecutionCosts;
-use crate::selectable::{Execution, QueryId, SelectableExecutions};
 
 pub(crate) mod cluster;
 mod independent_blocks;
