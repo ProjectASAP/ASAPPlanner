@@ -8,27 +8,27 @@
       },
       "statistic": "Cardinality",
       "accuracy_metric": "relative",
-      "trials": 2000,
+      "trials": 1000,
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.0587
+          "error": 0.06353677621283255
         },
         {
           "failure_probability": 0.01,
-          "error": 0.0568
+          "error": 0.059894486397020795
         },
         {
           "failure_probability": 0.02,
-          "error": 0.0527
+          "error": 0.05560114895363152
         },
         {
           "failure_probability": 0.05,
-          "error": 0.0477
+          "error": 0.05066911839820206
         },
         {
           "failure_probability": 0.1,
-          "error": 0.0428
+          "error": 0.04486266531027467
         }
       ]
     },
@@ -40,27 +40,27 @@
       },
       "statistic": "Cardinality",
       "accuracy_metric": "relative",
-      "trials": 2000,
+      "trials": 1000,
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.050418483436074774
+          "error": 0.0508283325639842
         },
         {
           "failure_probability": 0.01,
-          "error": 0.047762241266977395
+          "error": 0.0491853516522805
         },
         {
           "failure_probability": 0.02,
-          "error": 0.0459580013030622
+          "error": 0.04644684191865471
         },
         {
           "failure_probability": 0.05,
-          "error": 0.042098932491354685
+          "error": 0.042597376285265665
         },
         {
           "failure_probability": 0.1,
-          "error": 0.038390217009973436
+          "error": 0.03884921237907106
         }
       ]
     },
@@ -72,27 +72,27 @@
       },
       "statistic": "Cardinality",
       "accuracy_metric": "relative",
-      "trials": 2000,
+      "trials": 1000,
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.04277712190098214
+          "error": 0.04369184964644585
         },
         {
           "failure_probability": 0.01,
-          "error": 0.04044108412247871
+          "error": 0.042164691521285796
         },
         {
           "failure_probability": 0.02,
-          "error": 0.03953681143402577
+          "error": 0.039939217424338355
         },
         {
           "failure_probability": 0.05,
-          "error": 0.03694958679761875
+          "error": 0.037478877146964615
         },
         {
           "failure_probability": 0.1,
-          "error": 0.03461354901911532
+          "error": 0.035335065197104595
         }
       ]
     },
@@ -104,27 +104,27 @@
       },
       "statistic": "Cardinality",
       "accuracy_metric": "relative",
-      "trials": 2000,
+      "trials": 1000,
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.03794392758677124
+          "error": 0.03895100733180534
         },
         {
           "failure_probability": 0.01,
-          "error": 0.037201163244495364
+          "error": 0.0384065036532398
         },
         {
           "failure_probability": 0.02,
-          "error": 0.03596741908274898
+          "error": 0.03758341669726862
         },
         {
           "failure_probability": 0.05,
-          "error": 0.03423010587539184
+          "error": 0.03423750614761851
         },
         {
           "failure_probability": 0.1,
-          "error": 0.0326564526078582
+          "error": 0.03272800341596966
         }
       ]
     },
@@ -136,11 +136,11 @@
       },
       "statistic": "Cardinality",
       "accuracy_metric": "relative",
-      "trials": 2000,
+      "trials": 1000,
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.03526427701607052
+          "error": 0.035599664558598205
         },
         {
           "failure_probability": 0.01,
@@ -148,15 +148,15 @@
         },
         {
           "failure_probability": 0.02,
-          "error": 0.016333710894820726
+          "error": 0.03344325554707844
         },
         {
           "failure_probability": 0.05,
-          "error": 0.015035634453655163
+          "error": 0.03192424584934569
         },
         {
           "failure_probability": 0.1,
-          "error": 0.01370748674358229
+          "error": 0.030906990179087233
         }
       ]
     },
@@ -168,27 +168,27 @@
       },
       "statistic": "Cardinality",
       "accuracy_metric": "relative",
-      "trials": 2000,
+      "trials": 1000,
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.015860057723174927
+          "error": 0.033077548755651116
         },
         {
           "failure_probability": 0.01,
-          "error": 0.015395358534263402
+          "error": 0.03206229101583963
         },
         {
           "failure_probability": 0.02,
-          "error": 0.0147221726822186
+          "error": 0.03170750851634982
         },
         {
           "failure_probability": 0.05,
-          "error": 0.013579263866247014
+          "error": 0.030844099778653395
         },
         {
           "failure_probability": 0.1,
-          "error": 0.012677496251007895
+          "error": 0.030078020753206387
         }
       ]
     },
@@ -200,27 +200,27 @@
       },
       "statistic": "Cardinality",
       "accuracy_metric": "relative",
-      "trials": 2000,
+      "trials": 1000,
       "error_at": [
         {
           "failure_probability": 0.005,
-          "error": 0.01404205819258543
+          "error": 0.03103404970094661
         },
         {
           "failure_probability": 0.01,
-          "error": 0.013771389149066884
+          "error": 0.030646300686017487
         },
         {
           "failure_probability": 0.02,
-          "error": 0.013208649323705069
+          "error": 0.030256981837019827
         },
         {
           "failure_probability": 0.05,
-          "error": 0.01255778469347675
+          "error": 0.029729517589990737
         },
         {
           "failure_probability": 0.1,
-          "error": 0.011919509321086503
+          "error": 0.029115712469192007
         }
       ]
     }
