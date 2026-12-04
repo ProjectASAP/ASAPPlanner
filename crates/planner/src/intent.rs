@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::installable::{executor_summaries_when_unrestricted, installable_with_report};
 use crate::{
-    e2e_plan, plan_installable, FrontendInput, InstallablePlan, PlanError, PlanningModels,
-    SelectedPlanReport, SqlCatalog, UserInput,
+    e2e_plan, plan_installable, CostModel, FrontendInput, InstallablePlan, PlanError,
+    PlanningModels, SelectedPlanReport, SqlCatalog, UserInput,
 };
 
 /// The most values one binding is planned with: a larger IN-list is
@@ -56,8 +56,10 @@ pub enum IntentPlanningMode {
     IntentOnDemandHoles,
     /// The queries planned together, and a state covering every value a
     /// hole may take (its lightcone) may be kept when cheaper: planned
-    /// with one lightcone query per IN-list reader and without, the
-    /// cheaper plan kept.
+    /// once with one optional lightcone query per IN-list reader, whose
+    /// states the plan may read but which it does not answer (cost model
+    /// 1); under cost model 3, planned with the lightcone queries and
+    /// without, the better plan kept.
     #[default]
     IntentFull,
 }
@@ -80,7 +82,8 @@ pub struct IntentPlan {
     /// The selected plan, as `plan_installable` returns it.
     pub plan: InstallablePlan,
     /// Plan queries the planner added (lightcone queries), which a round
-    /// never issues.
+    /// never issues: the plan's roots past the intent's queries. Empty
+    /// under cost model 1, whose plan answers no lightcone query.
     pub lightcone_query_indices: Vec<usize>,
     /// One per clock of each intent (its queries on one interval), in
     /// program order, an intent's clocks in the order of their first query.
@@ -517,6 +520,7 @@ pub async fn lower_intents(
                 query_batch: None,
                 repeating_queries: Some(entries),
                 group_latency_bounds,
+                optional_query_count: 0,
             },
             data_workload: Some(data.clone()),
         },
@@ -730,24 +734,31 @@ pub async fn plan_intents(
             let planned = plan_joint(&lowered).await?;
             (lowered, planned)
         }
-        // With the lightcone queries and without, the better plan: a
-        // lightcone query is a root with its own (small) request cost, so
-        // the plan with them is kept only when their states pay off.
+        // Under cost model 1, one plan with the lightcone queries optional
+        // (`QueryWorkload::optional_query_count`): the plan may read their
+        // states but answers none of them, so it is no dearer than the plan
+        // without them or with all of them answered. Under cost model 3
+        // (no prices), the plans with the lightcone queries and without,
+        // the better kept. A plan with them that fails falls back to the
+        // plan without them.
         IntentPlanningMode::IntentFull => {
-            let without = lower_intents(
-                intents,
-                catalog,
-                data,
-                &IntentPlanningOptions {
-                    mode: IntentPlanningMode::IntentOnDemandHoles,
-                    ..options.clone()
-                },
-            )
-            .await?;
-            let planned_without = plan_joint(&without).await?;
+            let without = without_lightcones(&lowered);
             if lowered.lightcone_query_indices.is_empty() {
-                (without, planned_without)
+                let planned = plan_joint(&without).await?;
+                (without, planned)
+            } else if matches!(models.cost_inputs.cost_model, CostModel::UsageOverTime(_)) {
+                let mut once = lowered.clone();
+                once.workload.query_workload.optional_query_count =
+                    lowered.lightcone_query_indices.len();
+                match plan_joint(&once).await {
+                    Ok(planned) => (without, planned),
+                    Err(_) => {
+                        let planned = plan_joint(&without).await?;
+                        (without, planned)
+                    }
+                }
             } else {
+                let planned_without = plan_joint(&without).await?;
                 match plan_joint(&lowered).await {
                     Ok(planned_with) if better(&planned_with.1, &planned_without.1, &lowered) => {
                         (lowered, planned_with)
@@ -781,6 +792,17 @@ pub async fn plan_intents(
         },
         report,
     ))
+}
+
+/// `lowered` without its lightcone queries: the workload and rounds
+/// `IntentOnDemandHoles` lowers to.
+fn without_lightcones(lowered: &LoweredIntents) -> LoweredIntents {
+    let mut without = lowered.clone();
+    if let Some(entries) = without.workload.query_workload.repeating_queries.as_mut() {
+        entries.truncate(entries.len() - lowered.lightcone_query_indices.len());
+    }
+    without.lightcone_query_indices.clear();
+    without
 }
 
 /// Whether `with` (the plan with lightcone queries) is better than
@@ -836,6 +858,7 @@ async fn plan_query_at_a_time(
                 query_batch: None,
                 repeating_queries: Some(vec![entry.clone()]),
                 group_latency_bounds: Vec::new(),
+                optional_query_count: 0,
             },
             data_workload: Some(data.clone()),
         };
