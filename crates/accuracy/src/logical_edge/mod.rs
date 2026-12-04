@@ -12,8 +12,8 @@ use asap_types::stages::{
 use asap_types::summary_type::{MergedError, SketchParams, SketchStatistic, SummaryTypeCapability};
 
 use crate::guarantee::{
-    exact_while_sparse_guarantee, guarantee_before_failure_probability_check,
-    holds_at_failure_probability, theoretical_guarantee,
+    guarantee_before_failure_probability_check, holds_at_failure_probability,
+    sparse_exact_guarantee, theoretical_guarantee,
 };
 use crate::readout::sketch_readout;
 use crate::{AccuracyEvidence, ErrorMetricsOfMemo};
@@ -57,7 +57,7 @@ impl ErrorMetricsOfMemo {
     ///   required failure probability, is within the required error
     ///   ([`within_limit`]) and in its metric: HLL's sparse-exact guarantee
     ///   over the declared per-group distinct bound
-    ///   ([`exact_while_sparse_guarantee`]), else the deployment's
+    ///   ([`sparse_exact_guarantee`]), else the deployment's
     ///   measurement (`evidence`) when it has one, else the theoretical guarantee over
     ///   the sign of the state's values (`GroupProperties::state_column_sign`,
     ///   DDSketch's sign condition) and, for a distinct count, the scanned
@@ -241,11 +241,11 @@ pub(crate) fn build_meets_level(
 /// The guarantee of θ that takes precedence over its theoretical one, at
 /// `failure_probability`: a state exact over the per-group distinct bound
 /// declared for the state group `summary_input` (HLL's sparse state,
-/// [`exact_while_sparse_guarantee`]) when it fails at most that rarely,
-/// else the deployment's measurement (`evidence`). A measured table holds
-/// failure probabilities only down to 3 / trials; the sparse-exact one
-/// holds down to a hash collision's, below any split a whole-result target
-/// makes over 10,000 groups.
+/// [`sparse_exact_guarantee`]) when it fails at most that rarely, else the
+/// deployment's measurement (`evidence`). A measured table records failure
+/// probabilities only down to 3 / trials; the sparse-exact guarantee holds
+/// down to a hash collision's (about 1e-12), so it serves a target whose δ
+/// is split over many values (0.05 over 10,000 hosts is 5e-6 each).
 fn exact_or_measured_guarantee(
     memo: &Memo,
     summary_input: MemoGroupId,
@@ -255,12 +255,9 @@ fn exact_or_measured_guarantee(
     failure_probability: f64,
     evidence: &dyn AccuracyEvidence,
 ) -> Option<AccuracyGuarantee> {
-    exact_while_sparse_guarantee(
-        summary_type,
-        parameters,
-        statistic,
-        memo.max_distinct_per_group_per_evaluation(summary_input),
-    )
+    sparse_exact_guarantee(parameters, statistic, || {
+        memo.max_distinct_per_group_per_evaluation(summary_input)
+    })
     .filter(|guarantee| holds_at_failure_probability(guarantee, failure_probability))
     .or_else(|| {
         evidence.measured_guarantee(summary_type, parameters, statistic, failure_probability)

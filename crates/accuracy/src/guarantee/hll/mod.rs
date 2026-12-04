@@ -37,7 +37,7 @@ pub(super) fn guarantee(
         })
 }
 
-/// HLL's guarantee at `params` over groups of at most
+/// HLL's guarantee at `precision` over groups of at most
 /// `max_distinct_per_group` distinct items per evaluation, when its sparse
 /// state holds them all: the state is the set of distinct 64-bit item
 /// hashes while it holds at most `m/8` of them (`m = 2^precision`;
@@ -45,19 +45,16 @@ pub(super) fn guarantee(
 /// union, so its count is exact unless two of the `n` item hashes collide:
 /// relative error 0, failing with probability at most `n(n − 1) / 2^65`
 /// (the `n(n − 1)/2` pairs, each colliding with probability `2^-64`).
-/// `None` above `m/8` or for parameters other than HLL's.
+/// `None` above `m/8`.
 ///
 /// Example: precision 16 (`m/8` = 8,192) over at most 7,200 distinct items
 /// per host fails with probability at most 1.4e-12; precision 15 (4,096)
 /// certifies nothing.
 pub(super) fn sparse_exact_guarantee(
-    params: &SketchParams,
+    precision: u8,
     max_distinct_per_group: u64,
 ) -> Option<AccuracyGuarantee> {
-    let SketchParams::Hll { precision, .. } = params else {
-        return None;
-    };
-    let sparse_threshold = 1u64.checked_shl(u32::from(*precision))? / 8;
+    let sparse_threshold = 1u64.checked_shl(u32::from(precision))? / 8;
     if max_distinct_per_group > sparse_threshold {
         return None;
     }

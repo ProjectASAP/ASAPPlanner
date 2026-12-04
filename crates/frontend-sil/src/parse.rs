@@ -282,6 +282,11 @@ fn parse_require(statement: &str, toks: &[Token]) -> Result<(AccuracyTarget, Opt
             .map_err(|_| format!("{text} is not a number"))
     };
     let (accuracy, rest) = match texts.as_slice() {
+        [exact, scope, ..]
+            if exact.eq_ignore_ascii_case("EXACT") && scope.eq_ignore_ascii_case("SCOPE") =>
+        {
+            return Err("EXACT takes no SCOPE: its failure probability is 0".into());
+        }
         [exact, rest @ ..] if exact.eq_ignore_ascii_case("EXACT") => {
             (AccuracyTarget::exact(), rest)
         }

@@ -200,7 +200,8 @@ pub struct SourceFacts {
     /// tumbling window), keyed by the label (PromQL) or column (SQL) whose
     /// values form the groups (default: none declared), e.g. `{"host":
     /// 7200}` when each host sends at most 7,200 rows in the longest window
-    /// any query reads. It applies to a distinct count whose groups are
+    /// any query reads. It applies to a distinct count over one scan of the
+    /// source (no join, union or binary operator below it) whose groups are
     /// keyed by that label, alone or with others (a finer group, a filter
     /// or a shorter window only lowers it); several declared labels among
     /// the keys give the smallest bound. Unlike

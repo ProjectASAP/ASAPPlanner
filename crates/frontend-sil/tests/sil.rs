@@ -296,6 +296,7 @@ fn parses_the_accuracy_scope() {
         "ERROR rel <= 0.05 DELTA 0.05 SCOPE per_group",
         "ERROR rel <= 0.05 DELTA 0.05 SCOPE",
         "EXACT SCOPE per_value",
+        "ERROR rel <= 0.05 SCOPE per_value DELTA 0.05",
     ] {
         let text = intent(&format!(
             "q1: SELECT host, count(DISTINCT dst) FROM flows GROUP BY host REQUIRE {bad};"
