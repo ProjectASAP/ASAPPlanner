@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use asap_frontend_sil::{
-    sql_without_order_by_and_limit, HolePosition, Intent, IntentGroupLatencyBound, IntentQuery,
-    SilError,
+    sql_without_order_by_and_limit, ExclusiveChoice, HolePosition, Intent, IntentGroupLatencyBound,
+    IntentQuery, SilError,
 };
 use asap_frontend_sql::lower_sql;
 use asap_stage0_memo::memo_of_queries;
@@ -126,6 +126,15 @@ pub struct IntentRoundQuery {
     pub skip_if_empty: bool,
     pub accuracy: AccuracyTarget,
     pub max_latency_ms: Option<f64>,
+    /// The weighted choice it is one alternative of (`q1#0` of `q1`'s
+    /// `{count: 0.4, approx_distinct: 0.6}`), with the chance it is the
+    /// one asked in a round; `None` for a query without a choice. A round
+    /// issues at most one alternative of a choice (the one the user asks).
+    /// The plan was costed with this query requested at that chance (times
+    /// its trigger rate and its upstreams' fraction), its choice's
+    /// alternatives exclusive (`RepeatedDemand::FixedIntervalAt::exclusive_group`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_choice: Option<ExclusiveChoice>,
 }
 
 /// A variable a query reads and where it comes from.
@@ -261,15 +270,23 @@ pub async fn lower_intents(
     data: &DataWorkload,
     options: &IntentPlanningOptions,
 ) -> Result<LoweredIntents, IntentError> {
+    // A query with a choice is overridden by its written id (`q3` for
+    // `q3#0`, `q3#1`).
+    let written_id = |query: &IntentQuery| -> String {
+        query.exclusive_choice.as_ref().map_or_else(
+            || query.query_id.clone(),
+            |choice| choice.choice_query_id.clone(),
+        )
+    };
     for (query_id, rate) in &options.trigger_rate_overrides {
         let known = intents
             .iter()
             .flat_map(|intent| &intent.queries)
-            .any(|query| &query.query_id == query_id);
+            .any(|query| &written_id(query) == query_id);
         let dependent = intents
             .iter()
             .flat_map(|intent| &intent.queries)
-            .any(|query| &query.query_id == query_id && !query.holes.is_empty());
+            .any(|query| &written_id(query) == query_id && !query.holes.is_empty());
         if !known || !dependent || !(*rate > 0.0 && *rate <= 1.0) {
             return Err(IntentError::InvalidRateOverride(format!(
                 "{query_id}: {rate} (a query of the intent reading a variable, a rate in (0, 1])"
@@ -295,12 +312,18 @@ pub async fn lower_intents(
                 .collect();
             let own_rate = options
                 .trigger_rate_overrides
-                .get(&query_id)
+                .get(&written_id(query))
                 .copied()
                 .unwrap_or(query.trigger_rate);
             // Dependents of one upstream fire together, so the smallest
-            // upstream fraction bounds a query's (decision D7).
+            // upstream fraction bounds a query's (decision D7); an
+            // alternative of a choice is asked at its probability of that.
+            let choice_probability = query
+                .exclusive_choice
+                .as_ref()
+                .map_or(1.0, |choice| choice.probability);
             let requested_fraction = own_rate
+                * choice_probability
                 * upstream
                     .iter()
                     .map(|binder| binder.requested_fraction)
@@ -432,6 +455,10 @@ pub async fn lower_intents(
                 sql,
                 interval_ms,
                 (requested_fraction < 1.0).then_some(requested_fraction),
+                query
+                    .exclusive_choice
+                    .as_ref()
+                    .map(|choice| choice.choice_query_id.clone()),
                 QueryRequirements {
                     accuracy: query.accuracy.clone(),
                     max_latency_ms: query.max_latency_ms,
@@ -454,6 +481,7 @@ pub async fn lower_intents(
                 rate: own_rate,
                 accuracy: query.accuracy.clone(),
                 max_latency_ms: query.max_latency_ms,
+                exclusive_choice: query.exclusive_choice.clone(),
             });
         }
         for bound in &intent.group_latency_bounds {
@@ -612,11 +640,13 @@ fn binder_column(
 }
 
 /// A query every `interval_ms` at phase 0, known in advance, requested at
-/// `requested_fraction` of those times (`None`: all).
+/// `requested_fraction` of those times (`None`: all), one alternative of
+/// the exclusive choice `exclusive_group` when given.
 fn repeating_entry(
     sql: String,
     interval_ms: u32,
     requested_fraction: Option<f64>,
+    exclusive_group: Option<String>,
     requirements: QueryRequirements,
 ) -> RepeatingEntry {
     RepeatingEntry {
@@ -625,6 +655,7 @@ fn repeating_entry(
             interval: RepetitionInterval(interval_ms),
             evaluation_phase: TimestampMs(0),
             requested_fraction,
+            exclusive_group,
         },
         requirements,
         predictability: Predictability::Predictable { known_at: None },
@@ -647,6 +678,7 @@ async fn lightcone_entry(
     Some(repeating_entry(
         sql,
         interval_ms,
+        None,
         None,
         QueryRequirements {
             accuracy: query.accuracy.clone(),

@@ -303,6 +303,7 @@ fn schedule_of(lowered: &LoweredIntents, query_id: &str) -> (u32, Option<f64>) {
             interval: RepetitionInterval(ms),
             evaluation_phase,
             requested_fraction,
+            ..
         }) => {
             assert_eq!(evaluation_phase.0, 0);
             (*ms, *requested_fraction)
@@ -959,4 +960,51 @@ async fn binder_of_an_unnamed_expression_is_refused() {
         matches!(result, Err(IntentError::BindingColumnNotFound { ref variable, .. }) if variable == "P"),
         "{result:?}"
     );
+}
+
+/// The exclusive choice of `query_id`'s lowered entry.
+fn exclusive_group_of(lowered: &LoweredIntents, query_id: &str) -> Option<String> {
+    let entries: Vec<_> = lowered.workload.query_workload.entries().collect();
+    match &entries[query_index(lowered, query_id)].recurrence {
+        QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+            exclusive_group, ..
+        }) => exclusive_group.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A choice lowers to one entry per alternative, requested at its
+/// probability times the query's own fraction (here a dependent at rate
+/// 0.5) and marked with the choice, and to one round query per
+/// alternative saying which choice it is one alternative of.
+#[tokio::test]
+async fn a_choice_lowers_to_exclusive_alternatives() {
+    let lowered = lowered(
+        "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows GROUP BY host ORDER BY c DESC LIMIT 5 REQUIRE EXACT;
+         q2: SELECT host, {count: 0.25, approx_distinct: 0.75}(dst) AS v FROM flows GROUP BY host REQUIRE EXACT;
+         q3: WITH RATE 0.5 SELECT {count: 0.5, sum: 0.5}(bytes) FROM auth WHERE host IN $Y REQUIRE EXACT;",
+    )
+    .await;
+    assert_eq!(exclusive_group_of(&lowered, "q1"), None);
+    for (query_id, choice, fraction) in [
+        ("q2#0", "q2", 0.25),
+        ("q2#1", "q2", 0.75),
+        ("q3#0", "q3", 0.25),
+        ("q3#1", "q3", 0.25),
+    ] {
+        assert_eq!(
+            exclusive_group_of(&lowered, query_id).as_deref(),
+            Some(choice)
+        );
+        assert!(
+            close(schedule_of(&lowered, query_id).1, Some(fraction)),
+            "{query_id}"
+        );
+        let round = round_query(&lowered, query_id);
+        let alternative = round.exclusive_choice.as_ref().expect("an alternative");
+        assert_eq!(alternative.choice_query_id, choice);
+    }
+    assert!(text_of(&lowered, "q2#1").contains("approx_distinct(dst)"));
+    assert_eq!(round_query(&lowered, "q3#1").rate, 0.5);
+    assert!(round_query(&lowered, "q1").exclusive_choice.is_none());
 }
