@@ -1394,7 +1394,6 @@ fn hll_states_read(planned: &IntentPlan, query_id: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-
 /// H7 (SIL I6): in the full mode of the drill, every node holding a `$Y`
 /// placeholder runs at query time and is not kept, and no HLL state kept at
 /// ingestion time holds a placeholder (the lightcone's (host, user) chain
