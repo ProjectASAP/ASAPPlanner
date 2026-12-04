@@ -2239,3 +2239,96 @@ fn float_text_matches_go_format_float() {
         );
     }
 }
+
+/// A two-column text/integer equi-join gives the nested loop's rows, in
+/// its order, for every join kind, with duplicate keys and NULLs on both
+/// sides: the nested loop is forced by an extra (vacuously true) conjunct.
+#[test]
+fn equi_join_matches_the_nested_loop_row_for_row() {
+    let side = schema(&[
+        ("name", DataType::Utf8, true),
+        ("n", DataType::Int64, true),
+        ("v", DataType::Float64, true),
+    ]);
+    let text = |s: &str| Value::Utf8(s.into());
+    let left_rows: Vec<Vec<Value>> = vec![
+        vec![text("a"), Value::Int64(1), Value::Float64(1.)],
+        vec![text("b"), Value::Int64(2), Value::Float64(2.)],
+        vec![text("a"), Value::Int64(1), Value::Float64(3.)],
+        vec![Value::Null, Value::Int64(1), Value::Float64(4.)],
+        vec![text("c"), Value::Null, Value::Float64(5.)],
+        vec![text("a"), Value::Int64(2), Value::Float64(6.)],
+    ];
+    let right_rows: Vec<Vec<Value>> = vec![
+        vec![text("a"), Value::Int64(1), Value::Float64(10.)],
+        vec![text("c"), Value::Null, Value::Float64(11.)],
+        vec![text("a"), Value::Int64(1), Value::Float64(12.)],
+        vec![text("b"), Value::Int64(2), Value::Float64(13.)],
+        vec![Value::Null, Value::Int64(1), Value::Float64(14.)],
+        vec![text("d"), Value::Int64(4), Value::Float64(15.)],
+    ];
+    let equal = |l: usize, r: usize| ScalarExpr::Compare {
+        semantics: planner_types::ir::ExprSemantics::Sql,
+        left: Box::new(ScalarExpr::Column(l)),
+        op: CompareOpKind::Eq,
+        right: Box::new(ScalarExpr::Column(r)),
+    };
+    // Right columns are numbered after the left ones; one equality is
+    // written right = left.
+    let equi = Predicate(ScalarExpr::BoolAnd(vec![equal(0, 3), equal(4, 1)]));
+    let nested = Predicate(ScalarExpr::BoolAnd(vec![
+        equal(0, 3),
+        equal(4, 1),
+        ScalarExpr::BoolAnd(vec![]),
+    ]));
+    for kind in [
+        JoinKind::Inner,
+        JoinKind::Left,
+        JoinKind::Right,
+        JoinKind::Full,
+        JoinKind::Semi,
+        JoinKind::Anti,
+    ] {
+        let output = if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+            side.clone()
+        } else {
+            schema(&[
+                ("l_name", DataType::Utf8, true),
+                ("l_n", DataType::Int64, true),
+                ("l_v", DataType::Float64, true),
+                ("r_name", DataType::Utf8, true),
+                ("r_n", DataType::Int64, true),
+                ("r_v", DataType::Float64, true),
+            ])
+        };
+        let run = |predicate: &Predicate| {
+            let op = Operator::relational_join(
+                side.clone(),
+                side.clone(),
+                kind.clone(),
+                predicate,
+                output.clone(),
+            )
+            .unwrap();
+            let mut dag = PhysicalDAG::default();
+            for (id, rows) in [(0, left_rows.clone()), (1, right_rows.clone())] {
+                let batches = rows
+                    .chunks(4)
+                    .map(|rows| Batch::try_new(side.clone(), rows.to_vec()).unwrap())
+                    .collect();
+                dag.add(
+                    id,
+                    vec![],
+                    Operator::source(side.clone(), batches).unwrap(),
+                    Lifetime::None,
+                )
+                .unwrap();
+            }
+            dag.add(2, vec![0, 1], op, Lifetime::None).unwrap();
+            collect(&dag, 2)
+        };
+        let (fast, slow) = (run(&equi), run(&nested));
+        assert_eq!(format!("{fast:?}"), format!("{slow:?}"), "{kind:?}");
+        assert!(!slow.is_empty() || kind == JoinKind::Semi, "{kind:?}");
+    }
+}

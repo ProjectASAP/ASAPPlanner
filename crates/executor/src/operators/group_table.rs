@@ -18,6 +18,7 @@ use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
 };
 use planner_types::ir::schema::{DataType, FieldDataType};
+use std::sync::Arc;
 
 /// Approximate bytes of one hash-map entry beyond its key, for accounting.
 const MAP_ENTRY_BYTES: usize = 32;
@@ -35,6 +36,11 @@ struct ColumnParts {
     first_values: Vec<Value>,
     /// Memory the parts hold, in bytes.
     memory_bytes: usize,
+    /// The part of each entry of the last text dictionary seen (kept
+    /// alive here, so its address identifies it), `u32::MAX` for an entry
+    /// not looked up yet: the slices of one batch (and batches sharing a
+    /// dictionary) look each entry up once, not once per slice.
+    entry_parts: Option<(ArrayRef, Vec<u32>)>,
 }
 
 impl ColumnParts {
@@ -212,37 +218,31 @@ impl GroupTable {
                 .downcast_ref::<StringArray>()
                 .expect("batch text columns are dictionaries over strings");
             let keys = dictionary.keys();
-            let dense = arrow_columns::dense_dictionary(texts.len(), rows);
-            let mut slot_of_entry: Vec<Option<u32>> = if dense {
-                vec![None; texts.len()]
-            } else {
-                Vec::new()
-            };
-            let mut map_of_entry: HashMap<u32, u32> = HashMap::new();
+            let same_dictionary = parts
+                .entry_parts
+                .as_ref()
+                .is_some_and(|(values, _)| Arc::ptr_eq(values, dictionary.values()));
+            if !same_dictionary {
+                parts.entry_parts =
+                    Some((dictionary.values().clone(), vec![u32::MAX; texts.len()]));
+            }
+            let mut entry_parts = parts.entry_parts.take().expect("set above");
             let mut null_part = None;
             let mut lookup =
                 |entry: u32, parts: &mut ColumnParts, key: &mut Vec<u8>| -> Result<u32, Error> {
-                    let cached = if dense {
-                        slot_of_entry[entry as usize]
-                    } else {
-                        map_of_entry.get(&entry).copied()
-                    };
-                    if let Some(part) = cached {
-                        return Ok(part);
+                    let cached = entry_parts.1[entry as usize];
+                    if cached != u32::MAX {
+                        return Ok(cached);
                     }
                     let text = texts.value(entry as usize);
                     key.clear();
                     key.push(4);
                     key.extend_from_slice(text.as_bytes());
                     let part = parts.part(key, || Value::Utf8(text.into()))?;
-                    if dense {
-                        slot_of_entry[entry as usize] = Some(part);
-                    } else {
-                        map_of_entry.insert(entry, part);
-                    }
+                    entry_parts.1[entry as usize] = part;
                     Ok(part)
                 };
-            return (0..rows)
+            let result = (0..rows)
                 .map(|row| {
                     if keys.is_null(row) {
                         if let Some(part) = null_part {
@@ -256,6 +256,8 @@ impl GroupTable {
                     }
                 })
                 .collect();
+            parts.entry_parts = Some(entry_parts);
+            return result;
         }
         let any = array.as_any();
         macro_rules! primitive {
