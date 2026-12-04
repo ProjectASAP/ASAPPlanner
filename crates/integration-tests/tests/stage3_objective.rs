@@ -1280,10 +1280,10 @@ fn exclusive_alternatives_stream_one_time_range_each() {
     );
 }
 
-/// Two queries every round over one hour of raw `m`: Stage 3 may hold one
-/// `TimeRange` for both or stream one per query; whichever it selects,
-/// its objective is `plan_cost` of the plan, and a streamed `TimeRange`
-/// is read by one query.
+/// Two queries every round over one hour of raw `m`, not alternatives of
+/// a choice: no streamed copy per query is offered (the plan is the one
+/// selected before copies existed), the objective is `plan_cost` of the
+/// plan, and a streamed `TimeRange` is read by one query.
 #[test]
 fn the_objective_is_the_plan_cost_with_a_streamed_copy_per_reader() {
     for rows_per_second in [1_000.0, 100_000.0] {

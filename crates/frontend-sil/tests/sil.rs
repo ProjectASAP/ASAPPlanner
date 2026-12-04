@@ -688,3 +688,18 @@ fn ill_formed_choices_are_refused() {
         SilError::InvalidGroup { .. }
     ));
 }
+
+/// A query with a choice keeps its written id: another query with that id
+/// is refused, as for queries without choices.
+#[test]
+fn a_choice_query_and_a_plain_query_may_not_share_an_id() {
+    let text = intent(
+        "q1: SELECT count(*) FROM flows REQUIRE EXACT;
+         q1: SELECT {count: 0.5, sum: 0.5}(bytes) FROM flows REQUIRE EXACT;",
+    );
+    assert!(
+        matches!(error(&text), SilError::DuplicateQueryId { ref query_id } if query_id == "q1"),
+        "{:?}",
+        parse_intents(&text)
+    );
+}

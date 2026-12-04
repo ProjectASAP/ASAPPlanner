@@ -168,6 +168,23 @@ fn every(interval_ms: u32) -> QueryWorkloadEntry {
     }
 }
 
+/// `count` queries on a 10 s grid, the alternatives of one exclusive
+/// choice, each asked in `1 / count` of the rounds.
+fn alternatives_every_10s(count: usize) -> Vec<QueryWorkloadEntry> {
+    (0..count)
+        .map(|_| {
+            let mut entry = every(10_000);
+            entry.recurrence = QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+                interval: RepetitionInterval(10_000),
+                evaluation_phase: TimestampMs(0),
+                requested_fraction: Some(1.0 / count as f64),
+                exclusive_group: Some("choice".into()),
+            });
+            entry
+        })
+        .collect()
+}
+
 /// What the MILP is built over for `physical` and `entries`, with every
 /// execution of candidate `v` costing `w[v]`, every edge from `u` to `c`
 /// `edge_costs[(u, c)]` (0 when missing) and candidate `v` retaining at
@@ -347,11 +364,8 @@ fn selects_the_producer_whose_own_and_edge_costs_are_lowest() {
 
 /// `m[5m]` and `m[1m]` both read the scan, both queries every 10 s: one
 /// context. Its candidate that is not materialized (cost 1) may have one
-/// consumer there; each query may instead read its own streamed copy of
-/// it (cost 1 each, in the query's copy context). So the optimum streams
-/// the scan twice (2) rather than read its `OneEvaluation` candidate
-/// (cost 10) twice, holds it when that costs 1.5, and without it still
-/// streams twice.
+/// consumer there, so the optimum reads the scan's `OneEvaluation`
+/// candidate (cost 10) twice rather than both; without it no plan exists.
 #[test]
 fn a_query_time_result_that_is_not_materialized_has_one_consumer_per_context() {
     let mut memo = empty_memo();
@@ -370,8 +384,6 @@ fn a_query_time_result_that_is_not_materialized_has_one_consumer_per_context() {
         ],
     );
     let (solved, _) = solve(&physical, &every_10s(2), &[1.0, 1.0, 1.0, 10.0], &[], &[]);
-    assert_eq!(candidates(&solved.unwrap()), vec![0, 0, 1, 2]);
-    let (solved, _) = solve(&physical, &every_10s(2), &[1.0, 1.0, 1.0, 1.5], &[], &[]);
     assert_eq!(candidates(&solved.unwrap()), vec![1, 2, 3]);
 
     let without_one_evaluation = PhysicalASAPMemoCandidates::new(
@@ -391,7 +403,102 @@ fn a_query_time_result_that_is_not_materialized_has_one_consumer_per_context() {
         &[],
         &[],
     );
+    assert_eq!(solved.unwrap_err(), SelectionMilpError::Infeasible);
+}
+
+/// The scan of `a_query_time_result_that_is_not_materialized_has_one_consumer_per_context`
+/// read by two alternatives of one exclusive choice: each may read its own
+/// streamed copy of the scan's `None` candidate (cost 1 each, in its copy
+/// context), so the optimum streams twice (2) rather than read the
+/// `OneEvaluation` candidate (cost 10), holds it when that costs 1.5, and
+/// without it still has a plan.
+#[test]
+fn alternatives_may_each_read_a_streamed_copy_of_a_shared_result() {
+    let mut memo = empty_memo();
+    let m = scan(&mut memo);
+    let last_5m = range(&mut memo, 300, m);
+    let last_1m = range(&mut memo, 60, m);
+    query(&mut memo, last_5m, None);
+    query(&mut memo, last_1m, None);
+    let physical = physical(
+        memo,
+        &[
+            (own_candidate(m), NONE),
+            (own_candidate(last_5m), NONE),
+            (own_candidate(last_1m), NONE),
+            (own_candidate(m), ONE_EVALUATION),
+        ],
+    );
+    let entries = alternatives_every_10s(2);
+    let (solved, _) = solve(&physical, &entries, &[1.0, 1.0, 1.0, 10.0], &[], &[]);
     assert_eq!(candidates(&solved.unwrap()), vec![0, 0, 1, 2]);
+    let (solved, _) = solve(&physical, &entries, &[1.0, 1.0, 1.0, 1.5], &[], &[]);
+    assert_eq!(candidates(&solved.unwrap()), vec![1, 2, 3]);
+    let without_one_evaluation = PhysicalASAPMemoCandidates::new(
+        physical.logical_candidates.clone(),
+        physical.physical_candidates[..3].to_vec(),
+        physical
+            .edges()
+            .map(|(_, edge)| edge)
+            .filter(|edge| edge.producer_candidate_id.0 < 3)
+            .collect(),
+        vec![],
+    );
+    let (solved, _) = solve(
+        &without_one_evaluation,
+        &entries,
+        &[1.0, 1.0, 1.0],
+        &[],
+        &[],
+    );
+    assert_eq!(candidates(&solved.unwrap()), vec![0, 0, 1, 2]);
+}
+
+/// Without exclusive alternatives no streamed copy is offered: `m[5m]` and
+/// `m[10m]` every 10 s and the same two every 20 s, the scan offered
+/// `None` and `OneEvaluation`, have exactly the executions they had
+/// before copies existed (one per candidate and context), and the 20 s
+/// context still shares the 10 s one's variables.
+#[test]
+fn without_alternatives_no_copy_is_offered_and_equivalent_contexts_stay_shared() {
+    let mut memo = empty_memo();
+    let m = scan(&mut memo);
+    let last_5m = range(&mut memo, 300, m);
+    let last_10m = range(&mut memo, 600, m);
+    for _ in 0..2 {
+        query(&mut memo, last_5m, None);
+        query(&mut memo, last_10m, None);
+    }
+    let physical = physical(
+        memo,
+        &[
+            (own_candidate(m), NONE),
+            (own_candidate(m), ONE_EVALUATION),
+            (own_candidate(last_5m), NONE),
+            (own_candidate(last_10m), NONE),
+        ],
+    );
+    let entries = vec![every(10_000), every(10_000), every(20_000), every(20_000)];
+    let (selectable, costs) =
+        selection_inputs(&physical, &entries, &[1.0, 2.0, 1.0, 1.0], &[], &[]);
+    // Two contexts, each running all four candidates once.
+    assert_eq!(selectable.executions().len(), 8);
+    let inputs = SelectionInputs {
+        physical: &physical,
+        entries: &entries,
+        selectable: &selectable,
+        costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
+    };
+    let shared = copies_in_equivalent_contexts(&inputs, &[true; 8], None);
+    let copies = shared
+        .original_of_execution
+        .iter()
+        .enumerate()
+        .filter(|(index, original)| index != *original)
+        .count();
+    assert_eq!(copies, 4);
 }
 
 /// The same two queries every 10 s and every 15 s: two contexts, each
@@ -1205,10 +1312,9 @@ fn a_none_execution_its_one_evaluation_twin_dominates_is_left_out() {
 /// is left out when its ℓ = None twin does all it does at no more of any
 /// cost: a None execution is read exactly once (F), which is all the
 /// `OneEvaluation` one can be. `m[5m]` every 10 s over a scan offered with
-/// ℓ = None (v0, cost 1) and `OneEvaluation` (v1, cost 1.5): v1 is left
-/// out. With a second reader of the scan (`m[10m]`), v1 may be read twice,
-/// which v0 cannot be (each reader would stream its own copy, 1 + 1): v1
-/// is kept, and the optimum reads it from both.
+/// ℓ = None (v0, cost 1) and `OneEvaluation` (v1, cost 2): v1 is left out.
+/// With a second reader of the scan (`m[10m]`), v1 may be read twice, which
+/// v0 cannot be: v1 is kept, and the optimum reads it from both.
 #[test]
 fn a_one_evaluation_execution_read_at_most_once_is_left_out_for_its_cheaper_none_twin() {
     let left_out_and_selected = |second_reader: bool| {
@@ -1221,7 +1327,7 @@ fn a_one_evaluation_execution_read_at_most_once_is_left_out_for_its_cheaper_none
             (own_candidate(m), ONE_EVALUATION),
             (own_candidate(last_5m), NONE),
         ];
-        let mut weights = vec![1.0, 1.5, 1.0];
+        let mut weights = vec![1.0, 2.0, 1.0];
         if second_reader {
             let last_10m = range(&mut memo, 600, m);
             query(&mut memo, last_10m, None);

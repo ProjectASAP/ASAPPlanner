@@ -91,11 +91,17 @@ pub(crate) fn parse_program(text: &str) -> Result<Vec<Intent>, SilError> {
                 })?);
         }
     }
+    // Ids as written: a query with a choice once, whatever its alternatives.
     let mut seen = BTreeSet::new();
     for query in intents.iter().flat_map(|intent| &intent.queries) {
-        if !seen.insert(query.query_id.clone()) {
+        let written_id = match &query.exclusive_choice {
+            Some(choice) if choice.alternative_index > 0 => continue,
+            Some(choice) => &choice.choice_query_id,
+            None => &query.query_id,
+        };
+        if !seen.insert(written_id.clone()) {
             return Err(SilError::DuplicateQueryId {
-                query_id: query.query_id.clone(),
+                query_id: written_id.clone(),
             });
         }
     }
