@@ -1209,3 +1209,60 @@ fn the_objective_is_the_plan_cost_on_a_group_left_join_of_two_hour_increases() {
         objective_and_plan_cost(&w, &CostInputs::default(), true),
     );
 }
+
+/// Default unit costs for a deployment that keeps the raw rows its
+/// query-time scans read in memory, at `raw_data_bytes_per_row` bytes each
+/// (`DataPlaneExecution::raw_data_medium`).
+fn raw_data_in_memory(raw_data_bytes_per_row: Option<f64>) -> CostInputs {
+    let mut settings = CostInputs::default();
+    settings.data_plane_execution.raw_data_medium = asap_types::stages::StorageMedium::Memory;
+    settings.data_plane_execution.raw_data_bytes_per_row = raw_data_bytes_per_row;
+    settings
+}
+
+/// Whether `plan` scans raw data at query time.
+fn scans_raw_data(plan: &PhysicalASAPDAG) -> bool {
+    plan.nodes.iter().any(|node| {
+        node.output_state.timing == ExecutionTiming::QueryTime
+            && matches!(
+                node.payload,
+                PhysicalASAPOperatorPayload::NonASAP(NonASAPOp::Scan { .. })
+            )
+    })
+}
+
+/// T5. A deployment keeping raw rows in memory at 32 bytes per row. The
+/// plan Stage 3 selects for `count_over_time(m[1m])` every minute (1,000
+/// rows per second of `m`, raw data kept) under the default costs scans a
+/// minute of raw rows, 60,000 rows kept on disk; costed for the in-memory
+/// deployment it keeps them as memory, 60,000 x 32 = 1,920,000 bytes, and
+/// nothing on disk. At the memory price that scan is no longer the
+/// cheapest: Stage 3 selects a plan that keeps no raw data, and its
+/// objective is that plan's `plan_cost`.
+#[test]
+fn raw_data_kept_in_memory_is_charged_as_memory_at_its_bytes_per_row() {
+    let w = workload(&[("count_over_time(m[1m])", 60_000, "")]);
+    let entries: Vec<_> = w.query_workload.entries().collect();
+    let data = w.data_workload.clone().unwrap();
+    let (scanning, _) = selected_plan_objective_and_plan_cost(&w, &CostInputs::default(), true);
+    assert!(scans_raw_data(&scanning), "{scanning:#?}");
+    let usage = |settings: &CostInputs| {
+        asap_cost::plan_cost(&scanning, &entries, &data, settings)
+            .unwrap()
+            .0
+            .usage
+    };
+    let on_disk = usage(&CostInputs::default());
+    assert_eq!(on_disk.disk_bytes, 1_920_000, "{on_disk:?}");
+    let in_memory = raw_data_in_memory(Some(32.0));
+    let kept_in_memory = usage(&in_memory);
+    assert_eq!(kept_in_memory.disk_bytes, 0, "{kept_in_memory:?}");
+    let raw_bytes = kept_in_memory.average_memory_bytes - on_disk.average_memory_bytes;
+    assert!(
+        (raw_bytes - 1_920_000.0).abs() <= 0.02 * 1_920_000.0,
+        "raw rows in memory: {raw_bytes} bytes"
+    );
+    let (selected, costs) = selected_plan_objective_and_plan_cost(&w, &in_memory, true);
+    assert_equal("raw in memory", costs);
+    assert!(!scans_raw_data(&selected), "{selected:#?}");
+}

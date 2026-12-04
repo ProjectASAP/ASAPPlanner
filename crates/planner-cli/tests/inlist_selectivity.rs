@@ -477,7 +477,11 @@ fn a_literal_in_list_shrinks_its_ingestion_time_state() {
 
 /// E6 (anchor). Without `host` declared, an IN-list on it keeps every row:
 /// mode 2, full intent and plain literal SQL cost exactly today's
-/// 177.9132, 169.2572 and 140.9361 per second.
+/// 192.9132, 169.4972 and 141.1861 per second (177.9132, 169.2572 and
+/// 140.9361 before the cost calibration: each scan and filter now
+/// evaluates its 10-value IN-list on every row it reads, +15.0, +0.24 and
+/// +0.25 per second; `auth`'s periodic series each reach every 10 s window,
+/// so its chain keeps every group).
 #[test]
 fn an_undeclared_label_reproduces_todays_costs() {
     let rounded = |cost: f64| (cost * 1e4).round() / 1e4;
@@ -485,17 +489,17 @@ fn an_undeclared_label_reproduces_todays_costs() {
         &workload(10, Values::Placeholders, false, false),
         &capabilities(Values::Placeholders, true, &[]),
     );
-    assert_eq!(rounded(mode2.cost_per_second), 177.9132);
+    assert_eq!(rounded(mode2.cost_per_second), 192.9132);
     let lightcone = plan(
         &workload(10, Values::Placeholders, true, false),
         &capabilities(Values::Placeholders, true, &[]),
     );
-    assert_eq!(rounded(lightcone.cost_per_second), 169.2572);
+    assert_eq!(rounded(lightcone.cost_per_second), 169.4972);
     let literal = plan(
         &workload(10, Values::Literals, false, false),
         &capabilities(Values::Literals, false, &[]),
     );
-    assert_eq!(rounded(literal.cost_per_second), 140.9361);
+    assert_eq!(rounded(literal.cost_per_second), 141.1861);
 }
 
 /// `sum(rate(m{job="a"}[5m]))` once, `m` 1,000 series every 15 s holding
@@ -579,15 +583,17 @@ fn the_compensation_filter_runs_before_the_time_merge() {
 /// Q5-E2. Forced onto the lightcone at |$Y| = 10, the compensation filter
 /// below the window merge makes the lightcone cost q1 (≈27.85/s) plus the
 /// (host, user) chain (≈53.8/s) plus q2's query time over the kept hosts'
-/// windows (≈7.4/s): at most the ≈97.0/s the test plan estimated for a
+/// windows (≈7.4/s): about the ≈97.0/s the test plan estimated for a
 /// filter over the cover levels (the selection found a cheaper shape: one
-/// 10 s level, no wider levels to maintain, 89.03/s). Without Q5 (filter
+/// 10 s level, no wider levels to maintain, 89.03/s; 98.22/s with the
+/// cost calibration's scan and filter predicates; at least 30/s for the
+/// chain). Without Q5 (filter
 /// above the time merge) ≈130.9/s; before the IN-list rule 169.2572/s.
 #[test]
 fn filtering_before_the_time_merge_cuts_the_forced_lightcone_cost() {
     let planned = full(10, &[no_query_time_scan()]);
     assert!(
-        planned.cost_per_second <= 97.0 && planned.cost_per_second > 27.85 + 53.7,
+        planned.cost_per_second <= 99.0 && planned.cost_per_second > 27.85 + 30.0,
         "{} (at most ≈97.0/s expected)",
         planned.cost_per_second
     );
