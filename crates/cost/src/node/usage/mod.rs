@@ -876,6 +876,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // the restricted columns' values it leaves (`kept_share`); `None` for
     // any other node.
     let mut kept_by_predicate: Option<kept_share::KeptShare<'a>> = None;
+    // For a `Scan`, what its predicates on the series key keep: the series
+    // (and their rows) a query-time scan selects before reading. Every
+    // label column is a key unless the deployment declares the source's
+    // series key (`CostInputs::series_key_columns`); a predicate on another
+    // column is evaluated on every row read.
+    let mut selected_by_predicate: Option<kept_share::KeptShare<'a>> = None;
     let operator = OperatorKind::of(&node.payload);
     let measured_unit_cost = match &node.payload {
         Payload::NonASAP(NonASAPOp::Aggregate { measures, .. }) => {
@@ -1049,17 +1055,39 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // their values are the input's, IN-lists applied.
     match &node.payload {
         Payload::NonASAP(NonASAPOp::Scan {
-            predicates, schema, ..
+            source,
+            predicates,
+            schema,
         }) if !predicates.is_empty() => {
             let conjuncts: Vec<_> = predicates.iter().map(|p| &p.0).collect();
-            kept_by_predicate = Some(kept_share::share_of_rows_kept(
-                &conjuncts,
-                schema,
-                &unchanged_columns,
-                &BTreeMap::new(),
-                declared_values,
-                &data.heaviest_value_placeholders,
-            ));
+            let share_over = |columns: &BTreeSet<&str>| {
+                kept_share::share_of_rows_kept(
+                    &conjuncts,
+                    schema,
+                    columns,
+                    &BTreeMap::new(),
+                    declared_values,
+                    &data.heaviest_value_placeholders,
+                )
+            };
+            let kept = share_over(&unchanged_columns);
+            selected_by_predicate = Some(
+                match settings
+                    .series_key_columns
+                    .as_ref()
+                    .and_then(|keys| keys.get(source_name(source)))
+                {
+                    Some(key) => share_over(
+                        &unchanged_columns
+                            .iter()
+                            .copied()
+                            .filter(|column| key.contains(*column))
+                            .collect(),
+                    ),
+                    None => kept.clone(),
+                },
+            );
+            kept_by_predicate = Some(kept);
         }
         Payload::NonASAP(NonASAPOp::Filter { pred, .. }) => {
             if let Some(producer) = producers.first() {
@@ -1317,6 +1345,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             ingestion,
         )
     };
+    // The rows a `Scan` reads in one computation (its output keeps those
+    // its predicates keep); `None` for any other node.
+    let mut scan_rows_read: Option<u64> = None;
     let (out, estimate, detail) = match &node.payload {
         Payload::NonASAP(operator) => match operator {
             NonASAPOp::Scan {
@@ -1365,31 +1396,36 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     })?,
                 };
                 // At ingestion time it sees every arriving row; at query
-                // time a series store selects the series its label
-                // predicates name before reading their rows, so it reads
-                // only the rows they keep.
+                // time a series store selects the series its predicates on
+                // the series key name before reading their rows, so it
+                // reads only those series' rows, and keeps the rows all its
+                // predicates keep.
                 let selected_rows = kept_share::rows_kept(rows.max(1), share_kept);
-                let out = edge(match ingestion {
+                let read = edge(match ingestion {
                     true => rows.max(1),
-                    false => selected_rows,
+                    false => kept_share::rows_kept(
+                        rows.max(1),
+                        selected_by_predicate.as_ref().map_or(1.0, |s| s.share),
+                    ),
                 })?;
+                scan_rows_read = Some(read.rows);
                 // Its predicates are evaluated on each row it reads.
                 let estimate = estimate_operator_with_terms(
                     PhysicalOperator::Scan,
                     OperatorStatistics::Scan {
                         edges: UnaryEdgeStatistics {
-                            input: out,
-                            output: out,
+                            input: read,
+                            output: read,
                             promql: None,
                         },
-                        source_read_bytes: out.bytes,
+                        source_read_bytes: read.bytes,
                     },
                 )
                 .map(|(estimate, terms)| {
                     charged(
                         terms.plus_terms(
                             &filter_terms_per_row(predicates.iter().map(|p| &p.0))
-                                .times(out.rows as f64),
+                                .times(read.rows as f64),
                         ),
                         estimate.peak_memory_bytes(),
                         estimate.scan_bytes(),
@@ -2424,9 +2460,13 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         + estimate.scan_bytes() as f64 * speed.ms_per_scanned_byte;
     // What one computation processes, the unit its entry is costed per
     // ([`OperatorKind`]): the samples a scan reads, the states a merge
-    // reads, otherwise the rows of its (first) input.
+    // reads, otherwise the rows of its (first) input. (At ingestion time
+    // a scan's entry counts the rows it passes on.)
     let units = match &node.payload {
-        Payload::NonASAP(NonASAPOp::Scan { .. }) => out.rows,
+        Payload::NonASAP(NonASAPOp::Scan { .. }) => match ingestion {
+            true => out.rows,
+            false => scan_rows_read.unwrap_or(out.rows),
+        },
         Payload::ASAP(ASAPOp::SummaryMerge { .. }) => merged_states(producers)?,
         // The narrower states it merges in one execution (one second at
         // ingestion time).
@@ -2467,12 +2507,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         ) => input.rows,
     };
     // The series a scan visits in one computation: each series its sources
-    // declare, at query time only those its label predicates select (a
-    // label kept to k of its N values keeps k/N of the series), at most one
-    // per row read; none for any other node.
+    // declare, at query time only those its predicates on the series key
+    // select (a key column kept to k of its N values keeps k/N of the
+    // series), at most one per row read; none for any other node.
     let series_visited = match &node.payload {
         Payload::NonASAP(NonASAPOp::Scan { .. }) => {
-            let selected_share: f64 = match (ingestion, kept_by_predicate.as_ref()) {
+            let selected_share: f64 = match (ingestion, selected_by_predicate.as_ref()) {
                 (false, Some(kept)) => kept
                     .kept_values_per_column
                     .iter()
@@ -2487,7 +2527,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             series.filter(|_| !ingestion).map_or(0, |series| {
                 ((series as f64 * selected_share).round() as u64)
                     .max(1)
-                    .min(out.rows)
+                    .min(scan_rows_read.unwrap_or(out.rows))
             })
         }
         Payload::NonASAP(_) | Payload::ASAP(_) => 0,
