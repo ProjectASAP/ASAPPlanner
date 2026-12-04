@@ -699,6 +699,11 @@ fn a_choice_query_and_a_plain_query_may_not_share_an_id() {
     );
     assert!(
         matches!(error(&text), SilError::DuplicateQueryId { ref query_id } if query_id == "q1"),
+        "{:?}",
+        parse_intents(&text)
+    );
+}
+
 /// A free GROUP BY: one choice written in the select list and in GROUP BY
 /// (the same text) is one free variable, taking the same alternative in
 /// both places; an alternative in parentheses is substituted without them,
