@@ -24,6 +24,7 @@
 //! `topk(...)` converge without either front end special-casing the other's
 //! syntax.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,7 +61,7 @@ use asap_frontend_common::{
 use asap_sql_function_catalog::{AggSemantic, Arity, RewriteKind};
 use asap_types::ir::operator::agg_intent::AggIntent;
 use asap_types::ir::operator::arguments::{
-    GroupKeys, Reduction, Source, WindowFrame, WindowFrameBound, WindowFrameOffset,
+    GroupKeys, Reduction, Source, TimeShift, WindowFrame, WindowFrameBound, WindowFrameOffset,
     WindowFrameUnits,
 };
 use asap_types::ir::schema::{DataType, FieldDataType, Schema};
@@ -387,7 +388,7 @@ impl<'a> SqlLowerer<'a> {
     /// predicates (issue #111).
     ///
     /// A trailing window on a bare table `Scan`'s time index
-    /// ([`trailing_window_of_scan`]) becomes a range `TimeRange` over that
+    /// ([`time_window_of_scan`]) becomes a range `TimeRange` over that
     /// `Scan`. The other ordinary conjuncts stay one predicate, folded onto a
     /// bare `Scan` (`filter_or_fold`). A subquery conjunct — `c IN (SELECT …)`, `EXISTS
     /// (…)`, `x > (SELECT …)` — is a row filter whose predicate reads another
@@ -413,26 +414,40 @@ impl<'a> SqlLowerer<'a> {
         // Only when no other conjunct reads `now()`: such a condition would
         // be evaluated per tumbling window and at ingestion time once the window is a
         // `TimeRange`, and would select other rows there.
-        let other_reads_now = |window: usize| {
+        let other_reads_now = |window: &ScanTimeWindow| {
             residual
                 .iter()
                 .enumerate()
-                .any(|(i, e)| i != window && reads_now(e))
+                .any(|(i, e)| !window.conjuncts.contains(&i) && reads_now(e))
                 || subqueries.iter().any(|e| reads_now(e))
         };
-        let window = trailing_window_of_scan(&input, &residual)
-            .filter(|(index, _)| !other_reads_now(*index))
-            .map(|(index, width_ms)| {
+        let window = time_window_of_scan(&input, &residual).filter(|w| !other_reads_now(w));
+        if let Some(window) = &window {
+            // Positions descending, so each removal leaves the rest in place.
+            for &index in window.conjuncts.iter().rev() {
                 residual.remove(index);
-                Duration::from_millis(width_ms)
-            });
+            }
+        }
         let mut node = match conjunction(residual.into_iter().cloned()) {
             Some(pred) => filter_or_fold(self.lower_expr(&pred)?, input),
             None => input,
         };
-        if let Some(range) = window {
+        if let Some(window) = window {
+            // `(T - offset - width, T - offset]`: PromQL's `m[width] offset
+            // offset`, the shift under the range.
+            if window.offset_ms > 0 {
+                node = Unresolved::TimeShift {
+                    shift: TimeShift {
+                        offset_ms: i64::try_from(window.offset_ms).map_err(|_| {
+                            LoweringError::UnsupportedFeature("a window offset overflows".into())
+                        })?,
+                        at: None,
+                    },
+                    child: Rc::new(node),
+                };
+            }
             node = Unresolved::TimeRange {
-                range,
+                range: Duration::from_millis(window.width_ms),
                 kind: TimeRangeKind::Range,
                 child: Rc::new(node),
             };
@@ -753,6 +768,9 @@ impl<'a> SqlLowerer<'a> {
 
     fn lower_aggregate(&self, agg: &logical_expr::Aggregate) -> Result<Unresolved, LoweringError> {
         let input = self.lower_plan(&agg.input)?;
+        if let Some(lowered) = self.lower_window_conditional_measures(agg, &input)? {
+            return Ok(lowered);
+        }
         // Each measure's row predicate (`FILTER (WHERE …)`, or the NULL-skip
         // a `count(expr)` implies), read off the original typed expression
         // before derived-column rewriting erases the argument's nullability.
@@ -873,6 +891,241 @@ impl<'a> SqlLowerer<'a> {
             having: None,
             child,
         })
+    }
+
+    /// An aggregate over a trailing window `W` some of whose measures sum or
+    /// count only the rows of a narrower trailing window `w` of the same
+    /// rows (`sum(CASE WHEN ts > now() - w THEN e ELSE 0 END)`, `count(CASE
+    /// WHEN ts > now() - w THEN e END)`), lowered as one aggregate per
+    /// window, each of them reading its window with no condition on `now()`
+    /// left, so each can be read from the tumbling-window chain of the rows
+    /// (a ratio of a 5-minute and a 1-hour count reads both from one count
+    /// chain). `None` for any other aggregate.
+    ///
+    /// The aggregates' rows are stacked (`Concat`, each measure in its own
+    /// column, NULL in the other aggregates' rows) and regrouped by the
+    /// keys, each measure the `max` of its one non-NULL value per group (a
+    /// hash aggregate, where a join per group would compare every pair).
+    /// A group of `W` with no row in `w` gets NULL there: a count or a sum
+    /// with `ELSE 0` reads 0 instead (`ELSE 0` only of a non-NULL `e`, whose
+    /// sum over no row would otherwise be NULL where the `CASE` sums zeros).
+    /// A sum or count of the constant 1 is the window's row count, so the
+    /// window shares the count chain of the rows.
+    ///
+    /// `input` is `agg.input` lowered; the rewrite applies only when it is
+    /// a trailing window `TimeRange(W)` directly over the table `Scan`, and
+    /// every other measure's output is a number.
+    fn lower_window_conditional_measures(
+        &self,
+        agg: &logical_expr::Aggregate,
+        input: &Unresolved,
+    ) -> Result<Option<Unresolved>, LoweringError> {
+        let Unresolved::TimeRange {
+            range,
+            kind: TimeRangeKind::Range,
+            child,
+        } = input
+        else {
+            return Ok(None);
+        };
+        let Unresolved::Scan {
+            schema: Some(schema),
+            ..
+        } = child.as_ref()
+        else {
+            return Ok(None);
+        };
+        let (LogicalPlan::Filter(filter), Some(time_index)) =
+            (agg.input.as_ref(), schema.time_index)
+        else {
+            return Ok(None);
+        };
+        if agg.group_expr.iter().any(|e| as_grouping_set(e).is_some()) {
+            return Ok(None);
+        }
+        let time_column = schema.fields[time_index].name.as_str();
+        let window_ms = u64::try_from(range.as_millis()).unwrap_or(u64::MAX);
+        let input_schema = agg.input.schema();
+        // Per measure, its window's conditional form, or `None` for `W`.
+        let mut conditional: Vec<Option<WindowMeasure>> = Vec::new();
+        for e in &agg.aggr_expr {
+            let measure = window_measure(unalias(e), time_column, input_schema)
+                .filter(|m| m.window_ms < window_ms);
+            conditional.push(measure);
+        }
+        if conditional.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        let group_count = agg.group_expr.len();
+        let output_fields: Vec<_> = agg.schema.fields().iter().collect();
+        let output_types = output_fields
+            .iter()
+            .map(|f| arrow_to_dtype(f.data_type()))
+            .collect::<Result<Vec<_>, LoweringError>>()?;
+        let numeric = |dtype: &DataType| matches!(dtype, DataType::Int64 | DataType::Float64);
+        if !output_types[group_count..].iter().all(numeric) {
+            return Ok(None);
+        }
+
+        // The aggregates: `W`'s own measures, then one per narrower window,
+        // narrowest first; each with the original measure positions it
+        // computes.
+        let wide = logical_expr::Aggregate::try_new(
+            agg.input.clone(),
+            agg.group_expr.clone(),
+            agg.aggr_expr
+                .iter()
+                .zip(&conditional)
+                .filter(|(_, c)| c.is_none())
+                .map(|(e, _)| e.clone())
+                .collect(),
+        )
+        .map_err(LoweringError::DataFusion)?;
+        let mut parts: Vec<(logical_expr::Aggregate, Vec<usize>)> = vec![(
+            wide,
+            (0..agg.aggr_expr.len())
+                .filter(|&k| conditional[k].is_none())
+                .collect(),
+        )];
+        let windows: BTreeSet<u64> = conditional.iter().flatten().map(|m| m.window_ms).collect();
+        // The conjuncts other than the time bounds, which every window keeps.
+        let others: Vec<Expr> = split_conjunction(&filter.predicate)
+            .into_iter()
+            .filter(|e| time_bounds_ms(e, time_column).is_none())
+            .cloned()
+            .collect();
+        for w in windows {
+            let measures: Vec<usize> = (0..agg.aggr_expr.len())
+                .filter(|&k| conditional[k].as_ref().is_some_and(|m| m.window_ms == w))
+                .collect();
+            let condition = conditional[measures[0]]
+                .as_ref()
+                .expect("a window measure")
+                .condition
+                .clone();
+            let predicate =
+                conjunction(others.iter().cloned().chain([condition])).expect("the window bound");
+            let rows = Arc::new(LogicalPlan::Filter(
+                logical_expr::Filter::try_new(predicate, filter.input.clone())
+                    .map_err(LoweringError::DataFusion)?,
+            ));
+            let exprs = measures
+                .iter()
+                .map(|&k| {
+                    conditional[k]
+                        .as_ref()
+                        .expect("a window measure")
+                        .over_window()
+                })
+                .collect();
+            let part = logical_expr::Aggregate::try_new(rows, agg.group_expr.clone(), exprs)
+                .map_err(LoweringError::DataFusion)?;
+            parts.push((part, measures));
+        }
+
+        // Each part lowered, its measures in their own columns.
+        let key_names: Vec<&str> = output_fields[..group_count]
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        let slot = |k: usize| format!("__asap_window_measure_{k}");
+        let mut slot_types: Vec<Option<DataType>> = vec![None; agg.aggr_expr.len()];
+        for (part, measures) in &parts {
+            for (position, &k) in measures.iter().enumerate() {
+                let field = part.schema.field(group_count + position);
+                slot_types[k] = Some(arrow_to_dtype(field.data_type())?);
+            }
+        }
+        let column = |name: &str| Scalar::Column(ColumnRef::Named(name.to_string()));
+        let mut branches = Vec::with_capacity(parts.len());
+        for (part, measures) in &parts {
+            let lowered = self.lower_aggregate(part)?;
+            let cols = key_names
+                .iter()
+                .map(|&name| ProjectItem {
+                    alias: Some(name.to_string()),
+                    expr: column(name),
+                })
+                .chain((0..agg.aggr_expr.len()).map(|k| {
+                    let expr = match measures.iter().position(|&m| m == k) {
+                        Some(position) => column(part.schema.field(group_count + position).name()),
+                        None => Scalar::Cast {
+                            expr: Box::new(Scalar::Literal(ScalarValue::Null)),
+                            to: slot_types[k].clone().expect("every measure has a part"),
+                            try_cast: false,
+                        },
+                    };
+                    ProjectItem {
+                        alias: Some(slot(k)),
+                        expr,
+                    }
+                }))
+                .collect();
+            branches.push(Rc::new(Unresolved::Project {
+                cols,
+                qualifier: None,
+                child: Rc::new(lowered),
+            }));
+        }
+        let keys = key_names
+            .iter()
+            .map(|&name| ColumnRef::Named(name.to_string()))
+            .collect();
+        let regrouped = Unresolved::Aggregate {
+            reduction: Reduction::Reduce(GroupKeys::by(keys)),
+            measures: (0..agg.aggr_expr.len())
+                .map(|k| AggIntent::Max {
+                    col: Some(ColumnRef::Named(slot(k))),
+                })
+                .collect(),
+            output_names: (0..agg.aggr_expr.len()).map(slot).collect(),
+            filters: vec![],
+            having: None,
+            child: Rc::new(Unresolved::Concat { children: branches }),
+        };
+        // The measures under their names and types, a window's absent
+        // group as its measure over no row.
+        let cols = key_names
+            .iter()
+            .map(|&name| ProjectItem {
+                alias: Some(name.to_string()),
+                expr: column(name),
+            })
+            .chain((0..agg.aggr_expr.len()).map(|k| {
+                let output = group_count + k;
+                let mut expr = column(&slot(k));
+                if let Some(measure) = &conditional[k] {
+                    if measure.zero_without_rows {
+                        let zero = Scalar::Cast {
+                            expr: Box::new(Scalar::Literal(ScalarValue::Int64(0))),
+                            to: slot_types[k].clone().expect("a slot type"),
+                            try_cast: false,
+                        };
+                        expr = Scalar::Case {
+                            operand: None,
+                            branches: vec![(Scalar::IsNull(Box::new(expr.clone())), zero)],
+                            else_expr: Some(Box::new(expr)),
+                        };
+                    }
+                }
+                if slot_types[k].as_ref() != Some(&output_types[output]) {
+                    expr = Scalar::Cast {
+                        expr: Box::new(expr),
+                        to: output_types[output].clone(),
+                        try_cast: false,
+                    };
+                }
+                ProjectItem {
+                    alias: Some(output_fields[output].name().to_string()),
+                    expr,
+                }
+            }))
+            .collect();
+        Ok(Some(Unresolved::Project {
+            cols,
+            qualifier: None,
+            child: Rc::new(regrouped),
+        }))
     }
 
     fn lower_temporal_aggregate(
@@ -1961,45 +2214,83 @@ fn filter_or_fold(pred: Scalar, child: Unresolved) -> Unresolved {
     }
 }
 
-/// The one conjunct of `conjuncts` that is a trailing window on the time
-/// column of `input`, a bare table `Scan` with a time index, as `(its
-/// position, the window width in ms)`. The caller also requires that no
-/// other conjunct reads `now()`. `None` when `input` is not such a
-/// `Scan`, or when no conjunct or more than one is a trailing window.
+/// A window on the time column of a bare table `Scan`, stated by the
+/// conjuncts at `conjuncts` (ascending positions): the rows of `(T -
+/// offset_ms - width_ms, T - offset_ms]` at evaluation time `T`.
+struct ScanTimeWindow {
+    conjuncts: Vec<usize>,
+    width_ms: u64,
+    offset_ms: u64,
+}
+
+/// The window the conjuncts of `conjuncts` bounding the time column of
+/// `input`, a bare table `Scan` with a time index, state relative to
+/// `now()`. The caller also requires that no other conjunct reads `now()`.
+/// `None` when `input` is not such a `Scan`, or when the bounds are not
+/// exactly one lower bound and at most one upper bound with the upper bound
+/// after the lower one.
 ///
-/// A trailing window is `time >= now() - INTERVAL 'w'` (or `>`, or the
-/// mirrored `now() - INTERVAL 'w' <= time`), or `time BETWEEN now() -
-/// INTERVAL 'w' AND now()`. It reads the rows of the last `w` before the
-/// evaluation time, with PromQL's range-selector timing `(T - w, T]`: the
-/// window's start is exclusive, so `>=` and `>` lower alike, and rows later
-/// than `T` have not arrived when the query is evaluated.
-fn trailing_window_of_scan(input: &Unresolved, conjuncts: &[&Expr]) -> Option<(usize, u64)> {
+/// A lower bound is `time >= now() - INTERVAL 'a'` (or `>`, or the mirrored
+/// `now() - INTERVAL 'a' <= time`); an upper bound is `time <= now() -
+/// INTERVAL 'b'` (or the mirrored `now() - INTERVAL 'b' >= time`); `time
+/// BETWEEN now() - INTERVAL 'a' AND now() - INTERVAL 'b'` (or `AND now()`)
+/// states both. The window reads the rows of `(T - a, T - b]` with PromQL's
+/// range-selector timing: the start is exclusive, so `>=` and `>` lower
+/// alike, and with no upper bound rows later than `T` have not arrived when
+/// the query is evaluated. An open upper bound (`<`) is not one: the window's
+/// end is closed.
+fn time_window_of_scan(input: &Unresolved, conjuncts: &[&Expr]) -> Option<ScanTimeWindow> {
     let Unresolved::Scan { schema, .. } = input else {
         return None;
     };
     let schema = schema.as_ref()?;
     let time_column = &schema.fields.get(schema.time_index?)?.name;
-    let mut windows = conjuncts
-        .iter()
-        .enumerate()
-        .filter_map(|(i, e)| Some((i, trailing_window_ms(e, time_column)?)));
-    let window = windows.next()?;
-    windows.next().is_none().then_some(window)
+    let (mut positions, mut lower_ms, mut upper_ms) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, conjunct) in conjuncts.iter().enumerate() {
+        let Some((lower, upper)) = time_bounds_ms(conjunct, time_column) else {
+            continue;
+        };
+        positions.push(i);
+        lower_ms.extend(lower);
+        upper_ms.extend(upper);
+    }
+    let ([lower_back_ms], [] | [_]) = (lower_ms.as_slice(), upper_ms.as_slice()) else {
+        return None;
+    };
+    let offset_ms = upper_ms.first().copied().unwrap_or(0);
+    (*lower_back_ms > offset_ms).then(|| ScanTimeWindow {
+        conjuncts: positions,
+        width_ms: lower_back_ms - offset_ms,
+        offset_ms,
+    })
 }
 
-/// The width in ms of the trailing window `conjunct` states on
-/// `time_column` (see [`trailing_window_of_scan`]), or `None`.
-fn trailing_window_ms(conjunct: &Expr, time_column: &str) -> Option<u64> {
+/// The bounds `conjunct` states on `time_column` (see
+/// [`time_window_of_scan`]): `a` of a lower bound `now() - a`, `b` of an
+/// upper bound `now() - b` (an upper bound `now()` is none); `None` when it
+/// states neither.
+fn time_bounds_ms(conjunct: &Expr, time_column: &str) -> Option<(Option<u64>, Option<u64>)> {
     use logical_expr::Operator as Op;
     let is_time = |e: &Expr| matches!(without_casts(e), Expr::Column(c) if c.name == time_column);
     match conjunct {
         Expr::BinaryExpr(b) => match b.op {
-            Op::GtEq | Op::Gt if is_time(&b.left) => now_minus_interval_ms(&b.right),
-            Op::LtEq | Op::Lt if is_time(&b.right) => now_minus_interval_ms(&b.left),
+            Op::GtEq | Op::Gt if is_time(&b.left) => {
+                Some((Some(now_minus_interval_ms(&b.right)?), None))
+            }
+            Op::LtEq | Op::Lt if is_time(&b.right) => {
+                Some((Some(now_minus_interval_ms(&b.left)?), None))
+            }
+            Op::LtEq if is_time(&b.left) => Some((None, Some(now_minus_interval_ms(&b.right)?))),
+            Op::GtEq if is_time(&b.right) => Some((None, Some(now_minus_interval_ms(&b.left)?))),
             _ => None,
         },
-        Expr::Between(b) if !b.negated && is_time(&b.expr) && is_now(&b.high) => {
-            now_minus_interval_ms(&b.low)
+        Expr::Between(b) if !b.negated && is_time(&b.expr) => {
+            let upper = if is_now(&b.high) {
+                None
+            } else {
+                Some(now_minus_interval_ms(&b.high)?)
+            };
+            Some((Some(now_minus_interval_ms(&b.low)?), upper))
         }
         _ => None,
     }
@@ -2630,6 +2921,103 @@ fn drop_integer_decimal_widening(plan: LogicalPlan) -> datafusion::common::Resul
         }
     })
     .map(|t| t.data)
+}
+
+/// A measure that sums or counts only the rows of a trailing window
+/// narrower than its aggregate's
+/// ([`SqlLowerer::lower_window_conditional_measures`]).
+struct WindowMeasure {
+    /// `sum` or `count`.
+    func: Arc<AggregateUDF>,
+    /// What it sums or counts of the window's rows.
+    value: Expr,
+    /// The window, `time > now() - INTERVAL 'w'`.
+    condition: Expr,
+    window_ms: u64,
+    /// Whether it is 0 over a group with no row in the window (a count, a
+    /// sum with `ELSE 0`); NULL otherwise.
+    zero_without_rows: bool,
+}
+
+impl WindowMeasure {
+    /// The measure over the window's rows alone: the row count `count(*)`
+    /// for a sum or count of the constant 1, else `func(value)`.
+    fn over_window(&self) -> Expr {
+        let counts_rows = matches!(&self.value, Expr::Literal(v, _) if is_one(v));
+        let (func, args) = if counts_rows {
+            (count_udaf(), vec![lit(1i64)])
+        } else {
+            (self.func.clone(), vec![self.value.clone()])
+        };
+        Expr::AggregateFunction(AggregateFunction::new_udf(
+            func,
+            args,
+            false,
+            None,
+            vec![],
+            None,
+        ))
+    }
+}
+
+/// `expr` as a [`WindowMeasure`] over `time_column`: `sum(CASE WHEN
+/// time > now() - INTERVAL 'w' THEN value [ELSE NULL | ELSE 0] END)` (`ELSE
+/// 0` only of a non-NULL `value`) or `count(CASE WHEN … THEN value [ELSE
+/// NULL] END)`, without `DISTINCT`, `FILTER` or ordering, `value` not
+/// reading `now()`. `None` for any other expression.
+fn window_measure(expr: &Expr, time_column: &str, schema: &DFSchema) -> Option<WindowMeasure> {
+    let Expr::AggregateFunction(call) = expr else {
+        return None;
+    };
+    let params = &call.params;
+    if params.distinct
+        || params.filter.is_some()
+        || !params.order_by.is_empty()
+        || params.null_treatment.is_some()
+    {
+        return None;
+    }
+    let [Expr::Case(case)] = params.args.as_slice() else {
+        return None;
+    };
+    let (None, [(condition, value)]) = (&case.expr, case.when_then_expr.as_slice()) else {
+        return None;
+    };
+    let (Some(window_ms), None) = time_bounds_ms(condition, time_column)? else {
+        return None;
+    };
+    if reads_now(value) {
+        return None;
+    }
+    let else_null = match case.else_expr.as_deref() {
+        None => true,
+        Some(Expr::Literal(v, _)) => v.is_null(),
+        _ => false,
+    };
+    let else_zero = matches!(case.else_expr.as_deref(), Some(Expr::Literal(v, _)) if is_zero(v));
+    let zero_without_rows = match call.func.name().to_ascii_lowercase().as_str() {
+        "count" if else_null => true,
+        "sum" if else_null => false,
+        "sum" if else_zero && !value.nullable(schema).unwrap_or(true) => true,
+        _ => return None,
+    };
+    Some(WindowMeasure {
+        func: call.func.clone(),
+        value: value.as_ref().clone(),
+        condition: condition.as_ref().clone(),
+        window_ms,
+        zero_without_rows,
+    })
+}
+
+/// Whether `v` is a numeric 0.
+fn is_zero(v: &DfScalarValue) -> bool {
+    !v.is_null() && DfScalarValue::new_zero(&v.data_type()).is_ok_and(|zero| &zero == v)
+}
+
+/// Whether `v` is a numeric 1.
+fn is_one(v: &DfScalarValue) -> bool {
+    !v.is_null() && DfScalarValue::new_one(&v.data_type()).is_ok_and(|one| &one == v)
 }
 
 #[cfg(test)]
