@@ -97,14 +97,14 @@ fn context(parallelism: usize, limits: Limits) -> RunContext {
     .with_parallelism(parallelism)
 }
 
-/// `operator` over a source of `inputs` with `parallelism`: its batches and
-/// the partition tasks the run ran.
+/// `operator` over a source of `inputs` with `parallelism`: its batches,
+/// the partition tasks the run ran and their worker-thread CPU (ns).
 fn run_with(
     operator: Operator,
     inputs: Vec<Batch>,
     parallelism: usize,
     limits: Limits,
-) -> Result<(Vec<Batch>, usize), Error> {
+) -> Result<(Vec<Batch>, usize, u64), Error> {
     let mut dag = PhysicalDAG::default();
     let schema = inputs[0].schema().clone();
     dag.add(
@@ -122,12 +122,14 @@ fn run_with(
         while let Some(batch) = output.next().await {
             batches.push((*batch?).clone());
         }
-        Ok((batches, context.parallel_tasks()))
+        Ok((batches, context.parallel_tasks(), context.parallel_cpu_ns()))
     })
 }
 
 fn run(operator: Operator, inputs: Vec<Batch>, parallelism: usize) -> (Vec<Batch>, usize) {
-    run_with(operator, inputs, parallelism, Limits { max_bytes: 1 << 30 }).unwrap()
+    let (batches, tasks, _) =
+        run_with(operator, inputs, parallelism, Limits { max_bytes: 1 << 30 }).unwrap();
+    (batches, tasks)
 }
 
 /// Every cell of every row, exactly: plain values with their float bits,
@@ -199,7 +201,7 @@ fn families() -> Vec<(FieldDataType, Option<SketchParams>, usize)> {
 // one-thread build cell for cell, and ran partition tasks.
 #[test]
 fn grouped_builds_split_by_group_key_equal_the_sequential_build() {
-    let inputs = rows(3, 4000, 300);
+    let inputs = rows(3, 8000, 300);
     for (family, params, value) in families() {
         for groups in [vec![0], vec![0, 1], vec![1, 0]] {
             let build = || {
@@ -240,7 +242,7 @@ fn grouped_merges_split_by_group_key_equal_the_sequential_merge() {
         (ExactKind::Max, ExactParams::Max),
     ] {
         let family = exact(kind, params);
-        let windows: Vec<Batch> = rows(6, 3000, 400)
+        let windows: Vec<Batch> = rows(6, 6000, 3000)
             .into_iter()
             .map(|window| {
                 let build = Operator::per_group_summary_build(
@@ -295,7 +297,7 @@ fn partitioned_builds_keep_filters_nulls_and_first_labels() {
         ))
         .unwrap()
     };
-    let inputs = rows(4, 2500, 50);
+    let inputs = rows(4, 5000, 50);
     for groups_only_float in [false, true] {
         let build = || {
             if groups_only_float {
@@ -372,7 +374,7 @@ fn a_partitioned_build_over_the_memory_limit_fails() {
     .unwrap();
     let result = run_with(
         build,
-        rows(3, 4000, 300),
+        rows(3, 8000, 300),
         4,
         Limits {
             max_bytes: 256 << 10,
@@ -383,4 +385,53 @@ fn a_partitioned_build_over_the_memory_limit_fails() {
         "{:?}",
         result.err()
     );
+}
+
+// 6. A small input stays on one thread: no partition task, same answer.
+#[test]
+fn small_inputs_stay_on_one_thread() {
+    let build = || {
+        Operator::per_group_summary_build(
+            input(),
+            exact(ExactKind::Sum, ExactParams::Sum),
+            None,
+            3,
+            None,
+            vec![0, 1],
+        )
+        .unwrap()
+    };
+    let inputs = rows(2, 1000, 30);
+    let expected = fingerprint(&run(build(), inputs.clone(), 1).0);
+    let (parallel, tasks) = run(build(), inputs, 8);
+    assert_eq!(fingerprint(&parallel), expected);
+    assert_eq!(tasks, 0);
+}
+
+// 7. The run is charged its partition tasks' worker-thread CPU, so a caller
+// adding it to its own thread's CPU counts the work wherever it ran; an
+// input of several waves equals one thread.
+#[test]
+fn split_runs_charge_worker_cpu_and_span_waves() {
+    let build = || {
+        Operator::per_group_summary_build(
+            input(),
+            exact(ExactKind::Sum, ExactParams::Sum),
+            None,
+            3,
+            None,
+            vec![0, 1],
+        )
+        .unwrap()
+    };
+    // 300000 rows: two waves of the split.
+    let inputs = rows(3, 100_000, 3000);
+    let (sequential, _, sequential_cpu) =
+        run_with(build(), inputs.clone(), 1, Limits { max_bytes: 1 << 30 }).unwrap();
+    assert_eq!(sequential_cpu, 0);
+    let (parallel, tasks, cpu) =
+        run_with(build(), inputs, 4, Limits { max_bytes: 1 << 30 }).unwrap();
+    assert_eq!(fingerprint(&parallel), fingerprint(&sequential));
+    assert!(tasks > 0);
+    assert!(cpu > 0, "worker CPU not charged");
 }

@@ -15,7 +15,24 @@ use std::{
     task::{Context, Poll, Waker},
 };
 mod context;
-pub use context::{Limits, Reservation, RunContext, Scope};
+pub use context::{Limits, Reservation, RunContext, Scope, DEFAULT_MIN_SPLIT_ROWS};
+
+/// CPU time the calling thread has used, in nanoseconds (0 where the
+/// platform has no per-thread clock).
+pub fn thread_cpu_ns() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time` is a valid timespec to write.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } == 0 {
+            return time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64;
+        }
+    }
+    0
+}
 pub type OutputStream<'a, V> = LocalBoxStream<'a, Result<V, Error>>;
 /// Every root's batches of an ingestion run, in the order of its roots.
 pub type IngestionOutputs<V> = Vec<Vec<SharedValue<V>>>;

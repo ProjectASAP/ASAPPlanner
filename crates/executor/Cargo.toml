@@ -21,6 +21,10 @@ regex = "1"
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 
 
+# The per-thread CPU clock that charges a run for its worker-thread tasks.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 # Executor internals the Planner's own tests use (the PromQL row encoding,
 # the timing frontier, binding views in a compiled DAG); a deployment
