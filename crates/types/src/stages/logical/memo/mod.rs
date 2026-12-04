@@ -349,6 +349,42 @@ impl Memo {
         )
     }
 
+    /// The most distinct items one state (one group) of the distinct-count
+    /// summary `group` counts in one evaluation, from the per-group bounds
+    /// the data workload declares
+    /// (`SourceFacts::max_distinct_per_group_per_evaluation`): the smallest
+    /// bound the scanned source declares for one of the summary's keys.
+    /// `None` unless the summary's rows come from one scan of one source
+    /// (through operators of one input each: no join, union or binary
+    /// operator, whose rows pair or mix rows the bound says nothing about),
+    /// and when the source declares no bound for any key or a key is not a
+    /// source column (a per-series value, a computed key or a time).
+    ///
+    /// Example: `SELECT host, count(DISTINCT dst) FROM flows GROUP BY host`
+    /// with `flows` declaring `{"host": 7200}` gives 7,200 for the
+    /// `SummaryAgg` group; `GROUP BY dst`, or a self-join grouped by one
+    /// side's `host`, gives `None`.
+    pub fn max_distinct_per_group_per_evaluation(&self, group: MemoGroupId) -> Option<u64> {
+        let (KeysOfValues::SourceColumns(keys), input) = self.keys_of_values(group)? else {
+            return None;
+        };
+        let mut below = input;
+        let source = loop {
+            let input_group = &self.groups[below.0 as usize];
+            match input_group.expression.children().as_slice() {
+                [] => break input_group.group_properties.scanned_sources.first()?,
+                [child] => below = **child,
+                _ => return None,
+            }
+        };
+        let (facts, _) = series_facts(&self.source_facts, source_name(source))?;
+        keys.iter()
+            .filter(|key| &key.source == source)
+            .filter_map(|key| facts.max_distinct_per_group_per_evaluation.get(&key.column))
+            .min()
+            .copied()
+    }
+
     /// What the values of `group` are keyed by, and the group of rows they
     /// are computed from ([`Self::max_values_per_evaluation`]): the keys of
     /// the state it is, or reads, or of the aggregate it is, and that

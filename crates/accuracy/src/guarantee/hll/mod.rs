@@ -37,6 +37,38 @@ pub(super) fn guarantee(
         })
 }
 
+/// HLL's guarantee at `precision` over groups of at most
+/// `max_distinct_per_group` distinct items per evaluation, when its sparse
+/// state holds them all: the state is the set of distinct 64-bit item
+/// hashes while it holds at most `m/8` of them (`m = 2^precision`;
+/// `asap_sketchlib::HyperLogLogSparse`), and merging states keeps the
+/// union, so its count is exact unless two of the `n` item hashes collide:
+/// relative error 0, failing with probability at most `n(n − 1) / 2^65`
+/// (the `n(n − 1)/2` pairs, each colliding with probability `2^-64`).
+/// `None` above `m/8`.
+///
+/// Example: precision 16 (`m/8` = 8,192) over at most 7,200 distinct items
+/// per host fails with probability at most 1.4e-12; precision 15 (4,096)
+/// certifies nothing.
+pub(super) fn sparse_exact_guarantee(
+    precision: u8,
+    max_distinct_per_group: u64,
+) -> Option<AccuracyGuarantee> {
+    let sparse_threshold = 1u64.checked_shl(u32::from(precision))? / 8;
+    if max_distinct_per_group > sparse_threshold {
+        return None;
+    }
+    let n = max_distinct_per_group as f64;
+    let collision_probability = n * (n - 1.0).max(0.0) / 2f64.powi(65);
+    Some(super::bounded_guarantee(
+        AccuracyMetric::Relative,
+        0.0,
+        ProbabilityExpr::Constant {
+            value: collision_probability,
+        },
+    ))
+}
+
 /// HLL's relative standard error, `1.04 / √m` for `m = 2^precision` buckets.
 fn relative_standard_error(precision: u8) -> f64 {
     1.04 / 2f64.powi(i32::from(precision)).sqrt()
