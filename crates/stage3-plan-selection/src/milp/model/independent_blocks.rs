@@ -278,7 +278,8 @@ pub(super) fn solve_by_blocks(
     }
     for &row in &blocks.rows_without_columns {
         let MilpRow { lower, upper, .. } = milp.rows[row];
-        if lower > HIGHS_PRIMAL_FEASIBILITY_TOLERANCE || upper < -HIGHS_PRIMAL_FEASIBILITY_TOLERANCE {
+        if lower > HIGHS_PRIMAL_FEASIBILITY_TOLERANCE || upper < -HIGHS_PRIMAL_FEASIBILITY_TOLERANCE
+        {
             return Err(MilpSolveError::Status(HighsModelStatus::Infeasible));
         }
     }
@@ -289,7 +290,10 @@ pub(super) fn solve_by_blocks(
 /// the planner solved before the split, kept for tests that compare the
 /// two.
 #[cfg(test)]
-pub(super) fn solve_whole(milp: &Milp, settings: HighsSettings) -> Result<SolvedMilp, MilpSolveError> {
+pub(super) fn solve_whole(
+    milp: &Milp,
+    settings: HighsSettings,
+) -> Result<SolvedMilp, MilpSolveError> {
     let block = MilpBlock {
         columns: (0..milp.columns.len()).collect(),
         rows: (0..milp.rows.len()).collect(),
@@ -358,8 +362,8 @@ fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings) -> Block
     if settings.relaxation && solved.status() != HighsModelStatus::Optimal {
         return Err(MilpSolveError::Status(solved.status()));
     }
-    let values = super::solution_columns(&solved, block.columns.len())
-        .map_err(MilpSolveError::Status)?;
+    let values =
+        super::solution_columns(&solved, block.columns.len()).map_err(MilpSolveError::Status)?;
     Ok((values, solved.objective_value()))
 }
 
