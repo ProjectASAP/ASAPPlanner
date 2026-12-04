@@ -31,8 +31,9 @@
 //! - A query-time result that is not materialized (`None`) is read once
 //!   per run, so in a root evaluation context it has one reader. Where
 //!   several queries of the context read its group, a consumer read by one
-//!   query $q$ alone (or $q$'s output) may instead read a copy of it
-//!   streamed for $q$ alone, in a context of its own, $\kappa_q$ (same
+//!   query $q$ alone (or $q$'s output), $q$ one alternative of an exclusive
+//!   choice (`RepeatedDemand::FixedIntervalAt::exclusive_group`), may
+//!   instead read a copy of it streamed for $q$ alone, in a context of its own, $\kappa_q$ (same
 //!   grid, run as often as $q$ is requested): one streamed copy per reader
 //!   instead of one result held for all. In $\kappa_q$ a `None` input is
 //!   $q$'s copy too; any other input is the one of $\kappa$.
@@ -55,7 +56,9 @@ use asap_types::stages::{
     query_reads, EvaluationGrid, ExecutionContext, ExecutionContextId, MemoGroupId,
     PhysicalASAPMemoCandidates, PhysicalCandidateId, PhysicalEdgeId,
 };
-use asap_types::workload::{greatest_common_divisor, QueryWorkloadEntry};
+use asap_types::workload::{
+    greatest_common_divisor, QueryRecurrence, QueryWorkloadEntry, RepeatedDemand,
+};
 
 /// A query, by index in the workload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -254,12 +257,17 @@ impl SelectableExecutions {
             answering.push((query, executions));
         }
         let mut edges = BTreeSet::new();
+        // Copies are offered only to alternatives of an exclusive choice:
+        // a workload without one keeps its executions (and the MILP's
+        // symmetry reduction over equivalent contexts) unchanged.
+        let any_alternative =
+            (0..entries.len()).any(|query| is_alternative(entries, QueryId(query)));
         while let Some(consumer) = pending.pop() {
             let c = consumer.candidate;
             let context = selectable.input_context(physical, entries, consumer);
             // The one query reading the consumer, when its inputs may be
             // copies streamed for that query alone.
-            let only_reader = (context == consumer.context)
+            let only_reader = (any_alternative && context == consumer.context)
                 .then(|| selectable.only_reader(physical, entries, consumer))
                 .flatten();
             for input in 0..physical.input_count(c) {
@@ -386,7 +394,9 @@ impl SelectableExecutions {
     /// $\kappa_q$, the context streaming for `query` alone in root
     /// evaluation context `context`, when `u` is a query-time result that
     /// is not materialized (one reader per context) whose group several
-    /// queries read there: `query`'s own streamed copy of `u` runs in it.
+    /// queries read there, and `query` is an alternative of an exclusive
+    /// choice ([`is_alternative`]): `query`'s own streamed copy of `u` runs
+    /// in it.
     fn streamed_copy_context(
         &mut self,
         physical: &PhysicalASAPMemoCandidates,
@@ -396,7 +406,8 @@ impl SelectableExecutions {
         u: PhysicalCandidateId,
     ) -> Option<ExecutionContextId> {
         let candidate = &physical.physical_candidates[u.0];
-        if !candidate.physical_properties.has_one_reader_per_context()
+        if !is_alternative(entries, query)
+            || !candidate.physical_properties.has_one_reader_per_context()
             || !self.is_root_evaluation_context(context)
             || self
                 .readers_in_context(entries, context, candidate.logical_candidate_id.group)
@@ -685,5 +696,19 @@ fn reads_of_groups(
         |group| memo.groups()[group.0 as usize].expression.request_anchor(),
         |_| false,
         entries,
+    )
+}
+
+/// Whether query `query` is one alternative of an exclusive choice
+/// (`RepeatedDemand::FixedIntervalAt::exclusive_group`): asked in some
+/// rounds only, never with its choice's other alternatives, so a result
+/// they share is better streamed once per alternative than held.
+fn is_alternative(entries: &[QueryWorkloadEntry], query: QueryId) -> bool {
+    matches!(
+        entries.get(query.0).map(|entry| &entry.recurrence),
+        Some(QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+            exclusive_group: Some(_),
+            ..
+        }))
     )
 }
