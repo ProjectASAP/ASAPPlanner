@@ -404,6 +404,7 @@ pub(crate) fn state_view_bytes(
 /// | MIN, MAX | presence word, `value` (f64) |
 /// | counter (rate, increase) | presence word, `starting_value` (f64), `starting_timestamp` (i64), `last_seen_value` (f64), `last_seen_timestamp` (i64), `total_increase` (f64), `sample_count` (u64) |
 /// | irate | twice (older first): presence word, `timestamp` (i64), `value` (f64) |
+/// | sum of squared deviations | `count` (u64), `mean`, `sum_squared_deviations` (f64); empty: count 0 |
 pub(crate) fn exact_record_bytes(record: &ScalarState) -> Vec<u8> {
     let mut out = Vec::with_capacity(56);
     let mut word = |value: u64| out.extend_from_slice(&value.to_le_bytes());
@@ -442,6 +443,11 @@ pub(crate) fn exact_record_bytes(record: &ScalarState) -> Vec<u8> {
                 word(value.to_bits());
             }
         }
+        ScalarState::SumOfSquaredDeviations(moments) => {
+            word(moments.count);
+            word(moments.mean.to_bits());
+            word(moments.sum_squared_deviations.to_bits());
+        }
     }
     out
 }
@@ -454,6 +460,7 @@ fn record_size(kind: ExactKind) -> usize {
         ExactKind::Min | ExactKind::Max => 16,
         ExactKind::Counter => 56,
         ExactKind::IRate => 48,
+        ExactKind::SumOfSquaredDeviations => 24,
     }
 }
 
@@ -461,7 +468,7 @@ fn record_size(kind: ExactKind) -> usize {
 fn presence_offsets(kind: ExactKind) -> &'static [usize] {
     match kind {
         ExactKind::Sum => &[16],
-        ExactKind::Count => &[],
+        ExactKind::Count | ExactKind::SumOfSquaredDeviations => &[],
         ExactKind::Min | ExactKind::Max | ExactKind::Counter => &[0],
         ExactKind::IRate => &[0, 24],
     }
@@ -552,6 +559,13 @@ impl MappedRecords {
                     present(at).then(|| (i64_at(record, at + 8), f64_at(record, at + 16)))
                 };
                 ScalarState::LastTwoSamples([sample(0), sample(24)])
+            }
+            ExactKind::SumOfSquaredDeviations => {
+                ScalarState::SumOfSquaredDeviations(crate::summary_kernels::moments::Moments {
+                    count: u64_at(record, 0),
+                    mean: f64_at(record, 8),
+                    sum_squared_deviations: f64_at(record, 16),
+                })
             }
         }
     }

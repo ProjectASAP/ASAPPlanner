@@ -581,6 +581,7 @@ mod tests {
                 [Arc::new(state) as Arc<dyn AggregateCore>],
                 ExactKind::Counter,
                 Some(readout),
+                None,
                 Some((start, end)),
                 None,
             )

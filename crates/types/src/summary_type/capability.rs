@@ -204,7 +204,9 @@ impl SummaryTypeCapability {
         let (merge_inputs, readouts): (_, &'static [(StatisticKind, MergedError)]) =
             match summary_type {
                 FieldDataType::ExactAggregate(kind, _) => match kind {
-                    E::Sum | E::Count => (Some(Disjoint), &[]),
+                    // Chan's merge of count, mean and squared deviations
+                    // adds disjoint inputs, as a sum's does.
+                    E::Sum | E::Count | E::SumOfSquaredDeviations => (Some(Disjoint), &[]),
                     E::Min | E::Max => (Some(MayOverlap), &[]),
                     // The counter accumulator joins time-ordered windows with
                     // reset handling (`IncreaseAccumulator::merge_pair`).

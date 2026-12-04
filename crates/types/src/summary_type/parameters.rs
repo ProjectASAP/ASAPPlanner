@@ -24,6 +24,20 @@ pub enum ExactKind {
     Counter,
     /// Instant-rate accumulator retaining the final two timestamped samples.
     IRate,
+    /// A count, a running mean and the sum of squared deviations from it
+    /// (Welford's M2), merged by Chan's pairwise formula; read through a
+    /// [`VarianceReadout`] as the sample or population variance or standard
+    /// deviation, so `stddev`, `stdvar` and SQL's four variants over the
+    /// same rows share one state. It keeps the mean, not a sum of squares:
+    /// the variance from Σx², Σx and n, `(Σx² − (Σx)²/n) / (n − 1)`,
+    /// subtracts two numbers of size n·mean² to get one of size n·variance,
+    /// so a mean of 1e9 and a variance of 1 loses every digit (Σx² ≈ n·1e18
+    /// rounds to about n·100), with or without compensated sums. Deviations
+    /// from the running mean stay of the variance's size: the relative
+    /// error grows only as ε · mean / σ (4e-7 for a mean of 1e9 and σ of
+    /// 0.58), as the raw `Aggregate`'s Welford update does. Example: 1, 2
+    /// and 4 hold count 3, mean 7/3 and 14/3.
+    SumOfSquaredDeviations,
 }
 
 impl ExactKind {
@@ -34,7 +48,8 @@ impl ExactKind {
     /// per group. Sum: the compensated sum and whether it saw a sample (24);
     /// count (8); min and max: the value and a validity bit (9); a counter:
     /// its two samples, increase and sample count, and a validity bit (49);
-    /// irate: the last two samples (48).
+    /// irate: the last two samples (48); a sum of squared deviations: its
+    /// count, mean and sum (24; an empty one has count 0).
     pub fn sealed_state_bytes(self) -> u64 {
         match self {
             ExactKind::Sum => 24,
@@ -42,6 +57,7 @@ impl ExactKind {
             ExactKind::Min | ExactKind::Max => 9,
             ExactKind::Counter => 49,
             ExactKind::IRate => 48,
+            ExactKind::SumOfSquaredDeviations => 24,
         }
     }
 }
@@ -80,28 +96,95 @@ impl CounterReadout {
     }
 }
 
+/// What a finalize reads from a [`ExactKind::SumOfSquaredDeviations`]
+/// state: the variance over n − 1 (sample) or n (population), or its
+/// square root. Example: 1, 2 and 4 read as sample variance 7/3 and
+/// population variance 14/9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum VarianceReadout {
+    /// SQL `VAR_SAMP`, `VARIANCE`.
+    SampleVariance,
+    /// SQL `VAR_POP`; PromQL `stdvar`, `stdvar_over_time`.
+    PopulationVariance,
+    /// SQL `STDDEV_SAMP`, `STDDEV`.
+    SampleStdDev,
+    /// SQL `STDDEV_POP`; PromQL `stddev`, `stddev_over_time`.
+    PopulationStdDev,
+}
+
+impl VarianceReadout {
+    /// The readout that answers `intent`: one for `AggIntent::StdDev` and
+    /// `AggIntent::Variance`, sample or population; `None` for any other.
+    pub fn for_intent(intent: &crate::ir::operator::AggIntent) -> Option<Self> {
+        use crate::ir::operator::AggIntent;
+        Some(match intent {
+            AggIntent::StdDev {
+                population: false, ..
+            } => Self::SampleStdDev,
+            AggIntent::StdDev {
+                population: true, ..
+            } => Self::PopulationStdDev,
+            AggIntent::Variance {
+                population: false, ..
+            } => Self::SampleVariance,
+            AggIntent::Variance {
+                population: true, ..
+            } => Self::PopulationVariance,
+            _ => return None,
+        })
+    }
+
+    /// Whether it divides by n (population) rather than n − 1 (sample).
+    pub fn population(self) -> bool {
+        matches!(self, Self::PopulationVariance | Self::PopulationStdDev)
+    }
+
+    /// Whether it reads the standard deviation (the variance's square root).
+    pub fn standard_deviation(self) -> bool {
+        matches!(self, Self::SampleStdDev | Self::PopulationStdDev)
+    }
+
+    /// The aggregate this readout computes of input column `col`.
+    fn measure(self, col: Option<crate::ir::schema::ColumnId>) -> crate::ir::operator::AggIntent {
+        use crate::ir::operator::AggIntent;
+        let population = self.population();
+        if self.standard_deviation() {
+            AggIntent::StdDev { col, population }
+        } else {
+            AggIntent::Variance { col, population }
+        }
+    }
+}
+
 impl ExactKind {
     /// The aggregate an exact accumulator of this kind finalizes to, of
     /// input column `column` (`None`: the sample value), read with
-    /// `counter_readout`: `ExactKind::Counter` with `CounterReadout::Rate`
-    /// finalizes to what `AggIntent::Rate` computes, and
-    /// `ExactKind::Sum.measure(Some(2), None)` to `AggIntent::Sum { col:
-    /// Some(2) }`. `None` when the readout does not fit the kind: a
-    /// `Counter` needs one, any other kind takes none.
+    /// `counter_readout` or `variance_readout`: `ExactKind::Counter` with
+    /// `CounterReadout::Rate` finalizes to what `AggIntent::Rate` computes,
+    /// `ExactKind::Sum.measure(Some(2), None, None)` to `AggIntent::Sum {
+    /// col: Some(2) }`. `None` when a readout does not fit the kind: a
+    /// `Counter` needs a counter readout, a `SumOfSquaredDeviations` a
+    /// variance readout, any other kind takes none.
     pub(crate) fn measure(
         self,
         column: Option<crate::ir::schema::ColumnId>,
         counter_readout: Option<CounterReadout>,
+        variance_readout: Option<VarianceReadout>,
     ) -> Option<crate::ir::operator::AggIntent> {
         use crate::ir::operator::AggIntent;
-        match (self, counter_readout) {
-            (ExactKind::Counter, Some(readout)) => Some(readout.measure()),
-            (ExactKind::Counter, None) | (_, Some(_)) => None,
-            (ExactKind::Sum, None) => Some(AggIntent::Sum { col: column }),
-            (ExactKind::Min, None) => Some(AggIntent::Min { col: column }),
-            (ExactKind::Max, None) => Some(AggIntent::Max { col: column }),
-            (ExactKind::Count, None) => Some(AggIntent::Count),
-            (ExactKind::IRate, None) => Some(AggIntent::IRate),
+        match (self, counter_readout, variance_readout) {
+            (ExactKind::Counter, Some(readout), None) => Some(readout.measure()),
+            (ExactKind::SumOfSquaredDeviations, None, Some(readout)) => {
+                Some(readout.measure(column))
+            }
+            (ExactKind::Counter | ExactKind::SumOfSquaredDeviations, _, _)
+            | (_, Some(_), _)
+            | (_, _, Some(_)) => None,
+            (ExactKind::Sum, None, None) => Some(AggIntent::Sum { col: column }),
+            (ExactKind::Min, None, None) => Some(AggIntent::Min { col: column }),
+            (ExactKind::Max, None, None) => Some(AggIntent::Max { col: column }),
+            (ExactKind::Count, None, None) => Some(AggIntent::Count),
+            (ExactKind::IRate, None, None) => Some(AggIntent::IRate),
         }
     }
 
@@ -114,7 +197,7 @@ impl ExactKind {
     pub fn tracks_counter_increase(&self) -> bool {
         match self {
             Self::Counter | Self::IRate => true,
-            Self::Sum | Self::Min | Self::Max | Self::Count => false,
+            Self::Sum | Self::Min | Self::Max | Self::Count | Self::SumOfSquaredDeviations => false,
         }
     }
 }
@@ -131,6 +214,7 @@ pub enum ExactParams {
     Max,
     Counter,
     IRate,
+    SumOfSquaredDeviations,
 }
 
 /// The largest KLL `k` `asap_sketchlib` builds: it silently caps a larger
