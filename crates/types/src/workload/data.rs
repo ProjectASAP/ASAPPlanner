@@ -195,6 +195,25 @@ pub struct SourceFacts {
     /// KMV's guarantee needs no bound.
     #[serde(default)]
     pub max_distinct_per_evaluation: Option<u64>,
+    /// Upper bound on the distinct items one group's distinct-count
+    /// summary counts in one complete evaluation (including every merged
+    /// tumbling window), keyed by the label (PromQL) or column (SQL) whose
+    /// values form the groups (default: none declared), e.g. `{"host":
+    /// 7200}` when each host sends at most 7,200 rows in the longest window
+    /// any query reads. It applies to a distinct count whose groups are
+    /// keyed by that label, alone or with others (a finer group, a filter
+    /// or a shorter window only lowers it); several declared labels among
+    /// the keys give the smallest bound. Unlike
+    /// [`Self::max_distinct_per_evaluation`], which must hold for every
+    /// distinct count over the source, an ungrouped one included, it says
+    /// nothing about a coarser grouping. HLL's sparse state is exact up to
+    /// `2^precision / 8` distinct items, so an HLL distinct count is
+    /// certified exact (up to a 64-bit hash collision) at every precision
+    /// whose threshold is at least the bound. The deployment must enforce
+    /// it; an observed count is not a bound. Each bound is positive.
+    /// Omitted from JSON when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub max_distinct_per_group_per_evaluation: BTreeMap<String, u64>,
     /// How many distinct values each label (PromQL) or column (SQL) of the
     /// source takes, keyed by its name (default: none declared), e.g.
     /// `{"host": 1000, "job": 10}`. Plan selection prices the groups of a
@@ -464,7 +483,12 @@ impl DataWorkload {
                     });
                 }
             }
-            if facts.max_distinct_per_evaluation == Some(0) {
+            if facts.max_distinct_per_evaluation == Some(0)
+                || facts
+                    .max_distinct_per_group_per_evaluation
+                    .values()
+                    .any(|&bound| bound == 0)
+            {
                 return Err(WorkloadError::ZeroMaxDistinct);
             }
             if facts

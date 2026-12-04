@@ -699,17 +699,27 @@ fn host_bound_keeps_sparse_exact_hll_over_the_whole_result() {
     let text = stages_text(&w1_whole_result_with_host_bound(), RunUntil::Pass2);
     let kept = kept_hll_thetas(section(&text, PASS2));
     assert_eq!(kept.len(), 1, "{text}");
-    assert!(kept[0].contains(&hll_theta(SPARSE_EXACT_PRECISION)), "{kept:?}");
+    assert!(
+        kept[0].contains(&hll_theta(SPARSE_EXACT_PRECISION)),
+        "{kept:?}"
+    );
 }
 
-/// End to end: with the per-host bound the selected plan keeps W1's HLL
-/// chain at ingestion time, and its predicted cost is below exact's over
-/// raw data (alternative (a)).
+/// End to end: with the per-host bound the selected plan reads W1's count
+/// from HLL at precision 16 (built at query time or kept at ingestion
+/// time, whichever its HLL pricing makes cheaper), and its predicted cost
+/// is below exact's over raw data (alternative (a)).
 #[test]
-fn host_bound_selects_the_hll_chain_over_exact() {
+fn host_bound_selects_sparse_exact_hll_over_exact() {
     let w = w1_whole_result_with_host_bound();
     let (exact, _) = selected_cost(&w, &forced('a')).unwrap();
     let (chosen, text) = selected_cost(&w, &capabilities(true, without_other_sketches())).unwrap();
-    assert!(keeps_hll_at_ingestion(&text), "{text}");
+    let stage3 = section(&text, "Stage 3 output");
+    assert!(
+        stage3
+            .lines()
+            .any(|line| line.contains("HLL") && line.contains(&hll_theta(SPARSE_EXACT_PRECISION))),
+        "{stage3}"
+    );
     assert!(chosen < exact, "chosen {chosen} vs exact {exact}");
 }

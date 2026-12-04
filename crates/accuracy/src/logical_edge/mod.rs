@@ -12,7 +12,8 @@ use asap_types::stages::{
 use asap_types::summary_type::{MergedError, SketchParams, SketchStatistic, SummaryTypeCapability};
 
 use crate::guarantee::{
-    guarantee_before_failure_probability_check, holds_at_failure_probability, theoretical_guarantee,
+    exact_while_sparse_guarantee, guarantee_before_failure_probability_check,
+    holds_at_failure_probability, theoretical_guarantee,
 };
 use crate::readout::sketch_readout;
 use crate::{AccuracyEvidence, ErrorMetricsOfMemo};
@@ -54,8 +55,10 @@ impl ErrorMetricsOfMemo {
     ///   guarantee's failure probability is unknown, as HLL's), and the
     ///   guarantee of the producer's θ for the readout's statistic, at the
     ///   required failure probability, is within the required error
-    ///   ([`within_limit`]) and in its metric: the deployment's measurement
-    ///   (`evidence`) when it has one, else the theoretical guarantee over
+    ///   ([`within_limit`]) and in its metric: HLL's sparse-exact guarantee
+    ///   over the declared per-group distinct bound
+    ///   ([`exact_while_sparse_guarantee`]), else the deployment's
+    ///   measurement (`evidence`) when it has one, else the theoretical guarantee over
     ///   the sign of the state's values (`GroupProperties::state_column_sign`,
     ///   DDSketch's sign condition) and, for a distinct count, the scanned
     ///   sources' declared distinct bound
@@ -121,8 +124,15 @@ impl ErrorMetricsOfMemo {
         }
         let required = consumer_candidate.input_requirements[input].required_accuracy;
         let failure_probability = required.map_or(1.0, |required| required.failure_probability);
-        let measured =
-            evidence.measured_guarantee(summary_type, parameters, statistic, failure_probability);
+        let measured = exact_or_measured_guarantee(
+            memo,
+            summary_input,
+            summary_type,
+            parameters,
+            statistic,
+            failure_probability,
+            evidence,
+        );
         let allowed = self.error_metrics_allowed_on_input_edge(consumer, input);
         // The theoretical guarantee before its failure-probability check,
         // computed once for both checks below, over the sign of the values
@@ -189,9 +199,10 @@ impl ErrorMetricsOfMemo {
 /// Whether a state of `summary_type` built with `parameters` meets readout
 /// level `required` for `statistic`, as the edge from the build checks it
 /// ([`ErrorMetricsOfMemo::edge_meets_logical_requirements`]): its guarantee
-/// at the required failure probability (`evidence`'s measurement, else the
-/// theoretical one over the sign and distinct bound of the state group
-/// `summary_input`) is in the required metric and within the required
+/// at the required failure probability (HLL's sparse-exact one over the
+/// state group `summary_input`'s per-group distinct bound, else
+/// `evidence`'s measurement, else the theoretical one over the sign and
+/// distinct bound of that group) is in the required metric and within the required
 /// error. A KLL build of k = 1404 meets rank error 0.0025 at δ = 0.01, not
 /// at δ = 0.00125.
 pub(crate) fn build_meets_level(
@@ -203,26 +214,57 @@ pub(crate) fn build_meets_level(
     required: RequiredAccuracy,
     evidence: &dyn AccuracyEvidence,
 ) -> bool {
-    let guarantee = evidence
-        .measured_guarantee(
+    let guarantee = exact_or_measured_guarantee(
+        memo,
+        summary_input,
+        summary_type,
+        parameters,
+        statistic,
+        required.failure_probability,
+        evidence,
+    )
+    .or_else(|| {
+        theoretical_guarantee(
             summary_type,
             parameters,
             statistic,
             required.failure_probability,
+            memo.groups()[summary_input.0 as usize]
+                .group_properties
+                .state_column_sign(),
+            memo.max_distinct_per_evaluation(summary_input),
         )
-        .or_else(|| {
-            theoretical_guarantee(
-                summary_type,
-                parameters,
-                statistic,
-                required.failure_probability,
-                memo.groups()[summary_input.0 as usize]
-                    .group_properties
-                    .state_column_sign(),
-                memo.max_distinct_per_evaluation(summary_input),
-            )
-        });
+    });
     guarantee_meets(guarantee.as_ref(), required)
+}
+
+/// The guarantee of θ that takes precedence over its theoretical one, at
+/// `failure_probability`: a state exact over the per-group distinct bound
+/// declared for the state group `summary_input` (HLL's sparse state,
+/// [`exact_while_sparse_guarantee`]) when it fails at most that rarely,
+/// else the deployment's measurement (`evidence`). A measured table holds
+/// failure probabilities only down to 3 / trials; the sparse-exact one
+/// holds down to a hash collision's, below any split a whole-result target
+/// makes over 10,000 groups.
+fn exact_or_measured_guarantee(
+    memo: &Memo,
+    summary_input: MemoGroupId,
+    summary_type: &FieldDataType,
+    parameters: &SketchParams,
+    statistic: &SketchStatistic,
+    failure_probability: f64,
+    evidence: &dyn AccuracyEvidence,
+) -> Option<AccuracyGuarantee> {
+    exact_while_sparse_guarantee(
+        summary_type,
+        parameters,
+        statistic,
+        memo.max_distinct_per_group_per_evaluation(summary_input),
+    )
+    .filter(|guarantee| holds_at_failure_probability(guarantee, failure_probability))
+    .or_else(|| {
+        evidence.measured_guarantee(summary_type, parameters, statistic, failure_probability)
+    })
 }
 
 /// Whether `guarantee`, a θ's at the required failure probability, meets

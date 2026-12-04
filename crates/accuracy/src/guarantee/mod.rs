@@ -90,6 +90,30 @@ pub(crate) fn guarantee_before_failure_probability_check(
     )
 }
 
+/// The guarantee of reading `statistic` from a state of `summary_type`
+/// with `parameters` that is exact while each state holds few distinct
+/// items, over groups of at most `max_distinct_per_group` distinct items per
+/// evaluation (`Memo::max_distinct_per_group_per_evaluation`): HLL's
+/// sparse state, exact up to a 64-bit hash collision at every precision
+/// whose sparse threshold `2^precision / 8` is at least the bound. It
+/// holds whatever failure probability the target splits down to, so it is
+/// checked before a measured or theoretical guarantee. `None` without the
+/// bound, above the threshold, or for any other state or statistic.
+pub fn exact_while_sparse_guarantee(
+    summary_type: &FieldDataType,
+    parameters: &SketchParams,
+    statistic: &SketchStatistic,
+    max_distinct_per_group: Option<u64>,
+) -> Option<AccuracyGuarantee> {
+    if !matches!(statistic, SketchStatistic::Cardinality)
+        || !matches!(summary_type, FieldDataType::Sketch(_))
+        || !SummaryTypeCapability::of(summary_type).answers(statistic)
+    {
+        return None;
+    }
+    hll::sparse_exact_guarantee(parameters, max_distinct_per_group?)
+}
+
 /// The guarantee of an error at most `bound` in `metric`, failing with
 /// probability at most `failure_probability`.
 fn bounded_guarantee(

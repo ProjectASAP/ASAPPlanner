@@ -54,7 +54,8 @@ pub struct IntentQuery {
     pub sql_template: String,
     /// Each hole reading a variable, in text order (`$now` is not one).
     pub holes: Vec<Hole>,
-    /// `REQUIRE EXACT` or `REQUIRE ERROR m <= ε [DELTA δ]`.
+    /// `REQUIRE EXACT` or `REQUIRE ERROR m <= ε [DELTA δ] [SCOPE scope]`
+    /// (`per_value` or the default `whole_result`).
     pub accuracy: AccuracyTarget,
     /// `LATENCY <= d`, in milliseconds; `None` when not given.
     pub max_latency_ms: Option<f64>,

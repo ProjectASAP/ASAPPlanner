@@ -20,6 +20,7 @@ use asap_types::ir::schema::{DataType, Field, Schema};
 use asap_types::ir::{NonASAPOp, Operator, OperatorNode};
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAG;
 use asap_types::stages::Lifetime;
+use asap_types::summary_type::SketchParams;
 use asap_types::workload::{DataWorkload, QueryRecurrence, RepeatedDemand, RepetitionInterval};
 
 /// `(ts, host, user, dst, bytes)`.
@@ -908,52 +909,55 @@ async fn planned_measured(queries: &str, data: &DataWorkload) -> (IntentPlan, f6
     (plan, report.cost_per_second.expect("cost model 1"))
 }
 
-/// The precisions of the HLL states kept at ingestion time that `query_id`
-/// reads.
-fn hll_precisions_kept(planned: &IntentPlan, query_id: &str) -> BTreeSet<u64> {
+/// The precisions of the HLL states `query_id` reads, built at query time
+/// or kept at ingestion time (whichever the HLL pricing makes cheaper).
+fn hll_precisions_read(planned: &IntentPlan, query_id: &str) -> BTreeSet<u8> {
     let q = round_query_of(planned, query_id);
     let dag = &planned.plan.dag;
     reached(dag, dag.roots[q.query_index])
         .into_iter()
-        .filter(|n| is_hll_kept_at_ingestion(n))
-        .filter_map(|n| {
-            let payload = serde_json::to_string(&n.payload).unwrap();
-            let (_, after) = payload.split_once("\"precision\":")?;
-            let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-            digits.parse().ok()
+        .filter_map(|n| match n.parameters {
+            Some(SketchParams::Hll { precision }) => Some(precision),
+            _ => None,
         })
         .collect()
 }
 
 /// Without a per-host bound or a per-value scope, the whole-result δ 0.05
 /// over 10,000 hosts is 5e-6 per host, below the measured table's smallest
-/// δ: no HLL precision is certified, and q1 keeps no HLL state.
+/// δ: no HLL precision is certified, and q1 reads no HLL state.
 #[tokio::test]
-async fn per_host_distinct_over_the_whole_result_keeps_no_hll() {
+async fn per_host_distinct_over_the_whole_result_reads_no_hll() {
     let (planned, _) = planned_measured(&per_host_distinct(""), &e6_flows(None)).await;
-    assert!(hll_precisions_kept(&planned, "q1").is_empty());
+    assert!(hll_precisions_read(&planned, "q1").is_empty());
 }
 
 /// With at most 7,200 distinct `dst` per host declared, HLL's sparse state
-/// is exact from precision 16 (m/8 = 8,192 ≥ 7,200), so q1 keeps a per-host
-/// HLL chain at precision 16 at ingestion time over the whole result, at
-/// a lower predicted cost than the plan without the bound.
+/// is exact from precision 16 (m/8 = 8,192 ≥ 7,200), so q1 reads a
+/// per-host HLL state at precision 16 over the whole result, at a lower
+/// predicted cost than the plan without the bound.
 #[tokio::test]
 async fn per_host_bound_keeps_sparse_exact_hll() {
     let (_, unbounded_cost) = planned_measured(&per_host_distinct(""), &e6_flows(None)).await;
     let (planned, cost) = planned_measured(&per_host_distinct(""), &e6_flows(Some(7_200))).await;
-    assert_eq!(hll_precisions_kept(&planned, "q1"), BTreeSet::from([16]));
-    assert!(cost < unbounded_cost, "{cost} vs {unbounded_cost} unbounded");
+    assert_eq!(hll_precisions_read(&planned, "q1"), BTreeSet::from([16]));
+    assert!(
+        cost < unbounded_cost,
+        "{cost} vs {unbounded_cost} unbounded"
+    );
 }
 
-/// With `SCOPE per_value` each host's count gets δ 0.05: q1 keeps a per-host
-/// HLL chain at the least precision measured to meet rel 0.05 at δ 0.05
-/// (13), at a lower predicted cost than over the whole result.
+/// With `SCOPE per_value` each host's count gets δ 0.05: q1 reads a
+/// per-host HLL state at the least precision measured to meet rel 0.05 at
+/// δ 0.05 (13), at a lower predicted cost than over the whole result.
 #[tokio::test]
 async fn scope_per_value_keeps_measured_hll() {
     let (_, whole_result_cost) = planned_measured(&per_host_distinct(""), &e6_flows(None)).await;
     let (planned, cost) =
         planned_measured(&per_host_distinct(" SCOPE per_value"), &e6_flows(None)).await;
-    assert_eq!(hll_precisions_kept(&planned, "q1"), BTreeSet::from([13]));
-    assert!(cost < whole_result_cost, "{cost} vs {whole_result_cost} whole result");
+    assert_eq!(hll_precisions_read(&planned, "q1"), BTreeSet::from([13]));
+    assert!(
+        cost < whole_result_cost,
+        "{cost} vs {whole_result_cost} whole result"
+    );
 }

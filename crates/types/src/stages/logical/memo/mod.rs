@@ -349,6 +349,38 @@ impl Memo {
         )
     }
 
+    /// The most distinct items one state (one group) of the distinct-count
+    /// summary `group` counts in one evaluation, from the per-group bounds
+    /// the data workload declares
+    /// (`SourceFacts::max_distinct_per_group_per_evaluation`): for each
+    /// source scanned below the summary, the smallest bound it declares for
+    /// one of the summary's keys copied from that source, summed over the
+    /// sources. `None` when a scanned source declares no bound for any of
+    /// those keys, or a key is not a source column (a per-series value, a
+    /// computed key or a time).
+    ///
+    /// Example: `SELECT host, count(DISTINCT dst) FROM flows GROUP BY host`
+    /// with `flows` declaring `{"host": 7200}` gives 7,200 for the
+    /// `SummaryAgg` group; `GROUP BY dst` over it gives `None`.
+    pub fn max_distinct_per_group_per_evaluation(&self, group: MemoGroupId) -> Option<u64> {
+        let (KeysOfValues::SourceColumns(keys), input) = self.keys_of_values(group)? else {
+            return None;
+        };
+        self.groups[input.0 as usize]
+            .group_properties
+            .scanned_sources
+            .iter()
+            .try_fold(0u64, |total, source| {
+                let (facts, _) = series_facts(&self.source_facts, source_name(source))?;
+                let bound = keys
+                    .iter()
+                    .filter(|key| &key.source == source)
+                    .filter_map(|key| facts.max_distinct_per_group_per_evaluation.get(&key.column))
+                    .min()?;
+                total.checked_add(*bound)
+            })
+    }
+
     /// What the values of `group` are keyed by, and the group of rows they
     /// are computed from ([`Self::max_values_per_evaluation`]): the keys of
     /// the state it is, or reads, or of the aggregate it is, and that

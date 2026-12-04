@@ -7,6 +7,7 @@
 //!             sql REQUIRE accuracy [ ',' LATENCY '<=' duration ]
 //! binder  ::= '$' name | '_'
 //! accuracy::= EXACT | ERROR (abs | rel | rank) '<=' number [ DELTA number ]
+//!             [ SCOPE (per_value | whole_result) ]
 //! group   ::= GROUP '(' id (',' id)* ')' LATENCY '<=' duration
 //! duration::= number ('ms' | 's' | 'm' | 'h')
 //! ```
@@ -17,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use asap_types::accuracy::{AccuracyMetric, AccuracyTarget};
+use asap_types::accuracy::{AccuracyMetric, AccuracyScope, AccuracyTarget};
 
 use crate::lex::{statement_ends, tokens, Token, TokenKind, COMPARISONS};
 use crate::{Hole, HolePosition, Intent, IntentGroupLatencyBound, IntentQuery, SilError};
@@ -292,14 +293,31 @@ fn parse_require(statement: &str, toks: &[Token]) -> Result<(AccuracyTarget, Opt
                 other => return Err(format!("unknown error metric {other} (abs, rel, rank)")),
             };
             let target = AccuracyTarget::max_error(number(epsilon)?).accuracy_metric(metric);
-            match rest {
+            let (target, rest) = match rest {
                 [delta, value, rest @ ..] if delta.eq_ignore_ascii_case("DELTA") => {
                     (target.failure_probability(number(value)?), rest)
                 }
                 rest => (target, rest),
+            };
+            // The values one (ε, δ) statement covers: each value separately,
+            // or the whole result (the default, δ split over its values).
+            match rest {
+                [scope, name, rest @ ..] if scope.eq_ignore_ascii_case("SCOPE") => {
+                    let scope = match name.to_ascii_lowercase().as_str() {
+                        "per_value" => AccuracyScope::PerValue,
+                        "whole_result" => AccuracyScope::WholeResult,
+                        other => {
+                            return Err(format!(
+                                "unknown accuracy scope {other} (per_value, whole_result)"
+                            ))
+                        }
+                    };
+                    (target.accuracy_scope(scope), rest)
+                }
+                rest => (target, rest),
             }
         }
-        _ => return Err("expected EXACT or ERROR metric <= ε [DELTA δ]".into()),
+        _ => return Err("expected EXACT or ERROR metric <= ε [DELTA δ] [SCOPE scope]".into()),
     };
     let latency = match rest {
         [] => None,
