@@ -6,6 +6,7 @@
 use crate::node::analytical::AnalyticalCostError;
 use crate::MeasuredOperationCosts;
 use asap_types::stages::StorageMedium;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// [`PlanCost::source`](crate::PlanCost::source) when every node is priced from the formulas.
 pub const COST_SOURCE: &str = "analytical-cost-v2 (illustrative statistics)";
@@ -482,6 +483,13 @@ pub struct CostInputs {
     /// `asap_planner` tool and tests set them.
     #[serde(skip)]
     pub latency_selection_checks: LatencySelectionChecks,
+    /// Per table, the columns that identify a series in the deployment's
+    /// store (its series key): a query-time scan selects series only by
+    /// predicates on these columns, and evaluates any other predicate on
+    /// every row of the window it reads. A table not listed, and every
+    /// table when `None` (default), selects series by any label column.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_key_columns: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 /// How cost model 3's `lowest_mean_latency` solves
@@ -582,6 +590,7 @@ impl Default for CostInputs {
             latency_calibration: LatencyCalibration::NotChecked,
             latency_selection: LatencySelection::default(),
             latency_selection_checks: LatencySelectionChecks::default(),
+            series_key_columns: None,
         }
     }
 }

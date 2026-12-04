@@ -6079,3 +6079,111 @@ fn an_ingestion_time_scan_pays_no_per_series_charge() {
     .unwrap();
     assert_close(usage.work_ms_per_execution, 0.41, 1e-9, "rows only");
 }
+
+// Series keys (deployment input `series_key_columns`): a query-time scan
+// selects series only by predicates on the columns that identify a series
+// in the data plane's store. A predicate on any other column is evaluated
+// on every row of the window read, as a filter.
+
+/// `measured_scan` with `auth`'s series identified by `key` alone.
+fn measured_scan_keyed(key: &[&str]) -> CostInputs {
+    CostInputs {
+        series_key_columns: Some(
+            [(
+                "auth".to_string(),
+                key.iter().map(|c| c.to_string()).collect(),
+            )]
+            .into(),
+        ),
+        ..measured_scan(41.0, 8_700.0)
+    }
+}
+
+/// The measured scan of 10 min of `auth` (100,000 series, 6,000,000 rows)
+/// under `predicates` with `settings`: (rows out, work ms).
+fn keyed_scan(predicates: Vec<ScalarExpr<usize>>, settings: &CostInputs) -> (u64, f64) {
+    let scan = auth_scan(predicates, ExecutionTiming::QueryTime);
+    let usage = node_resource_usage_and_cost(
+        &scan,
+        &[],
+        (1, 1.0),
+        Some(600_000),
+        None,
+        &auth_data_with_series(100_000),
+        settings,
+    )
+    .unwrap();
+    (
+        usage.output_facts.statistics.rows,
+        usage.work_ms_per_execution,
+    )
+}
+
+/// K1. `auth`'s series keyed by `user`: `host IN (10 of 10,000)` cannot
+/// select series, so the scan reads all 6,000,000 rows of its 100,000
+/// series (246 + 870 = 1,116 ms) and keeps the 6,000 rows of the 10 hosts.
+#[test]
+fn a_predicate_off_the_series_key_reads_every_row_of_the_window() {
+    let (rows, work_ms) = keyed_scan(
+        vec![in_list(HOST, "h", 10)],
+        &measured_scan_keyed(&["user"]),
+    );
+    assert_eq!(rows, 6_000);
+    assert_close(work_ms, 1_116.0, 1e-9, "every series and row");
+}
+
+/// K2. Keyed by `host`, the same predicate selects 100 of the 100,000
+/// series and reads their 6,000 rows: 1.116 ms, as without the input.
+#[test]
+fn a_predicate_on_the_series_key_selects_series() {
+    let (rows, work_ms) = keyed_scan(
+        vec![in_list(HOST, "h", 10)],
+        &measured_scan_keyed(&["host"]),
+    );
+    assert_eq!(rows, 6_000);
+    assert_close(work_ms, 1.116, 1e-9, "100 series");
+}
+
+/// K3. Keyed by `user`: `user IN (10 of 100,000)` selects 10 series and
+/// reads 600 rows, and `host IN (10)` above it only filters them: 600 rows
+/// read, 0.6 kept (at least one), 600 x 41 + 10 x 8,700 ns = 0.1116 ms.
+#[test]
+fn only_the_key_conjuncts_select_series() {
+    let settings = measured_scan_keyed(&["user"]);
+    let (rows, work_ms) = keyed_scan(
+        vec![in_list(USER, "u", 10), in_list(HOST, "h", 10)],
+        &settings,
+    );
+    assert_eq!(rows, 1);
+    assert_close(work_ms, 0.1116, 1e-9, "10 series");
+}
+
+/// K4. A table the input does not list keeps today's rule (every label
+/// column selects series), as does no input at all.
+#[test]
+fn an_unlisted_table_selects_series_by_every_label() {
+    let mut settings = measured_scan_keyed(&["user"]);
+    settings.series_key_columns =
+        Some([("login_fail".to_string(), ["user".to_string()].into())].into());
+    let (rows, work_ms) = keyed_scan(vec![in_list(HOST, "h", 10)], &settings);
+    assert_eq!(rows, 6_000);
+    assert_close(work_ms, 1.116, 1e-9, "100 series");
+}
+
+/// K5. The input is part of a cost inputs file.
+#[test]
+fn series_key_columns_load_from_a_cost_inputs_file() {
+    let settings: CostInputs =
+        serde_json::from_value(serde_json::json!({"series_key_columns": {"login_fail": ["user"]}}))
+            .unwrap();
+    assert_eq!(
+        settings.series_key_columns,
+        Some([("login_fail".to_string(), ["user".to_string()].into())].into())
+    );
+    let round_trip: CostInputs =
+        serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+    assert_eq!(round_trip, settings);
+    assert!(!serde_json::to_string(&CostInputs::default())
+        .unwrap()
+        .contains("series_key_columns"));
+}
