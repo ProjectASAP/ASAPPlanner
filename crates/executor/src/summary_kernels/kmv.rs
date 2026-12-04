@@ -63,9 +63,9 @@ impl AggregateCore for KmvAccumulator {
             )
             .into());
         }
-        let mut merged = self.clone();
-        merged.inner.merge(&other.inner);
-        Ok(Box::new(merged))
+        Ok(Box::new(Self {
+            inner: union_of(&self.inner, &other.inner),
+        }))
     }
 
     /// Distinct count.
@@ -79,6 +79,27 @@ impl AggregateCore for KmvAccumulator {
     fn approx_memory_bytes(&self) -> usize {
         self.inner.memory_bytes()
     }
+}
+
+/// The KMV of `a` and `b` merged: the `k` smallest distinct hashes of
+/// both, as [`Kmv::merge`] keeps them, found by one sort instead of a
+/// duplicate scan of the retained hashes per merged hash (`O(k^2)`).
+fn union_of(a: &Kmv, b: &Kmv) -> Kmv {
+    let mut hashes: Vec<u64> = a
+        .retained_hashes
+        .iter()
+        .chain(b.retained_hashes.iter())
+        .copied()
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes.truncate(a.k);
+    let mut merged = Kmv::new(a.k);
+    // Largest first: each push is a leaf of the max-heap, no sift.
+    for &hash in hashes.iter().rev() {
+        merged.retained_hashes.push(hash);
+    }
+    merged
 }
 
 /// A KMV state is its own updater: it observes unkeyed sample values.
@@ -260,5 +281,31 @@ mod tests {
         assert!(names
             .update_value(&Value::Float64(f64::INFINITY), 0)
             .is_err());
+    }
+
+    // The sorted union keeps exactly the hashes the sketch library's
+    // sequential merge keeps, below, at and above k distinct items.
+    #[test]
+    fn merge_keeps_the_library_merges_hashes() {
+        let k = 64;
+        for (a, b) in [
+            (0..10, 5..20),
+            (0..60, 30..90),
+            (0..500, 250..900),
+            (0..0, 0..70),
+        ] {
+            let (x, y) = (build(k, a), build(k, b));
+            let mut expected = x.inner.clone();
+            expected.merge(&y.inner);
+            let merged = x.merge_with(&y).unwrap();
+            let merged = merged.as_any().downcast_ref::<KmvAccumulator>().unwrap();
+            let sorted = |kmv: &Kmv| {
+                let mut hashes: Vec<u64> = kmv.retained_hashes.iter().copied().collect();
+                hashes.sort_unstable();
+                hashes
+            };
+            assert_eq!(sorted(&merged.inner), sorted(&expected));
+            assert_eq!(merged.inner.estimate(), expected.estimate());
+        }
     }
 }
