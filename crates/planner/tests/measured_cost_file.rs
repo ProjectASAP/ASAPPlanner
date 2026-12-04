@@ -238,18 +238,77 @@ fn keeps_state_for_dependents(full: &SelectedPlanReport, on_demand: &SelectedPla
     ingestion_nodes(full) > ingestion_nodes(on_demand)
 }
 
-/// T3. With the measured cost file, full intent planning keeps the shared
-/// state of `dash` (its services' p99 and error counts) and `rca` (its
-/// nodes' max cpu), which measured cheaper than computing them at query
-/// time, and predicts the state's upkeep within 1.5x of its measured
-/// ingestion-time CPU (precompute and persist threads): `dash` 9.7 ms/s,
-/// `rca` 7.9 ms/s. Query at a time, `dash` keeps only q1's counts, 6.1
-/// ms/s measured, and `drill_cnt` q1's host counts, 6.25 ms/s.
+/// The ingestion-time CPU, in ms per second, of the state the plan keeps
+/// over `tables`: each ingestion-time node fed, through ingestion-time
+/// nodes, by a `Scan` of one of them.
+fn ingestion_ms_per_second_over(
+    plan: &IntentPlan,
+    report: &SelectedPlanReport,
+    tables: &[&str],
+) -> f64 {
+    use asap_types::ir::operator::Source;
+    use asap_types::ir::NonASAPOp;
+    use asap_types::plan::physical_asap_dag::PhysicalASAPOperatorPayload;
+    let dag = &plan.plan.dag;
+    let ingestion = |id| {
+        report
+            .predicted_usage
+            .per_node
+            .iter()
+            .find(|node| node.node_id == id)
+            .filter(|node| node.timing == ExecutionTiming::IngestionTime)
+    };
+    let mut kept: Vec<_> = dag
+        .nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                &node.payload,
+                PhysicalASAPOperatorPayload::NonASAP(NonASAPOp::Scan {
+                    source: Source::Table { table_ref },
+                    ..
+                }) if tables.contains(&table_ref.as_str())
+            ) && ingestion(node.id).is_some()
+        })
+        .map(|node| node.id)
+        .collect();
+    loop {
+        let more: Vec<_> = dag
+            .nodes
+            .iter()
+            .filter(|node| !kept.contains(&node.id) && ingestion(node.id).is_some())
+            .filter(|node| node.producers().iter().any(|p| kept.contains(p)))
+            .map(|node| node.id)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        kept.extend(more);
+    }
+    kept.iter()
+        .filter_map(|&id| ingestion(id))
+        .map(|node| node.cpu_core_seconds_per_second * 1_000.0)
+        .sum()
+}
+
+/// T3. With the measured cost file, full intent planning keeps shared
+/// state for `dash` and `rca` and costs less than computing them at query
+/// time, and predicts the upkeep of the state the measured runs kept within
+/// 1.5x of its measured ingestion-time CPU (precompute and persist threads):
+/// `dash`'s chains over `requests` and `errors` 9.7 ms/s, `rca`'s chain over
+/// `node_metrics` 7.9 ms/s. (The planner may keep more state than the
+/// measured plan did, e.g. `rca`'s per-node p99 over `requests` for q2,
+/// whose upkeep no run measured; it is left out of the comparison.) Query
+/// at a time, `dash` keeps only q1's counts, 6.1 ms/s measured, and
+/// `drill_cnt` q1's host counts, 6.25 ms/s.
 #[tokio::test(flavor = "multi_thread")]
 async fn full_intent_keeps_the_measured_cheaper_state_and_predicts_its_upkeep() {
     let (_, inputs) = cost_file(MEASURED_MACHINE);
-    for (intent, measured_ms_per_second) in [("dash", 9.7), ("rca", 7.9)] {
-        let (_, report) = planned(intent, IntentPlanningMode::IntentFull, &inputs).await;
+    for (intent, tables, measured_ms_per_second) in [
+        ("dash", &["requests", "errors"][..], 9.7),
+        ("rca", &["node_metrics"][..], 7.9),
+    ] {
+        let (plan, report) = planned(intent, IntentPlanningMode::IntentFull, &inputs).await;
         let (_, on_demand) =
             planned(intent, IntentPlanningMode::IntentOnDemandHoles, &inputs).await;
         assert!(
@@ -260,7 +319,7 @@ async fn full_intent_keeps_the_measured_cheaper_state_and_predicts_its_upkeep() 
             report.cost_per_second.unwrap() < on_demand.cost_per_second.unwrap(),
             "{intent}: full intent not cheaper than on demand"
         );
-        let predicted = ingestion_ms_per_second(&report);
+        let predicted = ingestion_ms_per_second_over(&plan, &report, tables);
         assert!(
             within(predicted, measured_ms_per_second, 1.5),
             "{intent} full: predicted {predicted:.2} ms/s, measured {measured_ms_per_second}"
