@@ -1419,14 +1419,20 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                             (retention_ms, lookback_ms) => retention_ms.or(lookback_ms),
                         }),
                     });
+                // The time `out.rows` arriving rows span, at the sources'
+                // rate of the rows its predicates keep.
+                let span_of_rows = rows_per_ms
+                    .map(|rows_per_ms| rows_per_ms * share_kept)
+                    .filter(|rows_per_ms| *rows_per_ms > 0.0)
+                    .map(|rows_per_ms| (out.rows as f64 / rows_per_ms).round() as u64);
                 read_raw_rows_span_ms = match (ingestion, raw_rows_materialized_at_ingestion) {
-                    (_, true) => node.retention_ms,
+                    // Retained without a bound (a stored `TimeShift` reads
+                    // raw data unbounded), it keeps every row held: the time
+                    // they span, so its rows and span stay one rate where a
+                    // reader's group takes the most of both over candidates.
+                    (_, true) => node.retention_ms.or(span_of_rows),
                     (true, false) => Some(ONE_SECOND_MS),
-                    (false, false) => rows_per_ms
-                        .map(|rows_per_ms| rows_per_ms * share_kept)
-                        .filter(|rows_per_ms| *rows_per_ms > 0.0)
-                        .map(|rows_per_ms| (out.rows as f64 / rows_per_ms).round() as u64)
-                        .or(lookback),
+                    (false, false) => span_of_rows.or(lookback),
                 };
                 (out, estimate, format!("scan {} samples", out.rows))
             }
