@@ -149,6 +149,9 @@ pub(crate) struct SelectableExecutions {
     /// `Memo::output_groups` order, with the executions, by position, that may
     /// answer it: $z_{q,v}$ exists only for them.
     answering: Vec<(QueryId, Vec<usize>)>,
+    /// The query output references [`Self::answering`] lists, in its
+    /// order: `Memo::output_groups` of the queries the plan answers.
+    outputs: Vec<(QueryId, MemoGroupId)>,
     /// Per query, by [`QueryId`], the evaluation context it is evaluated
     /// in: `Evaluation { grid: entry.evaluation_grid() }`, no request
     /// anchor; `None` for a query with no output reference. Its answering
@@ -193,6 +196,7 @@ impl SelectableExecutions {
             edges_into: Vec::new(),
             edges_out_of: Vec::new(),
             answering: Vec::new(),
+            outputs: outputs.to_vec(),
             evaluation_context_of_query: vec![None; entries.len()],
             retained_span_ms_of_query: entries
                 .iter()
@@ -486,6 +490,13 @@ impl SelectableExecutions {
     /// may answer it, in `Memo::output_groups` order.
     pub(crate) fn answering(&self) -> &[(QueryId, Vec<usize>)] {
         &self.answering
+    }
+
+    /// The query output references the plan answers, in
+    /// [`Self::answering`] order: each query and the group its operator
+    /// root, or one operator of its scalar root, reads.
+    pub(crate) fn outputs(&self) -> &[(QueryId, MemoGroupId)] {
+        &self.outputs
     }
 
     /// Every read of an execution's rows, as (the execution read, by
