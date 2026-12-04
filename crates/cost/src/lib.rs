@@ -21,7 +21,7 @@
 //!   with the same function and the rules `plan_cost` applies:
 //!   [`plan::execution_demand::executions_per_second`],
 //!   `RefreshWindow::computed_from` (an ingestion-time node's window), [`read_back_ms`],
-//!   [`raw_data_disk_cost_per_second`] and
+//!   [`raw_data_cost_per_second`] and
 //!   [`request_overhead_cost_per_second`].
 mod measured;
 mod model;
@@ -50,8 +50,8 @@ pub use node::usage::{
 };
 pub use plan::cost::{
     close_together, ingest_decode_cpu_core_seconds_per_second, ingest_threads_building_copies,
-    partial_copy_merge_ms, plan_cost, raw_data_disk_cost_per_second, refresh_queue,
-    request_fixed_cost, request_overhead_cost_per_second, requests_per_second, PlanCost,
-    QueryLatency, RecommendedThreads, RequestFixedCost, RoleThreads,
+    partial_copy_merge_ms, plan_cost, raw_data_cost_per_second, refresh_queue, request_fixed_cost,
+    request_overhead_cost_per_second, requests_per_second, PlanCost, QueryLatency,
+    RecommendedThreads, RequestFixedCost, RoleThreads,
 };
 pub use resources::ResourceUsage;

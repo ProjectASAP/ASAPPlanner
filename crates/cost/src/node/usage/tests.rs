@@ -3362,25 +3362,110 @@ fn a_quantile_aggregate_keeps_its_rounding_outside_the_constants() {
 }
 
 /// A query-time scan of 5 min of `latency` (1,000 series at 1 Hz) charges
-/// one operation per row read, which no named constant multiplies: no
-/// units, 300,000 operations without a constant (observed: 300,000).
+/// `SCAN_OPERATIONS_PER_ROW` per row read: 300,000 units of
+/// `ScanOperationsPerRow` (1 operation each), nothing without a constant;
+/// its bytes are priced as scanned bytes, apart.
 #[test]
-fn a_scan_has_no_constant_terms() {
+fn a_scan_charges_each_row_it_reads_by_a_named_constant() {
     let settings = CostInputs::default();
     let data = thousand_series_sampled_every(1_000);
     let scan = node(metric_scan("latency"));
     let terms = crate::node_cost_terms(&scan, &[], Some(300_000), &data, &settings).unwrap();
-    assert!(
-        terms.units_per_constant.is_empty(),
-        "{:?}",
-        terms.units_per_constant
+    assert_eq!(
+        terms.units_per_constant,
+        [(CostConstant::ScanOperationsPerRow, 300_000.0)].into()
     );
-    assert_eq!(terms.operations_without_constant, 300_000.0);
+    assert_eq!(terms.operations_without_constant, 0.0);
     assert_close(
         charged_by_terms(&terms),
         formula_cpu_per_execution(&scan, &[], Some(300_000), &data, &settings),
         1e-9,
         "the formula",
+    );
+}
+
+/// A scan's predicates are evaluated on each row it reads, as a filter's:
+/// `FILTER_OPERATIONS_PER_ROW` per row and
+/// `FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE` per value each row is
+/// compared with (an IN-list's values, an equality's one). An
+/// ingestion-time scan of `auth` under `host IN (10 values)` reads every
+/// arriving row, 10,000 a second: 10,000 units of `ScanOperationsPerRow`
+/// and of `FilterOperationsPerRow`, 100,000 of
+/// `FilterOperationsPerRowPerComparedValue`. (At query time a series store
+/// reads only the selected series' rows, and the terms follow those.)
+#[test]
+fn a_scan_charges_its_predicates_per_row_and_compared_value() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let scan = auth_scan(vec![in_list(HOST, "h", 10)], ExecutionTiming::IngestionTime);
+    let terms = crate::node_cost_terms(&scan, &[], None, &data, &settings).unwrap();
+    assert_eq!(
+        terms.units_per_constant,
+        [
+            (CostConstant::ScanOperationsPerRow, 10_000.0),
+            (CostConstant::FilterOperationsPerRow, 10_000.0),
+            (
+                CostConstant::FilterOperationsPerRowPerComparedValue,
+                100_000.0
+            ),
+        ]
+        .into()
+    );
+    assert_close(
+        charged_by_terms(&terms),
+        formula_cpu_per_execution(&scan, &[], None, &data, &settings),
+        1e-9,
+        "the formula",
+    );
+}
+
+/// A `Filter` over 100,000 rows of `auth` charges
+/// `FILTER_OPERATIONS_PER_ROW` per row it reads and
+/// `FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE` per value compared: `host
+/// IN (10 values)` 100,000 and 1,000,000 units; `TRUE` (no value
+/// compared) 100,000 and none. The reference executor measures 25.7 ns per
+/// row for a 10-value IN-list and 3.5 for one value (2,000,000 rows in
+/// batches of 10,000), 1 + 2.4 per value.
+#[test]
+fn a_filter_charges_each_row_and_each_value_it_compares() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let rows = PhysicalASAPDAGNode {
+        output_schema: auth_schema(),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+            range: Duration::from_secs(10),
+            kind: TimeRangeKind::Range,
+            child: 0,
+        }))
+    };
+    let terms_of = |pred: ScalarExpr<usize>| {
+        let filter = filter_node(pred, auth_schema());
+        crate::node_cost_terms(
+            &filter,
+            &[auth_rows(&rows, 100_000)],
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap()
+        .units_per_constant
+    };
+    assert_eq!(
+        terms_of(in_list(HOST, "h", 10)),
+        [
+            (CostConstant::FilterOperationsPerRow, 100_000.0),
+            (
+                CostConstant::FilterOperationsPerRowPerComparedValue,
+                1_000_000.0
+            ),
+        ]
+        .into()
+    );
+    assert_eq!(
+        terms_of(ScalarExpr::Literal(
+            asap_types::ir::scalar::ScalarValue::Boolean(true)
+        )),
+        [(CostConstant::FilterOperationsPerRow, 100_000.0)].into()
     );
 }
 
@@ -3987,6 +4072,7 @@ fn terms_ignore_the_measured_table_and_the_calibration_factor() {
                 exact: None,
                 measure: None,
                 ns_per_unit: 10.0,
+                ns_per_series: 0.0,
                 ns_per_invocation: 0.0,
                 memory_bytes_per_state: None,
                 stored_bytes_per_state: None,
@@ -4124,6 +4210,7 @@ fn node_priced_by_hand() {
             exact: Some(ExactKind::Sum),
             measure: None,
             ns_per_unit: 10.0,
+            ns_per_series: 0.0,
             ns_per_invocation: 500.0,
             memory_bytes_per_state: None,
             stored_bytes_per_state: None,
@@ -4181,6 +4268,7 @@ fn aggregate_needs_every_measure() {
             exact: None,
             measure: Some("sum".into()),
             ns_per_unit: 10.0,
+            ns_per_series: 0.0,
             ns_per_invocation: 0.0,
             memory_bytes_per_state: None,
             stored_bytes_per_state: None,
@@ -4741,6 +4829,7 @@ fn a_measured_ddsketch_state_size_replaces_the_estimate() {
                 exact: None,
                 measure: None,
                 ns_per_unit: 100.0,
+                ns_per_series: 0.0,
                 ns_per_invocation: 0.0,
                 memory_bytes_per_state: Some(900.0),
                 stored_bytes_per_state: None,
@@ -5133,7 +5222,15 @@ fn a_filter_keeps_its_in_list_share_of_rows() {
         auth_schema(),
     );
     let all = filtered(&all, auth_rows(&rows, 100_000), &data, &settings);
-    assert_eq!(usage.cpu_ops_per_second, all.cpu_ops_per_second);
+    // Each of the 100,000 rows is compared with the 10 values.
+    assert_close(
+        usage.cpu_ops_per_second - all.cpu_ops_per_second,
+        100_000.0
+            * 10.0
+            * crate::node::operations_per_unit::FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE,
+        1e-9,
+        "the IN-list's compared values",
+    );
 }
 
 /// U2. Pass 2's compensation `host = 'h0' OR … OR host = 'h9'` is the same
@@ -5211,8 +5308,9 @@ fn a_query_time_scan_keeps_its_predicates_share() {
 }
 
 /// U5. An ingestion-time scan under `host IN (10 values)` sees every
-/// arriving row (10,000 a second, the CPU of an unfiltered scan) and
-/// passes on the 10 a second of the selected hosts, at 0.01 rows per ms.
+/// arriving row (10,000 a second, the CPU of an unfiltered scan plus its
+/// predicate on each, 1 + 10 x 2.4 operations) and passes on the 10 a
+/// second of the selected hosts, at 0.01 rows per ms.
 #[test]
 fn an_ingestion_time_scan_reads_every_arriving_row() {
     let settings = CostInputs::default();
@@ -5227,7 +5325,12 @@ fn an_ingestion_time_scan_reads_every_arriving_row() {
             .unwrap();
     assert_eq!(usage.output_facts.statistics.rows, 10);
     assert_eq!(usage.output_facts.raw_rows_per_ms, Some(0.01));
-    assert_eq!(usage.cpu_ops_per_second, all.cpu_ops_per_second);
+    assert_close(
+        usage.cpu_ops_per_second,
+        all.cpu_ops_per_second + 10_000.0 * (1.0 + 10.0 * 2.4),
+        1e-9,
+        "every arriving row and its predicate",
+    );
 }
 
 /// U6. A 10 s count-by-user chain at ingestion time over U5's scan counts
@@ -5476,8 +5579,11 @@ fn more_values_than_the_column_takes_keep_every_row() {
 }
 
 /// U13 (anchor). Without `host` in `distinct_values_per_label`, an IN-list
-/// on it keeps every row: a filter, a query-time scan and a grouping cost
-/// what they cost without the predicate.
+/// on it keeps every row: a filter, a query-time scan and a grouping see
+/// what they see without the predicate, and cost that plus evaluating it,
+/// 10 compared values per row read
+/// (`FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE`; a scan's predicates
+/// also `FILTER_OPERATIONS_PER_ROW`).
 #[test]
 fn an_undeclared_column_keeps_every_row() {
     let settings = CostInputs::default();
@@ -5501,7 +5607,16 @@ fn an_undeclared_column_keeps_every_row() {
         selected.output_facts.statistics,
         every.output_facts.statistics
     );
-    assert_eq!(selected.cost.cost_per_second, every.cost.cost_per_second);
+    use crate::node::operations_per_unit::{
+        FILTER_OPERATIONS_PER_ROW, FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE,
+    };
+    let cost_per_op = crate::ResourceUnitCost::illustrative().cost_per_cpu_op;
+    assert_close(
+        selected.cost.cost_per_second.unwrap() - every.cost.cost_per_second.unwrap(),
+        100_000.0 * 10.0 * FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE * cost_per_op,
+        1e-6,
+        "the filter's compared values",
+    );
     let scan = |predicates| {
         let scan = auth_scan(predicates, ExecutionTiming::QueryTime);
         let usage = node_resource_usage_and_cost(
@@ -5517,10 +5632,20 @@ fn an_undeclared_column_keeps_every_row() {
         (
             usage.output_facts.statistics,
             usage.output_facts.raw_rows_per_ms,
-            usage.cost.cost_per_second,
+            usage.cost.cost_per_second.unwrap(),
         )
     };
-    assert_eq!(scan(vec![in_list(HOST, "h", 10)]), scan(vec![]));
+    let (selected_rows, selected_rate, selected_cost) = scan(vec![in_list(HOST, "h", 10)]);
+    let (every_rows, every_rate, every_cost) = scan(vec![]);
+    assert_eq!((selected_rows, selected_rate), (every_rows, every_rate));
+    assert_close(
+        selected_cost - every_cost,
+        6_000_000.0
+            * (FILTER_OPERATIONS_PER_ROW + 10.0 * FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE)
+            * cost_per_op,
+        1e-6,
+        "the scan's predicate",
+    );
 }
 
 /// U14 (anchor, Q3). Only `In` constraints have a share: `host NOT IN
@@ -5625,4 +5750,332 @@ fn an_in_list_share_names_the_uniform_rows_per_value_assumption() {
         &settings,
     );
     assert!(usage.cost.assumed_data_facts.is_empty());
+}
+
+// Cost calibration against a deployment's measurements (proposal
+// the cost calibration proposal, section 5): per-series scan unit (T2), named
+// scan and filter constants, active groups per window (T6).
+
+/// A deployment's measured cost file with one query-time `Scan` entry:
+/// `ns_per_row` per row read and `ns_per_series` per series visited.
+fn measured_scan(ns_per_row: f64, ns_per_series: f64) -> CostInputs {
+    use crate::{MeasuredOperationCosts, OperatorCost};
+    CostInputs {
+        measured_operation_costs: MeasuredOperationCosts {
+            operators: vec![OperatorCost {
+                operator: OperatorKind::Scan,
+                phase: Some(ExecutionTiming::QueryTime),
+                sketch: None,
+                exact: None,
+                measure: None,
+                ns_per_unit: ns_per_row,
+                ns_per_series,
+                ns_per_invocation: 0.0,
+                memory_bytes_per_state: None,
+                stored_bytes_per_state: None,
+                ns_per_state_emitted: 0.0,
+                measured_series_count: None,
+                measures: vec![],
+            }],
+            ..MeasuredOperationCosts::default()
+        },
+        ..CostInputs::default()
+    }
+}
+
+/// `auth` declaring `series` series, each sampled so that the source
+/// receives 10,000 rows per second.
+fn auth_data_with_series(series: u64) -> DataWorkload {
+    let mut data = auth_data(true);
+    for facts in data.sources.values_mut() {
+        facts.series_count = Some(series);
+        facts.sample_interval = Some(asap_types::workload::DurationMs(series / 10));
+    }
+    data
+}
+
+/// T2. A measured `Scan` entry charges each series the scan visits beside
+/// each row it reads: 10 min of `auth` (6,000,000 rows) at 41 ns per row
+/// and 8,700 ns per series is 246 + 870 = 1,116 ms over its 100,000
+/// series and 246 + 87 = 333 ms over 10,000. Without `ns_per_series` the
+/// two read the same 246 ms.
+#[test]
+fn a_measured_scan_charges_each_series_it_visits() {
+    let scan = auth_scan(vec![], ExecutionTiming::QueryTime);
+    let work_ms = |settings: &CostInputs, series: u64| {
+        node_resource_usage_and_cost(
+            &scan,
+            &[],
+            (1, 1.0),
+            Some(600_000),
+            None,
+            &auth_data_with_series(series),
+            settings,
+        )
+        .unwrap()
+        .work_ms_per_execution
+    };
+    let with_series = measured_scan(41.0, 8_700.0);
+    assert_close(
+        work_ms(&with_series, 100_000),
+        1_116.0,
+        1e-9,
+        "100,000 series",
+    );
+    assert_close(work_ms(&with_series, 10_000), 333.0, 1e-9, "10,000 series");
+    let rows_only = measured_scan(41.0, 0.0);
+    assert_close(work_ms(&rows_only, 100_000), 246.0, 1e-9, "per row only");
+}
+
+/// T2. `ns_per_series` is a number like every other price: a negative one
+/// is refused.
+#[test]
+fn a_negative_ns_per_series_is_refused() {
+    let settings = measured_scan(41.0, -1.0);
+    assert!(settings.validate().is_err());
+}
+
+/// A 10 s count chain at ingestion time over every arriving row of `auth`
+/// (10,000 rows per second), grouped by `keys`, retained 10 min.
+fn auth_count_chain(keys: Vec<usize>) -> PhysicalASAPDAGNode {
+    PhysicalASAPDAGNode {
+        output_state: ExecutionDataState::INGESTION_SUMMARY,
+        retention_ms: Some(600_000),
+        lifetime: Lifetime::AcrossEvaluations(StorageMedium::Memory),
+        output_schema: Schema::new(vec![
+            Field::new(
+                "state",
+                FieldDataType::ExactAggregate(ExactKind::Count, ExactParams::Count),
+                false,
+            ),
+            Field::plain("host", asap_types::ir::schema::DataType::Utf8, false),
+            Field::plain("user", asap_types::ir::schema::DataType::Utf8, false),
+        ]),
+        ..node(Payload::ASAP(ASAPOp::SummaryTumblingWindowChain {
+            child: 0,
+            summary_type: FieldDataType::ExactAggregate(ExactKind::Count, ExactParams::Count),
+            input: SummaryUpdate::column(ColumnRef::Wildcard),
+            reduction: Reduction::by(keys),
+            filter: None,
+            tumbling_window_width_ms: 10_000,
+        }))
+    }
+}
+
+/// `auth` arriving at 10,000 rows per second with no sample interval
+/// declared, so its rows fall on the groups at random.
+fn auth_data_unsampled() -> DataWorkload {
+    let mut data = auth_data(true);
+    for facts in data.sources.values_mut() {
+        facts.sample_interval = None;
+    }
+    data
+}
+
+/// T6. A window holds a state only for the groups its rows reach: a 10 s
+/// window of `auth` (rows at random, no sample interval) holds 100,000
+/// rows over its 100,000 (host, user) groups, of which 100,000 · (1 −
+/// e^−1) = 63,212 appear (`expected_distinct_values`). So the chain emits
+/// 6,321.2 states per second, not 10,000, and keeps its 60 sealed windows
+/// and the one being built at 63,212 states each.
+#[test]
+fn a_chain_emits_and_keeps_states_only_for_the_groups_its_windows_reach() {
+    let settings = CostInputs::default();
+    let data = auth_data_unsampled();
+    let scan = auth_scan(vec![], ExecutionTiming::IngestionTime);
+    let scan_usage =
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), None, None, &data, &settings).unwrap();
+    let chain = auth_count_chain(vec![HOST, USER]);
+    let usage = node_resource_usage_and_cost(
+        &chain,
+        &[produced(&scan, &scan_usage)],
+        (1, 1.0),
+        Some(10_000),
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    // Its readers read every group's state per window (the measured merge
+    // prices were fitted on those counts); its memory holds those reached.
+    assert_eq!(usage.output_facts.statistics.rows, 100_000, "the groups");
+    assert!(
+        usage.cost.detail.contains("6321.2 states emitted"),
+        "{}",
+        usage.cost.detail
+    );
+    let window_bytes = usage.output_facts.statistics.bytes as f64 * -(-1.0_f64).exp_m1();
+    assert_close(
+        usage.cost.memory_and_disk.average_memory_bytes,
+        61.0 * window_bytes,
+        1e-3,
+        "61 windows of the groups reached",
+    );
+}
+
+/// I1. Periodic series: `auth`'s 100,000 series each sampled every 10 s
+/// put exactly one row of every series in a 10 s window, so the window
+/// holds all 100,000 states (random draws would say 63,212); 10,000 series
+/// every 15 s in 10 s windows hold 2/3 of them.
+#[test]
+fn a_chain_over_periodic_series_reaches_rows_over_groups_of_them() {
+    let settings = CostInputs::default();
+    let emitted = |data: &DataWorkload| {
+        let scan = auth_scan(vec![], ExecutionTiming::IngestionTime);
+        let scan_usage =
+            node_resource_usage_and_cost(&scan, &[], (1, 1.0), None, None, data, &settings)
+                .unwrap();
+        let chain = auth_count_chain(vec![HOST, USER]);
+        node_resource_usage_and_cost(
+            &chain,
+            &[produced(&scan, &scan_usage)],
+            (1, 1.0),
+            Some(10_000),
+            None,
+            data,
+            &settings,
+        )
+        .unwrap()
+        .cost
+        .detail
+    };
+    assert!(
+        emitted(&auth_data(true)).contains("10000.0 states emitted"),
+        "{}",
+        emitted(&auth_data(true))
+    );
+    let mut sparse = auth_data(true);
+    for facts in sparse.sources.values_mut() {
+        facts.series_count = Some(100_000);
+        facts.sample_interval = Some(asap_types::workload::DurationMs(15_000));
+    }
+    assert!(
+        emitted(&sparse).contains("6666.7 states emitted"),
+        "{}",
+        emitted(&sparse)
+    );
+}
+
+/// T6. A dense chain is unchanged: 1,000 series at 1 Hz put 10,000 rows in
+/// each 10 s window, so every series appears (periodic: 10,000 / 1,000,
+/// capped at all of them) and the chain emits 100 states per second.
+#[test]
+fn a_dense_chain_emits_a_state_for_every_group() {
+    let settings = CostInputs::default();
+    let data = thousand_series_sampled_every(1_000);
+    let scan = PhysicalASAPDAGNode {
+        output_state: ExecutionDataState::INGESTION_ROWS,
+        ..node(metric_scan("latency"))
+    };
+    let scan_usage =
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), None, None, &data, &settings).unwrap();
+    let chain = PhysicalASAPDAGNode {
+        output_state: ExecutionDataState::INGESTION_SUMMARY,
+        retention_ms: Some(600_000),
+        output_schema: per_series_carrying_job(None),
+        ..node(Payload::ASAP(ASAPOp::SummaryTumblingWindowChain {
+            child: 0,
+            summary_type: FieldDataType::ExactAggregate(ExactKind::Max, ExactParams::Max),
+            input: SummaryUpdate::column(ColumnRef::SampleValue),
+            reduction: Reduction::PerEntity,
+            filter: None,
+            tumbling_window_width_ms: 10_000,
+        }))
+    };
+    let usage = node_resource_usage_and_cost(
+        &chain,
+        &[produced(&scan, &scan_usage)],
+        (1, 1.0),
+        Some(10_000),
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    assert!(
+        usage.cost.detail.contains("100.0 states emitted"),
+        "{}",
+        usage.cost.detail
+    );
+}
+
+/// T2 over a selecting scan: at query time a series store reads only the
+/// series its label predicates select. 10 min of `auth` under `host IN (10
+/// of 10,000)` reads 6,000 rows of 100 of its 100,000 series: 6,000 x 41
+/// + 100 x 8,700 ns = 1.116 ms.
+#[test]
+fn a_measured_scan_visits_only_the_series_its_predicates_select() {
+    let scan = auth_scan(vec![in_list(HOST, "h", 10)], ExecutionTiming::QueryTime);
+    let settings = measured_scan(41.0, 8_700.0);
+    let usage = node_resource_usage_and_cost(
+        &scan,
+        &[],
+        (1, 1.0),
+        Some(600_000),
+        None,
+        &auth_data_with_series(100_000),
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(usage.output_facts.statistics.rows, 6_000);
+    assert_close(usage.work_ms_per_execution, 1.116, 1e-9, "100 series");
+}
+
+/// T6 under a declared skew (item 6's `zipf_exponent_per_label`): with
+/// `host` declared Zipf(1), a 10 s window of `auth` (100,000 rows over
+/// 10,000 hosts of 10 users each) reaches Σ 10·(1 − e^(−100,000·p_i/10))
+/// = 28,134 of its 100,000 (host, user) groups, not the 63,212 uniform
+/// rows would: 2,813 states emitted per second.
+#[test]
+fn a_chain_under_a_declared_skew_reaches_fewer_groups() {
+    let settings = CostInputs::default();
+    let mut data = auth_data_unsampled();
+    for facts in data.sources.values_mut() {
+        facts.zipf_exponent_per_label.insert("host".into(), 1.0);
+    }
+    let scan = auth_scan(vec![], ExecutionTiming::IngestionTime);
+    let scan_usage =
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), None, None, &data, &settings).unwrap();
+    let chain = auth_count_chain(vec![HOST, USER]);
+    let usage = node_resource_usage_and_cost(
+        &chain,
+        &[produced(&scan, &scan_usage)],
+        (1, 1.0),
+        Some(10_000),
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    let emitted: f64 = usage
+        .cost
+        .detail
+        .split(" states emitted")
+        .next()
+        .and_then(|head| head.rsplit(", ").next())
+        .and_then(|number| number.parse().ok())
+        .unwrap_or_else(|| panic!("{}", usage.cost.detail));
+    assert_close(emitted, 2_813.4, 0.02, "states emitted per second");
+}
+
+/// I3. An ingestion-time scan visits no series: its arriving rows come
+/// sample by sample, so a phase-less measured entry's `ns_per_series`
+/// charges nothing there; 10,000 arriving rows of `auth` at 41 ns are
+/// 0.41 ms per second.
+#[test]
+fn an_ingestion_time_scan_pays_no_per_series_charge() {
+    let scan = auth_scan(vec![], ExecutionTiming::IngestionTime);
+    let mut settings = measured_scan(41.0, 8_700.0);
+    settings.measured_operation_costs.operators[0].phase = None;
+    let usage = node_resource_usage_and_cost(
+        &scan,
+        &[],
+        (1, 1.0),
+        None,
+        None,
+        &auth_data(true),
+        &settings,
+    )
+    .unwrap();
+    assert_close(usage.work_ms_per_execution, 0.41, 1e-9, "rows only");
 }

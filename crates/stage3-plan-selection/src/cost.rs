@@ -43,9 +43,10 @@
 //! allows. Retention is linear in that amount: $\pi_v$ is what retaining
 //! one more output (a window, or a second) costs there, and $W^{\mathrm{mat}}_v$ of a
 //! materialized candidate is its cost less $\pi_v h_v$. A query-time
-//! scan's retention is raw data on disk, kept once per source for the
-//! selected scan that keeps the most: $r_s \ge \pi_v h_v$
-//! ([`asap_cost::raw_data_disk_cost_per_second`]). A candidate one of whose
+//! scan's retention is raw data, on disk or in memory as the data plane
+//! keeps it, kept once per source for the selected scan that keeps the
+//! most: $r_s \ge \pi_v h_v$
+//! ([`asap_cost::raw_data_cost_per_second`]). A candidate one of whose
 //! consumers reads it unbounded (a `Scan` read whole, a `TimeShift`
 //! anchored with `@`) has no $h_v$: it is costed retaining everything.
 
@@ -56,7 +57,7 @@ use asap_cost::plan::execution_demand::{
     context_executions_per_second, executions_per_second as rate_of_materialized,
 };
 use asap_cost::{
-    node_resource_usage_and_cost, output_interval_ms, raw_data_disk_cost_per_second, AnswerCache,
+    node_resource_usage_and_cost, output_interval_ms, raw_data_cost_per_second, AnswerCache,
     CachedViewWindows, CostInputs, NodeResourceUsageAndCost, ProducerOutput, RawRowsShortOfRange,
 };
 use asap_types::ir::operator::Source;
@@ -67,7 +68,7 @@ use asap_types::plan::physical_asap_dag::{
 };
 use asap_types::stages::{
     queries_of_context, EvaluationGrid, ExecutionContext, Lifetime, Memo, MemoGroupId,
-    PhysicalASAPMemoCandidates, PhysicalCandidateId, PhysicalEdgeId,
+    PhysicalASAPMemoCandidates, PhysicalCandidateId, PhysicalEdgeId, StorageMedium,
 };
 use asap_types::workload::{DataWorkload, QueryWorkloadEntry};
 
@@ -1265,6 +1266,13 @@ fn quantity_of(
         };
         (asap_cost::ingest_threads_building_copies(cost_inputs, own_cores) - 1) as f64
     };
+    // A query-time scan's raw data, where the data plane keeps it.
+    let raw_bytes_in = |medium: StorageMedium| -> f64 {
+        match usage.raw_scan {
+            Some((_, bytes)) if cost_inputs.data_plane_execution.raw_data_medium == medium => bytes,
+            Some(_) | None => 0.0,
+        }
+    };
     Ok(match quantity {
         Quantity::CostPerSecond => return cost_per_second(usage, cost_inputs),
         Quantity::QueryMsPerRun => (
@@ -1293,18 +1301,18 @@ fn quantity_of(
         Quantity::PeakMemoryBytes => (
             usage.cost.memory_and_disk.peak_memory_bytes as f64
                 + copies() * usage.maintained.unwrap_or(0) as f64,
-            0.0,
+            raw_bytes_in(StorageMedium::Memory),
         ),
         Quantity::DiskBytes => (
             usage.cost.memory_and_disk.disk_bytes as f64,
-            usage.raw_scan.map_or(0.0, |(_, bytes)| bytes),
+            raw_bytes_in(StorageMedium::Disk),
         ),
     })
 }
 
 /// A candidate's cost per second from its usage under cost model 1: its
-/// own, and the raw data a query-time scan keeps on disk
-/// ([`asap_cost::raw_data_disk_cost_per_second`]).
+/// own, and the raw data a query-time scan keeps
+/// ([`asap_cost::raw_data_cost_per_second`]).
 fn cost_per_second(
     usage: &NodeResourceUsageAndCost<'_>,
     cost_inputs: &CostInputs,
@@ -1314,7 +1322,7 @@ fn cost_per_second(
         .cost_per_second
         .ok_or("the selection MILP costs under cost model 1 only")?;
     let raw_data = match usage.raw_scan {
-        Some((_, bytes)) => raw_data_disk_cost_per_second(bytes, cost_inputs)
+        Some((_, bytes)) => raw_data_cost_per_second(bytes, cost_inputs)
             .ok_or("the selection MILP costs under cost model 1 only")?,
         None => 0.0,
     };

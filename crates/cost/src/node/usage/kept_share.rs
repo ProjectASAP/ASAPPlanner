@@ -117,7 +117,7 @@ fn share_of_rows_of_values(kept: u64, values: u64, zipf_exponent: Option<f64>) -
 /// H_n(s) = Σ_{i=1..n} 1/i^s: exact over the first 1,000 terms, the rest by
 /// Euler–Maclaurin (the integral, the end and the first derivative
 /// corrections; relative error below 1e-9).
-fn generalized_harmonic(n: u64, exponent: f64) -> f64 {
+pub(super) fn generalized_harmonic(n: u64, exponent: f64) -> f64 {
     const EXACT_TERMS: u64 = 1_000;
     let exact: f64 = (1..=n.min(EXACT_TERMS))
         .map(|i| (i as f64).powf(-exponent))
