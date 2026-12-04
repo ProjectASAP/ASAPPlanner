@@ -212,7 +212,10 @@ fn solving_block_by_block_finds_the_whole_models_optimum() {
                 split.objective,
                 whole.objective
             );
-            assert_eq!(split.columns, whole.columns, "seed {seed}, {threads} threads");
+            assert_eq!(
+                split.columns, whole.columns,
+                "seed {seed}, {threads} threads"
+            );
         }
     }
 }
@@ -406,9 +409,13 @@ fn dumped_planner_milps_have_the_whole_models_optimum() {
             "{name}"
         );
         let started = Instant::now();
-        let split =
-            solve_by_blocks(&milp, &blocks, HighsSettings::default(), MOST_BLOCK_SOLVER_THREADS)
-                .unwrap();
+        let split = solve_by_blocks(
+            &milp,
+            &blocks,
+            HighsSettings::default(),
+            MOST_BLOCK_SOLVER_THREADS,
+        )
+        .unwrap();
         let split_solve_ms = started.elapsed().as_millis();
         let started = Instant::now();
         let whole = solve_whole(&milp, HighsSettings::default()).unwrap();
