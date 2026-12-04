@@ -25,9 +25,7 @@ use crate::stages::{
 use crate::summary_type::SketchStatistic;
 use crate::workload::bounds::{declared_max_distinct_per_evaluation, smaller_known, source_name};
 use crate::workload::{series_facts, DataArrival, DataWorkload, SourceFacts};
-use hash_consing::{
-    expression_hash, same_candidate, same_serialized_expression, serialized_expression,
-};
+use hash_consing::{expression_hash, same_candidate, same_expression};
 
 /// The memo, Stage 0's and Stage 1's one type: the memo groups, each with
 /// its candidates ([`MemoGroup::candidates`]: empty after Stage 0), and each
@@ -43,7 +41,7 @@ pub struct Memo {
     /// The groups [`Self::find_or_add_group`] may return, by
     /// [`expression_hash`] of their expression: every group whose sharing
     /// is legal ([`GroupProperties::shareable_when_equal`](crate::stages::GroupProperties::shareable_when_equal)).
-    groups_by_expression_hash: HashMap<u64, Vec<(MemoGroupId, String)>>,
+    groups_by_expression_hash: HashMap<u64, Vec<MemoGroupId>>,
     /// The data workload's facts per source (`DataWorkload::sources`), fixed
     /// at construction: a `Scan` group's column signs read them.
     pub(super) source_facts: BTreeMap<String, SourceFacts>,
@@ -477,7 +475,7 @@ impl Memo {
 
     /// Hash-consing: the group whose expression is `expression` (operator,
     /// arguments and input groups by typed equality, confirmed by equal
-    /// serializations: `same_serialized_expression`), else a
+    /// canonical forms: `same_expression`), else a
     /// new group for it, with the `GroupProperties` `derive_group_properties`
     /// derives from its input groups, listed as a parent of each input
     /// group. A group whose copies may return different rows (an unordered
@@ -490,19 +488,15 @@ impl Memo {
         &mut self,
         expression: Operator<MemoGroupId>,
     ) -> Result<MemoGroupId, MemoGroupError> {
-        let serialized = serialized_expression(&expression);
-        let hash = expression_hash(&serialized);
+        let hash = expression_hash(&expression);
         // Only shareable groups are listed by hash, and an equal expression
         // is as shareable as the group it equals, which was validated.
-        if let Some((group, _)) = self
+        if let Some(group) = self
             .groups_by_expression_hash
             .get(&hash)
             .and_then(|groups| {
-                groups.iter().find(|(group, known)| {
-                    same_serialized_expression(
-                        (&self.groups[group.0 as usize].expression, known),
-                        (&expression, &serialized),
-                    )
+                groups.iter().find(|group| {
+                    same_expression(&self.groups[group.0 as usize].expression, &expression)
                 })
             })
         {
@@ -527,7 +521,7 @@ impl Memo {
             self.groups_by_expression_hash
                 .entry(hash)
                 .or_default()
-                .push((id, serialized));
+                .push(id);
         }
         Ok(id)
     }

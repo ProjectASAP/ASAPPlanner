@@ -12,7 +12,7 @@ use asap_planner::intent::{
     lower_intents, plan_intents, IntentError, IntentPlan, IntentPlanningMode,
     IntentPlanningOptions, LoweredIntents,
 };
-use asap_planner::{PlanningModels, SqlCatalog};
+use asap_planner::{plan_installable, FrontendInput, PlanningModels, SqlCatalog, UserInput};
 use asap_types::accuracy::{AccuracyMetric, AccuracyTarget};
 use asap_types::ir::properties::selection::{constraint_of, Constraint};
 use asap_types::ir::properties::ExecutionTiming;
@@ -582,7 +582,8 @@ fn ingestion_states_read(planned: &IntentPlan, query_id: &str) -> Vec<Vec<String
 ///   share query-time work), no lightcone;
 /// - full intent: q2 and q3 read `auth` states kept per host, and per
 ///   (host, user), for every binding; cheaper than scanning 6,000,000
-///   rows every round.
+///   rows every round. The lightcone queries that brought those states
+///   are not answered, so the plan has no root for them.
 /// Each mode's plans include the previous one's, so the costs do not rise.
 #[tokio::test]
 async fn three_modes_give_different_plans() {
@@ -625,11 +626,11 @@ async fn three_modes_give_different_plans() {
 
     assert_eq!(ingestion_states_read(&full, "q3"), [host_user()]);
     assert!(!ingestion_states_read(&full, "q2").is_empty());
-    assert_eq!(
-        full.lightcone_query_indices.len(),
-        2,
-        "one per IN hole reader"
-    );
+    // The lightcone queries' states are read by q2 and q3; the plan
+    // answers no lightcone query (answering one only adds cost), so none is
+    // in the plan.
+    assert!(full.lightcone_query_indices.is_empty());
+    assert_eq!(full.plan.query_texts.len(), 3);
 
     assert!(
         full_cost < on_demand_cost && on_demand_cost <= alone_cost,
@@ -1547,4 +1548,173 @@ fn round_query_of<'a>(
         .flat_map(|round| &round.queries)
         .find(|q| q.query_id == query_id)
         .unwrap_or_else(|| panic!("no query {query_id}"))
+}
+// ---- IntentFull plans once ----
+
+/// The cost per second of the plan the two-pass `IntentFull` kept: the
+/// cheaper of the intent planned without lightcone queries
+/// (`IntentOnDemandHoles`) and with every lightcone query answered (a
+/// failed plan with them is dropped, as the two passes did).
+async fn two_pass_cost(
+    text: &str,
+    catalog: &SqlCatalog,
+    data: &DataWorkload,
+    models: PlanningModels<'_>,
+) -> f64 {
+    let intents = parse_intents(text).expect("a well-formed intent");
+    let (_, without) = plan_intents(
+        &intents,
+        catalog,
+        data,
+        models,
+        &IntentPlanningOptions {
+            mode: IntentPlanningMode::IntentOnDemandHoles,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the intent plans without lightcones");
+    let without = without.cost_per_second.expect("cost model 1");
+    let lowered = lower_intents(&intents, catalog, data, &IntentPlanningOptions::default())
+        .await
+        .expect("the intent lowers");
+    if lowered.lightcone_query_indices.is_empty() {
+        return without;
+    }
+    let mut capabilities = models.deployment_capabilities.clone();
+    capabilities
+        .excluded_candidates
+        .extend(lowered.hole_exclusions.iter().cloned());
+    let with = plan_installable(UserInput::new(
+        &lowered.workload,
+        FrontendInput::Sql { catalog },
+        models.with_deployment_capabilities(&capabilities),
+    ))
+    .await
+    .ok()
+    .and_then(|(_, report)| report.cost_per_second);
+    with.map_or(without, |with| with.min(without))
+}
+
+/// `IntentFull`'s cost per second, planned as `plan_intents` plans it, and
+/// its plan.
+async fn intent_full(
+    text: &str,
+    catalog: &SqlCatalog,
+    data: &DataWorkload,
+    models: PlanningModels<'_>,
+) -> (IntentPlan, f64) {
+    let intents = parse_intents(text).expect("a well-formed intent");
+    let (plan, report) = plan_intents(
+        &intents,
+        catalog,
+        data,
+        models,
+        &IntentPlanningOptions::default(),
+    )
+    .await
+    .expect("the intent plans");
+    (plan, report.cost_per_second.expect("cost model 1"))
+}
+
+/// Planned once with the lightcone queries left unanswered, `IntentFull`
+/// is never dearer than the cheaper of the two plans it used to make
+/// (without lightcone queries, and with all of them answered), and the
+/// plan answers only the intent's own queries.
+#[tokio::test]
+async fn intent_full_once_is_no_dearer_than_two_passes() {
+    let programs = [
+        intent_text(&format!(
+            "{Q1_TOP_5_HOSTS_EXACT}
+             q2: SELECT host, count(*) AS c FROM auth WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY host REQUIRE EXACT;
+             q3: SELECT user, count(*) AS c FROM auth WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user REQUIRE EXACT;"
+        )),
+        intent_text(&format!("{Q1_TOP_5_HOSTS_EXACT}\n{Q2_COUNT_BY_USER}")),
+        intent_text(&format!("{Q1_TOP_10_HOSTS}\n{Q2_USERS_OF_Y}")),
+        CLOCKS.to_string(),
+    ];
+    for (hosts, users, rows_per_second) in [(20, 50, 10_000.0), (300, 1000, 1000.0)] {
+        let data = data(hosts, users, rows_per_second);
+        for text in &programs {
+            let models = PlanningModels::builtin();
+            let (once, once_cost) = intent_full(text, &catalog(), &data, models).await;
+            let two_passes = two_pass_cost(text, &catalog(), &data, models).await;
+            assert!(
+                once_cost <= two_passes * (1.0 + 1e-9),
+                "{text}: once {once_cost} > two passes {two_passes}"
+            );
+            assert!(once.lightcone_query_indices.is_empty(), "{text}");
+            let intent_queries: usize = once.intent_rounds.iter().map(|r| r.queries.len()).sum();
+            assert_eq!(once.plan.query_texts.len(), intent_queries, "{text}");
+        }
+    }
+}
+
+/// The same check on every intent config under the directory
+/// `ASAP_SIL_INTENT_CONFIGS` names whose name ends in `.c1r1`: each holds
+/// `intent.sil`, `tables.json` (`{table: [[column, type], ...]}`, `ts`
+/// added first) and `data.json`, planned under cost model 1 with raw data
+/// retained, query-time results not kept and final results cached.
+/// Skipped when the variable is unset.
+#[tokio::test]
+#[ignore = "needs ASAP_SIL_INTENT_CONFIGS"]
+async fn intent_full_once_is_no_dearer_on_intent_configs() {
+    let Ok(root) = std::env::var("ASAP_SIL_INTENT_CONFIGS") else {
+        return;
+    };
+    let mut dirs: Vec<_> = std::fs::read_dir(&root)
+        .expect("a config directory")
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().ends_with(".c1r1"))
+        .collect();
+    dirs.sort();
+    assert!(!dirs.is_empty(), "no *.c1r1 config under {root}");
+    let capabilities = asap_planner::DeploymentCapabilities {
+        supported_summaries: None,
+        raw_data_retained: true,
+        query_time_results_retained: false,
+        final_query_results_cached: true,
+        ..Default::default()
+    };
+    let cost_inputs = asap_planner::CostInputs::default();
+    for dir in dirs {
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let tables: BTreeMap<String, Vec<(String, String)>> =
+            serde_json::from_str(&read("tables.json")).unwrap();
+        let mut catalog = SqlCatalog::new();
+        for (table, columns) in &tables {
+            let mut fields = vec![Field::plain("ts", DataType::Timestamp, false)];
+            for (name, data_type) in columns {
+                let data_type = match data_type.as_str() {
+                    "Utf8" => DataType::Utf8,
+                    "Int64" => DataType::Int64,
+                    "Float64" => DataType::Float64,
+                    other => panic!("column type {other}"),
+                };
+                fields.push(Field::plain(name, data_type, false));
+            }
+            catalog = catalog.with_table(table, Schema::with_time_index(fields, 0, vec![]));
+        }
+        let data: DataWorkload = serde_json::from_str(&read("data.json")).unwrap();
+        let text = read("intent.sil");
+        let models = PlanningModels::builtin()
+            .with_deployment_capabilities(&capabilities)
+            .with_cost_inputs(&cost_inputs);
+        let started = std::time::Instant::now();
+        let two_passes = two_pass_cost(&text, &catalog, &data, models).await;
+        let two_passes_s = started.elapsed().as_secs_f64();
+        let started = std::time::Instant::now();
+        let (once, once_cost) = intent_full(&text, &catalog, &data, models).await;
+        let once_s = started.elapsed().as_secs_f64();
+        eprintln!(
+            "{}: two passes {two_passes} ({two_passes_s:.3} s), once {once_cost} ({once_s:.3} s)",
+            dir.display()
+        );
+        assert!(
+            once_cost <= two_passes * (1.0 + 1e-9),
+            "{}: once {once_cost} > two passes {two_passes}",
+            dir.display()
+        );
+        assert!(once.lightcone_query_indices.is_empty(), "{}", dir.display());
+    }
 }
