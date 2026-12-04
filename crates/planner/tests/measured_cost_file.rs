@@ -220,6 +220,24 @@ fn ingestion_ms_per_second(report: &SelectedPlanReport) -> f64 {
         .sum()
 }
 
+/// The plan's ingestion-time nodes: the state it keeps as rows arrive.
+fn ingestion_nodes(report: &SelectedPlanReport) -> usize {
+    report
+        .predicted_usage
+        .per_node
+        .iter()
+        .filter(|node| node.timing == ExecutionTiming::IngestionTime)
+        .count()
+}
+
+/// Whether the full-intent plan keeps state for its dependent queries that
+/// the on-demand plan reads at query time: more ingestion-time nodes. This
+/// holds whether the planner reports the kept state as lightcone queries or
+/// has the dependents read it directly (`lightcone_query_indices` empty).
+fn keeps_state_for_dependents(full: &SelectedPlanReport, on_demand: &SelectedPlanReport) -> bool {
+    ingestion_nodes(full) > ingestion_nodes(on_demand)
+}
+
 /// T3. With the measured cost file, full intent planning keeps the shared
 /// state of `dash` (its services' p99 and error counts) and `rca` (its
 /// nodes' max cpu), which measured cheaper than computing them at query
@@ -231,10 +249,16 @@ fn ingestion_ms_per_second(report: &SelectedPlanReport) -> f64 {
 async fn full_intent_keeps_the_measured_cheaper_state_and_predicts_its_upkeep() {
     let (_, inputs) = cost_file(MEASURED_MACHINE);
     for (intent, measured_ms_per_second) in [("dash", 9.7), ("rca", 7.9)] {
-        let (plan, report) = planned(intent, IntentPlanningMode::IntentFull, &inputs).await;
+        let (_, report) = planned(intent, IntentPlanningMode::IntentFull, &inputs).await;
+        let (_, on_demand) =
+            planned(intent, IntentPlanningMode::IntentOnDemandHoles, &inputs).await;
         assert!(
-            !plan.lightcone_query_indices.is_empty(),
-            "{intent}: no lightcone kept"
+            keeps_state_for_dependents(&report, &on_demand),
+            "{intent}: no state kept for the dependent queries"
+        );
+        assert!(
+            report.cost_per_second.unwrap() < on_demand.cost_per_second.unwrap(),
+            "{intent}: full intent not cheaper than on demand"
         );
         let predicted = ingestion_ms_per_second(&report);
         assert!(
@@ -255,7 +279,7 @@ async fn full_intent_keeps_the_measured_cheaper_state_and_predicts_its_upkeep() 
 /// T4. With the hosts' declared Zipf(1) skew (item 6), q2's IN-list over
 /// q1's top-10 hosts keeps the 29.9% of `auth` they hold, not 0.1%. Priced
 /// from the measured cost file, full intent planning keeps the (host, user)
-/// counts (`lightcone_query_indices` non-empty) and costs less than the
+/// counts (state the on-demand plan does not keep) and costs less than the
 /// on-demand plan of the same file; with the formulas alone it does not.
 #[tokio::test(flavor = "multi_thread")]
 async fn drill_cnt_keeps_the_lightcone_once_top_k_bindings_hold_their_heavy_rows() {
@@ -273,6 +297,12 @@ async fn drill_cnt_keeps_the_lightcone_once_top_k_bindings_hold_their_heavy_rows
         &CostInputs::default(),
     )
     .await;
+    let (_, formula_on_demand) = planned(
+        "drill_cnt",
+        IntentPlanningMode::IntentOnDemandHoles,
+        &CostInputs::default(),
+    )
+    .await;
     eprintln!(
         "with file: full {:?} (lightcone {:?}), on demand {:?}; formulas: full {:?} (lightcone {:?})",
         full_report.cost_per_second,
@@ -282,12 +312,12 @@ async fn drill_cnt_keeps_the_lightcone_once_top_k_bindings_hold_their_heavy_rows
         formula_full.lightcone_query_indices
     );
     assert!(
-        !full.lightcone_query_indices.is_empty(),
-        "no lightcone kept"
+        keeps_state_for_dependents(&full_report, &on_demand),
+        "no state kept for q2"
     );
     assert!(full_report.cost_per_second.unwrap() < on_demand.cost_per_second.unwrap());
     assert!(
-        formula_full.lightcone_query_indices.is_empty(),
-        "the formulas alone keep the lightcone too"
+        !keeps_state_for_dependents(&formula_report, &formula_on_demand),
+        "the formulas alone keep q2's state too"
     );
 }
