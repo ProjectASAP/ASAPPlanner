@@ -454,6 +454,33 @@ fn alternatives_may_each_read_a_streamed_copy_of_a_shared_result() {
     assert_eq!(candidates(&solved.unwrap()), vec![0, 0, 1, 2]);
 }
 
+/// An alternative and a query outside its choice reading one scan: no
+/// streamed copy is offered (not every reader is an alternative of one
+/// choice), so the scan is shared as before: its `OneEvaluation`
+/// candidate read by both (cost 10) is the only plan.
+#[test]
+fn a_result_also_read_outside_the_choice_gets_no_streamed_copy() {
+    let mut memo = empty_memo();
+    let m = scan(&mut memo);
+    let last_5m = range(&mut memo, 300, m);
+    let last_1m = range(&mut memo, 60, m);
+    query(&mut memo, last_5m, None);
+    query(&mut memo, last_1m, None);
+    let physical = physical(
+        memo,
+        &[
+            (own_candidate(m), NONE),
+            (own_candidate(last_5m), NONE),
+            (own_candidate(last_1m), NONE),
+            (own_candidate(m), ONE_EVALUATION),
+        ],
+    );
+    let mut entries = alternatives_every_10s(2);
+    entries[1] = every(10_000);
+    let (solved, _) = solve(&physical, &entries, &[1.0, 1.0, 1.0, 10.0], &[], &[]);
+    assert_eq!(candidates(&solved.unwrap()), vec![1, 2, 3]);
+}
+
 /// Without exclusive alternatives no streamed copy is offered: `m[5m]` and
 /// `m[10m]` every 10 s and the same two every 20 s, the scan offered
 /// `None` and `OneEvaluation`, have exactly the executions they had
