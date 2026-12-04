@@ -31,9 +31,10 @@
 //! - A query-time result that is not materialized (`None`) is read once
 //!   per run, so in a root evaluation context it has one reader. Where
 //!   several queries of the context read its group, a consumer read by one
-//!   query $q$ alone (or $q$'s output), $q$ one alternative of an exclusive
-//!   choice (`RepeatedDemand::FixedIntervalAt::exclusive_group`), may
-//!   instead read a copy of it streamed for $q$ alone, in a context of its own, $\kappa_q$ (same
+//!   query $q$ alone (or $q$'s output), when every reader of the group is
+//!   an alternative of one exclusive choice
+//!   (`RepeatedDemand::FixedIntervalAt::exclusive_group`), may instead read
+//!   a copy of it streamed for $q$ alone, in a context of its own, $\kappa_q$ (same
 //!   grid, run as often as $q$ is requested): one streamed copy per reader
 //!   instead of one result held for all. In $\kappa_q$ a `None` input is
 //!   $q$'s copy too; any other input is the one of $\kappa$.
@@ -261,7 +262,7 @@ impl SelectableExecutions {
         // a workload without one keeps its executions (and the MILP's
         // symmetry reduction over equivalent contexts) unchanged.
         let any_alternative =
-            (0..entries.len()).any(|query| is_alternative(entries, QueryId(query)));
+            (0..entries.len()).any(|query| exclusive_group_of(entries, QueryId(query)).is_some());
         while let Some(consumer) = pending.pop() {
             let c = consumer.candidate;
             let context = selectable.input_context(physical, entries, consumer);
@@ -394,8 +395,8 @@ impl SelectableExecutions {
     /// $\kappa_q$, the context streaming for `query` alone in root
     /// evaluation context `context`, when `u` is a query-time result that
     /// is not materialized (one reader per context) whose group several
-    /// queries read there, and `query` is an alternative of an exclusive
-    /// choice ([`is_alternative`]): `query`'s own streamed copy of `u` runs
+    /// queries read there, all alternatives of `query`'s exclusive choice
+    /// ([`exclusive_group_of`]): `query`'s own streamed copy of `u` runs
     /// in it.
     fn streamed_copy_context(
         &mut self,
@@ -406,13 +407,20 @@ impl SelectableExecutions {
         u: PhysicalCandidateId,
     ) -> Option<ExecutionContextId> {
         let candidate = &physical.physical_candidates[u.0];
-        if !is_alternative(entries, query)
-            || !candidate.physical_properties.has_one_reader_per_context()
+        let choice = exclusive_group_of(entries, query)?;
+        if !candidate.physical_properties.has_one_reader_per_context()
             || !self.is_root_evaluation_context(context)
-            || self
-                .readers_in_context(entries, context, candidate.logical_candidate_id.group)
-                .len()
-                < 2
+        {
+            return None;
+        }
+        // Only where every reader is an alternative of `query`'s choice:
+        // any other reader keeps the hold-or-share choice of before.
+        let readers =
+            self.readers_in_context(entries, context, candidate.logical_candidate_id.group);
+        if readers.len() < 2
+            || readers
+                .iter()
+                .any(|&reader| exclusive_group_of(entries, QueryId(reader)) != Some(choice))
         {
             return None;
         }
@@ -699,16 +707,17 @@ fn reads_of_groups(
     )
 }
 
-/// Whether query `query` is one alternative of an exclusive choice
-/// (`RepeatedDemand::FixedIntervalAt::exclusive_group`): asked in some
-/// rounds only, never with its choice's other alternatives, so a result
-/// they share is better streamed once per alternative than held.
-fn is_alternative(entries: &[QueryWorkloadEntry], query: QueryId) -> bool {
-    matches!(
-        entries.get(query.0).map(|entry| &entry.recurrence),
+/// The exclusive choice query `query` is one alternative of
+/// (`RepeatedDemand::FixedIntervalAt::exclusive_group`), if any: asked in
+/// some rounds only, never with its choice's other alternatives, so a
+/// result only they share is better streamed once per alternative than
+/// held.
+fn exclusive_group_of(entries: &[QueryWorkloadEntry], query: QueryId) -> Option<&str> {
+    match entries.get(query.0).map(|entry| &entry.recurrence) {
         Some(QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
-            exclusive_group: Some(_),
+            exclusive_group: Some(group),
             ..
-        }))
-    )
+        })) => Some(group.as_str()),
+        _ => None,
+    }
 }
