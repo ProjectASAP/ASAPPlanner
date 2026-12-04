@@ -25,16 +25,26 @@ pub(crate) fn evaluation_period_ms_per_query(
 ) -> Vec<BTreeMap<usize, Option<u64>>> {
     let mut periods_ms: Vec<BTreeMap<usize, Option<u64>>> =
         vec![BTreeMap::new(); memo.groups().len()];
+    // A group waits at most once: its periods are read when it is taken,
+    // so a change while it waits is passed on then. The periods are a
+    // least fixpoint of gcd merges, the same in any order.
     let mut pending = Vec::new();
+    let mut waiting = vec![false; memo.groups().len()];
+    fn wait(pending: &mut Vec<MemoGroupId>, waiting: &mut [bool], group: MemoGroupId) {
+        if !std::mem::replace(&mut waiting[group.0 as usize], true) {
+            pending.push(group);
+        }
+    }
     for (query, memo_query) in memo.queries().iter().enumerate() {
         let period_ms = query_evaluation_period_ms(entries, query);
         for &root in memo_query.root.operator_refs() {
             if merge(&mut periods_ms[root.0 as usize], query, period_ms) {
-                pending.push(root);
+                wait(&mut pending, &mut waiting, root);
             }
         }
     }
     while let Some(group) = pending.pop() {
+        waiting[group.0 as usize] = false;
         let periods_here_ms = periods_ms[group.0 as usize].clone();
         for candidate in &memo.groups()[group.0 as usize].candidates {
             let operator = &candidate.expression.operator;
@@ -50,7 +60,7 @@ pub(crate) fn evaluation_period_ms_per_query(
                 for (&query, &period_ms) in &periods_here_ms {
                     let below_ms = subquery_resolution_ms.unwrap_or(period_ms);
                     if merge(&mut periods_ms[child.0 as usize], query, below_ms) {
-                        pending.push(child);
+                        wait(&mut pending, &mut waiting, child);
                     }
                 }
             }
