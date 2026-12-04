@@ -166,3 +166,19 @@ fn univmon_table_loads_and_gives_entropy_a_guarantee() {
     let (error, delta) = error_and_delta(&guarantee);
     assert!(error <= 0.1 && delta <= 0.05, "{error} at {delta}");
 }
+
+/// The table covers the switch from linear counting to the harmonic mean
+/// (near 2.4 · 2^p), where the error spikes: p12's worst at δ 0.05 is above
+/// 0.05 there (0.0507 at n = 9,789), so p13 is the least precision meeting
+/// relative 0.05 at δ 0.05 per value. A table measured only on a
+/// 10-per-decade count grid missed the spike (0.0477) and passed p12.
+#[test]
+fn the_switch_band_makes_p13_the_least_precision_for_five_percent() {
+    let table = table();
+    let meets = |precision| {
+        measured(&table, precision, 0.05)
+            .is_some_and(|guarantee| error_and_delta(&guarantee).0 <= 0.05)
+    };
+    assert!(!meets(12));
+    assert!((13..=18).all(meets));
+}

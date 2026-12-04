@@ -213,7 +213,7 @@ fn group_block<'a>(memo_section: &'a str, header: &str) -> &'a str {
 /// `p*` for W1 (rel 0.05, δ 0.05 per value): the least listed precision
 /// whose measured error at δ 0.05 is at most 0.05 in
 /// `accuracy/measured/hll_distinct.json`.
-const W1_PRECISION: u8 = 12;
+const W1_PRECISION: u8 = 13;
 
 fn hll_theta(precision: u8) -> String {
     format!("θ=Hll(precision={precision})")
@@ -540,11 +540,12 @@ fn keeps_hll_at_ingestion(text: &str) -> bool {
         .any(|line| line.contains("(IngestionTime, AcrossEvaluations") && line.contains("HLL"))
 }
 
-/// Every 10 s, the chain (c) is cheaper than (a) and (b) by more than 2×
-/// (each priced alone; at the measured p* = 12 with track 3's sparse
-/// pricing: a 7,093, b 462, c 123), and the MILP's unforced choice costs
-/// the least of the three and keeps the chain. Without the measured table:
-/// (b) and (c) have no plan (HLL pruned).
+/// Every 10 s, the chain (c) is cheaper than (a) and (b) by more than 1.5×
+/// (each priced alone), and the MILP's unforced choice costs the least of
+/// the three and keeps the chain. Holds with dense HLL pricing (this branch
+/// alone) and with the sparse pricing of the cost PR; the margin only keeps
+/// the choice clear of a near tie. Without the measured table: (b) and (c)
+/// have no plan (HLL pruned).
 #[test]
 fn milp_keeps_hll_chain_when_cheaper() {
     let w = milp_fixture(10_000);
@@ -557,7 +558,7 @@ fn milp_keeps_hll_chain_when_cheaper() {
     let c = selected_cost(&w, &forced('c'));
     assert!(c.is_ok(), "(c) has no plan: {:?}", c.err());
     let c = c.unwrap().0;
-    assert!(2.0 * c < a.min(b), "a {a}, b {b}, c {c}");
+    assert!(1.5 * c < a.min(b), "a {a}, b {b}, c {c}");
     let (chosen, text) = selected_cost(&w, &capabilities(true, without_other_sketches())).unwrap();
     assert!(
         (chosen - a.min(b).min(c)).abs() <= 1e-9 * chosen,
@@ -568,10 +569,9 @@ fn milp_keeps_hll_chain_when_cheaper() {
 
 /// Read every hour, the MILP's unforced choice is still the cheapest of
 /// (a), (b) and (c), each priced alone, and it keeps an ingestion-time HLL
-/// state exactly when (c) is that cheapest. At the measured p* = 12 the
-/// chain's upkeep is small enough that (c) wins even hourly (chosen 2.36
-/// vs a 26.9, b 8.5); the planned "drops the chain" case needs a costlier
-/// chain (a higher p*).
+/// state exactly when (c) is that cheapest. At the measured p* (13) the
+/// chain's upkeep can be small enough that (c) wins even hourly, so the
+/// test checks the oracle rather than "drops the chain".
 #[test]
 fn milp_picks_the_cheapest_when_rarely_queried() {
     let w = milp_fixture(3_600_000);
