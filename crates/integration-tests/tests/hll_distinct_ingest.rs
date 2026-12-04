@@ -642,3 +642,84 @@ fn ranked_distinct_keeps_estimates() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// A declared per-host distinct bound: HLL's sparse state exact
+// ---------------------------------------------------------------------------
+
+/// The E6 x1 facts with `flows` declaring at most 7,200 distinct values per
+/// host per evaluation (one row every 500 ms for 1 h).
+fn e6_x1_sources_with_host_bound() -> Value {
+    let mut sources = e6_x1_sources();
+    sources["flows"]["max_distinct_per_group_per_evaluation"] = json!({"host": 7200});
+    sources
+}
+
+/// The least precision whose sparse state holds 7,200 distinct items:
+/// m/8 = 8,192 at 16.
+const SPARSE_EXACT_PRECISION: u8 = 16;
+
+/// W1 over the whole result (δ 0.05 split over 10,000 hosts) with the
+/// per-host bound declared.
+fn w1_whole_result_with_host_bound() -> PlanningWorkload {
+    workload(
+        sql(),
+        &[(W1, 10_000)],
+        (0.05, 0.05, WHOLE_RESULT),
+        30_000.0,
+        e6_x1_sources_with_host_bound(),
+    )
+}
+
+/// The kept Pass 1 θ of W1's `SummaryAgg HLL` group in `pass2`.
+fn kept_hll_thetas(pass2: &str) -> Vec<&str> {
+    group_block(pass2, "SummaryAgg HLL")
+        .lines()
+        .filter(|line| line.contains("Pass1") && line.contains("SummaryAgg HLL <-"))
+        .filter(|line| !line.contains("pruned") && line.contains("θ="))
+        .collect()
+}
+
+/// Over the whole result each host's δ is 0.05 / 10,000 = 5e-6, below the
+/// table's smallest δ (0.005): without a per-host bound Pass 2 keeps no HLL
+/// θ (today's behaviour).
+#[test]
+fn whole_result_keeps_no_hll_without_a_host_bound() {
+    let text = stages_text(&w1_over(WHOLE_RESULT), RunUntil::Pass2);
+    let hll = group_block(section(&text, PASS2), "SummaryAgg HLL");
+    assert!(hll.contains("0 kept"), "{hll}");
+}
+
+/// With at most 7,200 distinct values per host declared, HLL's sparse state
+/// is exact (up to a 64-bit hash collision) from precision 16, so Pass 2
+/// keeps precision 16 over the whole result, without the δ split's
+/// measurement.
+#[test]
+fn host_bound_keeps_sparse_exact_hll_over_the_whole_result() {
+    let text = stages_text(&w1_whole_result_with_host_bound(), RunUntil::Pass2);
+    let kept = kept_hll_thetas(section(&text, PASS2));
+    assert_eq!(kept.len(), 1, "{text}");
+    assert!(
+        kept[0].contains(&hll_theta(SPARSE_EXACT_PRECISION)),
+        "{kept:?}"
+    );
+}
+
+/// End to end: with the per-host bound the selected plan reads W1's count
+/// from HLL at precision 16 (built at query time or kept at ingestion
+/// time, whichever its HLL pricing makes cheaper), and its predicted cost
+/// is below exact's over raw data (alternative (a)).
+#[test]
+fn host_bound_selects_sparse_exact_hll_over_exact() {
+    let w = w1_whole_result_with_host_bound();
+    let (exact, _) = selected_cost(&w, &forced('a')).unwrap();
+    let (chosen, text) = selected_cost(&w, &capabilities(true, without_other_sketches())).unwrap();
+    let stage3 = section(&text, "Stage 3 output");
+    assert!(
+        stage3
+            .lines()
+            .any(|line| line.contains("HLL") && line.contains(&hll_theta(SPARSE_EXACT_PRECISION))),
+        "{stage3}"
+    );
+    assert!(chosen < exact, "chosen {chosen} vs exact {exact}");
+}

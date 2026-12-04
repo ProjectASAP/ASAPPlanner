@@ -90,6 +90,28 @@ pub(crate) fn guarantee_before_failure_probability_check(
     )
 }
 
+/// The guarantee of a distinct count (`statistic`) read from a state with
+/// `parameters` that is exact while each state holds few distinct items,
+/// over groups of at most `max_distinct_per_group()` distinct items per
+/// evaluation (`Memo::max_distinct_per_group_per_evaluation`, computed only
+/// for such a state): HLL's sparse state, exact up to a 64-bit hash
+/// collision at every precision whose sparse threshold `2^precision / 8`
+/// is at least the bound ([`hll::sparse_exact_guarantee`]). It holds down
+/// to a collision's failure probability, so it is checked before a
+/// measured or theoretical guarantee. `None` without the bound, above the
+/// threshold, or for any other state or statistic.
+pub(crate) fn sparse_exact_guarantee(
+    parameters: &SketchParams,
+    statistic: &SketchStatistic,
+    max_distinct_per_group: impl FnOnce() -> Option<u64>,
+) -> Option<AccuracyGuarantee> {
+    let (SketchParams::Hll { precision }, SketchStatistic::Cardinality) = (parameters, statistic)
+    else {
+        return None;
+    };
+    hll::sparse_exact_guarantee(*precision, max_distinct_per_group()?)
+}
+
 /// The guarantee of an error at most `bound` in `metric`, failing with
 /// probability at most `failure_probability`.
 fn bounded_guarantee(
