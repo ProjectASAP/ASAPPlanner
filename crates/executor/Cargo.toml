@@ -7,6 +7,8 @@ autotests = false
 [dependencies]
 arrow.workspace = true
 ahash.workspace = true
+# Grouped builds and merges split by group key run on its worker threads.
+rayon = "1.10"
 chrono = { version = "0.4.39", default-features = false, features = ["std"] }
 futures = "0.3"
 planner-types = { package = "asap-types", path = "../types" }
@@ -18,6 +20,10 @@ regex = "1"
 # PromQL `limit_ratio` samples series by Prometheus' label hash.
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 
+
+# The per-thread CPU clock that charges a run for its worker-thread tasks.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 # Executor internals the Planner's own tests use (the PromQL row encoding,
