@@ -792,7 +792,31 @@ async fn a_shifted_quantile_reads_kept_windows_within_its_error_bound() {
     };
     let shifted = p99("ts > now() - INTERVAL '15 minutes' AND ts <= now() - INTERVAL '10 minutes'");
     let recent = p99("ts > now() - INTERVAL '10 minutes'");
-    let plan = plan_without_raw_data(&[&shifted, &recent], APPROXIMATE).await;
+    // A DDSketch needs the latencies' sign and magnitude declared.
+    let mut workload = serde_json::to_value(workload(
+        &[&shifted, &recent],
+        APPROXIMATE,
+        MINUTE_MS as u64,
+    ))
+    .unwrap();
+    workload["data_workload"]["sources"]["http"]["column_signs"] =
+        serde_json::json!({"latency": "non_negative"});
+    workload["data_workload"]["sources"]["http"]["column_magnitudes"] =
+        serde_json::json!({"latency": {"min_abs": 1.0, "max_abs": 100_000.0}});
+    let workload: PlanningWorkload = serde_json::from_value(workload).unwrap();
+    let deployment = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let catalog = SqlCatalog::new().with_table("http", http_schema());
+    let plan = plan_installable(UserInput::new(
+        &workload,
+        FrontendInput::Sql { catalog: &catalog },
+        PlanningModels::builtin().with_deployment_capabilities(&deployment),
+    ))
+    .await
+    .expect("the p99 workload plans")
+    .0;
     assert!(reads_shifted_windows(&plan), "{:#?}", plan.dag.nodes);
     let answers = run_data_plane(&plan);
     for (query, (from_ms, to_ms)) in [(15 * MINUTE_MS, 10 * MINUTE_MS), (10 * MINUTE_MS, 0)]
