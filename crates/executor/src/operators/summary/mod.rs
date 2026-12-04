@@ -666,7 +666,7 @@ struct PerGroupBuild<'a> {
 /// One state per group, updated row by row through the family's
 /// [`StateColumnUpdater`]; a run-local [`GroupTable`] numbers the groups.
 async fn build_per_group_summary(
-    mut input: Input<'_, Batch>,
+    input: Input<'_, Batch>,
     build: PerGroupBuild<'_>,
     input_schema: &SchemaRef,
     output: &SchemaRef,
@@ -682,6 +682,18 @@ async fn build_per_group_summary(
         )
         .await;
     }
+    fold_build_input(input, build, input_schema, output, context).await
+}
+
+/// [`build_per_group_summary`] on one thread, folding each input batch as
+/// it arrives.
+async fn fold_build_input<B: std::ops::Deref<Target = Batch>>(
+    mut input: impl futures::Stream<Item = Result<B, Error>> + Unpin,
+    build: PerGroupBuild<'_>,
+    input_schema: &SchemaRef,
+    output: &SchemaRef,
+    context: &RunContext,
+) -> Result<Batch, Error> {
     // `now()` in the filter is this run's evaluation time.
     let filter = build
         .filter
@@ -1365,7 +1377,7 @@ impl ObjectMerger {
 /// batch is folded into the groups' states as it arrives and then dropped,
 /// so the merge holds one input batch at a time plus its accumulators.
 async fn merge_summary_streaming(
-    mut input: Input<'_, Batch>,
+    input: Input<'_, Batch>,
     state_column: usize,
     groups: &[usize],
     shape: MergeOutput<'_>,
@@ -1389,27 +1401,8 @@ async fn merge_summary_streaming(
         )
         .await;
     }
-    // Split by group key: the whole input is held (the store's batches,
-    // charged as they arrive), then merged on the worker threads.
-    let mut batches = Vec::new();
-    let mut reservations = Vec::new();
-    let mut work = Cooperative::new(context);
-    while let Some(batch) = input.next().await {
-        let batch = batch?;
-        reservations.push(context.reserve(batch.memory_bytes())?);
-        work.checkpoint_rows(batch.num_rows()).await?;
-        batches.push(batch);
-    }
-    let held: Vec<&Batch> = batches.iter().map(|batch| &**batch).collect();
-    if let Some(merged) =
-        partitioned::merge_exact_split(&held, state_column, groups, input_schema, output, context)?
-    {
-        return Ok(merged);
-    }
-    // A keyed exact state merges as an object: one thread, as streamed.
-    drop(reservations);
-    fold_merge_input(
-        futures::stream::iter(batches.into_iter().map(Ok)),
+    partitioned::merge_exact_split(
+        input,
         state_column,
         groups,
         shape,

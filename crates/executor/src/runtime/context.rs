@@ -33,6 +33,8 @@ pub(super) struct Control {
     /// Partition tasks the run's operators ran on worker threads
     /// ([`RunContext::with_parallelism`]).
     parallel_tasks: Cell<usize>,
+    /// CPU time those tasks used on the worker threads, in nanoseconds.
+    parallel_cpu_ns: Cell<u64>,
     pub(super) limits: Limits,
     waiters: RefCell<Vec<Waker>>,
 }
@@ -47,8 +49,15 @@ pub struct RunContext {
     /// How many partitions a grouped build or merge splits its rows into
     /// by group key ([`Self::with_parallelism`]); 1: none.
     parallelism: usize,
+    /// Inputs with fewer rows (in their first wave) than this stay on one
+    /// thread ([`Self::with_min_split_rows`]).
+    min_split_rows: usize,
     pub(super) control: Rc<Control>,
 }
+
+/// The default [`RunContext::with_min_split_rows`]: below it, a split's
+/// per-part tables and dispatch cost more than they save.
+pub const DEFAULT_MIN_SPLIT_ROWS: usize = 16_384;
 impl RunContext {
     pub fn new(scope: Scope, limits: Limits) -> Result<Self, Error> {
         if limits.max_bytes == 0 {
@@ -63,11 +72,13 @@ impl RunContext {
             query_range: None,
             max_out_of_order_ms: None,
             parallelism: 1,
+            min_split_rows: DEFAULT_MIN_SPLIT_ROWS,
             control: Rc::new(Control {
                 cancelled: Cell::new(false),
                 bytes: Cell::new(0),
                 peak: Cell::new(0),
                 parallel_tasks: Cell::new(0),
+                parallel_cpu_ns: Cell::new(0),
                 limits,
                 waiters: RefCell::new(Vec::new()),
             }),
@@ -120,15 +131,35 @@ impl RunContext {
     pub(crate) fn parallelism(&self) -> usize {
         self.parallelism
     }
+    /// A grouped build or merge whose input has fewer than `rows` rows (in
+    /// its first wave of up to 262144) stays on one thread; each part gets
+    /// at least `rows / 8`. Default [`DEFAULT_MIN_SPLIT_ROWS`]; 0 splits
+    /// any input (tests).
+    pub fn with_min_split_rows(mut self, rows: usize) -> Self {
+        self.min_split_rows = rows;
+        self
+    }
+    pub(crate) fn min_split_rows(&self) -> usize {
+        self.min_split_rows
+    }
     /// Partition tasks this run's operators ran on worker threads.
     pub fn parallel_tasks(&self) -> usize {
         self.control.parallel_tasks.get()
     }
-    pub(crate) fn count_parallel_tasks(&self, tasks: usize) {
+    /// CPU time this run's partition tasks used on the worker threads,
+    /// in nanoseconds: work done for the run off its own thread, which a
+    /// caller measuring its thread's CPU adds to the run's.
+    pub fn parallel_cpu_ns(&self) -> u64 {
+        self.control.parallel_cpu_ns.get()
+    }
+    pub(crate) fn count_parallel_tasks(&self, tasks: usize, cpu_ns: u64) {
         let control = &self.control;
         control
             .parallel_tasks
             .set(control.parallel_tasks.get() + tasks);
+        control
+            .parallel_cpu_ns
+            .set(control.parallel_cpu_ns.get() + cpu_ns);
     }
     /// This run's context, evaluated at `evaluation_time_ms` instead: the
     /// same limits, cancellation, query range and `max_out_of_order_ms`.
