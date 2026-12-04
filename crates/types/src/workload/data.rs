@@ -599,6 +599,35 @@ mod tests {
         assert_eq!(with(0).validate(), Err(WorkloadError::ZeroMaxDistinct));
     }
 
+    /// A per-group distinct bound is keyed by the label (or column) whose
+    /// values form the groups, and is positive.
+    #[test]
+    fn max_distinct_per_group_per_evaluation_is_per_label_and_positive() {
+        let facts: SourceFacts = serde_json::from_value(serde_json::json!({
+            "max_distinct_per_group_per_evaluation": {"host": 7200}
+        }))
+        .unwrap();
+        assert_eq!(
+            facts.max_distinct_per_group_per_evaluation,
+            BTreeMap::from([("host".to_string(), 7200)])
+        );
+        let with = |bound: u64| DataWorkload {
+            sources: BTreeMap::from([(
+                "flows".to_string(),
+                SourceFacts {
+                    max_distinct_per_group_per_evaluation: BTreeMap::from([(
+                        "host".to_string(),
+                        bound,
+                    )]),
+                    ..SourceFacts::default()
+                },
+            )]),
+            ..DataWorkload::default()
+        };
+        assert!(with(1).validate().is_ok());
+        assert_eq!(with(0).validate(), Err(WorkloadError::ZeroMaxDistinct));
+    }
+
     /// A declared value magnitude has `0 < min_abs <= max_abs`, both
     /// finite; any other is an input error naming the source and column.
     #[test]

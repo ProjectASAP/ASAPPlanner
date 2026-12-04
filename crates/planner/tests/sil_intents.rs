@@ -847,3 +847,113 @@ async fn drill_intent_keeps_hll_at_ingestion_per_mode() {
             .expect("the executor compiles the full plan");
     }
 }
+
+// ---------------------------------------------------------------------------
+// HLL kept for a distinct count per host at the E6 drill's target (rel 0.05,
+// δ 0.05): over the whole result the δ splits over 10,000 hosts (5e-6 per
+// host), below every measured failure probability, unless the source
+// declares a per-host distinct bound that keeps HLL's sparse state exact;
+// over each value (`SCOPE per_value`) each host gets δ 0.05.
+// ---------------------------------------------------------------------------
+
+/// q1 of the drill without its ranking: the distinct `dst` per host over
+/// 1 h, at rel 0.05 δ 0.05 over `scope` (`""` for the default).
+fn per_host_distinct(scope: &str) -> String {
+    format!(
+        "q1: SELECT host, count(DISTINCT dst) AS c FROM flows
+    WHERE ts > $now - INTERVAL '1 hour' GROUP BY host
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05{scope}, LATENCY <= 1000ms;"
+    )
+}
+
+/// The E6 x1 `flows` facts: 10,000 hosts each sampled every 500 ms (7,200
+/// rows per host in 1 h), at most 100,000 distinct values per evaluation,
+/// and `per_host_bound` (`max_distinct_per_group_per_evaluation` for
+/// `host`) when given.
+fn e6_flows(per_host_bound: Option<u64>) -> DataWorkload {
+    let mut flows = serde_json::json!({"series_count": 10_000, "sample_interval": 500,
+        "distinct_values_per_label": {"host": 10_000}, "rows_held": 72_000_000,
+        "max_distinct_per_evaluation": 100_000});
+    if let Some(bound) = per_host_bound {
+        flows["max_distinct_per_group_per_evaluation"] = serde_json::json!({"host": bound});
+    }
+    serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 20_000.0, "max_out_of_order_ms": 2000}},
+        "sources": {"flows": flows},
+    }))
+    .unwrap()
+}
+
+/// HLL's measured per-value accuracy (`accuracy/measured/hll_distinct.json`).
+fn measured_hll() -> asap_planner::MeasuredSketchAccuracy {
+    asap_planner::MeasuredSketchAccuracy::from_json(include_str!(
+        "../../accuracy/measured/hll_distinct.json"
+    ))
+    .unwrap()
+}
+
+/// `queries` planned query at a time with HLL's measured accuracy.
+async fn planned_measured(queries: &str, data: &DataWorkload) -> (IntentPlan, f64) {
+    let intents = parse_intents(&intent_text(queries)).expect("a well-formed intent");
+    let measured = measured_hll();
+    let (plan, report) = plan_intents(
+        &intents,
+        &catalog(),
+        data,
+        PlanningModels::builtin().with_evidence(&measured),
+        &IntentPlanningOptions::default(),
+    )
+    .await
+    .expect("the intent plans");
+    (plan, report.cost_per_second.expect("cost model 1"))
+}
+
+/// The precisions of the HLL states kept at ingestion time that `query_id`
+/// reads.
+fn hll_precisions_kept(planned: &IntentPlan, query_id: &str) -> BTreeSet<u64> {
+    let q = round_query_of(planned, query_id);
+    let dag = &planned.plan.dag;
+    reached(dag, dag.roots[q.query_index])
+        .into_iter()
+        .filter(|n| is_hll_kept_at_ingestion(n))
+        .filter_map(|n| {
+            let payload = serde_json::to_string(&n.payload).unwrap();
+            let (_, after) = payload.split_once("\"precision\":")?;
+            let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
+/// Without a per-host bound or a per-value scope, the whole-result δ 0.05
+/// over 10,000 hosts is 5e-6 per host, below the measured table's smallest
+/// δ: no HLL precision is certified, and q1 keeps no HLL state.
+#[tokio::test]
+async fn per_host_distinct_over_the_whole_result_keeps_no_hll() {
+    let (planned, _) = planned_measured(&per_host_distinct(""), &e6_flows(None)).await;
+    assert!(hll_precisions_kept(&planned, "q1").is_empty());
+}
+
+/// With at most 7,200 distinct `dst` per host declared, HLL's sparse state
+/// is exact from precision 16 (m/8 = 8,192 ≥ 7,200), so q1 keeps a per-host
+/// HLL chain at precision 16 at ingestion time over the whole result, at
+/// a lower predicted cost than the plan without the bound.
+#[tokio::test]
+async fn per_host_bound_keeps_sparse_exact_hll() {
+    let (_, unbounded_cost) = planned_measured(&per_host_distinct(""), &e6_flows(None)).await;
+    let (planned, cost) = planned_measured(&per_host_distinct(""), &e6_flows(Some(7_200))).await;
+    assert_eq!(hll_precisions_kept(&planned, "q1"), BTreeSet::from([16]));
+    assert!(cost < unbounded_cost, "{cost} vs {unbounded_cost} unbounded");
+}
+
+/// With `SCOPE per_value` each host's count gets δ 0.05: q1 keeps a per-host
+/// HLL chain at the least precision measured to meet rel 0.05 at δ 0.05
+/// (13), at a lower predicted cost than over the whole result.
+#[tokio::test]
+async fn scope_per_value_keeps_measured_hll() {
+    let (_, whole_result_cost) = planned_measured(&per_host_distinct(""), &e6_flows(None)).await;
+    let (planned, cost) =
+        planned_measured(&per_host_distinct(" SCOPE per_value"), &e6_flows(None)).await;
+    assert_eq!(hll_precisions_kept(&planned, "q1"), BTreeSet::from([13]));
+    assert!(cost < whole_result_cost, "{cost} vs {whole_result_cost} whole result");
+}

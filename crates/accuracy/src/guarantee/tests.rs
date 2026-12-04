@@ -137,3 +137,32 @@ fn a_ddsketch_quantile_is_certified_only_over_values_of_one_sign() {
         assert_eq!(before_check.spec.accuracy_metric, AccuracyMetric::Relative);
     }
 }
+
+/// HLL's sparse state is the set of distinct item hashes while it holds at
+/// most `m/8` of them, so over groups declared to hold at most that many
+/// distinct items per evaluation its count is exact but for a 64-bit hash
+/// collision: relative error 0, failing with probability at most
+/// `n(n − 1) / 2^65`. One item more than `m/8` (or no bound, or a state
+/// other than HLL) certifies nothing.
+#[test]
+fn hll_is_exact_while_the_group_bound_keeps_it_sparse() {
+    let hll = FieldDataType::Sketch(SketchAlgorithm::HLL);
+    let p16 = SketchParams::Hll { precision: 16 };
+    let distinct = SketchStatistic::Cardinality;
+    let threshold = (1u64 << 16) / 8;
+    let guarantee = exact_while_sparse_guarantee(&hll, &p16, &distinct, Some(threshold))
+        .expect("8,192 distinct items keep a precision-16 state sparse");
+    assert_eq!(guarantee.spec.accuracy_metric, AccuracyMetric::Relative);
+    assert_eq!(guarantee.spec.error.evaluate(), Some(0.0));
+    let collision = (threshold * (threshold - 1)) as f64 / 2f64.powi(65);
+    let delta = guarantee.spec.failure_probability.evaluate().unwrap();
+    assert!(delta > 0.0 && delta <= collision * (1.0 + 1e-9), "{delta}");
+    assert!(delta < 5e-6, "below a δ split over 10,000 hosts: {delta}");
+    assert!(exact_while_sparse_guarantee(&hll, &p16, &distinct, Some(threshold + 1)).is_none());
+    assert!(exact_while_sparse_guarantee(&hll, &p16, &distinct, None).is_none());
+    let p15 = SketchParams::Hll { precision: 15 };
+    assert!(exact_while_sparse_guarantee(&hll, &p15, &distinct, Some(7_200)).is_none());
+    let kmv = FieldDataType::Sketch(SketchAlgorithm::KMV);
+    let k = SketchParams::Kmv { k: 4323 };
+    assert!(exact_while_sparse_guarantee(&kmv, &k, &distinct, Some(1)).is_none());
+}
