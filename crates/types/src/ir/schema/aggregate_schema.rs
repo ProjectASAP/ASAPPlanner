@@ -723,6 +723,46 @@ mod tests {
         }
     }
 
+    // A global standard deviation or variance is NULL over no rows, as a
+    // global MIN/MAX is, even of a NOT NULL column: SQL `SELECT var_pop(v)
+    // FROM w WHERE v > 100` with no row matching gives one NULL row. A
+    // grouped population one over a NOT NULL column has a value in every
+    // group.
+    #[test]
+    fn a_global_variance_is_nullable_over_a_not_null_column() {
+        let input = Schema::new(vec![
+            col("g", DataType::Utf8, false),
+            col("v", DataType::Float64, false),
+        ]);
+        for measure in [
+            AggIntent::Variance {
+                col: Some(1),
+                population: true,
+            },
+            AggIntent::StdDev {
+                col: Some(1),
+                population: true,
+            },
+        ] {
+            let global = aggregate_output_schema(
+                &input,
+                &Reduction::by(vec![]),
+                std::slice::from_ref(&measure),
+                &[],
+            )
+            .unwrap();
+            assert!(global.fields.last().unwrap().nullable, "{measure:?}");
+            let grouped = aggregate_output_schema(
+                &input,
+                &Reduction::by(vec![0]),
+                std::slice::from_ref(&measure),
+                &[],
+            )
+            .unwrap();
+            assert!(!grouped.fields.last().unwrap().nullable, "{measure:?}");
+        }
+    }
+
     #[test]
     fn aggregate_strips_time_and_keeps_unique_keys() {
         let input = Schema::with_time_index(
