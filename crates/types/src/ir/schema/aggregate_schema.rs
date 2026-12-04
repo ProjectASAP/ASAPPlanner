@@ -193,9 +193,18 @@ pub(crate) fn aggregate_output(
         let input_column = measure_input_column(in_schema, intent);
         let in_col = input_column.map_or(&probe, |id| &in_schema.fields[id]);
         let mut out = intent.output_column(in_col);
-        // A global extremum emits NULL for an empty input, even if its input
-        // column is non-nullable. Grouped extrema only emit existing groups.
-        if by.is_empty() && matches!(intent, AggIntent::Min { .. } | AggIntent::Max { .. }) {
+        // A global extremum, standard deviation or variance emits NULL for an
+        // empty input, even if its input column is non-nullable. Grouped
+        // ones only emit existing groups.
+        if by.is_empty()
+            && matches!(
+                intent,
+                AggIntent::Min { .. }
+                    | AggIntent::Max { .. }
+                    | AggIntent::StdDev { .. }
+                    | AggIntent::Variance { .. }
+            )
+        {
             out.nullable = true;
         }
         if let Some((arg, _)) = intent

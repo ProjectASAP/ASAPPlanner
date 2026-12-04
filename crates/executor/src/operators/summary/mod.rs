@@ -333,10 +333,11 @@ impl Operator {
         } else {
             DataType::Float64
         };
-        // A state-only row represents the global population. Its extrema may
-        // be empty, just like an ordinary ungrouped MIN/MAX aggregate. A
-        // sample variance is NULL with fewer than two values (SQL), in any
-        // group; a population one only with none ([`Self::with_nullable_value`]).
+        // A state-only row represents the global population. Its extrema and
+        // variance may be empty, just like an ordinary ungrouped MIN/MAX or
+        // VAR_POP aggregate. A sample variance is NULL with fewer than two
+        // values (SQL), in any group; a grouped population one only with none
+        // ([`Self::with_nullable_value`]).
         let sample_variance = matches!(
             &query,
             SummaryEvaluation::Exact(evaluation)
@@ -348,7 +349,8 @@ impl Operator {
                     fields[state].dtype,
                     SummaryFamilyType::ExactAggregate(
                         planner_types::summary_type::ExactKind::Min
-                            | planner_types::summary_type::ExactKind::Max,
+                            | planner_types::summary_type::ExactKind::Max
+                            | planner_types::summary_type::ExactKind::SumOfSquaredDeviations,
                         _
                     )
                 );
