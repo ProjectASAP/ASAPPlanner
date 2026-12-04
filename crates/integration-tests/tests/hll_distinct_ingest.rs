@@ -1,15 +1,19 @@
 //! Distinct counts kept at ingestion time with HLL (test plan
 //! `hll-distinct-ingest`, §2.4–2.6): Pass 1 offers HLL at every precision
-//! 12..=18, Pass 2 keeps the least certified one (the sparse-exact state's
-//! certificate needs no distinct bound) and adds its tumbling-window chain,
+//! 12..=18, Pass 2 keeps the least one whose measured per-value error meets
+//! the target (the measured table `crates/accuracy/measured/hll_distinct.json`,
+//! read as the deployment's evidence) and adds its tumbling-window chain,
 //! Stage 2 offers the chain at ingestion time, and Stage 3 keeps it where it
-//! is the cheapest of exact raw, query-time HLL and the chain.
+//! is the cheapest of exact raw, query-time HLL and the chain. Targets are
+//! per value (`accuracy_scope: per_value`): the table records failure
+//! probabilities down to 3 / trials, not the δ a whole-result target splits
+//! over 10,000 hosts.
 //!
 //! The memo checks read the stages' text (`planning_stages_text`, the
 //! output `asap_planner --format text` prints), one memo group's block at a
 //! time, so each expectation reads as the plan does.
 use asap_cost::{plan_cost, CostInputs};
-use asap_planner::{DeploymentCapabilities, PlanningModels};
+use asap_planner::{DeploymentCapabilities, MeasuredSketchAccuracy, PlanningModels};
 use asap_planner_cli::planning_stages::{
     lower_promql_roots, lower_sql_roots, run_stages_until, sql_catalog, RunUntil,
 };
@@ -50,13 +54,27 @@ fn e6_x1_sources() -> Value {
     })
 }
 
+/// HLL's measured per-value accuracy at precisions 12..=18.
+fn measured_hll() -> &'static MeasuredSketchAccuracy {
+    static TABLE: std::sync::LazyLock<MeasuredSketchAccuracy> = std::sync::LazyLock::new(|| {
+        MeasuredSketchAccuracy::from_json(include_str!("../../accuracy/measured/hll_distinct.json"))
+            .unwrap()
+    });
+    &TABLE
+}
+
+/// Each value within the error at the failure probability, separately.
+const PER_VALUE: &str = "per_value";
+/// The whole result within the error at the failure probability (the
+/// default scope): the failure probability is split over the values.
+const WHOLE_RESULT: &str = "whole_result";
+
 /// A workload of `queries` (text, interval in ms) in `language`, each at
-/// relative error `max_error` and failure probability `delta`.
+/// relative error `max_error` and failure probability `delta` over `scope`.
 fn workload(
     language: Value,
     queries: &[(&str, u64)],
-    max_error: f64,
-    delta: f64,
+    (max_error, delta, scope): (f64, f64, &str),
     rows_per_second: f64,
     sources: Value,
 ) -> PlanningWorkload {
@@ -66,7 +84,8 @@ fn workload(
             "repeating_queries": queries.iter().map(|(query, interval)| json!({
                 "query": query,
                 "demand": {"fixed_interval_at": {"interval": interval, "evaluation_phase": 0}},
-                "requirements": {"accuracy": {"max_error": max_error, "failure_probability": delta}},
+                "requirements": {"accuracy": {"max_error": max_error, "failure_probability": delta,
+                    "accuracy_scope": scope}},
                 "predictability": {"predictable": {"known_at": null}},
             })).collect::<Vec<_>>(),
         },
@@ -84,30 +103,41 @@ fn sql() -> Value {
     json!({"sql": "datafusion_sql"})
 }
 
-/// W1: the drill's q1 without its ranking, every 10 s, rel 0.05 δ 0.05, E6 x1.
+/// W1: the drill's q1 without its ranking, every 10 s, rel 0.05 δ 0.05 per
+/// value, E6 x1.
 const W1: &str = "SELECT host, count(DISTINCT value) AS c FROM flows \
                   WHERE ts > now() - INTERVAL '1 hour' GROUP BY host";
 
 fn w1() -> PlanningWorkload {
+    w1_over(PER_VALUE)
+}
+
+fn w1_over(scope: &str) -> PlanningWorkload {
     workload(
         sql(),
         &[(W1, 10_000)],
-        0.05,
-        0.05,
+        (0.05, 0.05, scope),
         30_000.0,
         e6_x1_sources(),
     )
 }
 
-/// The stages' text for `workload` up to `until`, raw data retained.
+/// The stages' text for `workload` up to `until`, raw data retained, with
+/// HLL's measured accuracy.
 fn stages_text(workload: &PlanningWorkload, until: RunUntil) -> String {
-    stages_text_with(workload, until, &DeploymentCapabilities::default())
+    stages_text_with(
+        workload,
+        until,
+        &DeploymentCapabilities::default(),
+        measured_hll(),
+    )
 }
 
 fn stages_text_with(
     workload: &PlanningWorkload,
     until: RunUntil,
     capabilities: &DeploymentCapabilities,
+    evidence: &dyn asap_accuracy::AccuracyEvidence,
 ) -> String {
     let roots = match &workload.query_workload.language {
         language if serde_json::to_value(language).unwrap() == json!("promql") => {
@@ -117,7 +147,9 @@ fn stages_text_with(
     };
     let entries: Vec<_> = workload.query_workload.entries().collect();
     let data = workload.data_workload.clone().unwrap_or_default();
-    let models = PlanningModels::builtin().with_deployment_capabilities(capabilities);
+    let models = PlanningModels::builtin()
+        .with_evidence(evidence)
+        .with_deployment_capabilities(capabilities);
     let run = run_stages_until(roots, &entries, &data, models, Default::default(), until).unwrap();
     planning_stages_text(&run, None, None, false)
 }
@@ -178,10 +210,10 @@ fn group_block<'a>(memo_section: &'a str, header: &str) -> &'a str {
     blocks[0]
 }
 
-/// `p*` for W1 (rel 0.05, δ 0.05 / 10,000 hosts = 5e-6): the least listed
-/// precision the oracle certifies (asap_sketchlib
-/// `tests/oracles/hll_level_certificate.py`).
-const W1_PRECISION: u8 = 17;
+/// `p*` for W1 (rel 0.05, δ 0.05 per value): the least listed precision
+/// whose measured error at δ 0.05 is at most 0.05 in
+/// `accuracy/measured/hll_distinct.json`.
+const W1_PRECISION: u8 = 13;
 
 fn hll_theta(precision: u8) -> String {
     format!("θ=Hll(precision={precision})")
@@ -199,7 +231,7 @@ fn count_distinct_offers_hll_at_every_listed_precision() {
     let pass1 = section(&text, PASS1);
     let hll = group_block(pass1, "SummaryAgg HLL");
     assert!(
-        hll.contains("θ: precision ∈ {12, 13, 14, 15, 16, 17, 18}") && hll.contains("7 candidates"),
+        hll.contains("θ: precision ∈ {12..18} (7 values)") && hll.contains("7 candidates"),
         "{hll}"
     );
     let kmv = group_block(pass1, "SummaryAgg KMV");
@@ -207,11 +239,10 @@ fn count_distinct_offers_hll_at_every_listed_precision() {
 }
 
 /// H5: in W1's `SummaryAgg HLL` group Pass 2 keeps exactly one Pass 1 θ,
-/// p* = 17, and prunes the others for accuracy or as above the reader's
-/// threshold, never for want of a guarantee. Today: all 4 pruned
-/// (BelowRequiredAccuracy 3, NoGuarantee 1).
+/// p*, and prunes the others for accuracy or as above the reader's
+/// threshold, never for want of a guarantee. Without the table: all pruned.
 #[test]
-fn pass2_keeps_least_certified_hll() {
+fn pass2_keeps_least_measured_hll() {
     let text = stages_text(&w1(), RunUntil::Pass2);
     let pass2 = section(&text, PASS2);
     let hll = group_block(pass2, "SummaryAgg HLL");
@@ -225,6 +256,22 @@ fn pass2_keeps_least_certified_hll() {
         .collect();
     assert_eq!(kept_pass1.len(), 1, "{hll}");
     assert!(kept_pass1[0].contains(&hll_theta(W1_PRECISION)), "{hll}");
+}
+
+/// Without the measured table W1's HLL has no guarantee with a known
+/// failure probability (no small distinct bound), so Pass 2 keeps none of
+/// its θ.
+#[test]
+fn pass2_prunes_hll_without_a_measured_table() {
+    let text = stages_text_with(
+        &w1(),
+        RunUntil::Pass2,
+        &DeploymentCapabilities::default(),
+        &asap_accuracy::NoMeasuredGuarantees,
+    );
+    let hll = group_block(section(&text, PASS2), "SummaryAgg HLL");
+    assert!(hll.contains("7 candidates: 7 pruned"), "{hll}");
+    assert!(hll.contains("0 kept"), "{hll}");
 }
 
 /// H1: Pass 2 adds W1's HLL pane chain at p*: the 10 s tumbling-window
@@ -275,8 +322,7 @@ fn same_query_distinct_over_time_promql() {
     let promql = workload(
         json!("promql"),
         &[("distinct_over_time(flows[1h])", 10_000)],
-        0.05,
-        0.05,
+        (0.05, 0.05, PER_VALUE),
         30_000.0,
         json!({"flows": {"series_count": 10000, "metric_type": "gauge", "sample_interval": 500,
             "column_signs": {"value": "non_negative"}, "max_distinct_per_evaluation": 100000}}),
@@ -316,8 +362,7 @@ fn w2() -> PlanningWorkload {
             (Box::leak(q2.into_boxed_str()), 10_000),
             (lightcone, 4_000_000_000),
         ],
-        0.05,
-        0.05,
+        (0.05, 0.05, PER_VALUE),
         30_000.0,
         e6_x1_sources(),
     )
@@ -325,13 +370,13 @@ fn w2() -> PlanningWorkload {
 
 /// H1, H5: q2's `SummaryAgg HLL` group reads the lightcone's (host, user)
 /// HLL state through a Rollup (`SummaryMerge <- Filter <- SummaryAgg HLL`)
-/// with a ✓ edge, at the lightcone's θ (the least certified for
-/// δ 0.05 / 100,000 = 5e-7: p 17 by the oracle). Today: HLL pruned, ✗.
+/// with a ✓ edge, at the lightcone's θ (the least measured to meet rel 0.05
+/// at δ 0.05 per value, as W1's). Today: HLL pruned, ✗.
 #[test]
 fn lightcone_rollup_reads_host_user_hll() {
     let text = stages_text(&w2(), RunUntil::Pass2);
     let pass2 = section(&text, PASS2);
-    let theta = hll_theta(17);
+    let theta = hll_theta(W1_PRECISION);
     let rollups: Vec<&str> = group_blocks(pass2, "SummaryAgg HLL")
         .into_iter()
         .flat_map(|block| {
@@ -350,11 +395,12 @@ fn lightcone_rollup_reads_host_user_hll() {
     );
 }
 
-/// H8: KMV's Pass 2 result for W1 is unchanged: k 26,656 and 106,263 kept
-/// (BelowRequiredAccuracy 2), as on main.
+/// H8: KMV's Pass 2 result for W1 (over the whole result, as on main) is
+/// unchanged by the HLL table: k 26,656 and 106,263 kept
+/// (BelowRequiredAccuracy 2).
 #[test]
 fn kmv_pass2_unchanged() {
-    let text = stages_text(&w1(), RunUntil::Pass2);
+    let text = stages_text(&w1_over(WHOLE_RESULT), RunUntil::Pass2);
     let kmv = group_block(section(&text, PASS2), "SummaryAgg KMV");
     assert!(
         kmv.contains("4 candidates: 2 pruned (BelowRequiredAccuracy 2), 2 kept"),
@@ -410,8 +456,7 @@ fn milp_fixture(interval_ms: u64) -> PlanningWorkload {
     workload(
         sql(),
         &[(W1, interval_ms)],
-        0.1,
-        0.01,
+        (0.1, 0.01, PER_VALUE),
         20_000.0,
         json!({"flows": {"series_count": 1000, "sample_interval": 50,
             "distinct_values_per_label": {"host": 1000}, "rows_held": 72000000,
@@ -465,7 +510,9 @@ fn selected_cost(
     let roots = lower_sql_roots(workload, &sql_catalog(&tables()).unwrap().0).unwrap();
     let entries: Vec<_> = workload.query_workload.entries().collect();
     let data = workload.data_workload.clone().unwrap_or_default();
-    let models = PlanningModels::builtin().with_deployment_capabilities(capabilities);
+    let models = PlanningModels::builtin()
+        .with_evidence(measured_hll())
+        .with_deployment_capabilities(capabilities);
     let run = run_stages_until(
         roots,
         &entries,
@@ -493,10 +540,12 @@ fn keeps_hll_at_ingestion(text: &str) -> bool {
         .any(|line| line.contains("(IngestionTime, AcrossEvaluations") && line.contains("HLL"))
 }
 
-/// Every 10 s, the chain (c) is cheaper than (a) and (b) by more than 10×
+/// Every 10 s, the chain (c) is cheaper than (a) and (b) by more than 1.5×
 /// (each priced alone), and the MILP's unforced choice costs the least of
-/// the three and keeps the chain. Today: (b) and (c) have no plan (HLL
-/// pruned).
+/// the three and keeps the chain. Holds with dense HLL pricing (this branch
+/// alone) and with the sparse pricing of the cost PR; the margin only keeps
+/// the choice clear of a near tie. Without the measured table: (b) and (c)
+/// have no plan (HLL pruned).
 #[test]
 fn milp_keeps_hll_chain_when_cheaper() {
     let w = milp_fixture(10_000);
@@ -509,7 +558,7 @@ fn milp_keeps_hll_chain_when_cheaper() {
     let c = selected_cost(&w, &forced('c'));
     assert!(c.is_ok(), "(c) has no plan: {:?}", c.err());
     let c = c.unwrap().0;
-    assert!(10.0 * c < a.min(b), "a {a}, b {b}, c {c}");
+    assert!(1.5 * c < a.min(b), "a {a}, b {b}, c {c}");
     let (chosen, text) = selected_cost(&w, &capabilities(true, without_other_sketches())).unwrap();
     assert!(
         (chosen - a.min(b).min(c)).abs() <= 1e-9 * chosen,
@@ -518,24 +567,27 @@ fn milp_keeps_hll_chain_when_cheaper() {
     assert!(keeps_hll_at_ingestion(&text), "{text}");
 }
 
-/// Read every hour, the chain's upkeep outweighs its reads: the MILP picks
-/// (a) or (b), whichever is cheaper, and keeps no ingestion-time state.
-/// Fails today only because (b) has no plan (HLL is pruned).
+/// Read every hour, the MILP's unforced choice is still the cheapest of
+/// (a), (b) and (c), each priced alone, and it keeps an ingestion-time HLL
+/// state exactly when (c) is that cheapest. At the measured p* (13) the
+/// chain's upkeep can be small enough that (c) wins even hourly, so the
+/// test checks the oracle rather than "drops the chain".
 #[test]
-fn milp_drops_hll_chain_when_rarely_queried() {
+fn milp_picks_the_cheapest_when_rarely_queried() {
     let w = milp_fixture(3_600_000);
     let cost = |alternative| {
         selected_cost(&w, &forced(alternative))
             .unwrap_or_else(|e| panic!("({alternative}) has no plan: {e}"))
             .0
     };
-    let (a, b) = (cost('a'), cost('b'));
+    let (a, b, c) = (cost('a'), cost('b'), cost('c'));
     let (chosen, text) = selected_cost(&w, &capabilities(true, without_other_sketches())).unwrap();
+    let cheapest = a.min(b).min(c);
     assert!(
-        (chosen - a.min(b)).abs() <= 1e-9 * chosen,
-        "{chosen} vs a {a} b {b}"
+        (chosen - cheapest).abs() <= 1e-9 * chosen,
+        "{chosen} vs a {a} b {b} c {c}"
     );
-    assert!(!keeps_hll_at_ingestion(&text), "{text}");
+    assert_eq!(keeps_hll_at_ingestion(&text), c == cheapest, "{text}");
 }
 
 /// Without raw data the ingestion-time HLL chain is the only plan.
@@ -567,8 +619,7 @@ fn ranked_distinct_keeps_estimates() {
              WHERE ts > now() - INTERVAL '1 hour' GROUP BY host ORDER BY c DESC LIMIT 10",
             10_000,
         )],
-        0.05,
-        0.05,
+        (0.05, 0.05, WHOLE_RESULT),
         30_000.0,
         e6_x1_sources(),
     );

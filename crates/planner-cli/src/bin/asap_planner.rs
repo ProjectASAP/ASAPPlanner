@@ -50,6 +50,16 @@
 //     defaults it. To plan for a runtime that builds every summary family,
 //     pass a file listing them all, e.g.
 //     `tools/dag-viewer/deployment-capabilities/every-summary-family.json`.
+//   - `--measured-accuracy <file>` (repeatable): the deployment's measured
+//     sketch accuracy (`MeasuredSketchAccuracy` JSON, checked by
+//     `MeasuredSketchAccuracy::from_json`; the files' entries are joined
+//     and must not repeat a sketch, statistic and metric), which Pass 2
+//     reads before each summary's theoretical guarantee
+//     (`PlanningModels::evidence`). Without it no θ has a measured
+//     guarantee, as `PlanningModels::builtin`. Examples in
+//     `crates/accuracy/measured/`: `hll_distinct.json` (HLL's per-value
+//     relative error at each precision 12..=18) and `univmon.json`
+//     (UnivMon's distinct count and entropy per listed shape).
 //   - `--ignore-accuracy-guarantees`: Stage 3 accepts every query output
 //     regardless of its accuracy guarantee
 //     (`PlanningModels::ignore_accuracy_guarantees`), comparing candidates
@@ -166,7 +176,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use asap_cost::{CostInputs, PlanCost};
 use asap_frontend_promql::{metric_type_warnings, promql_metric_names};
 use asap_frontend_sql::SqlCatalog;
-use asap_planner::{assumed_data_facts, InstallablePlan, PlanningModels, SelectionError};
+use asap_planner::{
+    assumed_data_facts, InstallablePlan, MeasuredSketchAccuracy, PlanningModels, SelectionError,
+};
 use asap_planner_cli::candidate_labels::operator_label;
 use asap_planner_cli::planning_stages::{
     lower_metricsql_roots, lower_promql_roots, lower_sql_roots, run_stages_until, sql_catalog,
@@ -245,6 +257,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     let mut cost_inputs = CostInputs::default();
     let mut deployment_capabilities = DeploymentCapabilities::default();
     let mut ignore_accuracy_guarantees = false;
+    let mut measured_accuracy = MeasuredSketchAccuracy::default();
     let mut verbose = false;
     let mut plan_file = None;
     let mut report_file = None;
@@ -272,6 +285,17 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             "--out" => out = Some(value()?),
             "--cost-inputs" => cost_inputs = read_json(&flag, &value()?)?,
             "--deployment-capabilities" => deployment_capabilities = read_json(&flag, &value()?)?,
+            "--measured-accuracy" => {
+                let path = value()?;
+                let text =
+                    std::fs::read_to_string(&path).map_err(|e| format!("{flag} {path}: {e}"))?;
+                let table = MeasuredSketchAccuracy::from_json(&text)
+                    .map_err(|e| format!("{flag} {path}: {e}"))?;
+                measured_accuracy.entries.extend(table.entries);
+                measured_accuracy
+                    .validate()
+                    .map_err(|e| format!("{flag} {path}: {e:?}"))?;
+            }
             "--ignore-accuracy-guarantees" => ignore_accuracy_guarantees = true,
             "--verbose" => verbose = true,
             "--printing-full-candidates" => {
@@ -381,6 +405,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         return Ok(());
     }
     let models = PlanningModels::builtin()
+        .with_evidence(&measured_accuracy)
         .with_cost_inputs(&cost_inputs)
         .with_deployment_capabilities(&deployment_capabilities)
         .with_ignore_accuracy_guarantees(ignore_accuracy_guarantees);
