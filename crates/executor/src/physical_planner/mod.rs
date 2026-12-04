@@ -1574,11 +1574,6 @@ fn bind_operation(
             // declared value is at the state's index.
             let declared_whole = node.output_schema.fields.get(state).map(|f| &f.dtype)
                 == Some(&FieldDataType::Plain(DataType::Int64));
-            let declared_nullable = node
-                .output_schema
-                .fields
-                .get(state)
-                .is_some_and(|f| f.nullable);
             match query {
                 SketchStatistic::Cardinality if declared_whole => {
                     evaluation.with_whole_distinct_count()
