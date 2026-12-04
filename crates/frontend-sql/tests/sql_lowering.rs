@@ -3261,3 +3261,196 @@ async fn an_absolute_timestamp_filter_compares_the_column_with_a_timestamp_liter
         );
     }
 }
+
+/// The `TimeShift` directly below a trailing window's `TimeRange`, and what
+/// it shifts.
+fn time_shift_below(node: &OperatorNode) -> Option<(i64, &OperatorNode)> {
+    match op(node) {
+        NonASAPOp::TimeShift { shift, child } => {
+            assert!(shift.at.is_none(), "a SQL window has no `@`: {shift:?}");
+            Some((shift.offset_ms, child))
+        }
+        _ => None,
+    }
+}
+
+// A window bounded on both sides by `now()` minus a fixed interval, `(T - a,
+// T - b]`, is a trailing window of `a - b` read `b` earlier: a range
+// `TimeRange(a - b)` over a `TimeShift(b)` over the `Scan`, the shape PromQL's
+// `m[a - b] offset b` lowers to, so Pass 2 reads it from the tumbling-window
+// chain the unshifted windows of the same rows keep. Other conjuncts stay on
+// the `Scan`.
+#[tokio::test]
+async fn shifted_window_lowers_to_a_time_range_over_a_time_shift() {
+    for (sql, width_ms, offset_ms, rest) in [
+        (
+            "SELECT service, approx_percentile_cont(latency, 0.99) AS v FROM metrics \
+             WHERE ts > now() - INTERVAL '3900 seconds' AND ts <= now() - INTERVAL '1 hour' \
+             GROUP BY service",
+            300_000,
+            3_600_000,
+            0,
+        ),
+        (
+            "SELECT COUNT(*) FROM metrics WHERE now() - INTERVAL '1 hour' >= ts \
+             AND service = 'api' AND ts >= now() - INTERVAL '2 hours'",
+            3_600_000,
+            3_600_000,
+            1,
+        ),
+        (
+            "SELECT COUNT(*) FROM metrics \
+             WHERE ts BETWEEN now() - INTERVAL '10 minutes' AND now() - INTERVAL '5 minutes'",
+            300_000,
+            300_000,
+            0,
+        ),
+    ] {
+        let qe = lower(sql).await;
+        let (range, below) =
+            trailing_window(&qe).unwrap_or_else(|| panic!("no TimeRange for {sql}: {qe:#?}"));
+        assert_eq!(range.as_millis(), width_ms, "{sql}");
+        let (shift_ms, scan) = time_shift_below(below)
+            .unwrap_or_else(|| panic!("a TimeShift under the TimeRange for {sql}: {below:#?}"));
+        assert_eq!(shift_ms, offset_ms, "{sql}");
+        let NonASAPOp::Scan { predicates, .. } = op(scan) else {
+            panic!("the TimeShift must sit on the Scan for {sql}: {scan:#?}");
+        };
+        assert_eq!(
+            predicates.len(),
+            rest,
+            "only the bounds leave the Scan: {sql}"
+        );
+        assert!(
+            !format!("{qe:?}").contains("CurrentTimestamp"),
+            "no condition on now() is left: {sql}: {qe:#?}"
+        );
+    }
+}
+
+// Two bounds on `now()` that are not one shifted window stay `Scan`
+// predicates: an empty window (the upper bound at or before the lower one),
+// an open upper bound (`<`, which `TimeRange`'s closed end would not
+// match), and two upper bounds.
+#[tokio::test]
+async fn bounds_that_are_not_one_shifted_window_stay_scan_predicates() {
+    for sql in [
+        "SELECT COUNT(*) FROM metrics \
+             WHERE ts > now() - INTERVAL '1 hour' AND ts <= now() - INTERVAL '2 hours'",
+        "SELECT COUNT(*) FROM metrics \
+             WHERE ts > now() - INTERVAL '1 hour' AND ts <= now() - INTERVAL '1 hour'",
+        "SELECT COUNT(*) FROM metrics \
+             WHERE ts > now() - INTERVAL '2 hours' AND ts < now() - INTERVAL '1 hour'",
+        "SELECT COUNT(*) FROM metrics WHERE ts > now() - INTERVAL '2 hours' \
+             AND ts <= now() - INTERVAL '1 hour' AND ts <= now() - INTERVAL '90 minutes'",
+    ] {
+        let qe = lower(sql).await;
+        assert!(trailing_window(&qe).is_none(), "{sql}: {qe:#?}");
+    }
+}
+
+/// The trailing window (ms) of each `Aggregate` reading one directly, with
+/// its measures, in tree order.
+fn windowed_aggregates(node: &Rc<OperatorNode>) -> Vec<(u128, Vec<AggIntent>)> {
+    OperatorNode::reachable(node)
+        .into_iter()
+        .filter_map(|node| match op(&node) {
+            NonASAPOp::Aggregate {
+                measures, child, ..
+            } => match op(child) {
+                NonASAPOp::TimeRange { range, .. } => Some((range.as_millis(), measures.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The number of `Aggregate`s in the tree.
+fn aggregate_count(node: &Rc<OperatorNode>) -> usize {
+    OperatorNode::reachable(node)
+        .into_iter()
+        .filter(|node| matches!(op(node), NonASAPOp::Aggregate { .. }))
+        .count()
+}
+
+// A measure over a trailing window `W` that sums or counts only the rows of a
+// narrower trailing window `w` (`sum(CASE WHEN ts > now() - w THEN e ELSE 0
+// END)`) is the same measure over `w`: the query becomes one aggregate per
+// window over the same rows (here a 5-minute and a 1-hour count per
+// service), joined per group, then its arithmetic. No condition on `now()`
+// is left, so each window can be read from the tumbling-window chain of the
+// rows; the result keeps its columns.
+#[tokio::test]
+async fn a_measure_conditional_on_a_narrower_window_reads_that_window() {
+    let sql = "SELECT service, \
+               sum(CASE WHEN ts > now() - INTERVAL '5 minutes' THEN 1.0 ELSE 0.0 END) * 12.0 \
+               / count(*) AS v FROM metrics WHERE ts > now() - INTERVAL '1 hour' \
+               GROUP BY service HAVING \
+               sum(CASE WHEN ts > now() - INTERVAL '5 minutes' THEN 1.0 ELSE 0.0 END) * 12.0 \
+               / count(*) > 1.5 ORDER BY v DESC LIMIT 10";
+    let qe = lower(sql).await;
+    assert!(
+        !format!("{qe:?}").contains("CurrentTimestamp"),
+        "no condition on now() is left: {qe:#?}"
+    );
+    let mut windows = windowed_aggregates(&qe);
+    windows.sort_by_key(|(window_ms, _)| *window_ms);
+    assert_eq!(
+        windows,
+        vec![
+            (300_000, vec![AggIntent::Count]),
+            (3_600_000, vec![AggIntent::Count]),
+        ],
+        "{qe:#?}"
+    );
+    let names: Vec<_> = qe.schema.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["service", "v"]);
+    assert_eq!(
+        qe.schema.fields[1].dtype,
+        FieldDataType::Plain(DataType::Float64)
+    );
+}
+
+// The rewrite covers `sum` and `count` of any argument under such a
+// condition, with `ELSE 0` or no `ELSE`, next to other measures of the wide
+// window: here a 5-minute count of `latency` and sum of `bytes`, and the
+// hour's average `latency`.
+#[tokio::test]
+async fn conditional_sums_and_counts_read_their_window_next_to_other_measures() {
+    let sql = "SELECT service, \
+               count(CASE WHEN ts > now() - INTERVAL '5 minutes' THEN latency END) AS n, \
+               sum(CASE WHEN ts > now() - INTERVAL '5 minutes' THEN bytes ELSE 0 END) AS b, \
+               avg(latency) AS a \
+               FROM metrics WHERE ts > now() - INTERVAL '1 hour' GROUP BY service";
+    let qe = lower(sql).await;
+    assert!(!format!("{qe:?}").contains("CurrentTimestamp"), "{qe:#?}");
+    let mut windows: Vec<u128> = windowed_aggregates(&qe)
+        .into_iter()
+        .map(|(window_ms, _)| window_ms)
+        .collect();
+    windows.sort();
+    assert_eq!(windows, [300_000, 3_600_000], "{qe:#?}");
+    let names: Vec<_> = qe.schema.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["service", "n", "b", "a"]);
+}
+
+// Conditional measures the rewrite does not cover keep one aggregate: a
+// condition on another column, a window not narrower than the query's, an
+// `ELSE` other than 0, and a query without a trailing window.
+#[tokio::test]
+async fn other_conditional_measures_keep_one_aggregate() {
+    for sql in [
+        "SELECT service, sum(CASE WHEN latency > 5.0 THEN 1.0 ELSE 0.0 END) / count(*) \
+         FROM metrics WHERE ts > now() - INTERVAL '1 hour' GROUP BY service",
+        "SELECT service, sum(CASE WHEN ts > now() - INTERVAL '1 hour' THEN 1.0 ELSE 0.0 END) \
+         / count(*) FROM metrics WHERE ts > now() - INTERVAL '1 hour' GROUP BY service",
+        "SELECT service, sum(CASE WHEN ts > now() - INTERVAL '5 minutes' THEN 1.0 ELSE 2.0 END) \
+         / count(*) FROM metrics WHERE ts > now() - INTERVAL '1 hour' GROUP BY service",
+        "SELECT service, sum(CASE WHEN ts > now() - INTERVAL '5 minutes' THEN 1.0 ELSE 0.0 END) \
+         / count(*) FROM metrics GROUP BY service",
+    ] {
+        let qe = lower(sql).await;
+        assert_eq!(aggregate_count(&qe), 1, "{sql}: {qe:#?}");
+    }
+}
