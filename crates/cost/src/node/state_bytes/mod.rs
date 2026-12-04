@@ -2,6 +2,7 @@
 //! per input row, from its parameters and the rows it folds.
 
 use crate::node::analytical::AnalyticalCostError;
+use crate::node::operations_per_unit::expected_distinct_values;
 use crate::node::operator_statistics::EdgeStatistics;
 use crate::DataPlaneExecution;
 use asap_types::ir::operator::AggIntent;
@@ -313,8 +314,8 @@ pub fn open_summary_state_bytes(
 /// (`crate::measured`).
 pub fn sketch_state_bytes(params: &SketchParams, input_rows: StateInputRows) -> u64 {
     use asap_sketchlib::{
-        Classic, CountMinSketchWithHeap, CountSketch, CountSketchWithHeap, DataInput, DdSketch,
-        HyperLogLog, Kmv, RegularPath, UnivMon, Vector2D,
+        CountMinSketchWithHeap, CountSketch, CountSketchWithHeap, DataInput, DdSketch, Kmv,
+        RegularPath, UnivMon, Vector2D,
     };
     let heap_key = DataInput::Bytes(&[0; ASSUMED_HEAP_KEY_BYTES]);
     let rows = input_rows.rows_per_state().map_or(usize::MAX, |rows| {
@@ -361,9 +362,7 @@ pub fn sketch_state_bytes(params: &SketchParams, input_rows: StateInputRows) -> 
         // Over the declared magnitude range, or a wide spread within the
         // one assumed when none is declared (`assumed_magnitude_range`).
         SketchParams::DDSketch { alpha } => ddsketch_state_bytes(*alpha, input_rows),
-        SketchParams::Hll { precision, .. } => {
-            HyperLogLog::<Classic>::theoretical_memory_bytes(usize::from(*precision)) as u64
-        }
+        SketchParams::Hll { precision, .. } => hll_state_bytes(*precision, input_rows),
         SketchParams::Kmv { k, .. } => Kmv::theoretical_memory_bytes(*k as usize, rows) as u64,
         SketchParams::UnivMon {
             heap_size,
@@ -379,6 +378,30 @@ pub fn sketch_state_bytes(params: &SketchParams, input_rows: StateInputRows) -> 
             &DataInput::Bytes(&[0; ASSUMED_VALUE_KEY_BYTES]),
         ) as u64,
     }
+}
+
+/// Bytes of an HLL state of `precision` over `input_rows`: the sparse-exact
+/// state's `theoretical_memory_bytes`, its header plus 8 bytes per distinct
+/// item hash up to the `2^precision` registers it densifies into. The items
+/// are the expected distinct values among the rows, drawn from the column's
+/// distinct values when declared ([`StateInputRows::distinct_values`]), else
+/// every row; dense when the rows are unknown. Example at precision 14: 20
+/// rows hold the header + 160 bytes, 2,048 or more the header + 16,384.
+fn hll_state_bytes(precision: u8, input_rows: StateInputRows) -> u64 {
+    use asap_sketchlib::{HllRegistersP14, HyperLogLogSparse};
+    // Any count from 2^precision on is dense; capping it keeps 8 · items
+    // finite for unknown rows.
+    let dense = 1_u64 << precision;
+    let items = input_rows.rows_per_state().map_or(dense, |rows| {
+        let items = input_rows.distinct_values.map_or(rows as f64, |values| {
+            expected_distinct_values(rows as f64, values.max(1) as f64)
+        });
+        (items.ceil() as u64).min(dense)
+    });
+    // The register type fixes only the sparse threshold, which the size
+    // formula takes from `precision`; the header is the same for every one.
+    HyperLogLogSparse::<HllRegistersP14>::theoretical_memory_bytes(usize::from(precision), items)
+        as u64
 }
 
 /// Bytes of the key one Count-Min / Count Sketch top-k heap slot holds: an

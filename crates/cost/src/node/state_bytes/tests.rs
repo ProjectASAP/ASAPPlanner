@@ -334,7 +334,8 @@ fn kll_state_bytes_grow_with_the_samples_it_sees() {
 /// heap families' shapes are dominated by their heaps. The charge is
 /// the sketch's bytes plus the accumulator's own fields, named per
 /// family. It equals the priced bytes where `asap_sketchlib`'s estimate
-/// is exact (Count-Min, Count Sketch, HLL, KMV at `n` distinct items) and
+/// is exact (Count-Min, Count Sketch, HLL at `n` distinct items, sparse
+/// or dense, KMV at `n` distinct items) and
 /// for KLL up to `k` rows (priced open, unshrunk). DDSketch is priced at
 /// what it is expected to hold, within 1.5 times either way. For the heap sketches and UnivMon
 /// the price bounds it, by at most [`BYTES_AGREEMENT_FACTOR`] times once
@@ -352,7 +353,6 @@ fn state_bytes_bound_the_executors_charge() {
     use asap_executor::factory::create_planner_accumulator;
     use asap_executor::summary_kernels::univmon::UnivMonAccumulator;
     use asap_executor::summary_kernels::weighted_frequency::WeightedFrequency;
-    use asap_executor::summary_kernels::HllSketchAccumulator;
     use asap_executor::values::Value;
     use std::mem::{align_of, size_of};
     use SketchAlgorithm as A;
@@ -383,8 +383,6 @@ fn state_bytes_bound_the_executors_charge() {
     // bounds.
     let weighted_frequency_shape =
         (3 * size_of::<usize>()).next_multiple_of(align_of::<WeightedFrequency>());
-    let hll_precision_tag = size_of::<HllSketchAccumulator>()
-        - size_of::<asap_sketchlib::HyperLogLog<asap_sketchlib::Classic>>();
     let univmon_key_bounds = 2 * size_of::<usize>();
     let families = [
         (
@@ -454,7 +452,9 @@ fn state_bytes_bound_the_executors_charge() {
             SketchParams::Hll { precision: 12 },
             Rows::Values,
             Priced::Exact,
-            hll_precision_tag,
+            // The executor charges the sparse-exact state's own bytes, no
+            // fields of its own; 10,000 rows cross the 512-hash threshold.
+            0,
             10_000,
         ),
         (
