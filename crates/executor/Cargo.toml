@@ -7,6 +7,8 @@ autotests = false
 [dependencies]
 arrow.workspace = true
 ahash.workspace = true
+# Grouped builds and merges split by group key run on its worker threads.
+rayon = "1.10"
 chrono = { version = "0.4.39", default-features = false, features = ["std"] }
 futures = "0.3"
 planner-types = { package = "asap-types", path = "../types" }

@@ -30,6 +30,9 @@ pub(super) struct Control {
     cancelled: Cell<bool>,
     bytes: Cell<usize>,
     peak: Cell<usize>,
+    /// Partition tasks the run's operators ran on worker threads
+    /// ([`RunContext::with_parallelism`]).
+    parallel_tasks: Cell<usize>,
     pub(super) limits: Limits,
     waiters: RefCell<Vec<Waker>>,
 }
@@ -41,6 +44,9 @@ pub struct RunContext {
     /// later row of its series, in ms (`DataArrival`'s
     /// `max_out_of_order_ms`); `None` when undeclared.
     max_out_of_order_ms: Option<u64>,
+    /// How many partitions a grouped build or merge splits its rows into
+    /// by group key ([`Self::with_parallelism`]); 1: none.
+    parallelism: usize,
     pub(super) control: Rc<Control>,
 }
 impl RunContext {
@@ -56,10 +62,12 @@ impl RunContext {
             scope,
             query_range: None,
             max_out_of_order_ms: None,
+            parallelism: 1,
             control: Rc::new(Control {
                 cancelled: Cell::new(false),
                 bytes: Cell::new(0),
                 peak: Cell::new(0),
+                parallel_tasks: Cell::new(0),
                 limits,
                 waiters: RefCell::new(Vec::new()),
             }),
@@ -97,6 +105,30 @@ impl RunContext {
     }
     pub(crate) fn max_out_of_order_ms(&self) -> Option<u64> {
         self.max_out_of_order_ms
+    }
+    /// Split the rows of each grouped summary build and merge into
+    /// `partitions` parts by a hash of the group key, folded on the
+    /// threads of rayon's global pool and combined in the order of one
+    /// part: the answer and every state are the same as with 1 (the
+    /// default), whatever `partitions` is. Builds and merges whose groups
+    /// share state (no group column, counters, HydraCMS) stay on the
+    /// calling thread.
+    pub fn with_parallelism(mut self, partitions: usize) -> Self {
+        self.parallelism = partitions.max(1);
+        self
+    }
+    pub(crate) fn parallelism(&self) -> usize {
+        self.parallelism
+    }
+    /// Partition tasks this run's operators ran on worker threads.
+    pub fn parallel_tasks(&self) -> usize {
+        self.control.parallel_tasks.get()
+    }
+    pub(crate) fn count_parallel_tasks(&self, tasks: usize) {
+        let control = &self.control;
+        control
+            .parallel_tasks
+            .set(control.parallel_tasks.get() + tasks);
     }
     /// This run's context, evaluated at `evaluation_time_ms` instead: the
     /// same limits, cancellation, query range and `max_out_of_order_ms`.
