@@ -30,6 +30,7 @@ fn lower(query: &str, accuracy: &AccuracyTarget) -> Rc<OperatorNode> {
             }]),
             repeating_queries: None,
             group_latency_bounds: Vec::new(),
+            query_dependencies: Vec::new(),
             optional_query_count: 0,
         },
         data_workload: Some(DataWorkload::sampled_every(
