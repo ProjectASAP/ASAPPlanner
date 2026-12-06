@@ -66,6 +66,7 @@ fn promql(query: &str) -> QueryRoot {
             }]),
             repeating_queries: None,
             group_latency_bounds: Vec::new(),
+            query_dependencies: Vec::new(),
             optional_query_count: 0,
         },
         data_workload: Some(DataWorkload::sampled_every(
@@ -398,6 +399,7 @@ async fn avg_as_sum_and_count(
     let (plan, _) = asap_stage3_plan_selection::select_plan(
         &without_candidates(physical, own),
         &[single_query_entry(accuracy())],
+        &[],
         &[],
         0,
         &declared_data(&exact),

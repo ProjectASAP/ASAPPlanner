@@ -18,7 +18,7 @@ use asap_types::ir::{OperatorNode, QueryRoot};
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAG;
 use asap_types::stages::SearchSpacePruning;
 use asap_types::stages::{LogicalASAPMemoCandidates, Memo, PhysicalASAPMemoCandidates};
-use asap_types::workload::{DataWorkload, GroupLatencyBound, QueryWorkloadEntry};
+use asap_types::workload::{DataWorkload, GroupLatencyBound, QueryDependency, QueryWorkloadEntry};
 
 use crate::models::PlanningModels;
 use crate::pass::{OptimizationInput, OptimizationPass, OptimizeError, PlanOutput};
@@ -151,7 +151,8 @@ pub fn run_planning(
 }
 
 /// [`run_planning`], stopped after the stage `until`: the stages after it
-/// do not run.
+/// do not run. The queries have no dependencies
+/// (`QueryWorkload::query_dependencies`).
 pub fn run_planning_until(
     roots: &[QueryRoot],
     entries: &[QueryWorkloadEntry],
@@ -160,7 +161,7 @@ pub fn run_planning_until(
     settings: PlanSearchSettings,
     until: RunUntil,
 ) -> Result<PlanningRun, PerComputationCandidateError> {
-    run_stages(roots, entries, &[], 0, data, models, settings, until)
+    run_stages(roots, entries, &[], &[], 0, data, models, settings, until)
 }
 
 /// [`run_planning_until`], Stage 3 under `group_latency_bounds`
@@ -173,6 +174,7 @@ fn run_stages(
     roots: &[QueryRoot],
     entries: &[QueryWorkloadEntry],
     group_latency_bounds: &[GroupLatencyBound],
+    query_dependencies: &[QueryDependency],
     optional_query_count: usize,
     data: &DataWorkload,
     models: PlanningModels<'_>,
@@ -272,6 +274,7 @@ fn run_stages(
             physical,
             entries,
             group_latency_bounds,
+            query_dependencies,
             optional_query_count,
             data,
             models.cost_inputs,
@@ -337,6 +340,7 @@ impl OptimizationPass for Stage1ToStage3Pass {
             &roots,
             &entries,
             &workload.query_workload().group_latency_bounds,
+            &workload.query_workload().query_dependencies,
             workload.query_workload().optional_query_count,
             &data,
             input.models,
