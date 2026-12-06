@@ -24,6 +24,7 @@ mod filter;
 pub(crate) mod group_table;
 mod joins;
 mod limit;
+pub(crate) mod partitioned;
 mod projection;
 pub(crate) mod range_function;
 mod scope_timestamp;
