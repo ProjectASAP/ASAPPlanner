@@ -8,7 +8,8 @@ use super::running::{
 };
 use super::{kahan_inc, percentile_cont, quantile, Reduction};
 use crate::operators::common::{row_chunks, Workspace};
-use crate::operators::group_table::GroupTable;
+use crate::operators::group_table::{label_arrays_of, GroupTable};
+use crate::operators::partitioned::{fold_wave, groups_in_key_order, next_wave, part_count};
 use crate::operators::{Kind, Operator};
 use crate::runtime::{Cooperative, Input, RunContext};
 use crate::summary_kernels::moments::Moments;
@@ -572,6 +573,31 @@ pub(super) async fn aggregate(
     let mut work = Cooperative::new(context);
     let mut workspace = Workspace::new(context)?;
     let mut workspace_bytes = 0usize;
+    // With a group column and a parallelism above 1, the first wave decides
+    // whether the input splits by group key over the worker pool; otherwise
+    // its batches are folded first by the one-thread loop below.
+    let mut pending = std::collections::VecDeque::new();
+    if !groups.is_empty() && context.parallelism() > 1 {
+        let mut done = false;
+        let (first, rows) = next_wave(&mut input, &mut done).await?;
+        let parts = part_count(context, rows);
+        if parts > 1 {
+            return aggregate_split(
+                SplitInput {
+                    first,
+                    done,
+                    rest: &mut input,
+                },
+                operator,
+                &filters,
+                parts,
+                context,
+                &mut workspace,
+            )
+            .await;
+        }
+        pending.extend(first);
+    }
     let mut table = GroupTable::new(groups.to_vec());
     let mut states = measures
         .iter()
@@ -579,8 +605,14 @@ pub(super) async fn aggregate(
         .collect::<Result<Vec<_>, _>>()?;
     // Each input batch stays under its producer's reservation while it is
     // reduced (it is not copied) and is dropped after it.
-    while let Some(whole) = input.next().await {
-        let whole = whole?;
+    loop {
+        let whole = match pending.pop_front() {
+            Some(whole) => whole,
+            None => match input.next().await {
+                Some(whole) => whole?,
+                None => break,
+            },
+        };
         // A bounded number of rows at a time: the new groups' states are
         // charged before the next chunk adds more.
         for batch in row_chunks(&whole) {
@@ -643,6 +675,259 @@ pub(super) async fn aggregate(
             return Err(invalid("aggregate measures are plain"));
         };
         arrays.push(finish_measure(state, measure, dtype, &order)?);
+    }
+    Batch::from_parts(
+        output.clone(),
+        arrays,
+        vec![None; output.fields.len()],
+        order.len(),
+    )
+}
+
+/// The columns `measure` reads.
+fn measure_columns(measure: &Reduction) -> Vec<usize> {
+    match measure {
+        Reduction::Count | Reduction::Group => vec![],
+        Reduction::Cardinality(columns) => columns.clone(),
+        Reduction::FrequencyL2(column)
+        | Reduction::FrequencyEntropy(column)
+        | Reduction::Sum(column)
+        | Reduction::Avg(column)
+        | Reduction::Min(column)
+        | Reduction::Max(column)
+        | Reduction::Quantile { column, .. }
+        | Reduction::Percentile { column, .. }
+        | Reduction::StdDev { column, .. }
+        | Reduction::Variance { column, .. } => vec![*column],
+        Reduction::PearsonCorr { left, right } => vec![*left, *right],
+    }
+}
+
+/// `measure` reading column `at(c)` where it read column `c`.
+fn measure_at(measure: &Reduction, at: impl Fn(usize) -> usize) -> Reduction {
+    let mut measure = measure.clone();
+    match &mut measure {
+        Reduction::Count | Reduction::Group => {}
+        Reduction::Cardinality(columns) => columns.iter_mut().for_each(|c| *c = at(*c)),
+        Reduction::FrequencyL2(column)
+        | Reduction::FrequencyEntropy(column)
+        | Reduction::Sum(column)
+        | Reduction::Avg(column)
+        | Reduction::Min(column)
+        | Reduction::Max(column)
+        | Reduction::Quantile { column, .. }
+        | Reduction::Percentile { column, .. }
+        | Reduction::StdDev { column, .. }
+        | Reduction::Variance { column, .. } => *column = at(*column),
+        Reduction::PearsonCorr { left, right } => {
+            *left = at(*left);
+            *right = at(*right);
+        }
+    }
+    measure
+}
+
+/// The input of a split aggregate: its first wave (already read) and the
+/// rest of the stream.
+struct SplitInput<'i, 'a> {
+    first: Vec<crate::runtime::SharedValue<Batch>>,
+    done: bool,
+    rest: &'i mut Input<'a, Batch>,
+}
+
+/// One part of a split aggregate: its groups and their measure states.
+struct AggregatePart {
+    table: GroupTable,
+    states: Vec<MeasureStates>,
+    /// Bytes its states hold ([`MeasureStates::ensure_groups`],
+    /// `update_measure`'s growth).
+    state_bytes: usize,
+}
+
+/// The exact `Aggregate` `operator` split into `parts` by group key over
+/// the worker pool ([`crate::operators::partitioned`]): each part folds its
+/// rows of every batch, in input order, with the one-thread loop's body
+/// into its own group table and states, so each group's measures are the
+/// one-thread ones; the parts' measures are finished on the pool and their
+/// groups emitted in the one-thread key order. Without measure filters,
+/// only the columns the groups and measures read are split (the other
+/// columns are not copied into the parts).
+async fn aggregate_split(
+    input: SplitInput<'_, '_>,
+    operator: &Operator,
+    filters: &[Option<std::borrow::Cow<'_, crate::expressions::Expression>>],
+    parts: usize,
+    context: &RunContext,
+    workspace: &mut Workspace,
+) -> Result<Batch, Error> {
+    let Kind::Aggregate {
+        groups, measures, ..
+    } = &operator.kind
+    else {
+        unreachable!("an aggregate's run")
+    };
+    let (full_schema, output) = (&operator.inputs[0], &operator.output);
+    // The columns split: every column with a filter (it may read any),
+    // else the groups' and measures' columns, renumbered in input order.
+    let read: Option<Vec<usize>> = filters.iter().all(Option::is_none).then(|| {
+        let mut read: Vec<usize> = groups
+            .iter()
+            .copied()
+            .chain(measures.iter().flat_map(measure_columns))
+            .collect();
+        read.sort_unstable();
+        read.dedup();
+        read
+    });
+    let read = read.filter(|read| read.len() < full_schema.fields.len());
+    let (schema, groups, measures): (SchemaRef, Vec<usize>, Vec<Reduction>) = match &read {
+        None => (full_schema.clone(), groups.clone(), measures.clone()),
+        Some(read) => {
+            let at = |column: usize| read.binary_search(&column).expect("a read column");
+            (
+                std::sync::Arc::new(planner_types::ir::schema::Schema {
+                    fields: read
+                        .iter()
+                        .map(|&c| full_schema.fields[c].clone())
+                        .collect(),
+                    time_index: None,
+                    unique_keys: vec![],
+                    closed: full_schema.closed,
+                }),
+                groups.iter().map(|&c| at(c)).collect(),
+                measures.iter().map(|m| measure_at(m, at)).collect(),
+            )
+        }
+    };
+    let narrow = |batch: &Batch| -> Result<Batch, Error> {
+        match &read {
+            Some(read) => batch.project(schema.clone(), read),
+            None => Ok(batch.clone()),
+        }
+    };
+    let mut workers = (0..parts)
+        .map(|_| {
+            Ok(AggregatePart {
+                table: GroupTable::new(groups.clone()),
+                states: measures
+                    .iter()
+                    .map(|measure| MeasureStates::new(measure, &schema))
+                    .collect::<Result<Vec<_>, Error>>()?,
+                state_bytes: 0,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let fold = |part: &mut AggregatePart, whole: &Batch| -> Result<(), Error> {
+        for batch in row_chunks(whole) {
+            let ids = part.table.group_ids(&batch)?;
+            for state in &mut part.states {
+                part.state_bytes += state.ensure_groups(part.table.len());
+            }
+            for ((state, measure), filter) in part
+                .states
+                .iter_mut()
+                .zip(&measures)
+                .zip(filters.iter().map(Some).chain(std::iter::repeat(None)))
+            {
+                // SQL FILTER keeps a row only when the predicate is true.
+                let mask = match filter.and_then(Option::as_ref) {
+                    Some(filter) => Some(
+                        filter
+                            .evaluate_batch(&batch, &DataType::Bool)?
+                            .as_any()
+                            .downcast_ref::<BooleanArray>()
+                            .cloned()
+                            .ok_or_else(|| invalid("measure filter must be boolean"))?,
+                    ),
+                    None => None,
+                };
+                update_measure(
+                    state,
+                    measure,
+                    &batch,
+                    &ids,
+                    |row| {
+                        mask.as_ref()
+                            .is_none_or(|mask| mask.is_valid(row) && mask.value(row))
+                    },
+                    &mut part.state_bytes,
+                )?;
+            }
+        }
+        Ok(())
+    };
+    let SplitInput {
+        first,
+        mut done,
+        rest,
+    } = input;
+    let mut wave = first;
+    while !wave.is_empty() {
+        if context.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let narrowed = wave
+            .iter()
+            .map(|batch| narrow(batch))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let refs: Vec<&Batch> = narrowed.iter().collect();
+        fold_wave(&refs, &groups, &mut workers, context, &fold)?;
+        // The parts' groups and states are charged after each wave; the
+        // wave's batches are dropped before the next is read.
+        let charged: usize = workers
+            .iter()
+            .map(|part| part.state_bytes + part.table.memory_bytes())
+            .sum();
+        workspace.set_bytes(charged)?;
+        drop(refs);
+        drop(narrowed);
+        wave = if done {
+            Vec::new()
+        } else {
+            next_wave(rest, &mut done).await?.0
+        };
+    }
+    let tables: Vec<&GroupTable> = workers.iter().map(|part| &part.table).collect();
+    let order = groups_in_key_order(&tables);
+    let mut arrays = label_arrays_of(&tables, &order, &schema)?;
+    drop(tables);
+    let dtypes: Vec<DataType> = output.fields[groups.len()..]
+        .iter()
+        .map(|field| match &field.dtype {
+            FieldDataType::Plain(dtype) => Ok(dtype.clone()),
+            _ => Err(invalid("aggregate measures are plain")),
+        })
+        .collect::<Result<_, _>>()?;
+    // Each part's measures, finished on the pool (a quantile sorts each
+    // group's values), in the part's own group order.
+    let finished: Vec<Vec<ArrayRef>> = {
+        use rayon::prelude::*;
+        workers
+            .into_par_iter()
+            .map(|part| {
+                let own: Vec<u32> = (0..part.table.len() as u32).collect();
+                part.states
+                    .into_iter()
+                    .zip(&measures)
+                    .zip(&dtypes)
+                    .map(|((state, measure), dtype)| finish_measure(state, measure, dtype, &own))
+                    .collect::<Result<Vec<_>, Error>>()
+            })
+            .collect::<Result<Vec<_>, Error>>()?
+    };
+    let rows: Vec<(usize, usize)> = order
+        .iter()
+        .map(|&(part, group)| (part, group as usize))
+        .collect();
+    for measure in 0..measures.len() {
+        let pieces: Vec<&dyn Array> = finished
+            .iter()
+            .map(|arrays| arrays[measure].as_ref())
+            .collect();
+        arrays.push(
+            arrow::compute::interleave(&pieces, &rows)
+                .map_err(|error| Error::Invalid(format!("aggregate interleave: {error}")))?,
+        );
     }
     Batch::from_parts(
         output.clone(),
