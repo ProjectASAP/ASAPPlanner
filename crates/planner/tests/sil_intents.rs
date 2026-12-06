@@ -455,6 +455,22 @@ async fn group_latency_lowers_to_query_indices() {
     );
 }
 
+/// Each dependent runs after its binder: the lowering lists the
+/// dependency as entry indices (`QueryWorkload::query_dependencies`, which
+/// Stage 3 reads for a group's critical path).
+#[tokio::test]
+async fn dependencies_lower_to_query_indices() {
+    let lowered = lowered(&format!("{Q1_TOP_10_HOSTS}\n{Q2_USERS_OF_Y}")).await;
+    let workload = serde_json::to_value(&lowered.workload.query_workload).unwrap();
+    assert_eq!(
+        workload["query_dependencies"],
+        serde_json::json!([{
+            "upstream": query_index(&lowered, "q1"),
+            "dependent": query_index(&lowered, "q2"),
+        }])
+    );
+}
+
 /// The reader of the probe on main: `count(*)` by user over `host IN $Y`
 /// folds the IN-list into an ingestion-time Scan without the guard.
 const Q2_COUNT_BY_USER: &str = "q2: SELECT user, count(*) AS c FROM auth
