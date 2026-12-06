@@ -43,20 +43,34 @@ use asap_types::stages::{
     MemoGroupId, OriginOfCandidateForMemoGroup, PhysicalASAPMemoCandidates, PruneReason,
     PrunedCandidate,
 };
-use asap_types::workload::{DataWorkload, GroupLatencyBound, QueryWorkloadEntry};
+use asap_types::workload::{DataWorkload, GroupLatencyBound, QueryDependency, QueryWorkloadEntry};
 
 use crate::cost::{execution_costs, execution_quantities, Quantity};
 use crate::milp::model::cluster::{
     solve_cluster_selection, ClusterInputs, ClusterSelectionError, FeasiblePlan,
 };
+use crate::milp::model::latency_bounds::{
+    any_latency_bound, over_every_readers_bound, readers, LatencyBoundInputs, LatencyModel,
+    LatencyRows,
+};
 use crate::milp::model::{
-    solve_selection, solve_selection_reporting_lp_bound, SelectionInputs, SelectionMilpError,
+    solve_selection, solve_selection_within_latency_bounds, SelectionInputs, SelectionMilpError,
 };
 use crate::plan::plan_of;
 use crate::report::{accepted_accuracy, excluded_by_deployment, infeasible};
 use crate::selectable::{Execution, QueryId, SelectableExecutions};
 
 pub use milp::model::cluster::{ClusterLimit, ClusterLimitShortfall};
+
+/// The error of a selection a latency bound leaves without a plan: one
+/// rejection of the whole plan with `cause` and `reason`.
+fn latency_rejection(cause: RejectionCause, reason: String) -> ErrorSelectingPlan {
+    ErrorSelectingPlan::NoValidCandidate(vec![report::Rejection {
+        id: "the plan".into(),
+        cause,
+        reason,
+    }])
+}
 pub use report::{
     large_peak_memory_warning, AcceptedAccuracy, ErrorSelectingPlan, OptimalityGap, RejectionCause,
     Selection,
@@ -69,9 +83,13 @@ pub use report::{
 /// materialized view node's `view_coverage` from its memo group
 /// (`asap_types::plan::view_coverage`).
 /// `entries[q]` is query `q`'s workload entry; `group_latency_bounds` the
-/// workload's bounds on groups' summed latency (cost model 3's
-/// `lowest_mean_latency` enforces them; cost model 1 does not, as it does
-/// not enforce `max_latency_ms`); `data` the data workload
+/// workload's group latency bounds and `query_dependencies` which queries
+/// start after which (`QueryWorkload::query_dependencies`). Cost model 1
+/// keeps each query's query-time latency within its `max_latency_ms`, each
+/// group within Graham's bound of its schedule and each round within its
+/// interval ([`milp::model::latency_bounds`]); cost model 3's
+/// `lowest_mean_latency` bounds each query's latency and each group's
+/// summed latency. `data` the data workload
 /// with its bounds. `final_results_cache` is whether the deployment's data
 /// plane caches final query results (`DeploymentCapabilities::final_results_cache`):
 /// when it does, a range evaluation repeating on its step grid retains its
@@ -93,10 +111,12 @@ pub use report::{
 /// Err: invalid or unsupported cost inputs, an infeasible catalog (reported
 /// as excluded by the deployment when Stage 2 pruned some candidate as
 /// such), or a solver failure.
+#[allow(clippy::too_many_arguments)]
 pub fn select_plan(
     physical: &PhysicalASAPMemoCandidates,
     entries: &[QueryWorkloadEntry],
     group_latency_bounds: &[GroupLatencyBound],
+    query_dependencies: &[QueryDependency],
     optional_query_count: usize,
     data: &DataWorkload,
     cost_inputs: &CostInputs,
@@ -257,10 +277,11 @@ pub fn select_plan(
         root_lp,
         optimality_gap,
     ) = match cluster_limits {
-        None => (
-            solve_selection_reporting_lp_bound(
+        None if !any_latency_bound(entries, group_latency_bounds, cost_inputs) => (
+            solve_selection_within_latency_bounds(
                 &selection_inputs,
                 cost_inputs.latency_selection_checks.report_root_lp_bound,
+                None,
             )
             .map_err(milp_error)?,
             None,
@@ -269,6 +290,86 @@ pub fn select_plan(
             None,
             None,
         ),
+        // Cost model 1 with latency bounds: the executions over every
+        // reader's bound left out, then the latency rows.
+        None => {
+            let quantity = |quantity| {
+                execution_quantities(physical, &selectable, entries, data, cost_inputs, quantity)
+            };
+            let (query_ms, cpu) = (
+                quantity(Quantity::QueryMsPerRun),
+                quantity(Quantity::CpuCoreSecondsPerSecond),
+            );
+            let bounds = LatencyBoundInputs {
+                query_ms: &query_ms,
+                cpu: &cpu,
+                group_latency_bounds,
+                query_dependencies,
+                cost_inputs,
+                data,
+            };
+            let readers = readers(&selection_inputs, cost_inputs);
+            let excluded = over_every_readers_bound(&selection_inputs, &bounds, &readers);
+            let pruned = excluded.iter().filter(|&&excluded| excluded).count();
+            if let Some(reader) = readers
+                .iter()
+                .find(|reader| reader.answering.iter().all(|&index| excluded[index]))
+            {
+                return Err(latency_rejection(
+                    RejectionCause::LatencyBoundExceeded,
+                    format!(
+                        "query {}: every plan's query-time latency is over its max_latency_ms",
+                        reader.query.0
+                    ),
+                ));
+            }
+            let model = |rows| LatencyModel {
+                bounds: &bounds,
+                readers: &readers,
+                excluded: &excluded,
+                rows,
+            };
+            let report_lp_bound = cost_inputs.latency_selection_checks.report_root_lp_bound;
+            let solved = match solve_selection_within_latency_bounds(
+                &selection_inputs,
+                report_lp_bound,
+                Some(model(LatencyRows::All)),
+            ) {
+                Ok(solved) => solved,
+                // Which bound leaves no plan: none (the selection is
+                // infeasible without them), the rounds', or the queries'
+                // and groups'.
+                Err(SelectionMilpError::Infeasible) => {
+                    if let Err(error) = solve_selection(&selection_inputs) {
+                        return Err(milp_error(error));
+                    }
+                    return Err(
+                        match solve_selection_within_latency_bounds(
+                            &selection_inputs,
+                            false,
+                            Some(model(LatencyRows::QueriesAndGroups)),
+                        ) {
+                            Ok(_) => latency_rejection(
+                                RejectionCause::LatencyOverRepeatInterval,
+                                format!(
+                                    "no plan fits every round of its clock in its interval on \
+                                     {} cores",
+                                    cost_inputs.data_plane_execution.cpu_cores.unwrap_or(0)
+                                ),
+                            ),
+                            Err(_) => latency_rejection(
+                                RejectionCause::LatencyBoundExceeded,
+                                "no plan meets every query's max_latency_ms and every group \
+                                 latency bound together"
+                                    .into(),
+                            ),
+                        },
+                    );
+                }
+                Err(error) => return Err(milp_error(error)),
+            };
+            (solved, None, None, pruned, None, None)
+        }
         Some(limits) => {
             let quantity = |quantity| {
                 execution_quantities(

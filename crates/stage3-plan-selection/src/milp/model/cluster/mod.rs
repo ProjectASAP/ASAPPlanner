@@ -33,7 +33,6 @@ use asap_cost::{
     refresh_queue, request_fixed_cost, requests_per_second, ClusterLimits, CostInputs,
 };
 use asap_types::ir::operator::Source;
-use asap_types::ir::properties::ExecutionTiming;
 use asap_types::plan::materialized_view::RefreshWindow;
 use asap_types::stages::MemoGroupId;
 use asap_types::workload::{DataWorkload, GroupLatencyBound};
@@ -836,11 +835,7 @@ fn memo_group_of(inputs: &ClusterInputs<'_>, index: usize) -> MemoGroupId {
 
 /// Whether execution `index` runs at ingestion time.
 fn at_ingestion(inputs: &ClusterInputs<'_>, index: usize) -> bool {
-    let v = inputs.selection.selectable.executions()[index].candidate;
-    inputs.selection.physical.physical_candidates[v.0]
-        .physical_properties
-        .timing()
-        == ExecutionTiming::IngestionTime
+    super::at_ingestion(&inputs.selection, index)
 }
 
 /// The refresh groups of the ingestion-time executions by refresh window
@@ -908,8 +903,5 @@ fn share_at_largest_retention_or_zero(costs: &ExecutionCosts, index: usize) -> f
 /// Whether execution `index` runs once per request, not per step: kept
 /// across evaluations.
 fn once_per_request(inputs: &ClusterInputs<'_>, index: usize) -> bool {
-    let v = inputs.selection.selectable.executions()[index].candidate;
-    inputs.selection.physical.physical_candidates[v.0]
-        .physical_properties
-        .is_across_evaluations()
+    super::once_per_request(&inputs.selection, index)
 }

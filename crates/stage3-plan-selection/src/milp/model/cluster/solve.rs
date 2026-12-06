@@ -446,7 +446,16 @@ pub(super) fn build_and_solve(
                 }
             }
         }
-        rows.push(constraint!(latency == fresh + execution_ms));
+        // At least the deployment's least request latency: the solve
+        // minimizes latency, so `executed` meets the larger of the two.
+        let floor_ms = execution.request_latency_floor_ms;
+        if floor_ms > 0.0 {
+            let executed = problem.add(variable().min(floor_ms));
+            rows.push(constraint!(executed >= execution_ms));
+            rows.push(constraint!(latency == fresh + executed));
+        } else {
+            rows.push(constraint!(latency == fresh + execution_ms));
+        }
         if let Some(bound) = shape.max_latency_ms {
             if active.contains(&ClusterLimit::QueryLatencyMs {
                 query: shape.query.0,

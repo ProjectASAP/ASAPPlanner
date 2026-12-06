@@ -48,6 +48,9 @@ use independent_blocks::{
 
 pub(crate) mod cluster;
 mod independent_blocks;
+pub(crate) mod latency_bounds;
+
+use latency_bounds::{latency_bound_rows, LatencyModel};
 
 /// What the MILP is built over.
 #[derive(Clone, Copy)]
@@ -98,6 +101,24 @@ pub(crate) struct SelectionVariables {
     /// $a_{q,e}$: query $q$'s selected path reads execution $e$, where
     /// (X) needs it ([`exact_only_variables`]).
     read_by_query: BTreeMap<(QueryId, usize), Variable>,
+}
+
+/// Whether execution `index` runs at ingestion time.
+pub(super) fn at_ingestion(inputs: &SelectionInputs<'_>, index: usize) -> bool {
+    let v = inputs.selectable.executions()[index].candidate;
+    inputs.physical.physical_candidates[v.0]
+        .physical_properties
+        .timing()
+        == asap_types::ir::properties::ExecutionTiming::IngestionTime
+}
+
+/// Whether execution `index` runs once per request, not per step: kept
+/// across evaluations.
+pub(super) fn once_per_request(inputs: &SelectionInputs<'_>, index: usize) -> bool {
+    let v = inputs.selectable.executions()[index].candidate;
+    inputs.physical.physical_candidates[v.0]
+        .physical_properties
+        .is_across_evaluations()
 }
 
 /// $x$, $y$, $z$, $t$, $h$ and $r$ over `inputs`, added to `problem`: $x$
@@ -707,10 +728,25 @@ pub(crate) fn solve_selection_reporting_lp_bound(
     inputs: &SelectionInputs<'_>,
     report_lp_bound: bool,
 ) -> Result<SolvedSelection, SelectionMilpError> {
+    solve_selection_within_latency_bounds(inputs, report_lp_bound, None)
+}
+
+/// [`solve_selection_reporting_lp_bound`] with cost model 1's latency rows
+/// of `latency` ([`latency_bounds`]), when given: its excluded executions
+/// left out, and no execution left out for being dearer than a feasible
+/// plan (that plan may break a latency bound, so its cost bounds nothing).
+pub(crate) fn solve_selection_within_latency_bounds(
+    inputs: &SelectionInputs<'_>,
+    report_lp_bound: bool,
+    latency: Option<LatencyModel<'_>>,
+) -> Result<SolvedSelection, SelectionMilpError> {
     let started = Instant::now();
     let costs = inputs.costs;
     let rules = AccuracyRules::of(inputs);
-    let (upper_bound_per_second, dearer) = dearer_than_a_feasible_plan(inputs, rules.as_ref());
+    let (upper_bound_per_second, dearer) = match latency {
+        None => dearer_than_a_feasible_plan(inputs, rules.as_ref()),
+        Some(model) => (None, model.excluded.to_vec()),
+    };
     let kept: Vec<bool> = dearer
         .iter()
         .zip(dominated_by_lifetime_twin(inputs))
@@ -780,8 +816,13 @@ pub(crate) fn solve_selection_reporting_lp_bound(
         .chain(raw_data_rows.iter().map(|&(_, coefficient, _)| coefficient))
         .fold(0.0_f64, |largest, cost| largest.max(cost.abs()));
     let scale = objective_scale(largest);
+    let latency_rows = match latency {
+        Some(model) => latency_bound_rows(inputs, &model, &variables, &kept, &mut problem),
+        None => Vec::new(),
+    };
     let constraints: Vec<Constraint> = [
         structure_constraints(inputs, &variables, &components),
+        latency_rows,
         // The objective's scale is in the raw-data rows, so $r_s$ is the
         // scaled cost and its objective coefficient is 1.
         raw_data_rows
