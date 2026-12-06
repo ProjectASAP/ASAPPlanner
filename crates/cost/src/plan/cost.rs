@@ -103,7 +103,8 @@ pub struct QueryLatency {
     /// when it reads no view.
     pub precompute_execution_ms: f64,
     /// The request's query-time work, each node it reaches once, plus the
-    /// fixed cost per request and per step.
+    /// fixed cost per request and per step; at least the deployment's
+    /// `DataPlaneExecution::request_latency_floor_ms`.
     pub query_execution_ms: f64,
     /// Its evaluations per second (a range request's steps each count),
     /// its weight in the mean latency.
@@ -576,8 +577,10 @@ pub fn plan_cost(
     }
     let mut latency = query_latencies(dag, nodes, &latency_work_ms, &groups, entries, settings)
         .map_err(|error| (first, error))?;
+    // Each request takes at least the deployment's least request latency.
+    let floor_ms = settings.data_plane_execution.request_latency_floor_ms;
     for (latency, evaluation_ms) in latency.iter_mut().zip(evaluation_ms_per_query) {
-        latency.query_execution_ms += evaluation_ms;
+        latency.query_execution_ms = (latency.query_execution_ms + evaluation_ms).max(floor_ms);
     }
 
     let execution = &settings.data_plane_execution;
