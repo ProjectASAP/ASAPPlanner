@@ -230,28 +230,16 @@ impl Combination {
         }
     }
 
-    /// `W` over `queries` with each query's request weight (1, or an
-    /// exclusive alternative's fraction): a node at the sum of its readers'
-    /// weights, at most 1 (a node read by several queries counted once),
-    /// plus each query's fixed cost per request at its weight.
-    fn work_ms(&self, queries: &[usize], weight: &[f64]) -> f64 {
+    /// `W` over `queries`: the work of each node any of them reads, once,
+    /// plus each query's fixed cost per request.
+    fn work_ms(&self, queries: &[usize]) -> f64 {
         let nodes: f64 = self
             .node_work_ms
             .values()
-            .map(|(work, readers)| {
-                let w: f64 = readers
-                    .iter()
-                    .filter(|q| queries.contains(q))
-                    .map(|&q| weight[q])
-                    .sum();
-                work * w.min(1.0)
-            })
+            .filter(|(_, readers)| readers.iter().any(|q| queries.contains(q)))
+            .map(|(work, _)| work)
             .sum();
-        nodes
-            + queries
-                .iter()
-                .map(|&q| self.request_ms[q] * weight[q])
-                .sum::<f64>()
+        nodes + queries.iter().map(|&q| self.request_ms[q]).sum::<f64>()
     }
 
     /// `CP` over `queries`: the longest chain of `l_q` along `dependencies`
@@ -286,7 +274,6 @@ impl Combination {
     fn graham_ms(
         &self,
         queries: &[usize],
-        weight: &[f64],
         dependencies: &[(usize, usize)],
         cores: Option<u32>,
     ) -> f64 {
@@ -294,12 +281,15 @@ impl Combination {
         match self.effective_cores(cores) {
             None => cp,
             Some(p) if p <= 0.0 => f64::INFINITY,
-            Some(p) => cp + self.work_ms(queries, weight) / p,
+            Some(p) => cp + self.work_ms(queries) / p,
         }
     }
 }
 
-/// The bounds a workload states, as the oracle checks them.
+/// The bounds a workload states, as the oracle checks them. Worst-case:
+/// a group or a round is checked in each scenario of its queries (every
+/// query that is no alternative, with one alternative of each exclusive
+/// choice), as at most one alternative of a choice runs per round.
 #[derive(Debug, Clone, Default)]
 struct Bounds {
     /// Per answered query, its `max_latency_ms`.
@@ -307,16 +297,70 @@ struct Bounds {
     /// Per group: its queries and `L_G`.
     groups: Vec<(Vec<usize>, f64)>,
     dependencies: Vec<(usize, usize)>,
-    /// Per answered query, its request weight (1 or its fraction).
-    weight: Vec<f64>,
+    /// Per answered query, the exclusive choice it is an alternative of.
+    choice: Vec<Option<usize>>,
     cpu_cores: Option<u32>,
-    /// The round's interval, ms (one clock).
+    /// Every query's interval, ms, unless `intervals_ms` lists them.
     interval_ms: f64,
+    /// Per query, its interval, ms (all at phase 0, so every clock
+    /// coincides with every other); empty: `interval_ms` for each.
+    intervals_ms: Vec<f64>,
 }
 
 impl Bounds {
     fn within(value: f64, bound: f64) -> bool {
         value <= bound * (1.0 + TOLERANCE)
+    }
+
+    /// The scenarios of `queries`.
+    fn scenarios(&self, queries: &[usize]) -> Vec<Vec<usize>> {
+        let mut scenarios = vec![queries
+            .iter()
+            .copied()
+            .filter(|&q| self.choice[q].is_none())
+            .collect::<Vec<_>>()];
+        let choices: BTreeSet<usize> = queries.iter().filter_map(|&q| self.choice[q]).collect();
+        for choice in choices {
+            let alternatives: Vec<usize> = queries
+                .iter()
+                .copied()
+                .filter(|&q| self.choice[q] == Some(choice))
+                .collect();
+            scenarios = scenarios
+                .into_iter()
+                .flat_map(|scenario| {
+                    alternatives.iter().map(move |&alternative| {
+                        let mut with = scenario.clone();
+                        with.push(alternative);
+                        with
+                    })
+                })
+                .collect();
+        }
+        scenarios
+    }
+
+    /// The rounds to fit: each clock's queries with its interval, and all
+    /// clocks together (they coincide at phase 0) with the shortest one.
+    fn rounds(&self) -> Vec<(Vec<usize>, f64)> {
+        let n = self.choice.len();
+        let interval = |q: usize| {
+            self.intervals_ms
+                .get(q)
+                .copied()
+                .unwrap_or(self.interval_ms)
+        };
+        let mut clocks: Vec<f64> = (0..n).map(interval).collect();
+        clocks.sort_by(f64::total_cmp);
+        clocks.dedup();
+        let mut rounds: Vec<(Vec<usize>, f64)> = clocks
+            .iter()
+            .map(|&t| ((0..n).filter(|&q| interval(q) == t).collect(), t))
+            .collect();
+        if clocks.len() > 1 {
+            rounds.push(((0..n).collect(), clocks[0]));
+        }
+        rounds
     }
 
     /// Whether `c` meets every bound.
@@ -327,18 +371,23 @@ impl Bounds {
             .zip(&c.latency_ms)
             .all(|(bound, &l)| bound.map_or(true, |bound| Self::within(l, bound)));
         let groups = self.groups.iter().all(|(queries, bound)| {
-            Self::within(
-                c.graham_ms(queries, &self.weight, &self.dependencies, self.cpu_cores),
-                *bound,
-            )
+            self.scenarios(queries).iter().all(|scenario| {
+                Self::within(
+                    c.graham_ms(scenario, &self.dependencies, self.cpu_cores),
+                    *bound,
+                )
+            })
         });
-        let all: Vec<usize> = (0..self.weight.len()).collect();
-        let round = match c.effective_cores(self.cpu_cores) {
+        let rounds = match c.effective_cores(self.cpu_cores) {
             None => true,
             Some(p) if p <= 0.0 => false,
-            Some(p) => Self::within(c.work_ms(&all, &self.weight) / p, self.interval_ms),
+            Some(p) => self.rounds().iter().all(|(queries, budget)| {
+                self.scenarios(queries)
+                    .iter()
+                    .all(|scenario| Self::within(c.work_ms(scenario) / p, *budget))
+            }),
         };
-        per_query && groups && round
+        per_query && groups && rounds
     }
 
     /// The oracle: the cheapest combination meeting every bound.
@@ -423,7 +472,7 @@ fn assert_matches_oracle(
     all: &[Combination],
     cause: &str,
 ) {
-    let query_count = bounds.weight.len();
+    let query_count = bounds.choice.len();
     match bounds.cheapest(all) {
         Some(expected) => {
             let selected = selected.unwrap_or_else(|error| panic!("{label}: {error}"));
@@ -457,8 +506,9 @@ fn assert_matches_oracle(
 /// sharing one node of 30 ms, each with 2 ms of its own and 1 ms per
 /// request, 0.5 cores of background. W = 30 + 2 + 2 + 1 + 1 = 36 ms;
 /// independent CP = max(33, 33) = 33; with q0 -> q1 CP = 66; on 2 cores
-/// P_eff = 1.5, so Graham = 33 + 24 = 57 (independent), 90 (dependent);
-/// as alternatives at 0.5 each, W = 30 + 1 + 1 + 0.5 + 0.5 = 33.
+/// P_eff = 1.5, so Graham = 33 + 24 = 57 (independent), 90 (dependent).
+/// As alternatives of one choice, each scenario holds one query: W = 33,
+/// Graham = 33 + 22 = 55, so 55 is within and 54 is not.
 #[test]
 fn o1_oracle_arithmetic() {
     let c = Combination {
@@ -474,19 +524,19 @@ fn o1_oracle_arithmetic() {
         request_ms: vec![1.0, 1.0],
     };
     let both = [0, 1];
-    assert_eq!(c.work_ms(&both, &[1.0, 1.0]), 36.0);
+    assert_eq!(c.work_ms(&both), 36.0);
     assert_eq!(c.critical_path_ms(&both, &[]), 33.0);
     assert_eq!(c.critical_path_ms(&both, &[(0, 1)]), 66.0);
-    assert_eq!(c.graham_ms(&both, &[1.0, 1.0], &[], Some(2)), 57.0);
-    assert_eq!(c.graham_ms(&both, &[1.0, 1.0], &[(0, 1)], Some(2)), 90.0);
-    assert_eq!(c.graham_ms(&both, &[1.0, 1.0], &[], None), 33.0);
-    assert_eq!(c.work_ms(&both, &[0.5, 0.5]), 33.0);
+    assert_eq!(c.graham_ms(&both, &[], Some(2)), 57.0);
+    assert_eq!(c.graham_ms(&both, &[(0, 1)], Some(2)), 90.0);
+    assert_eq!(c.graham_ms(&both, &[], None), 33.0);
+    assert_eq!(c.work_ms(&[0]), 33.0);
     // No core left after the background: no plan.
-    assert_eq!(c.graham_ms(&both, &[1.0, 1.0], &[], Some(0)), f64::INFINITY);
+    assert_eq!(c.graham_ms(&both, &[], Some(0)), f64::INFINITY);
     let bounds = Bounds {
         max_latency_ms: vec![None, None],
         groups: vec![(both.to_vec(), 57.0)],
-        weight: vec![1.0, 1.0],
+        choice: vec![None, None],
         cpu_cores: Some(2),
         interval_ms: 10_000.0,
         ..Bounds::default()
@@ -504,6 +554,37 @@ fn o1_oracle_arithmetic() {
     };
     // W / P_eff = 36 / 1.5 = 24 > 23.
     assert!(!short_round.feasible(&c));
+    let alternatives = Bounds {
+        max_latency_ms: vec![None, None],
+        groups: vec![(both.to_vec(), 55.0)],
+        choice: vec![Some(0), Some(0)],
+        cpu_cores: Some(2),
+        interval_ms: 10_000.0,
+        ..Bounds::default()
+    };
+    assert_eq!(alternatives.scenarios(&both), vec![vec![0], vec![1]]);
+    assert!(alternatives.feasible(&c));
+    assert!(!Bounds {
+        groups: vec![(both.to_vec(), 54.0)],
+        ..alternatives
+    }
+    .feasible(&c));
+    // Two clocks at phase 0, 10 s and 20 s: each alone, and both at the
+    // 10 s budget where their ticks coincide.
+    let clocks = Bounds {
+        choice: vec![None, None],
+        cpu_cores: Some(2),
+        intervals_ms: vec![10_000.0, 20_000.0],
+        ..Bounds::default()
+    };
+    assert_eq!(
+        clocks.rounds(),
+        vec![
+            (vec![0], 10_000.0),
+            (vec![1], 20_000.0),
+            (vec![0, 1], 10_000.0)
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -535,7 +616,7 @@ async fn l1_cost_model_1_respects_max_latency_ms() {
         let workload = workload(vec![every(MAX, 10_000, Some(bound))], json!([]), &[], 0).unwrap();
         let bounds = Bounds {
             max_latency_ms: vec![Some(bound)],
-            weight: vec![1.0],
+            choice: vec![None],
             interval_ms: 10_000.0,
             ..Bounds::default()
         };
@@ -743,9 +824,10 @@ async fn check_group(
         max_latency_ms: vec![None, None],
         groups: vec![(vec![0, 1], bound_ms)],
         dependencies: dependencies.to_vec(),
-        weight: vec![1.0, 1.0],
+        choice: vec![None, None],
         cpu_cores,
         interval_ms: 10_000.0,
+        intervals_ms: Vec::new(),
     };
     assert_matches_oracle(
         &format!("{label}: group bound {bound_ms} ms"),
@@ -763,11 +845,11 @@ async fn g1_group_bound_matches_the_oracle() {
     let (table, all) = max_and_min(1_000_000.0, 3_333.0).await;
     let values: Vec<f64> = all
         .iter()
-        .map(|c| c.graham_ms(&[0, 1], &[1.0, 1.0], &[], Some(2)))
+        .map(|c| c.graham_ms(&[0, 1], &[], Some(2)))
         .collect();
     let unconstrained = Bounds {
         max_latency_ms: vec![None, None],
-        weight: vec![1.0, 1.0],
+        choice: vec![None, None],
         interval_ms: 10_000.0,
         ..Bounds::default()
     }
@@ -776,7 +858,7 @@ async fn g1_group_bound_matches_the_oracle() {
     .clone();
     let least = values.iter().copied().fold(f64::INFINITY, f64::min);
     assert!(
-        unconstrained.graham_ms(&[0, 1], &[1.0, 1.0], &[], Some(2)) > least * (1.0 + 1e-3),
+        unconstrained.graham_ms(&[0, 1], &[], Some(2)) > least * (1.0 + 1e-3),
         "instance: the bound must bind ({all:?})"
     );
     for bound in sweep(&values) {
@@ -793,11 +875,11 @@ async fn g2_a_dependent_runs_after_its_binder() {
     let dependencies = [(0, 1)];
     let independent: Vec<f64> = all
         .iter()
-        .map(|c| c.graham_ms(&[0, 1], &[1.0, 1.0], &[], Some(2)))
+        .map(|c| c.graham_ms(&[0, 1], &[], Some(2)))
         .collect();
     let dependent: Vec<f64> = all
         .iter()
-        .map(|c| c.graham_ms(&[0, 1], &[1.0, 1.0], &dependencies, Some(2)))
+        .map(|c| c.graham_ms(&[0, 1], &dependencies, Some(2)))
         .collect();
     let mut values = independent.clone();
     values.extend(&dependent);
@@ -808,9 +890,10 @@ async fn g2_a_dependent_runs_after_its_binder() {
                 max_latency_ms: vec![None, None],
                 groups: vec![(vec![0, 1], bound)],
                 dependencies: deps.to_vec(),
-                weight: vec![1.0, 1.0],
+                choice: vec![None, None],
                 cpu_cores: Some(2),
                 interval_ms: 10_000.0,
+                ..Bounds::default()
             }
             .cheapest(&all)
             .map(|c| c.on_chain.clone())
@@ -841,7 +924,7 @@ async fn g3_a_shared_node_counts_once_in_the_groups_work() {
         .map(|(work, _)| work)
         .sum::<f64>();
     assert!(shared > 1.0, "instance: the scans share a node ({scans:?})");
-    let once = scans.graham_ms(&[0, 1], &[1.0, 1.0], &[], Some(1));
+    let once = scans.graham_ms(&[0, 1], &[], Some(1));
     let twice = once + shared;
     let bound = (once + twice) / 2.0;
     let cheapest = all
@@ -868,10 +951,7 @@ async fn g4_background_cores_reduce_the_parallelism() {
     );
     let mut values = Vec::new();
     for cores in [1, 2, 4] {
-        values.extend(
-            all.iter()
-                .map(|c| c.graham_ms(&[0, 1], &[1.0, 1.0], &[], Some(cores))),
-        );
+        values.extend(all.iter().map(|c| c.graham_ms(&[0, 1], &[], Some(cores))));
     }
     // Ignoring the background must change the oracle for some bound and
     // core count, or the test does not test it.
@@ -889,7 +969,7 @@ async fn g4_background_cores_reduce_the_parallelism() {
             let b = Bounds {
                 max_latency_ms: vec![None, None],
                 groups: vec![(vec![0, 1], bound)],
-                weight: vec![1.0, 1.0],
+                choice: vec![None, None],
                 cpu_cores: Some(cores),
                 interval_ms: 10_000.0,
                 ..Bounds::default()
@@ -930,11 +1010,12 @@ async fn g5_without_a_core_count_the_critical_path_is_bounded() {
 }
 
 /// G6. Exclusive alternatives in a group: at most one is requested per
-/// round, so each counts in W_G at its fraction (a node they share at the
-/// sum, at most 1) and CP takes the longest alternative; the plan is the
-/// oracle's for bounds between the combinations' values.
+/// round, so the bound must hold whichever runs: W_G and CP_G are each
+/// scenario's (one alternative), every scenario bounded (worst case, not
+/// weighted by the fractions); the plan is the oracle's for bounds between
+/// the combinations' values.
 #[tokio::test]
-async fn g6_alternatives_count_in_the_groups_work_at_their_fractions() {
+async fn g6_alternatives_count_at_the_slowest_alternative() {
     let table = table(100.0, 1_000_000.0, 3_333.0);
     let alternatives = vec![
         alternative(MAX, "c", 0.5, None),
@@ -946,10 +1027,23 @@ async fn g6_alternatives_count_in_the_groups_work_at_their_fractions() {
         &cost_model_1(table.clone(), json!({})),
     )
     .await;
-    let weight = [0.5, 0.5];
+    let bounds_for = |bound| Bounds {
+        max_latency_ms: vec![None, None],
+        groups: vec![(vec![0, 1], bound)],
+        choice: vec![Some(0), Some(0)],
+        cpu_cores: Some(1),
+        interval_ms: 10_000.0,
+        ..Bounds::default()
+    };
     let values: Vec<f64> = all
         .iter()
-        .map(|c| c.graham_ms(&[0, 1], &weight, &[], Some(1)))
+        .map(|c| {
+            bounds_for(0.0)
+                .scenarios(&[0, 1])
+                .iter()
+                .map(|scenario| c.graham_ms(scenario, &[], Some(1)))
+                .fold(0.0, f64::max)
+        })
         .collect();
     for bound in sweep(&values) {
         let selected = match workload(
@@ -961,16 +1055,57 @@ async fn g6_alternatives_count_in_the_groups_work_at_their_fractions() {
             Ok(workload) => planned(&workload, &with_cores(table.clone(), Some(1)), true).await,
             Err(error) => Err(error),
         };
+        assert_matches_oracle(
+            &format!("alternatives: group bound {bound} ms"),
+            selected,
+            &bounds_for(bound),
+            &all,
+            "LatencyBoundExceeded",
+        );
+    }
+}
+
+/// G7. A dependent requested in a fraction of the rounds counts in full:
+/// q1 (`WITH RATE 0.3` in SIL) runs after q0 at a requested fraction of
+/// 0.3, and the group bound must hold in the rounds where it runs, so the
+/// oracle (which ignores the fraction) decides.
+#[tokio::test]
+async fn g7_a_dependent_counts_in_full_whatever_its_rate() {
+    let table = table(100.0, 1_000_000.0, 3_333.0);
+    let mut entries = vec![every(MAX, 10_000, None), every(MIN, 10_000, None)];
+    entries[1]["demand"]["fixed_interval_at"]["requested_fraction"] = json!(0.3);
+    let all = combinations_of(
+        entries.clone(),
+        &[MAX, MIN],
+        &cost_model_1(table.clone(), json!({})),
+    )
+    .await;
+    let dependencies = [(0, 1)];
+    let values: Vec<f64> = all
+        .iter()
+        .map(|c| c.graham_ms(&[0, 1], &dependencies, Some(2)))
+        .collect();
+    for bound in sweep(&values) {
+        let selected = match workload(
+            entries.clone(),
+            json!([{"query_indices": [0, 1], "max_latency_ms": bound}]),
+            &dependencies,
+            0,
+        ) {
+            Ok(workload) => planned(&workload, &with_cores(table.clone(), Some(2)), true).await,
+            Err(error) => Err(error),
+        };
         let bounds = Bounds {
             max_latency_ms: vec![None, None],
             groups: vec![(vec![0, 1], bound)],
-            weight: weight.to_vec(),
-            cpu_cores: Some(1),
+            dependencies: dependencies.to_vec(),
+            choice: vec![None, None],
+            cpu_cores: Some(2),
             interval_ms: 10_000.0,
             ..Bounds::default()
         };
         assert_matches_oracle(
-            &format!("alternatives: group bound {bound} ms"),
+            &format!("rate 0.3 dependent: group bound {bound} ms"),
             selected,
             &bounds,
             &all,
@@ -998,7 +1133,7 @@ async fn r1_every_round_fits_its_interval() {
         .unwrap();
     let bounds_for = |cores| Bounds {
         max_latency_ms: vec![None, None],
-        weight: vec![1.0, 1.0],
+        choice: vec![None, None],
         cpu_cores: Some(cores),
         interval_ms: 10_000.0,
         ..Bounds::default()
@@ -1018,6 +1153,58 @@ async fn r1_every_round_fits_its_interval() {
     )
     .unwrap();
     for cores in core_counts {
+        assert_matches_oracle(
+            &format!("{cores} cores"),
+            planned(&workload, &with_cores(table.clone(), Some(cores)), true).await,
+            &bounds_for(cores),
+            &all,
+            "LatencyOverRepeatInterval",
+        );
+    }
+}
+
+/// R2. Clocks that tick together: q0 every 10 s and q1 every 20 s (both
+/// at phase 0) each fit alone on 2 cores, but at the ticks where both run
+/// (every 20 s) their work adds within the shorter interval, 10 s. The
+/// plan for each core count is the oracle's (each clock, and both at
+/// their coinciding tick), or an error naming `LatencyOverRepeatInterval`.
+#[tokio::test]
+async fn r2_coinciding_ticks_add_their_rounds_work() {
+    let table = table(40_000.0, 20_000_000.0, 3_333.0);
+    let entries = vec![every(MAX, 10_000, None), every(MIN, 20_000, None)];
+    let all = combinations_of(
+        entries.clone(),
+        &[MAX, MIN],
+        &cost_model_1(table.clone(), json!({})),
+    )
+    .await;
+    let bounds_for = |cores| Bounds {
+        max_latency_ms: vec![None, None],
+        choice: vec![None, None],
+        cpu_cores: Some(cores),
+        intervals_ms: vec![10_000.0, 20_000.0],
+        ..Bounds::default()
+    };
+    let separately = |cores: u32| {
+        let b = bounds_for(cores);
+        all.iter()
+            .filter(|c| {
+                c.effective_cores(Some(cores)).is_some_and(|p| {
+                    p > 0.0
+                        && Bounds::within(c.work_ms(&[0]) / p, 10_000.0)
+                        && Bounds::within(c.work_ms(&[1]) / p, 20_000.0)
+                })
+            })
+            .min_by(|a, b| a.cost_per_second.total_cmp(&b.cost_per_second))
+            .map(|c| c.on_chain.clone())
+            != b.cheapest(&all).map(|c| c.on_chain.clone())
+    };
+    assert!(
+        [1, 2, 3, 4].iter().any(|&cores| separately(cores)),
+        "instance: the coinciding tick must change the oracle for some core count ({all:?})"
+    );
+    let workload = workload(entries, json!([]), &[], 0).unwrap();
+    for cores in [1, 2, 3, 4] {
         assert_matches_oracle(
             &format!("{cores} cores"),
             planned(&workload, &with_cores(table.clone(), Some(cores)), true).await,

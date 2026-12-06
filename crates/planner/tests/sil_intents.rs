@@ -1341,14 +1341,16 @@ async fn structural_free_variables_are_cheaper_planned_jointly() {
 
 /// The drill: q1 the top 10 hosts of `flows` by distinct destinations over
 /// 1 h; q2 the distinct destinations per user of those hosts' `auth` rows
-/// over 10 minutes; both at rel 0.05 δ 0.05.
+/// over 10 minutes; both at rel 0.05 δ 0.05. No latency target: cost
+/// model 1 enforces them, and under the default cost inputs no plan of
+/// the drill's 1 h distinct count meets E6's 1,000 ms (these tests check
+/// plan shapes, not latency).
 const DRILL_DISTINCT: &str = "q1: ($Y, _) := SELECT host, count(DISTINCT dst) AS c FROM flows
     WHERE ts > $now - INTERVAL '1 hour' GROUP BY host ORDER BY c DESC LIMIT 10
-    REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05;
 q2: SELECT user, count(DISTINCT dst) AS c FROM auth
     WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user
-    REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
-GROUP (q1, q2) LATENCY <= 2000ms;";
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05;";
 
 /// The E6 drill facts scaled to `hosts` hosts (x0.1: 1,000): `flows` 20
 /// rows per second per host, `auth` 10 users per host at one row per 10 s
@@ -1634,6 +1636,22 @@ async fn intent_full(
     (plan, report.cost_per_second.expect("cost model 1"))
 }
 
+/// `text` without its latency targets: each `, LATENCY <= …` of a REQUIRE
+/// clause and each `GROUP … LATENCY` statement left out.
+fn without_latency_targets(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("GROUP"))
+        .map(|line| match line.find(", LATENCY <=") {
+            Some(at) => {
+                let end = line[at..].find(';').map_or(line.len(), |end| at + end);
+                format!("{}{}", &line[..at], &line[end..])
+            }
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Planned once with the lightcone queries left unanswered, `IntentFull`
 /// is never dearer than the cheaper of the two plans it used to make
 /// (without lightcone queries, and with all of them answered), and the
@@ -1650,6 +1668,10 @@ async fn intent_full_once_is_no_dearer_than_two_passes() {
         intent_text(&format!("{Q1_TOP_10_HOSTS}\n{Q2_USERS_OF_Y}")),
         CLOCKS.to_string(),
     ];
+    // Without latency targets: this checks cost, and cost model 1 enforces
+    // the targets, which no plan of q2 meets at 10,000 rows per second
+    // under the default cost inputs.
+    let programs = programs.map(|text| without_latency_targets(&text));
     for (hosts, users, rows_per_second) in [(20, 50, 10_000.0), (300, 1000, 1000.0)] {
         let data = data(hosts, users, rows_per_second);
         for text in &programs {
@@ -1745,12 +1767,13 @@ async fn intent_full_once_is_no_dearer_on_intent_configs() {
 // ---------------------------------------------------------------------------
 
 /// q1 of the drill without its ranking: the distinct `dst` per host over
-/// 1 h, at rel 0.05 δ 0.05 over `scope` (`""` for the default).
+/// 1 h, at rel 0.05 δ 0.05 over `scope` (`""` for the default); no latency
+/// target, as [`DRILL_DISTINCT`].
 fn per_host_distinct(scope: &str) -> String {
     format!(
         "q1: SELECT host, count(DISTINCT dst) AS c FROM flows
     WHERE ts > $now - INTERVAL '1 hour' GROUP BY host
-    REQUIRE ERROR rel <= 0.05 DELTA 0.05{scope}, LATENCY <= 1000ms;"
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05{scope};"
     )
 }
 
