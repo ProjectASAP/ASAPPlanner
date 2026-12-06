@@ -562,24 +562,24 @@ fn old_table() -> Vec<Value> {
         .collect()
 }
 
-/// R1. Under cost model 1 a latency bound changes nothing: the plan with
-/// a bound tighter than any plan's latency is the plan without one.
+/// R1. Cost model 1 enforces a query's latency bound on its query-time
+/// latency: a bound tighter than any plan's is an error naming
+/// `LatencyBoundExceeded`, not a plan over it (the old cost inputs, without
+/// any field this work adds, load and plan as before without the bound).
 #[tokio::test]
-async fn r1_cost_model_1_enforces_no_latency_bound() {
+async fn r1_cost_model_1_enforces_the_latency_bound() {
     // Cost inputs as written before this work: no new field.
     let settings = cost_inputs(usage_over_time(), old_table(), json!({}), json!({}));
-    let without = plan(&over_m(vec![max_every_10s(None)], 1000), &settings, true).await;
-    let with = plan(
+    plan(&over_m(vec![max_every_10s(None)], 1000), &settings, true).await;
+    let error = planned(
         &over_m(vec![max_every_10s(Some(0.001))], 1000),
         &settings,
         true,
     )
-    .await;
-    assert_eq!(without.plan.dag, with.plan.dag);
-    assert_eq!(
-        without.report["cost_per_second"],
-        with.report["cost_per_second"]
-    );
+    .await
+    .err()
+    .expect("no plan within 0.001 ms");
+    assert!(error.contains("LatencyBoundExceeded"), "{error}");
 }
 
 /// R2. Cost model 2, and cost model 3's other objectives, are still not

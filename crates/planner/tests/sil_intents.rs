@@ -1192,6 +1192,22 @@ async fn intent_full(
     (plan, report.cost_per_second.expect("cost model 1"))
 }
 
+/// `text` without its latency targets: each `, LATENCY <= …` of a REQUIRE
+/// clause and each `GROUP … LATENCY` statement left out.
+fn without_latency_targets(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("GROUP"))
+        .map(|line| match line.find(", LATENCY <=") {
+            Some(at) => {
+                let end = line[at..].find(';').map_or(line.len(), |end| at + end);
+                format!("{}{}", &line[..at], &line[end..])
+            }
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Planned once with the lightcone queries left unanswered, `IntentFull`
 /// is never dearer than the cheaper of the two plans it used to make
 /// (without lightcone queries, and with all of them answered), and the
@@ -1208,6 +1224,10 @@ async fn intent_full_once_is_no_dearer_than_two_passes() {
         intent_text(&format!("{Q1_TOP_10_HOSTS}\n{Q2_USERS_OF_Y}")),
         CLOCKS.to_string(),
     ];
+    // Without latency targets: this checks cost, and cost model 1 enforces
+    // the targets, which no plan of q2 meets at 10,000 rows per second
+    // under the default cost inputs.
+    let programs = programs.map(|text| without_latency_targets(&text));
     for (hosts, users, rows_per_second) in [(20, 50, 10_000.0), (300, 1000, 1000.0)] {
         let data = data(hosts, users, rows_per_second);
         for text in &programs {
