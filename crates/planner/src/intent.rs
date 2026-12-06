@@ -21,9 +21,9 @@ use asap_types::ir::{NonASAPOp, OperatorNode, QueryRoot, ScalarExpr};
 use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_types::stages::{Lifetime, PhysicalProperties};
 use asap_types::workload::{
-    DataWorkload, GroupLatencyBound, PlanningWorkload, Predictability, Query, QueryLanguage,
-    QueryRequirements, QueryWorkload, QueryWorkloadEntry, RepeatedDemand, RepeatingEntry,
-    RepetitionInterval, SqlDialect, TimestampMs,
+    DataWorkload, GroupLatencyBound, PlanningWorkload, Predictability, Query, QueryDependency,
+    QueryLanguage, QueryRequirements, QueryWorkload, QueryWorkloadEntry, RepeatedDemand,
+    RepeatingEntry, RepetitionInterval, SqlDialect, TimestampMs,
 };
 use serde::{Deserialize, Serialize};
 
@@ -304,6 +304,7 @@ pub async fn lower_intents(
     let mut lightcones: Vec<RepeatingEntry> = Vec::new();
     let mut intent_rounds = Vec::new();
     let mut group_latency_bounds = Vec::new();
+    let mut query_dependencies: Vec<QueryDependency> = Vec::new();
     let mut hole_exclusions = Vec::new();
     // The first placeholder of each binding of the heaviest values.
     let mut heaviest_value_placeholders = Vec::new();
@@ -467,6 +468,21 @@ pub async fn lower_intents(
                 }
             }
             let query_index = entries.len();
+            // It starts after each query binding one of its variables.
+            for dependency in &depends_on {
+                let upstream = queries
+                    .iter()
+                    .find(|q: &&IntentRoundQuery| q.query_id == dependency.upstream_query_id)
+                    .expect("a binder precedes its readers")
+                    .query_index;
+                let dependency = QueryDependency {
+                    upstream,
+                    dependent: query_index,
+                };
+                if !query_dependencies.contains(&dependency) {
+                    query_dependencies.push(dependency);
+                }
+            }
             entries.push(repeating_entry(
                 sql,
                 interval_ms,
@@ -561,6 +577,7 @@ pub async fn lower_intents(
                 query_batch: None,
                 repeating_queries: Some(entries),
                 group_latency_bounds,
+                query_dependencies,
                 optional_query_count: 0,
             },
             data_workload: Some(DataWorkload {
@@ -908,6 +925,7 @@ async fn plan_query_at_a_time(
                 query_batch: None,
                 repeating_queries: Some(vec![entry.clone()]),
                 group_latency_bounds: Vec::new(),
+                query_dependencies: Vec::new(),
                 optional_query_count: 0,
             },
             data_workload: Some(data.clone()),

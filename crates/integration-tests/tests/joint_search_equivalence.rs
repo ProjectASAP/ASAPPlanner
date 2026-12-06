@@ -50,6 +50,7 @@ fn workload_of(queries: &[(&str, u32)], accuracy: AccuracyTarget) -> PlanningWor
                     .collect(),
             ),
             group_latency_bounds: Vec::new(),
+            query_dependencies: Vec::new(),
             optional_query_count: 0,
         },
         data_workload: Some(DataWorkload {
@@ -285,6 +286,7 @@ fn example2() -> (PlanningWorkload, asap_frontend_sql::SqlCatalog) {
                     .collect(),
             ),
             group_latency_bounds: Vec::new(),
+            query_dependencies: Vec::new(),
             optional_query_count: 0,
         },
         // SQL needs no sample interval; `flows` holds 10,000,000 groups
