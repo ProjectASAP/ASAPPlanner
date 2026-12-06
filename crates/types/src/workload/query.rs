@@ -742,7 +742,7 @@ impl QueryWorkload {
                 return Err(WorkloadError::InvalidLatency(bound.max_latency_ms));
             }
         }
-        self.validate_query_dependencies(queries)
+        self.validate_query_dependencies(query_count)
     }
 
     /// Each dependency names two different queries below `queries`, and
