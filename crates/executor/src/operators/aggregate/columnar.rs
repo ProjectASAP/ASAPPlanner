@@ -871,7 +871,7 @@ async fn aggregate_split(
             .map(|batch| narrow(batch))
             .collect::<Result<Vec<_>, Error>>()?;
         let refs: Vec<&Batch> = narrowed.iter().collect();
-        fold_wave(&refs, &groups, &mut workers, context, &fold)?;
+        fold_wave(&refs, &groups, &mut workers, context, fold)?;
         // The parts' groups and states are charged after each wave; the
         // wave's batches are dropped before the next is read.
         let charged: usize = workers
