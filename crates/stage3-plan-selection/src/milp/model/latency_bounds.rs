@@ -584,7 +584,8 @@ fn answered(selection: &SelectionInputs<'_>, group: &GroupLatencyBound) -> Vec<u
 
 /// $B(x)$: the plan's ingest and precompute CPU cores, those of its
 /// ingestion-time executions and of the edges into them, plus the decode of
-/// arriving samples every plan pays.
+/// arriving samples every plan pays, each at the largest retention its
+/// readers may need (a row's coefficient cannot depend on $h_v$).
 fn background_cores(
     selection: &SelectionInputs<'_>,
     bounds: &LatencyBoundInputs<'_>,
@@ -598,7 +599,7 @@ fn background_cores(
     ));
     for (index, &kept) in kept.iter().enumerate() {
         if kept && at_ingestion(selection, index) {
-            let cores = bounds.cpu.per_execution[index]
+            let cores = bounds.cpu.per_execution_at_largest_retention[index]
                 .as_ref()
                 .copied()
                 .unwrap_or(0.0)
@@ -815,7 +816,11 @@ fn plan_latency(
         .execution_positions
         .iter()
         .filter(|&&index| at_ingestion(selection, index))
-        .filter_map(|&index| bounds.cpu.per_execution[index].as_ref().ok())
+        .filter_map(|&index| {
+            bounds.cpu.per_execution_at_largest_retention[index]
+                .as_ref()
+                .ok()
+        })
         .map(|cores| cores.max(0.0))
         .sum::<f64>()
         + solved
