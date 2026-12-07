@@ -118,9 +118,10 @@ pub(crate) fn filter_terms_per_row<'e, C: 'e, Col: 'e>(
 
 /// The literal `expression` is, if one.
 fn literal<C, Col>(expression: &ScalarExpr<C, Col>) -> Option<&ScalarValue> {
-    match expression {
-        ScalarExpr::Literal(value) => Some(value),
-        _ => None,
+    if let ScalarExpr::Literal(value) = expression {
+        Some(value)
+    } else {
+        None
     }
 }
 
@@ -128,7 +129,7 @@ fn literal<C, Col>(expression: &ScalarExpr<C, Col>) -> Option<&ScalarValue> {
 /// expected values ([`DataWorkload::expected_in_list_size`]), one per comparison, null test or subquery membership, summed
 /// over a conjunction or disjunction; a literal, a column or a computed
 /// value compares nothing.
-fn compared_values<C, Col>(predicate: &ScalarExpr<C, Col>, data: &DataWorkload) -> f64 {
+fn compared_values<'p, C, Col>(predicate: &'p ScalarExpr<C, Col>, data: &DataWorkload) -> f64 {
     // The values `items` list, when each is one literal: an IN-list's, or
     // an `OR` of equalities'.
     let expected = |items: Vec<Option<&ScalarValue>>| -> Option<f64> {
@@ -140,13 +141,17 @@ fn compared_values<C, Col>(predicate: &ScalarExpr<C, Col>, data: &DataWorkload) 
             expected(list.iter().map(literal).collect()).unwrap_or(list.len() as f64)
         }
         ScalarExpr::BoolOr(items) if !data.expected_binding_sizes.is_empty() => {
-            let equals = |item| match item {
-                &ScalarExpr::Compare {
-                    ref right,
+            let equals = |item: &'p ScalarExpr<C, Col>| {
+                if let ScalarExpr::Compare {
+                    right,
                     op: CompareOpKind::Eq,
                     ..
-                } => literal(right),
-                _ => None,
+                } = item
+                {
+                    literal(right.as_ref())
+                } else {
+                    None
+                }
             };
             expected(items.iter().map(equals).collect())
                 .unwrap_or_else(|| items.iter().map(|item| compared_values(item, data)).sum())

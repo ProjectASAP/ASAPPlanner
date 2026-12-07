@@ -716,6 +716,10 @@ impl PlanLatency {
     }
 }
 
+/// What one query reads at query time: per execution (`false`) or edge
+/// (`true`) position, its time and its CPU time in a request, ms.
+type WorkRead = BTreeMap<(bool, usize), (f64, f64)>;
+
 /// [`PlanLatency`] of `solved`.
 fn plan_latency(
     selection: &SelectionInputs<'_>,
@@ -732,14 +736,14 @@ fn plan_latency(
     let (time, cpu) = (bounds.query_ms, bounds.query_cpu_ms);
     // Per reader, the query-time executions and edges it reads, each with
     // its time and CPU time in the request, ms.
-    let read: BTreeMap<usize, BTreeMap<(bool, usize), (f64, f64)>> = readers
+    let read: BTreeMap<usize, WorkRead> = readers
         .iter()
         .map(|reader| {
             let runs = |index: usize| match once_per_request(selection, index) {
                 true => 1.0,
                 false => reader.step_rounds,
             };
-            let mut work = BTreeMap::new();
+            let mut work = WorkRead::new();
             let mut stack: Vec<usize> = solved
                 .answering_positions
                 .iter()
