@@ -1664,3 +1664,52 @@ async fn x2_bad_dependencies_are_refused() {
         );
     }
 }
+
+/// X3. Raw rows kept at ingestion time, read back 5 minutes by one query
+/// and 1 h 5 min by another (an offset), and which a reader the plan does
+/// not select (the shifted rows, kept at ingestion too) could read without
+/// a bound: the store retains what the selected readers read, so the plan
+/// installs.
+#[tokio::test]
+async fn x3_a_raw_store_retains_what_its_selected_readers_read() {
+    let mut workload = workload(
+        vec![
+            every(MAX, 10_000, None),
+            every("max_over_time(m[5m] offset 1h)", 10_000, None),
+        ],
+        json!([]),
+        &[],
+        0,
+    )
+    .unwrap();
+    // A day of rows, which a store read without a bound is costed at.
+    let data = workload.data_workload.as_mut().unwrap();
+    data.sources.get_mut("m").unwrap().rows_held = Some(86_400_000);
+    // Only raw rows kept at ingestion time.
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: true,
+        excluded_candidates: serde_json::from_value(json!([
+            {"operator": "Scan", "timing": "query_time"},
+            {"operator": "SummaryTumblingWindowChain"},
+            {"operator": "SummaryAgg"}
+        ]))
+        .unwrap(),
+        ..Default::default()
+    };
+    // A shifted copy of them at ingestion time is possible but dear.
+    let mut table = table(1.0, 1_000_000.0, 0.0);
+    table.push(json!({"operator": "TimeShift", "phase": "ingestion_time", "ns_per_unit": 1e9}));
+    let settings = cost_model_1(table, json!({}));
+    let selected = planned_with(&workload, &settings, &capabilities)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    let dag = serde_json::to_value(&selected.plan.dag).unwrap();
+    let retained: Vec<u64> = dag["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| !node["payload"]["NonASAP"]["Scan"].is_null())
+        .map(|node| node["retention_ms"].as_u64().unwrap())
+        .collect();
+    assert_eq!(retained, [3_900_000]);
+}
