@@ -18,6 +18,9 @@
 //!   coincide: $W + T \cdot B(x) \le T \cdot P$, $W$ their queries' work,
 //!   $T$ the shortest of their intervals (only with $P$).
 //!
+//! A target no plan meets, or none together with the others, is best
+//! effort ([`solve_within_latency_targets`]); the rounds' rows always hold.
+//!
 //! The rows are worst-case: a dependent requested in a fraction of the
 //! rounds counts in full, and of an exclusive choice's alternatives (at
 //! most one requested per round) the work and critical path are each
@@ -30,31 +33,42 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use good_lp::{constraint, variable, Constraint, Expression, ProblemVariables, Variable};
 
-use asap_cost::{ingest_decode_cpu_core_seconds_per_second, request_fixed_cost, CostInputs};
+use asap_cost::{
+    dependency_chains, ingest_decode_cpu_core_seconds_per_second, request_fixed_cost,
+    round_scenarios, CostInputs, LatencyTarget,
+};
 use asap_types::workload::{
     greatest_common_divisor, DataWorkload, GroupLatencyBound, QueryDependency, QueryRecurrence,
     RepeatedDemand,
 };
 
-use super::{at_ingestion, once_per_request, SelectionInputs, SelectionVariables};
+use super::{
+    at_ingestion, once_per_request, solve_selection, solve_selection_for, SelectionInputs,
+    SelectionMilpError, SelectionVariables, SolvedSelection,
+};
 use crate::cost::ExecutionCosts;
 use crate::selectable::QueryId;
-
-/// The most scenarios (one alternative per exclusive choice) a group or a
-/// round is bounded over; with more, every alternative counts together
-/// (an over-estimate of the work, still a valid bound).
-const MOST_SCENARIOS: usize = 256;
 
 /// The most distinct clocks whose coinciding sets are enumerated; with
 /// more, only the set of the clocks that coincide with every other one is
 /// bounded beside each clock alone.
 const MOST_ENUMERATED_CLOCKS: usize = 12;
 
+/// The least limit a target's row is scaled by, ms (a target may be 0).
+const LEAST_LIMIT_MS: f64 = 1e-6;
+
+/// The relative tolerance on a target: a plan within it meets the target,
+/// and a limit relaxed to the least achievable latency is this much above
+/// it (the solver's feasibility tolerance is 1e-7 on rows scaled to 1).
+const TOLERANCE: f64 = 1e-6;
+
 /// What the latency rows read beside the selection's inputs.
 pub(crate) struct LatencyBoundInputs<'a> {
-    /// Query-time work of one run of each execution and edge, in ms
-    /// (`Quantity::QueryMsPerRun`).
+    /// The time one run of each execution and edge takes at query time, ms
+    /// (`Quantity::QueryMsPerRun`): $E_q$'s.
     pub(crate) query_ms: &'a ExecutionCosts,
+    /// The CPU time of that run, ms (`Quantity::QueryCpuMsPerRun`): $W$'s.
+    pub(crate) query_cpu_ms: &'a ExecutionCosts,
     /// CPU core-seconds per second of each execution and edge
     /// (`Quantity::CpuCoreSecondsPerSecond`): the background of the
     /// ingestion-time ones.
@@ -65,32 +79,68 @@ pub(crate) struct LatencyBoundInputs<'a> {
     pub(crate) data: &'a DataWorkload,
 }
 
-/// Which latency rows a solve holds: all, or all but the rounds' (to tell
-/// which bound leaves no plan).
+/// One latency target in a solve: its limit, and whether the solve may
+/// exceed it.
+#[derive(Debug, Clone, Copy)]
+struct TargetLimit {
+    target: LatencyTarget,
+    limit_ms: f64,
+    /// `None`: a hard row. `Some`: the plan may be over it, the relative
+    /// excess counted in this sum.
+    excess: Option<Excess>,
+}
+
+/// Which sum a target's relative excess counts in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LatencyRows {
-    All,
-    QueriesAndGroups,
+enum Excess {
+    /// Targets some plan meets.
+    Meetable,
+    /// Targets no plan meets, over their least achievable latency.
+    Unmeetable,
+}
+
+/// What a solve with latency rows minimizes.
+#[derive(Debug, Clone, Copy)]
+enum Goal {
+    /// The plan's cost per second.
+    Cost,
+    /// The sum of relative excesses.
+    LeastExcess(Excess),
+    /// A target's value. A group's is the ratio
+    /// $(W + P\,CP) / (P - B)$, minimized by Dinkelbach's method: the solve
+    /// minimizes $W + P\,CP + \lambda B$ for the ratio $\lambda$ so far.
+    LeastValue { target: LatencyTarget, ratio: f64 },
 }
 
 /// What one solve with latency rows reads: the inputs, each answered
-/// query's reach, the executions left out before the MILP, and which rows.
+/// query's reach, the executions left out before the MILP, the targets'
+/// limits, the most each excess sum may be, and the goal.
 #[derive(Clone, Copy)]
 pub(crate) struct LatencyModel<'a> {
-    pub(crate) bounds: &'a LatencyBoundInputs<'a>,
-    pub(crate) readers: &'a [Reader],
-    pub(crate) excluded: &'a [bool],
-    pub(crate) rows: LatencyRows,
+    bounds: &'a LatencyBoundInputs<'a>,
+    readers: &'a [Reader],
+    pub(super) excluded: &'a [bool],
+    limits: &'a [TargetLimit],
+    /// `(Meetable, Unmeetable)`; `None`: no bound.
+    most_excess: (Option<f64>, Option<f64>),
+    goal: Goal,
+}
+
+impl LatencyModel<'_> {
+    /// Whether the solve minimizes cost, so its optimum is a plan cost.
+    pub(super) fn minimizes_cost(&self) -> bool {
+        matches!(self.goal, Goal::Cost)
+    }
 }
 
 /// One answered query as the latency rows read it.
 #[derive(Debug, Clone)]
-pub(crate) struct Reader {
-    pub(crate) query: QueryId,
-    pub(crate) answering: Vec<usize>,
+struct Reader {
+    query: QueryId,
+    answering: Vec<usize>,
     /// Executions it may read, from its answering ones down the selectable
     /// edges, stopping at ingestion time; ascending.
-    pub(crate) reach: BTreeSet<usize>,
+    reach: BTreeSet<usize>,
     /// Edges between them, by position.
     edges: Vec<usize>,
     /// Its fixed latency per request, ms.
@@ -99,12 +149,9 @@ pub(crate) struct Reader {
     request_cpu_ms: f64,
     /// Rounds of steps per request over the query threads.
     step_rounds: f64,
-    max_latency_ms: Option<f64>,
     /// Its clock: (interval, phase within the interval), ms; `None` for a
     /// query that does not repeat on a fixed interval.
     clock: Option<(u64, u64)>,
-    /// The exclusive choice it is an alternative of.
-    exclusive_group: Option<String>,
 }
 
 /// Whether any latency row applies: a query with a bound, a group bound,
@@ -121,8 +168,8 @@ pub(crate) fn any_latency_bound(
         || cost_inputs.data_plane_execution.cpu_cores.is_some()
 }
 
-/// Each answered query's reach, fixed costs, bound, clock and choice.
-pub(crate) fn readers(selection: &SelectionInputs<'_>, cost_inputs: &CostInputs) -> Vec<Reader> {
+/// Each answered query's reach, fixed costs and clock.
+fn readers(selection: &SelectionInputs<'_>, cost_inputs: &CostInputs) -> Vec<Reader> {
     let selectable = selection.selectable;
     let mut by_query: BTreeMap<QueryId, Vec<usize>> = BTreeMap::new();
     for (query, answering) in selectable.answering() {
@@ -152,20 +199,16 @@ pub(crate) fn readers(selection: &SelectionInputs<'_>, cost_inputs: &CostInputs)
             }
             edges.sort_unstable();
             edges.dedup();
-            let (clock, exclusive_group) = match entry.map(|entry| &entry.recurrence) {
+            let clock = match entry.map(|entry| &entry.recurrence) {
                 Some(QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
                     interval,
                     evaluation_phase,
-                    exclusive_group,
                     ..
                 })) if interval.0 > 0 => {
                     let interval = u64::from(interval.0);
-                    (
-                        Some((interval, evaluation_phase.0 % interval)),
-                        exclusive_group.clone(),
-                    )
+                    Some((interval, evaluation_phase.0 % interval))
                 }
-                _ => (None, None),
+                _ => None,
             };
             Reader {
                 query,
@@ -175,9 +218,7 @@ pub(crate) fn readers(selection: &SelectionInputs<'_>, cost_inputs: &CostInputs)
                 request_ms: fixed.latency_ms,
                 request_cpu_ms: fixed.cpu_ms,
                 step_rounds: fixed.step_rounds,
-                max_latency_ms: entry.and_then(|entry| entry.requirements.max_latency_ms),
                 clock,
-                exclusive_group,
             }
         })
         .collect()
@@ -193,17 +234,30 @@ fn work_ms(costs: &ExecutionCosts, index: usize) -> f64 {
         .max(0.0)
 }
 
+/// Edge `position`'s producer-dependent share of `costs`, ms.
+fn edge_work_ms(costs: &ExecutionCosts, position: usize) -> f64 {
+    costs.per_edge[position].unwrap_or(0.0).max(0.0)
+}
+
 /// Per execution, whether it is a query-time execution whose least
 /// query-time latency (its own work and, per input, the cheapest producer
 /// beneath it; the inputs' largest, a lower bound whatever they share),
-/// plus a reader's fixed cost per request, is over the `max_latency_ms`
-/// of every query that may read it. Compared in f64, away from the
+/// plus a reader's fixed cost per request, is over the hard limit in
+/// `limits` of every query that may read it. Compared in f64, away from the
 /// solver's tolerances.
-pub(crate) fn over_every_readers_bound(
+fn over_every_readers_bound(
     selection: &SelectionInputs<'_>,
     bounds: &LatencyBoundInputs<'_>,
     readers: &[Reader],
+    limits: &[TargetLimit],
 ) -> Vec<bool> {
+    let hard_limit: BTreeMap<usize, f64> = limits
+        .iter()
+        .filter_map(|limit| match (limit.target, limit.excess) {
+            (LatencyTarget::Query(query), None) => Some((query, limit.limit_ms)),
+            _ => None,
+        })
+        .collect();
     let selectable = selection.selectable;
     let count = selectable.executions().len();
     let mut least: Vec<Option<f64>> = vec![None; count];
@@ -268,7 +322,7 @@ pub(crate) fn over_every_readers_bound(
                 .data_plane_execution
                 .request_latency_floor_ms;
             readers_of.iter().all(|reader| {
-                reader.max_latency_ms.is_some_and(|bound| {
+                hard_limit.get(&reader.query.0).is_some_and(|bound| {
                     (reader.request_ms + least).max(floor_ms) > bound * (1.0 + 1e-9)
                 })
             })
@@ -285,14 +339,15 @@ struct ReadVariables {
 }
 
 /// The latency rows of `model` over the selection's `variables` and the
-/// executions `kept`, their variables added to `problem`.
+/// executions `kept`, their variables added to `problem`, and the goal's
+/// expression (empty when the goal is the cost).
 pub(crate) fn latency_bound_rows(
     selection: &SelectionInputs<'_>,
     model: &LatencyModel<'_>,
     variables: &SelectionVariables,
     kept: &[bool],
     problem: &mut ProblemVariables,
-) -> Vec<Constraint> {
+) -> (Vec<Constraint>, Expression) {
     let bounds = model.bounds;
     let selectable = selection.selectable;
     let mut rows = Vec::new();
@@ -366,9 +421,6 @@ pub(crate) fn latency_bound_rows(
                 rows.push(constraint!(floored >= latency));
                 latency = Expression::from(floored);
             }
-            if let Some(bound) = reader.max_latency_ms {
-                rows.push(constraint!(latency.clone() <= bound));
-            }
             ReadVariables {
                 executions,
                 edges,
@@ -404,7 +456,7 @@ pub(crate) fn latency_bound_rows(
                 if at_ingestion(selection, index) {
                     continue;
                 }
-                let coefficient = work_ms(bounds.query_ms, index) * runs(index);
+                let coefficient = work_ms(bounds.query_cpu_ms, index) * runs(index);
                 let used = *once.entry((false, index)).or_insert_with(|| {
                     let used = problem.add(variable().min(0).max(1));
                     work += coefficient * used;
@@ -414,8 +466,7 @@ pub(crate) fn latency_bound_rows(
             }
             for (&position, &read) in &reads[member].edges {
                 let consumer = selectable.edges()[position].consumer;
-                let coefficient =
-                    bounds.query_ms.per_edge[position].unwrap_or(0.0).max(0.0) * runs(consumer);
+                let coefficient = edge_work_ms(bounds.query_cpu_ms, position) * runs(consumer);
                 let used = *once.entry((true, position)).or_insert_with(|| {
                     let used = problem.add(variable().min(0).max(1));
                     work += coefficient * used;
@@ -426,56 +477,109 @@ pub(crate) fn latency_bound_rows(
         }
         work
     };
-    // Groups.
-    for bound in bounds.group_latency_bounds {
-        let members: Vec<usize> = bound
-            .query_indices
-            .iter()
-            .filter_map(|query| position_of.get(query).copied())
-            .collect();
-        let limit = bound.max_latency_ms;
-        let chains = chains(model.readers, &members, bounds.query_dependencies);
-        let chain_latency = |chain: &[usize]| -> Expression {
-            chain
-                .iter()
-                .map(|&member| reads[member].latency.clone())
-                .sum()
+    let positions = |queries: &[usize]| -> Vec<usize> {
+        queries.iter().map(|query| position_of[query]).collect()
+    };
+    // Each target's parts: `numerator <= denominator * limit`, with the
+    // background's share of the limit in `numerator`. A query's is E_q <= L;
+    // a group's W + P CP + L B <= P L per scenario and chain, or CP <= L.
+    let per_core = cores.unwrap_or(1.0);
+    let parts_of = |target: LatencyTarget,
+                    problem: &mut ProblemVariables,
+                    rows: &mut Vec<Constraint>|
+     -> Vec<Expression> {
+        let group = match target {
+            LatencyTarget::Query(query) => return vec![reads[position_of[&query]].latency.clone()],
+            LatencyTarget::Group(group) => &bounds.group_latency_bounds[group],
         };
-        match cores {
-            None => {
-                for chain in &chains {
-                    rows.push(constraint!(chain_latency(chain) <= limit));
-                }
-            }
-            Some(p) => {
-                for scenario in scenarios(model.readers, &members) {
-                    let work = work_of(&scenario, problem, &mut rows);
-                    for chain in chains
-                        .iter()
-                        .filter(|chain| chain.iter().all(|member| scenario.contains(member)))
-                    {
-                        rows.push(constraint!(
-                            work.clone() + limit * background.clone() + p * chain_latency(chain)
-                                <= p * limit
-                        ));
-                    }
-                }
+        let mut parts = Vec::new();
+        for scenario in round_scenarios(&answered(selection, group), selection.entries) {
+            let work = match cores {
+                Some(_) => work_of(&positions(&scenario), problem, rows),
+                None => Expression::default(),
+            };
+            for chain in dependency_chains(&scenario, bounds.query_dependencies) {
+                let critical_path: Expression = chain
+                    .iter()
+                    .map(|query| reads[position_of[query]].latency.clone())
+                    .sum();
+                parts.push(work.clone() + per_core * critical_path);
             }
         }
+        parts
+    };
+    let in_group = |target| matches!(target, LatencyTarget::Group(_)) && cores.is_some();
+    // Rows relative to their limit, so one tolerance fits every target.
+    let (mut meetable, mut unmeetable) = (Expression::default(), Expression::default());
+    for limit in model.limits {
+        let limit_ms = limit.limit_ms.max(LEAST_LIMIT_MS);
+        let within = match limit.excess {
+            None => Expression::from(1.0),
+            Some(sum) => {
+                let excess = problem.add(variable().min(0));
+                match sum {
+                    Excess::Meetable => meetable += excess,
+                    Excess::Unmeetable => unmeetable += excess,
+                }
+                Expression::from(excess) + 1.0
+            }
+        };
+        let grouped = in_group(limit.target);
+        for part in parts_of(limit.target, problem, &mut rows) {
+            let (part, scale) = match grouped {
+                true => (
+                    part + limit_ms * background.clone(),
+                    1.0 / (per_core * limit_ms),
+                ),
+                false => (part, 1.0 / limit_ms),
+            };
+            rows.push(constraint!(scale * part <= within.clone()));
+        }
     }
+    let (most_meetable, most_unmeetable) = model.most_excess;
+    for (sum, most) in [(&meetable, most_meetable), (&unmeetable, most_unmeetable)] {
+        if let Some(most) = most {
+            rows.push(constraint!(sum.clone() <= most));
+        }
+    }
+    let goal = match model.goal {
+        Goal::Cost => Expression::default(),
+        Goal::LeastExcess(Excess::Meetable) => meetable,
+        Goal::LeastExcess(Excess::Unmeetable) => unmeetable,
+        Goal::LeastValue { target, ratio } => {
+            let largest = problem.add(variable().min(0));
+            for part in parts_of(target, problem, &mut rows) {
+                rows.push(constraint!(largest >= part));
+            }
+            match in_group(target) {
+                true => Expression::from(largest) + ratio * background.clone(),
+                false => Expression::from(largest),
+            }
+        }
+    };
     // Rounds.
-    if let (Some(p), LatencyRows::All) = (cores, model.rows) {
-        for (interval, members) in coinciding_clocks(model.readers) {
+    if let Some(p) = cores {
+        for (interval, queries) in coinciding_clocks(model.readers) {
             let budget = interval as f64;
-            for scenario in scenarios(model.readers, &members) {
-                let work = work_of(&scenario, problem, &mut rows);
+            for scenario in round_scenarios(&queries, selection.entries) {
+                let work = work_of(&positions(&scenario), problem, &mut rows);
                 rows.push(constraint!(
                     work + budget * background.clone() <= budget * p
                 ));
             }
         }
     }
-    rows
+    (rows, goal)
+}
+
+/// The queries of `group` the plan answers.
+fn answered(selection: &SelectionInputs<'_>, group: &GroupLatencyBound) -> Vec<usize> {
+    group
+        .query_indices
+        .iter()
+        .copied()
+        .filter(|&query| query < selection.entries.len())
+        .collect()
 }
 
 /// $B(x)$: the plan's ingest and precompute CPU cores, those of its
@@ -510,88 +614,11 @@ fn background_cores(
     background
 }
 
-/// The maximal chains of [`QueryDependency`] among `members` (positions in
-/// `readers`): each from a member no other member precedes to one no other
-/// member follows; a member alone when it has no dependency among them.
-fn chains(
-    readers: &[Reader],
-    members: &[usize],
-    dependencies: &[QueryDependency],
-) -> Vec<Vec<usize>> {
-    let query = |member: usize| readers[member].query.0;
-    let member_of = |q: usize| members.iter().copied().find(|&member| query(member) == q);
-    let follows = |member: usize| -> Vec<usize> {
-        dependencies
-            .iter()
-            .filter(|d| d.upstream == query(member))
-            .filter_map(|d| member_of(d.dependent))
-            .collect()
-    };
-    let starts: Vec<usize> = members
-        .iter()
-        .copied()
-        .filter(|&member| {
-            !dependencies
-                .iter()
-                .any(|d| d.dependent == query(member) && member_of(d.upstream).is_some())
-        })
-        .collect();
-    let mut chains = Vec::new();
-    let mut stack: Vec<Vec<usize>> = starts.into_iter().map(|start| vec![start]).collect();
-    while let Some(chain) = stack.pop() {
-        let next = follows(*chain.last().expect("a chain has a member"));
-        if next.is_empty() {
-            chains.push(chain);
-        } else {
-            for member in next {
-                let mut longer = chain.clone();
-                longer.push(member);
-                stack.push(longer);
-            }
-        }
-    }
-    chains
-}
-
-/// The scenarios of `members` (positions in `readers`) in one round: every
-/// member that is no alternative, with one alternative of each exclusive
-/// choice among them; every member together beyond [`MOST_SCENARIOS`].
-fn scenarios(readers: &[Reader], members: &[usize]) -> Vec<Vec<usize>> {
-    let mut fixed = Vec::new();
-    let mut choices: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for &member in members {
-        match &readers[member].exclusive_group {
-            Some(choice) => choices.entry(choice.as_str()).or_default().push(member),
-            None => fixed.push(member),
-        }
-    }
-    let count = choices.values().try_fold(1usize, |count, alternatives| {
-        count.checked_mul(alternatives.len())
-    });
-    if count.is_none_or(|count| count > MOST_SCENARIOS) {
-        return vec![members.to_vec()];
-    }
-    let mut scenarios = vec![fixed];
-    for alternatives in choices.values() {
-        scenarios = scenarios
-            .into_iter()
-            .flat_map(|scenario| {
-                alternatives.iter().map(move |&alternative| {
-                    let mut with = scenario.clone();
-                    with.push(alternative);
-                    with
-                })
-            })
-            .collect();
-    }
-    scenarios
-}
-
 /// Each clock of the readers alone, and each largest set of clocks whose
 /// ticks coincide (pairwise, their phases agree modulo the gcd of their
 /// intervals, which by the generalized Chinese remainder theorem is when
 /// all of them tick at one instant): the shortest interval among them and
-/// the readers on them (positions in `readers`).
+/// the queries on them.
 fn coinciding_clocks(readers: &[Reader]) -> Vec<(u64, Vec<usize>)> {
     let clocks: Vec<(u64, u64)> = readers
         .iter()
@@ -603,13 +630,12 @@ fn coinciding_clocks(readers: &[Reader]) -> Vec<(u64, Vec<usize>)> {
         let interval = set.iter().map(|&c| clocks[c].0).min().expect("a clock");
         let members = readers
             .iter()
-            .enumerate()
-            .filter(|(_, reader)| {
+            .filter(|reader| {
                 reader
                     .clock
                     .is_some_and(|clock| set.iter().any(|&c| clocks[c] == clock))
             })
-            .map(|(position, _)| position)
+            .map(|reader| reader.query.0)
             .collect();
         (interval, members)
     };
@@ -654,12 +680,366 @@ fn coinciding_clocks(readers: &[Reader]) -> Vec<(u64, Vec<usize>)> {
     sets.iter().map(|set| on(set)).collect()
 }
 
+/// Why no plan is selected under latency targets.
+pub(crate) enum LatencySelectionError {
+    /// No plan without the latency rows either, or a solver failure.
+    Milp(SelectionMilpError),
+    /// No plan's rounds fit their intervals.
+    RoundsDoNotFit,
+}
+
+/// A plan selected under latency targets, and how many executions were
+/// left out before its solve for being over every reader's limit.
+pub(crate) struct SolvedWithinTargets {
+    pub(crate) solved: SolvedSelection,
+    pub(crate) pruned: usize,
+}
+
+/// What a selection's targets come to, read off the selection itself.
+struct PlanLatency {
+    /// $E_q$ per reader, ms.
+    query_ms: BTreeMap<usize, f64>,
+    /// $W + P\,CP$ per group, its largest over scenarios and chains
+    /// ($CP$ without cores), core-ms.
+    group_numerator: Vec<f64>,
+    /// $P - B$, or 1 without cores.
+    free_cores: f64,
+}
+
+impl PlanLatency {
+    /// The least limit `target`'s row holds at.
+    fn value(&self, target: LatencyTarget) -> f64 {
+        match target {
+            LatencyTarget::Query(query) => self.query_ms[&query],
+            LatencyTarget::Group(group) => self.group_numerator[group] / self.free_cores,
+        }
+    }
+}
+
+/// [`PlanLatency`] of `solved`.
+fn plan_latency(
+    selection: &SelectionInputs<'_>,
+    bounds: &LatencyBoundInputs<'_>,
+    readers: &[Reader],
+    solved: &SolvedSelection,
+) -> PlanLatency {
+    let selectable = selection.selectable;
+    let mut edges_into: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &position in &solved.edge_positions {
+        let consumer = selectable.edges()[position].consumer;
+        edges_into.entry(consumer).or_default().push(position);
+    }
+    let (time, cpu) = (bounds.query_ms, bounds.query_cpu_ms);
+    // Per reader, the query-time executions and edges it reads, each with
+    // its time and CPU time in the request, ms.
+    let read: BTreeMap<usize, BTreeMap<(bool, usize), (f64, f64)>> = readers
+        .iter()
+        .map(|reader| {
+            let runs = |index: usize| match once_per_request(selection, index) {
+                true => 1.0,
+                false => reader.step_rounds,
+            };
+            let mut work = BTreeMap::new();
+            let mut stack: Vec<usize> = solved
+                .answering_positions
+                .iter()
+                .filter(|(query, _)| *query == reader.query)
+                .map(|&(_, index)| index)
+                .collect();
+            while let Some(index) = stack.pop() {
+                if at_ingestion(selection, index) || work.contains_key(&(false, index)) {
+                    continue;
+                }
+                let runs = runs(index);
+                work.insert(
+                    (false, index),
+                    (work_ms(time, index) * runs, work_ms(cpu, index) * runs),
+                );
+                for &position in edges_into.get(&index).into_iter().flatten() {
+                    work.insert(
+                        (true, position),
+                        (
+                            edge_work_ms(time, position) * runs,
+                            edge_work_ms(cpu, position) * runs,
+                        ),
+                    );
+                    stack.push(selectable.edges()[position].producer);
+                }
+            }
+            (reader.query.0, work)
+        })
+        .collect();
+    let execution = &bounds.cost_inputs.data_plane_execution;
+    let query_ms: BTreeMap<usize, f64> = readers
+        .iter()
+        .map(|reader| {
+            let work: f64 = read[&reader.query.0].values().map(|(time, _)| time).sum();
+            let latency = (reader.request_ms + work).max(execution.request_latency_floor_ms);
+            (reader.query.0, latency)
+        })
+        .collect();
+    let request_cpu_ms: BTreeMap<usize, f64> = readers
+        .iter()
+        .map(|reader| (reader.query.0, reader.request_cpu_ms))
+        .collect();
+    let cores = execution.cpu_cores.map(f64::from);
+    let group_numerator = bounds
+        .group_latency_bounds
+        .iter()
+        .map(|group| {
+            round_scenarios(&answered(selection, group), selection.entries)
+                .iter()
+                .map(|scenario| {
+                    let critical_path = dependency_chains(scenario, bounds.query_dependencies)
+                        .iter()
+                        .map(|chain| chain.iter().map(|query| query_ms[query]).sum::<f64>())
+                        .fold(0.0, f64::max);
+                    let Some(cores) = cores else {
+                        return critical_path;
+                    };
+                    let once: BTreeMap<(bool, usize), f64> = scenario
+                        .iter()
+                        .flat_map(|query| read[query].iter().map(|(&key, &(_, cpu))| (key, cpu)))
+                        .collect();
+                    let requests: f64 = scenario.iter().map(|query| request_cpu_ms[query]).sum();
+                    once.values().sum::<f64>() + requests + cores * critical_path
+                })
+                .fold(0.0, f64::max)
+        })
+        .collect();
+    let background: f64 = solved
+        .execution_positions
+        .iter()
+        .filter(|&&index| at_ingestion(selection, index))
+        .filter_map(|&index| bounds.cpu.per_execution[index].as_ref().ok())
+        .map(|cores| cores.max(0.0))
+        .sum::<f64>()
+        + solved
+            .edge_positions
+            .iter()
+            .filter(|&&position| at_ingestion(selection, selectable.edges()[position].consumer))
+            .filter_map(|&position| bounds.cpu.per_edge[position])
+            .map(|cores| cores.max(0.0))
+            .sum::<f64>()
+        + ingest_decode_cpu_core_seconds_per_second(bounds.data, bounds.cost_inputs);
+    PlanLatency {
+        query_ms,
+        group_numerator,
+        free_cores: cores.map_or(1.0, |cores| cores - background),
+    }
+}
+
+/// Select under the workload's latency targets (each answered query's
+/// `max_latency_ms`, each group bound), among the plans whose rounds fit:
+///
+/// 1. when some plan meets every target, the cheapest such plan;
+/// 2. else each target no plan meets alone is relaxed to its least
+///    achievable latency, and the cheapest plan within the limits is
+///    selected;
+/// 3. when no plan is within them together: the plan of the least summed
+///    relative excess over the targets that can be met, then the least over
+///    the relaxed ones, then the least cost. The targets that can be met
+///    come first, so one that cannot never costs another.
+///
+/// The least latencies and the sums are over sets of targets, so the order
+/// of the queries does not matter.
+pub(crate) fn solve_within_latency_targets(
+    selection: &SelectionInputs<'_>,
+    bounds: &LatencyBoundInputs<'_>,
+    report_lp_bound: bool,
+) -> Result<SolvedWithinTargets, LatencySelectionError> {
+    let readers = readers(selection, bounds.cost_inputs);
+    let queries = selection
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(query, _)| readers.iter().any(|reader| reader.query.0 == *query))
+        .filter_map(|(query, entry)| {
+            let target = LatencyTarget::Query(query);
+            Some((target, entry.requirements.max_latency_ms?))
+        });
+    let groups = bounds
+        .group_latency_bounds
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| {
+            let answered = answered(selection, group);
+            !answered.is_empty()
+                && answered
+                    .iter()
+                    .all(|query| readers.iter().any(|reader| reader.query.0 == *query))
+        })
+        .map(|(group, bound)| (LatencyTarget::Group(group), bound.max_latency_ms));
+    let targets: Vec<(LatencyTarget, f64)> = queries.chain(groups).collect();
+    let none_excluded = vec![false; selection.selectable.executions().len()];
+    let (mut solve_ms, mut solve_count) = (0, 0);
+    let mut solve = |limits: &[TargetLimit],
+                     most_excess: (Option<f64>, Option<f64>),
+                     goal: Goal,
+                     excluded: &[bool]| {
+        let solved = solve_selection_for(
+            selection,
+            report_lp_bound && matches!(goal, Goal::Cost),
+            Some(LatencyModel {
+                bounds,
+                readers: &readers,
+                excluded,
+                limits,
+                most_excess,
+                goal,
+            }),
+        );
+        if let Ok(solved) = &solved {
+            solve_ms += solved.solve_ms;
+            solve_count += solved.solve_count;
+        }
+        solved
+    };
+    // The cheapest plan within `limits`, all hard; `None` without one.
+    let cheapest = |limits: &[TargetLimit], solve: &mut dyn FnMut(&[bool]) -> _| {
+        let excluded = over_every_readers_bound(selection, bounds, &readers, limits);
+        // A query none of whose plans is within its limit: no solve needed.
+        if readers
+            .iter()
+            .any(|reader| reader.answering.iter().all(|&index| excluded[index]))
+        {
+            return Ok(None);
+        }
+        match solve(&excluded) {
+            Ok(solved) => {
+                let pruned = excluded.iter().filter(|&&excluded| excluded).count();
+                Ok(Some(SolvedWithinTargets { solved, pruned }))
+            }
+            Err(SelectionMilpError::Infeasible) => Ok(None),
+            Err(error) => Err(LatencySelectionError::Milp(error)),
+        }
+    };
+    let limits_at = |limit_of: &dyn Fn(usize) -> (f64, Option<Excess>)| -> Vec<TargetLimit> {
+        targets
+            .iter()
+            .enumerate()
+            .map(|(i, &(target, _))| {
+                let (limit_ms, excess) = limit_of(i);
+                TargetLimit {
+                    target,
+                    limit_ms,
+                    excess,
+                }
+            })
+            .collect()
+    };
+    let unbounded = (None, None);
+    let hard = limits_at(&|i| (targets[i].1, None));
+    let met_all = cheapest(&hard, &mut |excluded| {
+        solve(&hard, unbounded, Goal::Cost, excluded)
+    })?;
+    if let Some(met_all) = met_all {
+        return Ok(met_all);
+    }
+    // The least total excess over the targets as stated: no plan means the
+    // rounds do not fit (or there is no plan at all), and the targets it
+    // meets can be met.
+    let elastic = limits_at(&|i| (targets[i].1, Some(Excess::Meetable)));
+    let least_excess = Goal::LeastExcess(Excess::Meetable);
+    let closest = match solve(&elastic, unbounded, least_excess, &none_excluded) {
+        Ok(closest) => closest,
+        Err(SelectionMilpError::Infeasible) => {
+            return Err(match solve_selection(selection) {
+                Ok(_) => LatencySelectionError::RoundsDoNotFit,
+                Err(error) => LatencySelectionError::Milp(error),
+            })
+        }
+        Err(error) => return Err(LatencySelectionError::Milp(error)),
+    };
+    let milp = LatencySelectionError::Milp;
+    let mut found = vec![plan_latency(selection, bounds, &readers, &closest)];
+    // Per target, its least achievable latency when it cannot be met.
+    let mut least_achievable: Vec<Option<f64>> = Vec::new();
+    for &(target, stated) in &targets {
+        let mut least = found
+            .iter()
+            .map(|plan| plan.value(target))
+            .fold(f64::INFINITY, f64::min);
+        // A group's ratio improves strictly until its least (Dinkelbach);
+        // a query's latency is linear, so its first solve is its least.
+        while least > stated.max(LEAST_LIMIT_MS) * (1.0 + TOLERANCE) {
+            let goal = Goal::LeastValue {
+                target,
+                ratio: least,
+            };
+            let solved = solve(&[], unbounded, goal, &none_excluded).map_err(milp)?;
+            let plan = plan_latency(selection, bounds, &readers, &solved);
+            let value = plan.value(target);
+            found.push(plan);
+            let improved = value < least * (1.0 - 1e-9);
+            least = least.min(value);
+            if !improved || matches!(target, LatencyTarget::Query(_)) {
+                break;
+            }
+        }
+        let met = least <= stated.max(LEAST_LIMIT_MS) * (1.0 + TOLERANCE);
+        least_achievable.push((!met).then_some(least * (1.0 + TOLERANCE)));
+    }
+    let any_unmeetable = least_achievable.iter().any(Option::is_some);
+    let limit_of = |i: usize| least_achievable[i].unwrap_or(targets[i].1);
+    if any_unmeetable {
+        let relaxed = limits_at(&|i| (limit_of(i), None));
+        let within = cheapest(&relaxed, &mut |excluded| {
+            solve(&relaxed, unbounded, Goal::Cost, excluded)
+        })?;
+        if let Some(mut within) = within {
+            within.solved.solve_ms = solve_ms;
+            within.solved.solve_count = solve_count;
+            return Ok(within);
+        }
+    }
+    // No plan is within the limits together.
+    let over = limits_at(&|i| {
+        let excess = match least_achievable[i] {
+            Some(_) => Excess::Unmeetable,
+            None => Excess::Meetable,
+        };
+        (limit_of(i), Some(excess))
+    });
+    let excess_of = |solved: &SolvedSelection, of: Excess| -> f64 {
+        let plan = plan_latency(selection, bounds, &readers, solved);
+        let cores = bounds.cost_inputs.data_plane_execution.cpu_cores;
+        over.iter()
+            .filter(|limit| limit.excess == Some(of))
+            .map(|limit| {
+                let relative = plan.value(limit.target) / limit.limit_ms.max(LEAST_LIMIT_MS) - 1.0;
+                // A group's row is relative to P L, not (P - B) L.
+                let share = match (limit.target, cores) {
+                    (LatencyTarget::Group(_), Some(p)) => plan.free_cores / f64::from(p),
+                    _ => 1.0,
+                };
+                (relative * share).max(0.0)
+            })
+            .sum::<f64>()
+            + TOLERANCE
+    };
+    let closest = match any_unmeetable {
+        false => closest,
+        true => solve(&over, unbounded, least_excess, &none_excluded).map_err(milp)?,
+    };
+    let mut most_excess = (Some(excess_of(&closest, Excess::Meetable)), None);
+    if any_unmeetable {
+        let goal = Goal::LeastExcess(Excess::Unmeetable);
+        let closest = solve(&over, most_excess, goal, &none_excluded).map_err(milp)?;
+        most_excess.1 = Some(excess_of(&closest, Excess::Unmeetable));
+    }
+    let mut solved = solve(&over, most_excess, Goal::Cost, &none_excluded).map_err(milp)?;
+    solved.solve_ms = solve_ms;
+    solved.solve_count = solve_count;
+    Ok(SolvedWithinTargets { solved, pruned: 0 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Query `query` on clock `clock`, an alternative of `choice` if given.
-    fn reader(query: usize, clock: Option<(u64, u64)>, choice: Option<&str>) -> Reader {
+    /// Query `query` on clock `clock`.
+    fn reader(query: usize, clock: Option<(u64, u64)>) -> Reader {
         Reader {
             query: QueryId(query),
             answering: Vec::new(),
@@ -668,71 +1048,8 @@ mod tests {
             request_ms: 0.0,
             request_cpu_ms: 0.0,
             step_rounds: 1.0,
-            max_latency_ms: None,
             clock,
-            exclusive_group: choice.map(str::to_string),
         }
-    }
-
-    fn sorted(mut sets: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
-        for set in &mut sets {
-            set.sort_unstable();
-        }
-        sets.sort();
-        sets
-    }
-
-    /// A binder q0 with dependents q1 and q2, q2 binding q3: the maximal
-    /// chains are q0 q1 and q0 q2 q3; a member with no dependency among
-    /// the members is a chain alone; a dependency on a non-member is not
-    /// followed.
-    #[test]
-    fn chains_follow_the_dependencies_among_the_members() {
-        let readers: Vec<Reader> = (0..5).map(|q| reader(q, None, None)).collect();
-        let dependencies = [
-            QueryDependency {
-                upstream: 0,
-                dependent: 1,
-            },
-            QueryDependency {
-                upstream: 0,
-                dependent: 2,
-            },
-            QueryDependency {
-                upstream: 2,
-                dependent: 3,
-            },
-        ];
-        assert_eq!(
-            sorted(chains(&readers, &[0, 1, 2, 3, 4], &dependencies)),
-            vec![vec![0, 1], vec![0, 2, 3], vec![4]]
-        );
-        // Without q0, q1 and q2 start their own chains.
-        assert_eq!(
-            sorted(chains(&readers, &[1, 2, 3], &dependencies)),
-            vec![vec![1], vec![2, 3]]
-        );
-    }
-
-    /// One alternative of each choice per scenario, beside every query that
-    /// is no alternative: choices of 2 and 3 alternatives give 6 scenarios.
-    #[test]
-    fn scenarios_take_one_alternative_per_choice() {
-        let readers = vec![
-            reader(0, None, None),
-            reader(1, None, Some("a")),
-            reader(2, None, Some("a")),
-            reader(3, None, Some("b")),
-            reader(4, None, Some("b")),
-            reader(5, None, Some("b")),
-        ];
-        let all = scenarios(&readers, &[0, 1, 2, 3, 4, 5]);
-        assert_eq!(all.len(), 6);
-        assert!(all.iter().all(|s| s.len() == 3 && s.contains(&0)));
-        assert_eq!(
-            sorted(scenarios(&readers, &[0, 1, 2])),
-            vec![vec![0, 1], vec![0, 2]]
-        );
     }
 
     /// Clocks of 10 s and 20 s at phase 0 tick together every 20 s; a 10 s
@@ -741,10 +1058,10 @@ mod tests {
     #[test]
     fn coinciding_clocks_add_up_at_the_shorter_interval() {
         let readers = vec![
-            reader(0, Some((10_000, 0)), None),
-            reader(1, Some((20_000, 0)), None),
-            reader(2, Some((10_000, 5_000)), None),
-            reader(3, None, None),
+            reader(0, Some((10_000, 0))),
+            reader(1, Some((20_000, 0))),
+            reader(2, Some((10_000, 5_000))),
+            reader(3, None),
         ];
         let mut rounds = coinciding_clocks(&readers);
         rounds.sort();

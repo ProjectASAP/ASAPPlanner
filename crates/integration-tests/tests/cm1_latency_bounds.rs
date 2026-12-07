@@ -1381,6 +1381,48 @@ async fn r2_coinciding_ticks_add_their_rounds_work() {
     }
 }
 
+/// P1. An operator the data plane splits over threads finishes its
+/// query-time work `speedup` times faster than its CPU time: the scan's
+/// 30 ms read at speedup 4 takes 7.5 ms, so a 10 ms bound the scan missed
+/// is met by it, at the same cost; its CPU still counts in full in a
+/// group's work, CP + W = 7.8 + 30.3 ms on one core.
+#[tokio::test]
+async fn p1_a_parallel_operator_is_faster_not_cheaper() {
+    let with_speedup = |cpu_cores: Option<u32>| {
+        let mut settings = with_cores(table(100.0, 1_000_000.0, 0.0), cpu_cores);
+        settings["measured_operation_costs"]["query_time_speedups"] =
+            json!([{"operator": "TimeRange", "speedup": 4.0}]);
+        settings
+    };
+    let (_, all) = single_max().await;
+    let scan = &all[0];
+    let workload_of = |max: Option<f64>, groups: Value| {
+        workload(vec![every(MAX, 10_000, max)], groups, &[], 0).unwrap()
+    };
+    let selected = planned(&workload_of(Some(10.0), json!([])), &with_speedup(None))
+        .await
+        .unwrap();
+    assert!(!selected.query_reads_a_view(0), "the scan meets 10 ms");
+    assert!(exceeded_of(&selected).is_empty());
+    let latency = scan.latency_ms[0] - 30.0 + 30.0 / 4.0;
+    assert!((selected.query_ms(0, "query_execution_ms") - latency).abs() < 1e-6);
+    let cost = selected.report["cost_per_second"].as_f64().unwrap();
+    assert!((cost - scan.cost_per_second).abs() <= 1e-9 * cost);
+    // The scan forced, over a group bound: its CPU is not divided.
+    let group = json!([{"query_indices": [0], "max_latency_ms": 1.0}]);
+    let forced = planned_with(
+        &workload_of(None, group),
+        &with_speedup(Some(1)),
+        &forcing(&["max"], &[false]),
+    )
+    .await
+    .unwrap();
+    let marked = exceeded_of(&forced);
+    assert_eq!(marked[0].0, Target::Group(0));
+    let graham = latency + scan.latency_ms[0];
+    assert!((marked[0].2 - graham).abs() < 1e-6, "{marked:?} {graham}");
+}
+
 // ---------------------------------------------------------------------------
 // Best effort: targets that cannot all be met
 // ---------------------------------------------------------------------------

@@ -443,6 +443,21 @@ pub enum PrometheusMetricType {
 }
 
 impl DataWorkload {
+    /// How many values an IN-list of `values` is expected to hold when it
+    /// runs: the expected size of the binding one of them stands for
+    /// ([`Self::expected_binding_sizes`]), at most its length; else its
+    /// length.
+    pub fn expected_in_list_size<'v>(
+        &self,
+        values: impl ExactSizeIterator<Item = &'v crate::ir::scalar::expr_ir::ScalarValue> + Clone,
+    ) -> u64 {
+        let length = values.len() as u64;
+        self.expected_binding_sizes
+            .iter()
+            .find(|size| values.clone().any(|value| *value == size.placeholder))
+            .map_or(length, |size| size.values.clamp(1, length.max(1)))
+    }
+
     /// The facts of the source a PromQL selector over `series` reads, and
     /// that series' own type. A declared histogram family `foo` holds the
     /// series `foo_bucket`, `foo_sum` and `foo_count`; a declared summary

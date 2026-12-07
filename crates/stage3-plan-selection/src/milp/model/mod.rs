@@ -596,6 +596,11 @@ pub(crate) struct SolvedSelection {
     /// The execution answering each of `SelectableExecutions::answering`,
     /// in its order.
     pub(crate) outputs: Vec<Execution>,
+    /// The same by position: in `SelectableExecutions::executions`, in
+    /// `SelectableExecutions::edges`, and per query output reference.
+    pub(crate) execution_positions: Vec<usize>,
+    pub(crate) edge_positions: Vec<usize>,
+    pub(crate) answering_positions: Vec<(QueryId, usize)>,
     /// $h_v$ in ms of each selected candidate with $h_v$: the least (R)
     /// allows for the selection.
     pub(crate) retention_ms: HashMap<PhysicalCandidateId, u64>,
@@ -728,14 +733,15 @@ pub(crate) fn solve_selection_reporting_lp_bound(
     inputs: &SelectionInputs<'_>,
     report_lp_bound: bool,
 ) -> Result<SolvedSelection, SelectionMilpError> {
-    solve_selection_within_latency_bounds(inputs, report_lp_bound, None)
+    solve_selection_for(inputs, report_lp_bound, None)
 }
 
 /// [`solve_selection_reporting_lp_bound`] with cost model 1's latency rows
 /// of `latency` ([`latency_bounds`]), when given: its excluded executions
 /// left out, and no execution left out for being dearer than a feasible
 /// plan (that plan may break a latency bound, so its cost bounds nothing).
-pub(crate) fn solve_selection_within_latency_bounds(
+/// A latency goal other than the cost replaces the objective.
+pub(crate) fn solve_selection_for(
     inputs: &SelectionInputs<'_>,
     report_lp_bound: bool,
     latency: Option<LatencyModel<'_>>,
@@ -816,10 +822,11 @@ pub(crate) fn solve_selection_within_latency_bounds(
         .chain(raw_data_rows.iter().map(|&(_, coefficient, _)| coefficient))
         .fold(0.0_f64, |largest, cost| largest.max(cost.abs()));
     let scale = objective_scale(largest);
-    let latency_rows = match latency {
+    let (latency_rows, latency_goal) = match latency {
         Some(model) => latency_bound_rows(inputs, &model, &variables, &kept, &mut problem),
-        None => Vec::new(),
+        None => Default::default(),
     };
+    let minimizes_cost = latency.is_none_or(|model| model.minimizes_cost());
     let constraints: Vec<Constraint> = [
         structure_constraints(inputs, &variables, &components),
         latency_rows,
@@ -846,6 +853,10 @@ pub(crate) fn solve_selection_within_latency_bounds(
                 .map(|&r| Expression::from(r)),
         )
         .sum();
+    let objective = match minimizes_cost {
+        true => objective,
+        false => latency_goal,
+    };
     let variable_count = problem.len();
     let column_of = column_of(&problem);
     let constraint_count = constraints.len();
@@ -966,7 +977,10 @@ pub(crate) fn solve_selection_within_latency_bounds(
             .collect(),
         retention_ms,
         cost_per_second_without_request_overhead,
-        milp_optimum_per_second: Some(optimum_per_second),
+        execution_positions: selected,
+        edge_positions: selected_edges,
+        answering_positions: answering,
+        milp_optimum_per_second: minimizes_cost.then_some(optimum_per_second),
         upper_bound_per_second,
         lp_bound_per_second,
         variable_count,

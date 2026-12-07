@@ -63,8 +63,8 @@ pub use installable::{
 // `InstallablePlan`, so it depends on this crate and `asap-executor` alone.
 pub use asap_cost::{
     ClusterLimits, ClusterObjective, CostInputs, CostModel, DataPlaneExecution,
-    MeasuredOperationCosts, NodeCostSource, OperatorCost, OperatorKind, RecommendedThreads,
-    RefreshIoWait, ResourceSpeed, ResourceUnitCost, RoleThreads,
+    ExceededLatencyTarget, LatencyTarget, MeasuredOperationCosts, NodeCostSource, OperatorCost,
+    OperatorKind, RecommendedThreads, RefreshIoWait, ResourceSpeed, ResourceUnitCost, RoleThreads,
 };
 pub use asap_frontend_sql::SqlCatalog;
 pub use asap_stage3_plan_selection::{
