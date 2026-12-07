@@ -154,6 +154,7 @@ pub mod planning {
             },
             sources,
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         }
     }
 

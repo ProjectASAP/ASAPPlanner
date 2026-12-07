@@ -31,7 +31,7 @@ use asap_planner_cli::planning_stages::{lower_promql_roots, run_planning_stages_
 use serde_json::{json, Value};
 
 use crate::lowest_mean_latency_common::{
-    cost_inputs, every, max_min_table, over_m, planned, planned_with, usage_over_time, Planned,
+    cost_inputs, every, max_min_table, over_m, planned_with, usage_over_time, Planned,
 };
 
 /// Relative tolerance of every bound comparison (the solver's).
@@ -107,10 +107,32 @@ fn alternative(query: &str, choice: &str, fraction: f64, max_latency_ms: Option<
     entry
 }
 
+/// No wider window levels or covers: each query then has one chain plan,
+/// so the combinations are every plan's latencies, the least included.
+fn single_level() -> Vec<Value> {
+    vec![
+        json!({"operator": "SummaryMergeWindows"}),
+        json!({"operator": "TimeRangeCover"}),
+    ]
+}
+
+/// Plan `workload` free to choose a scan or a chain per query.
+async fn planned(
+    workload: &asap_planner::PlanningWorkload,
+    cost_inputs: &Value,
+) -> Result<Planned, String> {
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: true,
+        excluded_candidates: serde_json::from_value(Value::Array(single_level())).unwrap(),
+        ..Default::default()
+    };
+    planned_with(workload, cost_inputs, &capabilities).await
+}
+
 /// The exclusions forcing each query (`MAX` or `MIN`, by `measures`) onto a
 /// chain (`true`) or a query-time scan (`false`), as `group_latency.rs`.
 fn forcing(measures: &[&str], on_chain: &[bool]) -> DeploymentCapabilities {
-    let mut excluded = Vec::new();
+    let mut excluded = single_level();
     for (&measure, &chain) in measures.iter().zip(on_chain) {
         let exact = if measure == "max" { "Max" } else { "Min" };
         if chain {
@@ -286,6 +308,13 @@ impl Combination {
     }
 }
 
+/// A latency target: query `q`'s or group `g`'s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Target {
+    Query(usize),
+    Group(usize),
+}
+
 /// The bounds a workload states, as the oracle checks them. Worst-case:
 /// a group or a round is checked in each scenario of its queries (every
 /// query that is no alternative, with one alternative of each exclusive
@@ -390,6 +419,121 @@ impl Bounds {
         per_query && groups && rounds
     }
 
+    /// Each target: its identity, `b_i`, and whether it is a group.
+    fn targets(&self) -> Vec<(Target, f64)> {
+        let queries = self
+            .max_latency_ms
+            .iter()
+            .enumerate()
+            .filter_map(|(q, bound)| bound.map(|bound| (Target::Query(q), bound)));
+        let groups = self
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(g, (_, bound))| (Target::Group(g), *bound));
+        queries.chain(groups).collect()
+    }
+
+    /// `v_i(c)`: a query's latency; the least `L` a group's linear row
+    /// allows, `(W + P CP) / (P - B)`, over its scenarios (`CP` alone
+    /// without a core count).
+    fn value(&self, target: Target, c: &Combination) -> f64 {
+        let Target::Group(g) = target else {
+            let Target::Query(q) = target else {
+                unreachable!()
+            };
+            return c.latency_ms[q];
+        };
+        self.scenarios(&self.groups[g].0)
+            .iter()
+            .map(|scenario| {
+                let cp = c.critical_path_ms(scenario, &self.dependencies);
+                match self.cpu_cores {
+                    None => cp,
+                    Some(p) => {
+                        let p = f64::from(p);
+                        (c.work_ms(scenario) + p * cp) / (p - c.background_cores)
+                    }
+                }
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// `e_i(c)`: how far `c` is over `limit`, relative to it; a group's
+    /// as its linear row's violation over `P L`.
+    fn excess(&self, target: Target, limit: f64, c: &Combination) -> f64 {
+        let over = (self.value(target, c) / limit - 1.0).max(0.0);
+        match (target, self.cpu_cores) {
+            (Target::Group(_), Some(p)) => over * (1.0 - c.background_cores / f64::from(p)),
+            _ => over,
+        }
+    }
+
+    /// The predicted latency reported of `target` under `c`: a group's is
+    /// Graham's bound itself, not the linear row's.
+    fn predicted(&self, target: Target, c: &Combination) -> f64 {
+        match target {
+            Target::Query(q) => c.latency_ms[q],
+            Target::Group(g) => self
+                .scenarios(&self.groups[g].0)
+                .iter()
+                .map(|s| c.graham_ms(s, &self.dependencies, self.cpu_cores))
+                .fold(0.0, f64::max),
+        }
+    }
+
+    /// The targets `c` is over, with each target and predicted latency.
+    fn exceeded(&self, c: &Combination) -> Vec<(Target, f64, f64)> {
+        self.targets()
+            .into_iter()
+            .map(|(target, bound)| (target, bound, self.predicted(target, c)))
+            .filter(|&(_, bound, predicted)| !Self::within(predicted, bound))
+            .collect()
+    }
+
+    /// The oracle of best effort (test plan, section 11.2), by
+    /// enumeration; `None` when no combination fits the rounds.
+    fn best_effort<'c>(&self, all: &'c [Combination]) -> Option<&'c Combination> {
+        let rounds_only = Bounds {
+            max_latency_ms: Vec::new(),
+            groups: Vec::new(),
+            ..self.clone()
+        };
+        let fitting: Vec<&Combination> = all.iter().filter(|c| rounds_only.feasible(c)).collect();
+        // (target, L_i, unmeetable)
+        let limits: Vec<(Target, f64, bool)> = self
+            .targets()
+            .into_iter()
+            .map(|(target, bound)| {
+                let least = fitting
+                    .iter()
+                    .map(|c| self.value(target, c))
+                    .fold(f64::INFINITY, f64::min);
+                let unmeetable = !Self::within(least, bound);
+                (target, if unmeetable { least } else { bound }, unmeetable)
+            })
+            .collect();
+        let total = |c: &Combination, of_unmeetable: bool| -> f64 {
+            let sum: f64 = limits
+                .iter()
+                .filter(|(_, _, unmeetable)| *unmeetable == of_unmeetable)
+                .map(|&(target, limit, _)| self.excess(target, limit, c))
+                .sum();
+            // Within the solver's tolerance: no excess.
+            if sum <= 10.0 * TOLERANCE {
+                0.0
+            } else {
+                sum
+            }
+        };
+        fitting.into_iter().min_by(|a, b| {
+            total(a, false)
+                .total_cmp(&total(b, false))
+                .then(total(a, true).total_cmp(&total(b, true)))
+                .then(a.cost_per_second.total_cmp(&b.cost_per_second))
+        })
+    }
+
     /// The oracle: the cheapest combination meeting every bound.
     fn cheapest<'c>(&self, all: &'c [Combination]) -> Option<&'c Combination> {
         all.iter()
@@ -462,39 +606,73 @@ fn sweep(values: &[f64]) -> Vec<f64> {
     bounds
 }
 
+/// The report's exceeded latency targets.
+fn exceeded_of(planned: &Planned) -> Vec<(Target, f64, f64)> {
+    planned.report["exceeded_latency_targets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            let index = |kind: &str| entry["target"][kind].as_u64().map(|i| i as usize);
+            let target = match (index("query"), index("group")) {
+                (Some(q), None) => Target::Query(q),
+                (None, Some(g)) => Target::Group(g),
+                _ => panic!("a target names a query or a group: {entry}"),
+            };
+            (
+                target,
+                entry["max_latency_ms"].as_f64().unwrap(),
+                entry["predicted_latency_ms"].as_f64().unwrap(),
+            )
+        })
+        .collect()
+}
+
 /// Check one planner result against the oracle: the oracle's combination
-/// is selected and meets every bound by its own report, or, when the
-/// oracle has none, planning fails naming `cause`.
+/// is selected and the report marks exactly the targets it is over, or,
+/// when no combination fits the rounds, planning fails naming
+/// `LatencyOverRepeatInterval`.
 fn assert_matches_oracle(
     label: &str,
     selected: Result<Planned, String>,
     bounds: &Bounds,
     all: &[Combination],
-    cause: &str,
 ) {
     let query_count = bounds.choice.len();
-    match bounds.cheapest(all) {
-        Some(expected) => {
-            let selected = selected.unwrap_or_else(|error| panic!("{label}: {error}"));
-            assert_eq!(
-                on_chain_of(&selected, query_count),
-                expected.on_chain,
-                "{label}: oracle {expected:?}"
-            );
-            let own = Combination::of(&selected, expected.on_chain.clone(), query_count);
-            assert!(
-                bounds.feasible(&own),
-                "{label}: the selected plan breaks a bound by its own report: {own:?}"
-            );
+    let Some(expected) = bounds.best_effort(all) else {
+        let error = selected.err().unwrap_or_else(|| {
+            panic!("{label}: no combination fits the rounds, the planner returned a plan")
+        });
+        assert!(
+            error.contains("LatencyOverRepeatInterval"),
+            "{label}: {error}"
+        );
+        return;
+    };
+    let selected = selected.unwrap_or_else(|error| panic!("{label}: {error}"));
+    assert_eq!(
+        on_chain_of(&selected, query_count),
+        expected.on_chain,
+        "{label}: oracle {expected:?}"
+    );
+    // The hard rule and best effort agree whenever every bound can be met.
+    if let Some(cheapest) = bounds.cheapest(all) {
+        if bounds
+            .targets()
+            .iter()
+            .all(|&(t, b)| Bounds::within(bounds.value(t, cheapest), b))
+        {
+            assert_eq!(cheapest.on_chain, expected.on_chain, "{label}");
         }
-        None => {
-            let error = selected.err().unwrap_or_else(|| {
-                panic!(
-                    "{label}: the oracle has no plan within the bounds, the planner returned one"
-                )
-            });
-            assert!(error.contains(cause), "{label}: {error}");
-        }
+    }
+    let (marked, over) = (exceeded_of(&selected), bounds.exceeded(expected));
+    assert_eq!(marked.len(), over.len(), "{label}: {marked:?} vs {over:?}");
+    for (m, o) in marked.iter().zip(&over) {
+        assert_eq!((m.0, m.1), (o.0, o.1), "{label}");
+        assert!(
+            (m.2 - o.2).abs() <= 1e-3 * o.2,
+            "{label}: {marked:?} vs {over:?}"
+        );
     }
 }
 
@@ -601,8 +779,8 @@ async fn single_max() -> (Value, Vec<Combination>) {
 
 /// L1. Cost model 1 keeps each query's query-time latency within its
 /// `max_latency_ms`: for a bound above both plans, between them and below
-/// both, the plan is the oracle's cheapest within the bound, and planning
-/// fails naming `LatencyBoundExceeded` when no plan is.
+/// both, the plan is the oracle's cheapest within the bound, and the
+/// least-latency plan, marked, when no plan is.
 #[tokio::test]
 async fn l1_cost_model_1_respects_max_latency_ms() {
     let (settings, all) = single_max().await;
@@ -622,35 +800,30 @@ async fn l1_cost_model_1_respects_max_latency_ms() {
         };
         assert_matches_oracle(
             &format!("max_latency_ms {bound}"),
-            planned(&workload, &settings, true).await,
+            planned(&workload, &settings).await,
             &bounds,
             &all,
-            "LatencyBoundExceeded",
         );
     }
 }
 
-/// L2. A bound no plan meets is an error naming the query's latency bound,
-/// not a plan over it.
+/// L2. A bound no plan meets is best effort: the least-latency plan, not
+/// the cheapest, and the report marks the query's target with the
+/// predicted latency.
 #[tokio::test]
-async fn l2_no_plan_within_the_bound_is_an_error() {
+async fn l2_an_unmeetable_bound_gets_the_least_latency_and_is_marked() {
     let (settings, all) = single_max().await;
-    let least = all
-        .iter()
-        .map(|c| c.latency_ms[0])
-        .fold(f64::INFINITY, f64::min);
-    let workload = workload(
-        vec![every(MAX, 10_000, Some(least * 0.5))],
-        json!([]),
-        &[],
-        0,
-    )
-    .unwrap();
-    let error = planned(&workload, &settings, true)
+    let least = all[1].latency_ms[0];
+    let bound = least * 0.5;
+    let workload = workload(vec![every(MAX, 10_000, Some(bound))], json!([]), &[], 0).unwrap();
+    let selected = planned(&workload, &settings)
         .await
-        .err()
-        .expect("no plan within half the least latency");
-    assert!(error.contains("LatencyBoundExceeded"), "{error}");
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(selected.query_reads_a_view(0), "the faster chain");
+    let marked = exceeded_of(&selected);
+    assert_eq!(marked.len(), 1, "{marked:?}");
+    assert_eq!((marked[0].0, marked[0].1), (Target::Query(0), bound));
+    assert!((marked[0].2 - least).abs() <= 1e-6 * least, "{marked:?}");
 }
 
 /// L3. A bound every plan meets changes nothing: the plan and its cost are
@@ -663,7 +836,6 @@ async fn l3_a_loose_bound_changes_nothing() {
     let free = planned(
         &workload(vec![every(MAX, 10_000, None)], json!([]), &[], 0).unwrap(),
         &settings,
-        true,
     )
     .await
     .unwrap();
@@ -676,7 +848,6 @@ async fn l3_a_loose_bound_changes_nothing() {
         )
         .unwrap(),
         &settings,
-        true,
     )
     .await
     .unwrap();
@@ -698,7 +869,7 @@ async fn l4_the_freshness_wait_is_not_bounded() {
     let scan = &all[0];
     let bound = (chain.latency_ms[0] + scan.latency_ms[0]) / 2.0;
     let workload = workload(vec![every(MAX, 10_000, Some(bound))], json!([]), &[], 0).unwrap();
-    let selected = planned(&workload, &settings, true)
+    let selected = planned(&workload, &settings)
         .await
         .unwrap_or_else(|error| panic!("{error}"));
     assert!(
@@ -756,8 +927,8 @@ async fn l6_an_optional_query_has_no_latency_bound() {
         )
         .unwrap()
     };
-    let free = planned(&with_bound(None), &settings, true).await.unwrap();
-    let bounded = planned(&with_bound(Some(1e-6)), &settings, true)
+    let free = planned(&with_bound(None), &settings).await.unwrap();
+    let bounded = planned(&with_bound(Some(1e-6)), &settings)
         .await
         .unwrap_or_else(|error| panic!("the optional query's bound is not enforced: {error}"));
     assert_eq!(free.plan.dag, bounded.plan.dag);
@@ -782,7 +953,7 @@ async fn l7_an_alternatives_bound_ignores_its_fraction() {
     assert!(chained < scanned, "instance ({all:?})");
     let bound = (scanned + chained) / 2.0;
     let workload = workload(alternatives(Some(bound)), json!([]), &[], 0).unwrap();
-    let selected = planned(&workload, &settings, true)
+    let selected = planned(&workload, &settings)
         .await
         .unwrap_or_else(|error| panic!("{error}"));
     assert!(selected.query_reads_a_view(0), "q0 on its chain");
@@ -817,7 +988,7 @@ async fn check_group(
         dependencies,
         0,
     ) {
-        Ok(workload) => planned(&workload, &with_cores(table.to_vec(), cpu_cores), true).await,
+        Ok(workload) => planned(&workload, &with_cores(table.to_vec(), cpu_cores)).await,
         Err(error) => Err(error),
     };
     let bounds = Bounds {
@@ -834,7 +1005,6 @@ async fn check_group(
         selected,
         &bounds,
         all,
-        "LatencyBoundExceeded",
     );
 }
 
@@ -1052,7 +1222,7 @@ async fn g6_alternatives_count_at_the_slowest_alternative() {
             &[],
             0,
         ) {
-            Ok(workload) => planned(&workload, &with_cores(table.clone(), Some(1)), true).await,
+            Ok(workload) => planned(&workload, &with_cores(table.clone(), Some(1))).await,
             Err(error) => Err(error),
         };
         assert_matches_oracle(
@@ -1060,7 +1230,6 @@ async fn g6_alternatives_count_at_the_slowest_alternative() {
             selected,
             &bounds_for(bound),
             &all,
-            "LatencyBoundExceeded",
         );
     }
 }
@@ -1092,7 +1261,7 @@ async fn g7_a_dependent_counts_in_full_whatever_its_rate() {
             &dependencies,
             0,
         ) {
-            Ok(workload) => planned(&workload, &with_cores(table.clone(), Some(2)), true).await,
+            Ok(workload) => planned(&workload, &with_cores(table.clone(), Some(2))).await,
             Err(error) => Err(error),
         };
         let bounds = Bounds {
@@ -1109,7 +1278,6 @@ async fn g7_a_dependent_counts_in_full_whatever_its_rate() {
             selected,
             &bounds,
             &all,
-            "LatencyBoundExceeded",
         );
     }
 }
@@ -1155,10 +1323,9 @@ async fn r1_every_round_fits_its_interval() {
     for cores in core_counts {
         assert_matches_oracle(
             &format!("{cores} cores"),
-            planned(&workload, &with_cores(table.clone(), Some(cores)), true).await,
+            planned(&workload, &with_cores(table.clone(), Some(cores))).await,
             &bounds_for(cores),
             &all,
-            "LatencyOverRepeatInterval",
         );
     }
 }
@@ -1207,12 +1374,207 @@ async fn r2_coinciding_ticks_add_their_rounds_work() {
     for cores in [1, 2, 3, 4] {
         assert_matches_oracle(
             &format!("{cores} cores"),
-            planned(&workload, &with_cores(table.clone(), Some(cores)), true).await,
+            planned(&workload, &with_cores(table.clone(), Some(cores))).await,
             &bounds_for(cores),
             &all,
-            "LatencyOverRepeatInterval",
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Best effort: targets that cannot all be met
+// ---------------------------------------------------------------------------
+
+/// The conflict instance: both scans share one 30 ms read, and a chain
+/// answers in about 25 ms (each merged state dear), so a query is faster
+/// on its chain but the two together are faster on the shared scan.
+async fn conflict() -> (Vec<Value>, Vec<Combination>) {
+    let mut table = table(100.0, 1_000_000.0, 0.0);
+    for entry in &mut table {
+        if entry["operator"] == "SummaryMerge" {
+            entry["ns_per_unit"] = json!(720.0);
+        }
+        // Distinct costs for q0's and q1's chains.
+        if entry["operator"] == "SummaryTumblingWindowChain"
+            && entry["phase"] == "ingestion_time"
+            && entry["exact"] == "Min"
+        {
+            entry["ns_per_state_emitted"] = json!(1_100_000.0);
+        }
+    }
+    let all = combinations(&[MAX, MIN], &cost_model_1(table.clone(), json!({}))).await;
+    (table, all)
+}
+
+/// Bounds of the conflict instance: q0's and the group's, on one core.
+fn conflict_bounds(q0: Option<f64>, group: f64) -> Bounds {
+    Bounds {
+        max_latency_ms: vec![q0, None],
+        groups: vec![(vec![0, 1], group)],
+        choice: vec![None, None],
+        cpu_cores: Some(1),
+        interval_ms: 10_000.0,
+        ..Bounds::default()
+    }
+}
+
+async fn plan_conflict(table: &[Value], bounds: &Bounds) -> Result<Planned, String> {
+    let workload = workload(
+        vec![
+            every(MAX, 10_000, bounds.max_latency_ms[0]),
+            every(MIN, 10_000, None),
+        ],
+        json!([{"query_indices": [0, 1], "max_latency_ms": bounds.groups[0].1}]),
+        &[],
+        0,
+    )
+    .unwrap();
+    planned(&workload, &with_cores(table.to_vec(), Some(1))).await
+}
+
+/// The least value of `target` over `all`.
+fn least(bounds: &Bounds, target: Target, all: &[Combination]) -> f64 {
+    all.iter()
+        .map(|c| bounds.value(target, c))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// B1. An unmeetable bound loosens no other: q0's is half its least, q1's
+/// is met only on its chain; both read chains and only q0 is marked.
+#[tokio::test]
+async fn b1_an_unmeetable_bound_loosens_no_other() {
+    let (table, all) = max_and_min(1_000_000.0, 3_333.0).await;
+    let (scans, chains) = (&all[0], &all[3]);
+    let bounds = Bounds {
+        max_latency_ms: vec![
+            Some(chains.latency_ms[0] * 0.5),
+            Some((chains.latency_ms[1] + scans.latency_ms[1]) / 2.0),
+        ],
+        choice: vec![None, None],
+        interval_ms: 10_000.0,
+        ..Bounds::default()
+    };
+    let workload = workload(
+        vec![
+            every(MAX, 10_000, bounds.max_latency_ms[0]),
+            every(MIN, 10_000, bounds.max_latency_ms[1]),
+        ],
+        json!([]),
+        &[],
+        0,
+    )
+    .unwrap();
+    let selected = planned(&workload, &cost_model_1(table, json!({}))).await;
+    assert_eq!(bounds.best_effort(&all).unwrap().on_chain, [true, true]);
+    assert_eq!(bounds.exceeded(chains).len(), 1);
+    assert_matches_oracle("one unmeetable", selected, &bounds, &all);
+}
+
+/// B2. Two targets each meetable alone, not together: q0's needs its
+/// chain, the group's the shared scan. The plan has the least relative
+/// excess, whichever side that falls on as q0's bound tightens.
+#[tokio::test]
+async fn b2_a_joint_conflict_takes_the_least_relative_excess() {
+    let (table, all) = conflict().await;
+    let (scan, chain) = (all[0].latency_ms[0], all[1].latency_ms[0]);
+    let group = {
+        let of = |c: &Combination| conflict_bounds(None, 1.0).value(Target::Group(0), c);
+        let others = all[1..].iter().map(of).fold(f64::INFINITY, f64::min);
+        assert!(of(&all[0]) < others, "instance: the shared scan ({all:?})");
+        of(&all[0]) * 0.9 + others * 0.1
+    };
+    let mut chosen = BTreeSet::new();
+    for share in [0.02, 0.98] {
+        let q0 = chain + share * (scan - chain);
+        let bounds = conflict_bounds(Some(q0), group);
+        assert!(bounds.cheapest(&all).is_none(), "instance: a conflict");
+        for (target, bound) in bounds.targets() {
+            assert!(least(&bounds, target, &all) < bound, "instance: {target:?}");
+        }
+        chosen.insert(bounds.best_effort(&all).unwrap().on_chain.clone());
+        let selected = plan_conflict(&table, &bounds).await;
+        assert_matches_oracle(&format!("q0 within {q0} ms"), selected, &bounds, &all);
+    }
+    assert_eq!(chosen.len(), 2, "instance: both sides are taken ({all:?})");
+}
+
+/// B3. The order the queries are listed in does not matter: B2 with `min`
+/// first selects the same plan and marks the same targets.
+#[tokio::test]
+async fn b3_the_query_order_does_not_matter() {
+    let (table, all) = conflict().await;
+    let (scan, chain) = (all[0].latency_ms[0], all[1].latency_ms[0]);
+    let group = conflict_bounds(None, 1.0).value(Target::Group(0), &all[0]) * 1.01;
+    for share in [0.02, 0.98] {
+        let q0 = chain + share * (scan - chain);
+        let bounds = conflict_bounds(Some(q0), group);
+        let forward = plan_conflict(&table, &bounds).await.unwrap();
+        let reversed = workload(
+            vec![every(MIN, 10_000, None), every(MAX, 10_000, Some(q0))],
+            json!([{"query_indices": [1, 0], "max_latency_ms": group}]),
+            &[],
+            0,
+        )
+        .unwrap();
+        let backward = planned(&reversed, &with_cores(table.clone(), Some(1)))
+            .await
+            .unwrap();
+        let mut reads = on_chain_of(&backward, 2);
+        reads.reverse();
+        assert_eq!(on_chain_of(&forward, 2), reads, "q0 within {q0} ms");
+        let marks = |planned: &Planned, max: usize| -> Vec<(bool, f64)> {
+            exceeded_of(planned)
+                .into_iter()
+                .map(|(target, bound, _)| (target == Target::Query(max), bound))
+                .collect()
+        };
+        assert_eq!(marks(&forward, 0), marks(&backward, 1), "q0 within {q0} ms");
+        assert!(!marks(&forward, 0).is_empty());
+    }
+}
+
+/// B4. Rounds are not best effort: where no plan fits the interval, an
+/// unmeetable latency bound beside them does not turn the error into a
+/// plan.
+#[tokio::test]
+async fn b4_rounds_that_cannot_fit_stay_an_error() {
+    let table = table(40_000.0, 20_000_000.0, 3_333.0);
+    let workload = workload(
+        vec![every(MAX, 10_000, Some(1e-3)), every(MIN, 10_000, None)],
+        json!([]),
+        &[],
+        0,
+    )
+    .unwrap();
+    let error = planned(&workload, &with_cores(table, Some(1)))
+        .await
+        .err()
+        .expect("12 s of work does not fit 10 s on one core");
+    assert!(error.contains("LatencyOverRepeatInterval"), "{error}");
+}
+
+/// B5. A meetable target holds even against an unmeetable one's relaxed
+/// bound: the group's least is the shared scan, q0's bound needs its
+/// chain, so q0 reads its chain and only the group is marked. One total of
+/// excesses would take the shared scan and miss both.
+#[tokio::test]
+async fn b5_a_meetable_target_holds_against_an_unmeetable_one() {
+    let (table, all) = conflict().await;
+    let (scan, chain) = (all[0].latency_ms[0], all[1].latency_ms[0]);
+    let least_group = conflict_bounds(None, 1.0).value(Target::Group(0), &all[0]);
+    let q0 = chain + 0.98 * (scan - chain);
+    let bounds = conflict_bounds(Some(q0), least_group * 0.5);
+    let expected = bounds.best_effort(&all).unwrap();
+    assert!(expected.on_chain[0], "instance: q0 on its chain");
+    let total = |c: &Combination| {
+        bounds.excess(Target::Query(0), q0, c) + bounds.excess(Target::Group(0), least_group, c)
+    };
+    assert!(
+        total(&all[0]) < total(expected),
+        "instance: one total would take the shared scan ({all:?})"
+    );
+    let selected = plan_conflict(&table, &bounds).await;
+    assert_matches_oracle("group unmeetable", selected, &bounds, &all);
 }
 
 // ---------------------------------------------------------------------------
@@ -1232,7 +1594,7 @@ async fn x1_without_bounds_the_plan_is_the_cheapest() {
         0,
     )
     .unwrap();
-    let selected = planned(&workload, &cost_model_1(table, json!({})), true)
+    let selected = planned(&workload, &cost_model_1(table, json!({})))
         .await
         .unwrap();
     let cheapest = all

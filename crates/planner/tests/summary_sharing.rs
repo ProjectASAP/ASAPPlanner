@@ -117,6 +117,7 @@ async fn plan_sql(queries: &[&str]) -> PlanOutput {
             )]
             .into(),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         }),
     };
     let catalog = SqlCatalog::new().with_table(

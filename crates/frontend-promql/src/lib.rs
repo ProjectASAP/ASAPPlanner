@@ -158,6 +158,7 @@ mod tests {
                 ]
                 .into(),
                 heaviest_value_placeholders: Vec::new(),
+                expected_binding_sizes: Vec::new(),
             }),
         }
     }
@@ -313,6 +314,7 @@ mod tests {
             ]
             .into(),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         };
         let warnings = |query: &str| metric_type_warnings(query, &data).unwrap();
         assert_eq!(
@@ -354,6 +356,7 @@ mod tests {
             ]
             .into(),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         };
         let warnings = |query: &str| metric_type_warnings(query, &data).unwrap();
         assert_eq!(
