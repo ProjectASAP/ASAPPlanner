@@ -569,7 +569,14 @@ pub fn plan_cost(
     );
     // A query-time reader's time reading windows from disk, per run: in the
     // work each query's latency counts per run of its steps (not its CPU).
-    let mut latency_work_ms = work_ms.clone();
+    // An operator split over threads takes less time than its CPU.
+    let mut latency_work_ms: HashMap<PhysicalASAPNodeId, f64> = work_ms
+        .iter()
+        .map(|(&id, &ms)| {
+            let table = &settings.measured_operation_costs;
+            (id, ms / table.query_time_speedup(per_node[&id].operator))
+        })
+        .collect();
     for (&reader, &ms) in &reads_from_disk.ms_per_run_by_reader {
         if let Some(work) = latency_work_ms.get_mut(&reader) {
             *work += ms;

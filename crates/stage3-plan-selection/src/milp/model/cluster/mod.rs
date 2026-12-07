@@ -637,6 +637,9 @@ pub(crate) fn solve_cluster_selection(
             .map(|&(_, execution)| executions[execution])
             .collect(),
         retention_ms,
+        execution_positions: last.selected.clone(),
+        edge_positions: last.edges.clone(),
+        answering_positions: last.answering.clone(),
         cost_per_second_without_request_overhead: 0.0,
         milp_optimum_per_second: None,
         upper_bound_per_second: None,

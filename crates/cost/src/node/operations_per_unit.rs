@@ -58,12 +58,15 @@
 )]
 
 use asap_types::ir::operator::AggIntent;
+use asap_types::ir::scalar::{CompareOpKind, ScalarValue};
 use asap_types::ir::schema::FieldDataType;
 use asap_types::ir::ScalarExpr;
 use asap_types::summary_type::{
     ExactKind, SamplingKind, SamplingParams, SketchParams, StatModelKind, StatModelParams,
     WaveletKind, WaveletParams,
 };
+
+use asap_types::workload::DataWorkload;
 
 use crate::node::cost_terms::{CostConstant, NodeCostTerms};
 use crate::node::state_bytes::StateInputRows;
@@ -99,12 +102,13 @@ pub(crate) const FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE: f64 = 2.4;
 /// `host IN (10 values)` costs 1 + 10 x 2.4 = 25 per row.
 pub(crate) fn filter_terms_per_row<'e, C: 'e, Col: 'e>(
     predicates: impl IntoIterator<Item = &'e ScalarExpr<C, Col>>,
+    data: &DataWorkload,
 ) -> NodeCostTerms {
     let mut predicates = predicates.into_iter().peekable();
     if predicates.peek().is_none() {
         return NodeCostTerms::default();
     }
-    let values: f64 = predicates.map(compared_values).sum();
+    let values: f64 = predicates.map(|p| compared_values(p, data)).sum();
     let terms = NodeCostTerms::of(CostConstant::FilterOperationsPerRow, 1.0);
     match values > 0.0 {
         true => terms.plus(CostConstant::FilterOperationsPerRowPerComparedValue, values),
@@ -112,22 +116,50 @@ pub(crate) fn filter_terms_per_row<'e, C: 'e, Col: 'e>(
     }
 }
 
+/// The literal `expression` is, if one.
+fn literal<C, Col>(expression: &ScalarExpr<C, Col>) -> Option<&ScalarValue> {
+    match expression {
+        ScalarExpr::Literal(value) => Some(value),
+        _ => None,
+    }
+}
+
 /// The values a row is compared with evaluating `predicate`: an IN-list's
-/// values, one per comparison, null test or subquery membership, summed
+/// expected values ([`DataWorkload::expected_in_list_size`]), one per comparison, null test or subquery membership, summed
 /// over a conjunction or disjunction; a literal, a column or a computed
 /// value compares nothing.
-fn compared_values<C, Col>(predicate: &ScalarExpr<C, Col>) -> f64 {
+fn compared_values<C, Col>(predicate: &ScalarExpr<C, Col>, data: &DataWorkload) -> f64 {
+    // The values `items` list, when each is one literal: an IN-list's, or
+    // an `OR` of equalities'.
+    let expected = |items: Vec<Option<&ScalarValue>>| -> Option<f64> {
+        let values: Vec<&ScalarValue> = items.into_iter().collect::<Option<_>>()?;
+        Some(data.expected_in_list_size(values.into_iter()) as f64)
+    };
     match predicate {
-        ScalarExpr::InList { list, .. } => list.len() as f64,
+        ScalarExpr::InList { list, .. } => {
+            expected(list.iter().map(literal).collect()).unwrap_or(list.len() as f64)
+        }
+        ScalarExpr::BoolOr(items) if !data.expected_binding_sizes.is_empty() => {
+            let equals = |item| match item {
+                &ScalarExpr::Compare {
+                    ref right,
+                    op: CompareOpKind::Eq,
+                    ..
+                } => literal(right),
+                _ => None,
+            };
+            expected(items.iter().map(equals).collect())
+                .unwrap_or_else(|| items.iter().map(|item| compared_values(item, data)).sum())
+        }
         ScalarExpr::Compare { .. }
         | ScalarExpr::IsNull(_)
         | ScalarExpr::IsNotNull(_)
         | ScalarExpr::InSubquery { .. }
         | ScalarExpr::Exists { .. } => 1.0,
         ScalarExpr::BoolAnd(items) | ScalarExpr::BoolOr(items) => {
-            items.iter().map(compared_values).sum()
+            items.iter().map(|item| compared_values(item, data)).sum()
         }
-        ScalarExpr::Not(inner) => compared_values(inner),
+        ScalarExpr::Not(inner) => compared_values(inner, data),
         ScalarExpr::Column(_)
         | ScalarExpr::Literal(_)
         | ScalarExpr::Negative { .. }

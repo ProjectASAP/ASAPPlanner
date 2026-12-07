@@ -1093,7 +1093,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     columns,
                     &BTreeMap::new(),
                     declared_values,
-                    &data.heaviest_value_placeholders,
+                    data,
                 )
             };
             let kept = share_over(&unchanged_columns);
@@ -1123,7 +1123,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     &producer.output_facts.unchanged_columns,
                     &input_kept_values,
                     declared_values,
-                    &data.heaviest_value_placeholders,
+                    data,
                 ));
             }
         }
@@ -1453,7 +1453,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 .map(|(estimate, terms)| {
                     charged(
                         terms.plus_terms(
-                            &filter_terms_per_row(predicates.iter().map(|p| &p.0))
+                            &filter_terms_per_row(predicates.iter().map(|p| &p.0), data)
                                 .times(read.rows as f64),
                         ),
                         estimate.peak_memory_bytes(),
@@ -1931,7 +1931,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 .map(|(estimate, terms)| {
                     if let NonASAPOp::Filter { pred, .. } = operator {
                         charged(
-                            filter_terms_per_row([&pred.0]).times(input.rows as f64),
+                            filter_terms_per_row([&pred.0], data).times(input.rows as f64),
                             estimate.peak_memory_bytes(),
                             estimate.scan_bytes(),
                         )

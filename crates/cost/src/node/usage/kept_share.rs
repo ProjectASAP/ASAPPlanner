@@ -9,9 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asap_types::ir::properties::selection::{constraint_of, Constraint};
-use asap_types::ir::scalar::ScalarValue;
 use asap_types::ir::schema::Schema;
 use asap_types::ir::ScalarExpr;
+use asap_types::workload::DataWorkload;
 
 /// What the sources declare about one column's values.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,9 +43,9 @@ pub(super) struct KeptShare<'a> {
 /// The share of rows `conjuncts` keep over rows of `input_schema`, whose
 /// `unchanged_columns` hold source columns as they are and whose restricted
 /// columns have `kept_values_per_column` values left; `declared_values`
-/// gives what the sources declare about a column, and
-/// `heaviest_value_placeholders` the values standing for a column's
-/// heaviest ones. Example: `host IN (10 values)` with N = 10,000 keeps 0.001
+/// gives what the sources declare about a column, and `data` the values
+/// standing for a column's heaviest ones and the IN-lists expected to hold
+/// fewer values than they list. Example: `host IN (10 values)` with N = 10,000 keeps 0.001
 /// of the rows (0.299 when they are the heaviest 10 under Zipf(1)); a
 /// second `host IN (5 of them)` above keeps 5 of the 10 left, 0.5.
 pub(super) fn share_of_rows_kept<'a, C>(
@@ -54,7 +54,7 @@ pub(super) fn share_of_rows_kept<'a, C>(
     unchanged_columns: &BTreeSet<&str>,
     kept_values_per_column: &BTreeMap<&'a str, u64>,
     declared_values: impl Fn(&str) -> Option<DeclaredValues>,
-    heaviest_value_placeholders: &[ScalarValue],
+    data: &DataWorkload,
 ) -> KeptShare<'a> {
     let mut kept = kept_values_per_column.clone();
     let mut share = 1.0;
@@ -75,10 +75,10 @@ pub(super) fn share_of_rows_kept<'a, C>(
             continue;
         };
         let before = kept.get(name).copied().unwrap_or(declared.distinct).max(1);
-        let after = (values.len() as u64).min(before);
+        let after = data.expected_in_list_size(values.iter()).min(before);
         let heaviest = values
             .iter()
-            .any(|value| heaviest_value_placeholders.contains(value));
+            .any(|value| data.heaviest_value_placeholders.contains(value));
         let zipf_exponent = declared.zipf_exponent.filter(|_| heaviest);
         share *= share_of_rows_of_values(after, before, zipf_exponent);
         value_share *= share_of_rows_of_values(after, before, None);
