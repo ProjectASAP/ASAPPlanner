@@ -6174,6 +6174,31 @@ fn a_keyed_store_holds_one_series_per_key_value() {
     assert_close(work_ms, 333.0, 1e-9, "one series per host");
 }
 
+/// Raw rows kept at ingestion time cost their arrival, whatever they
+/// retain: 10,000 rows a second at 150 ns each is 1.5 ms per second,
+/// whether the store keeps 10 minutes of them or an hour.
+#[test]
+fn raw_rows_kept_at_ingestion_cost_their_arrival_not_their_retention() {
+    let mut settings = measured_scan(41.0, 0.0);
+    settings.measured_operation_costs.operators[0].phase = None;
+    settings.measured_operation_costs.operators[0].ns_per_unit = 150.0;
+    for retention_ms in [600_000, 3_600_000] {
+        let mut scan = auth_scan(vec![], ExecutionTiming::IngestionTime);
+        scan.lifetime = Lifetime::AcrossEvaluations(StorageMedium::Memory);
+        scan.retention_ms = Some(retention_ms);
+        let data = auth_data_with_series(100_000);
+        let usage =
+            node_resource_usage_and_cost(&scan, &[], (1, 1.0), None, None, &data, &settings)
+                .unwrap();
+        assert_close(
+            usage.cost.cpu_core_seconds_per_second,
+            0.0015,
+            1e-9,
+            "one second of arriving rows",
+        );
+    }
+}
+
 /// K7. An IN-list of 2,000 placeholder hosts expected to hold 10 costs as
 /// one of 10: 6,000 rows of 100 series, 1.116 ms, not 2,000/10,000 of them
 /// (223.2 ms). One whose placeholder has no expected size is costed at its

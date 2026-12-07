@@ -1348,6 +1348,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // The rows a `Scan` reads in one computation (its output keeps those
     // its predicates keep); `None` for any other node.
     let mut scan_rows_read: Option<u64> = None;
+    // The rows a `Scan` passes on in one computation: at ingestion time one
+    // second of them, whatever it retains.
+    let mut scan_rows_passed_on: Option<u64> = None;
     let (out, estimate, detail) = match &node.payload {
         Payload::NonASAP(operator) => match operator {
             NonASAPOp::Scan {
@@ -1401,6 +1404,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 // reads only those series' rows, and keeps the rows all its
                 // predicates keep.
                 let selected_rows = kept_share::rows_kept(rows.max(1), share_kept);
+                scan_rows_passed_on = Some(selected_rows);
                 let read = edge(match ingestion {
                     true => rows.max(1),
                     false => kept_share::rows_kept(
@@ -2464,7 +2468,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // a scan's entry counts the rows it passes on.)
     let units = match &node.payload {
         Payload::NonASAP(NonASAPOp::Scan { .. }) => match ingestion {
-            true => out.rows,
+            true => scan_rows_passed_on.unwrap_or(out.rows),
             false => scan_rows_read.unwrap_or(out.rows),
         },
         Payload::ASAP(ASAPOp::SummaryMerge { .. }) => merged_states(producers)?,
