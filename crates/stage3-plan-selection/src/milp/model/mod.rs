@@ -35,8 +35,8 @@ use super::exact_only::{exact_only_constraints, exact_only_variables};
 use super::graph::Components;
 use super::kept_results::{kept_result_terms, kept_results_quantity, KeptResultVariables};
 use super::retention::{
-    least_retention_ms, resident_window_terms, resident_windows_quantity, retention_constraints,
-    retention_variables, RetentionShare,
+    bounded_retention_without_cost_ms, least_retention_ms, resident_window_terms,
+    resident_windows_quantity, retention_constraints, retention_variables, RetentionShare,
 };
 use super::upper_bound::dearer_than_a_feasible_plan;
 use crate::cost::ExecutionCosts;
@@ -596,6 +596,11 @@ pub(crate) struct SolvedSelection {
     /// The execution answering each of `SelectableExecutions::answering`,
     /// in its order.
     pub(crate) outputs: Vec<Execution>,
+    /// Whether some candidate is costed retaining everything but keeps only
+    /// what its selected readers read
+    /// ([`bounded_retention_without_cost_ms`]): the plan then costs at most
+    /// the optimum.
+    pub(crate) retains_less_than_costed: bool,
     /// The same by position: in `SelectableExecutions::executions`, in
     /// `SelectableExecutions::edges`, and per query output reference.
     pub(crate) execution_positions: Vec<usize>,
@@ -955,8 +960,15 @@ pub(crate) fn solve_selection_for(
         missed_at_default_tolerance = Some(query);
         highs_settings.feasibility_tolerance = Some(LEAST_HIGHS_FEASIBILITY_TOLERANCE);
     };
-    let (cost_per_second_without_request_overhead, retention_ms) =
+    let (cost_per_second_without_request_overhead, mut retention_ms) =
         selection_cost_per_second(inputs, &selected, &selected_edges, &answering);
+    let without_cost = bounded_retention_without_cost_ms(
+        inputs,
+        selected_edges.iter().copied(),
+        answering.iter().copied(),
+    );
+    let retains_less_than_costed = !without_cost.is_empty();
+    retention_ms.extend(without_cost);
     Ok(SolvedSelection {
         executions: selected.iter().map(|&index| executions[index]).collect(),
         edges: selected_edges
@@ -977,6 +989,7 @@ pub(crate) fn solve_selection_for(
             .collect(),
         retention_ms,
         cost_per_second_without_request_overhead,
+        retains_less_than_costed,
         execution_positions: selected,
         edge_positions: selected_edges,
         answering_positions: answering,

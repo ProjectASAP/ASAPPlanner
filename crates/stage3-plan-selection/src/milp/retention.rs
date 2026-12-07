@@ -185,6 +185,43 @@ pub(crate) fn least_retention_ms(
     retention_ms
 }
 
+/// The retention, in ms, of each candidate that retains rows without
+/// $\pi_v$ (some reader
+/// could read it without a bound, so it is costed retaining everything)
+/// whose reads among `edges` and `outputs` are all bounded: what they
+/// read, all it has to keep.
+pub(crate) fn bounded_retention_without_cost_ms(
+    inputs: &SelectionInputs<'_>,
+    edges: impl IntoIterator<Item = usize>,
+    outputs: impl IntoIterator<Item = (QueryId, usize)>,
+) -> HashMap<PhysicalCandidateId, u64> {
+    let costs = inputs.costs;
+    let edges: HashSet<usize> = edges.into_iter().collect();
+    let outputs: HashSet<(QueryId, usize)> = outputs.into_iter().collect();
+    let mut retention_ms: HashMap<PhysicalCandidateId, Option<u64>> = HashMap::new();
+    for (index, reader, need_ms) in inputs
+        .selectable
+        .reads_back(&costs.retention_need_ms_per_edge)
+    {
+        let v = inputs.selectable.executions()[index].candidate;
+        if !costs.newest_output_retention_ms.contains_key(&v)
+            || costs.retention_cost_per_retained_second.contains_key(&v)
+            || !reader.is_selected(index, &edges, &outputs)
+        {
+            continue;
+        }
+        let need_ms = need_ms.map(|need_ms| costs.retention_ms_for_need(v, need_ms));
+        retention_ms
+            .entry(v)
+            .and_modify(|most| *most = most.zip(need_ms).map(|(a, b)| a.max(b)))
+            .or_insert(need_ms);
+    }
+    retention_ms
+        .into_iter()
+        .filter_map(|(v, ms)| Some((v, ms?)))
+        .collect()
+}
+
 /// $r_v$, the windows a view under the data plane's window cache keeps
 /// resident in memory (`docs/design_docs/proposals/cost-terms-from-calibration.md`,
 /// section 1), one per view with a read kept, as the share $s_v = r_v /

@@ -435,7 +435,8 @@ pub fn select_plan(
             let optimum = optimum + request_overhead_cost_per_second;
             let plan_cost = cost.cost_per_second.unwrap_or(f64::NAN);
             assert!(
-                (optimum - plan_cost).abs() <= 1e-6 * plan_cost.abs().max(1e-9),
+                (optimum - plan_cost).abs() <= 1e-6 * plan_cost.abs().max(1e-9)
+                    || (solved.retains_less_than_costed && plan_cost < optimum),
                 "the MILP's optimum {optimum}/s is not plan_cost {plan_cost}/s of the selected plan"
             );
         }
