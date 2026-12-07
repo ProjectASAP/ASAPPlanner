@@ -81,6 +81,7 @@ fn workload_of(queries: &[(&str, u32)], accuracy: AccuracyTarget) -> PlanningWor
                 })
                 .collect(),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         }),
     }
 }
@@ -305,6 +306,7 @@ fn example2() -> (PlanningWorkload, asap_frontend_sql::SqlCatalog) {
             )]
             .into(),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         }),
     };
     let catalog = asap_frontend_sql::SqlCatalog::new().with_table(

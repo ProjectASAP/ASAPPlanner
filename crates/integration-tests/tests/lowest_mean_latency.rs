@@ -562,24 +562,19 @@ fn old_table() -> Vec<Value> {
         .collect()
 }
 
-/// R1. Cost model 1 enforces a query's latency bound on its query-time
-/// latency: a bound tighter than any plan's is an error naming
-/// `LatencyBoundExceeded`, not a plan over it (the old cost inputs, without
-/// any field this work adds, load and plan as before without the bound).
+/// R1. Cost model 1 reads a query's latency bound: one tighter than any
+/// plan's is best effort, marked in the report; without a bound nothing is
+/// marked (old cost inputs, without any field this work adds, still load).
 #[tokio::test]
-async fn r1_cost_model_1_enforces_the_latency_bound() {
-    // Cost inputs as written before this work: no new field.
+async fn r1_cost_model_1_marks_an_unmeetable_latency_bound() {
     let settings = cost_inputs(usage_over_time(), old_table(), json!({}), json!({}));
-    plan(&over_m(vec![max_every_10s(None)], 1000), &settings, true).await;
-    let error = planned(
-        &over_m(vec![max_every_10s(Some(0.001))], 1000),
-        &settings,
-        true,
-    )
-    .await
-    .err()
-    .expect("no plan within 0.001 ms");
-    assert!(error.contains("LatencyBoundExceeded"), "{error}");
+    let free = plan(&over_m(vec![max_every_10s(None)], 1000), &settings, true).await;
+    assert!(free.report["exceeded_latency_targets"].is_null());
+    let bounded = over_m(vec![max_every_10s(Some(0.001))], 1000);
+    let marked = plan(&bounded, &settings, true).await;
+    let targets = &marked.report["exceeded_latency_targets"];
+    assert_eq!(targets[0]["target"], json!({"query": 0}), "{targets}");
+    assert_eq!(targets[0]["max_latency_ms"], json!(0.001), "{targets}");
 }
 
 /// R2. Cost model 2, and cost model 3's other objectives, are still not

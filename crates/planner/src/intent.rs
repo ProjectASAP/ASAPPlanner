@@ -72,6 +72,12 @@ pub struct IntentPlanningOptions {
     /// Trigger rates replacing the text's `WITH RATE`, by query id (a
     /// sensitivity sweep); each in (0, 1], for a query reading a variable.
     pub trigger_rate_overrides: BTreeMap<String, f64>,
+    /// How many values a round is expected to bind to a variable, measured,
+    /// by variable name (without `$`); at least 1. Read where the binder
+    /// declares no `KEYS ~n`, and never above the planner's bound on the
+    /// binder's rows. It is an expected size for cost and latency only: a
+    /// round may bind more.
+    pub binding_size_overrides: BTreeMap<String, u64>,
 }
 
 /// The planned intent: the plan and how to run it in rounds.

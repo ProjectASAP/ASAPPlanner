@@ -6174,6 +6174,42 @@ fn a_keyed_store_holds_one_series_per_key_value() {
     assert_close(work_ms, 333.0, 1e-9, "one series per host");
 }
 
+/// K7. An IN-list of 2,000 placeholder hosts expected to hold 10 costs as
+/// one of 10: 6,000 rows of 100 series, 1.116 ms, not 2,000/10,000 of them
+/// (223.2 ms). One whose placeholder has no expected size is costed at its
+/// length, and an expected size above the length changes nothing.
+#[test]
+fn an_in_list_costs_its_expected_size() {
+    let scan = auth_scan(vec![in_list(HOST, "h", 2_000)], ExecutionTiming::QueryTime);
+    let work = |placeholder: &str, values: u64| {
+        let mut data = auth_data_with_series(100_000);
+        data.expected_binding_sizes = vec![asap_types::workload::ExpectedBindingSize {
+            placeholder: asap_types::ir::scalar::ScalarValue::Utf8(placeholder.into()),
+            values,
+        }];
+        let settings = measured_scan(41.0, 8_700.0);
+        let usage = node_resource_usage_and_cost(
+            &scan,
+            &[],
+            (1, 1.0),
+            Some(600_000),
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap();
+        (
+            usage.output_facts.statistics.rows,
+            usage.work_ms_per_execution,
+        )
+    };
+    let (rows, work_ms) = work("h0", 10);
+    assert_eq!(rows, 6_000);
+    assert_close(work_ms, 1.116, 1e-9, "the expected 10");
+    assert_close(work("other", 10).1, 223.2, 1e-9, "its length");
+    assert_close(work("h0", 5_000).1, 223.2, 1e-9, "at most its length");
+}
+
 /// K4. A table the input does not list keeps today's rule (every label
 /// column selects series), as does no input at all.
 #[test]
