@@ -940,13 +940,10 @@ pub(crate) fn solve_within_latency_targets(
     if let Some(met_all) = met_all {
         return Ok(met_all);
     }
-    // The least total excess over the targets as stated: no plan means the
-    // rounds do not fit (or there is no plan at all), and the targets it
-    // meets can be met.
-    let elastic = limits_at(&|i| (targets[i].1, Some(Excess::Meetable)));
-    let least_excess = Goal::LeastExcess(Excess::Meetable);
-    let closest = match solve(&elastic, unbounded, least_excess, &none_excluded) {
-        Ok(closest) => closest,
+    // The cheapest plan whose rounds fit, whatever its latency: no plan
+    // means the rounds do not fit (or there is no plan at all).
+    let unconstrained = match solve(&[], unbounded, Goal::Cost, &none_excluded) {
+        Ok(unconstrained) => unconstrained,
         Err(SelectionMilpError::Infeasible) => {
             return Err(match solve_selection(selection) {
                 Ok(_) => LatencySelectionError::RoundsDoNotFit,
@@ -956,7 +953,9 @@ pub(crate) fn solve_within_latency_targets(
         Err(error) => return Err(LatencySelectionError::Milp(error)),
     };
     let milp = LatencySelectionError::Milp;
-    let mut found = vec![plan_latency(selection, bounds, &readers, &closest)];
+    // A target some plan found so far meets can be met; any other is
+    // solved for its least.
+    let mut found = vec![plan_latency(selection, bounds, &readers, &unconstrained)];
     // Per target, its least achievable latency when it cannot be met.
     let mut least_achievable: Vec<Option<f64>> = Vec::new();
     for &(target, stated) in &targets {
@@ -1022,10 +1021,8 @@ pub(crate) fn solve_within_latency_targets(
             .sum::<f64>()
             + TOLERANCE
     };
-    let closest = match any_unmeetable {
-        false => closest,
-        true => solve(&over, unbounded, least_excess, &none_excluded).map_err(milp)?,
-    };
+    let least_excess = Goal::LeastExcess(Excess::Meetable);
+    let closest = solve(&over, unbounded, least_excess, &none_excluded).map_err(milp)?;
     let mut most_excess = (Some(excess_of(&closest, Excess::Meetable)), None);
     if any_unmeetable {
         let goal = Goal::LeastExcess(Excess::Unmeetable);
