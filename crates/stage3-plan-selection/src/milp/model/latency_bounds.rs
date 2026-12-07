@@ -29,6 +29,7 @@
 //! is over the bound of every query that may read it is left out
 //! ([`over_every_readers_bound`]).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use good_lp::{constraint, variable, Constraint, Expression, ProblemVariables, Variable};
@@ -936,11 +937,45 @@ pub(crate) fn solve_within_latency_targets(
         .map(|(group, bound)| (LatencyTarget::Group(group), bound.max_latency_ms));
     let targets: Vec<(LatencyTarget, f64)> = queries.chain(groups).collect();
     let none_excluded = vec![false; selection.selectable.executions().len()];
+    let unbounded = (None, None);
     let rounds: Vec<Round> = match bounds.cost_inputs.data_plane_execution.cpu_cores {
         Some(_) => coinciding_clocks(&readers),
         None => Vec::new(),
     };
-    let (mut solve_ms, mut solve_count) = (0, 0);
+    let (solve_ms, solve_count) = (Cell::new(0), Cell::new(0));
+    // One solve under the rows of `held` and `held_rounds`.
+    let solve_under = |held: &[TargetLimit],
+                       held_rounds: &BTreeSet<usize>,
+                       most_excess: (Option<f64>, Option<f64>),
+                       goal: Goal,
+                       excluded: &[bool]| {
+        let held_rounds: Vec<Round> = held_rounds.iter().map(|&r| rounds[r].clone()).collect();
+        let minimizes_cost = matches!(goal, Goal::Cost);
+        // Without a row it is the selection without latency bounds.
+        let no_rows = held.is_empty() && held_rounds.is_empty() && minimizes_cost;
+        let solved = solve_selection_for(
+            selection,
+            report_lp_bound && minimizes_cost,
+            (!no_rows).then_some(LatencyModel {
+                bounds,
+                readers: &readers,
+                excluded,
+                limits: held,
+                rounds: &held_rounds,
+                most_excess,
+                goal,
+            }),
+        )?;
+        solve_ms.set(solve_ms.get() + solved.solve_ms);
+        solve_count.set(solve_count.get() + solved.solve_count);
+        let plan = plan_latency(selection, bounds, &readers, &rounds, &solved);
+        Ok::<_, SelectionMilpError>((solved, plan))
+    };
+    let broken_rounds = |plan: &PlanLatency| -> Vec<usize> {
+        (0..rounds.len())
+            .filter(|&round| !plan.fits(&rounds, round))
+            .collect()
+    };
     // The targets and rounds whose rows a solve needed so far.
     let mut needed_targets: Vec<LatencyTarget> = Vec::new();
     let mut needed_rounds: BTreeSet<usize> = BTreeSet::new();
@@ -957,39 +992,49 @@ pub(crate) fn solve_within_latency_targets(
                 .copied()
                 .filter(|limit| needed_targets.contains(&limit.target))
                 .collect();
-            let held_rounds: Vec<Round> =
-                needed_rounds.iter().map(|&r| rounds[r].clone()).collect();
-            let report_lp_bound = report_lp_bound && matches!(goal, Goal::Cost);
-            // Without a row it is the selection without latency bounds.
-            let no_rows = held.is_empty() && held_rounds.is_empty() && matches!(goal, Goal::Cost);
-            let solved = solve_selection_for(
-                selection,
-                report_lp_bound,
-                (!no_rows).then_some(LatencyModel {
-                    bounds,
-                    readers: &readers,
-                    excluded,
-                    limits: &held,
-                    rounds: &held_rounds,
-                    most_excess,
-                    goal,
-                }),
-            )?;
-            solve_ms += solved.solve_ms;
-            solve_count += solved.solve_count;
-            let plan = plan_latency(selection, bounds, &readers, &rounds, &solved);
+            let (solved, plan) = solve_under(&held, &needed_rounds, most_excess, goal, excluded)?;
             let before = (needed_targets.len(), needed_rounds.len());
             for limit in limits {
-                let over = plan.value(limit.target)
-                    > limit.limit_ms.max(LEAST_LIMIT_MS) * (1.0 + TOLERANCE);
-                if over && !needed_targets.contains(&limit.target) {
+                let most = limit.limit_ms.max(LEAST_LIMIT_MS) * (1.0 + TOLERANCE);
+                if plan.value(limit.target) > most && !needed_targets.contains(&limit.target) {
                     needed_targets.push(limit.target);
                 }
             }
-            needed_rounds.extend((0..rounds.len()).filter(|&round| !plan.fits(&rounds, round)));
+            needed_rounds.extend(broken_rounds(&plan));
             if before == (needed_targets.len(), needed_rounds.len()) {
                 return Ok::<_, SelectionMilpError>(solved);
             }
+        }
+    };
+    // The plan of `target`'s least value (for a group, the next ratio below
+    // `ratio`). The goal leaves the other queries' plans open, so a plan
+    // breaking a round is first completed at the least cost with the value
+    // kept; only when that breaks one too do the rounds' rows join.
+    let least_value = |target: LatencyTarget, ratio: f64| {
+        let goal = Goal::LeastValue { target, ratio };
+        let mut held_rounds = BTreeSet::new();
+        loop {
+            let (_, plan) = solve_under(&[], &held_rounds, unbounded, goal, &none_excluded)?;
+            let broken = broken_rounds(&plan);
+            if broken.is_empty() || broken.iter().all(|round| held_rounds.contains(round)) {
+                return Ok::<_, SelectionMilpError>(plan);
+            }
+            let value = plan.value(target);
+            if value.is_finite() {
+                let kept = TargetLimit {
+                    target,
+                    limit_ms: value * (1.0 + TOLERANCE),
+                    excess: None,
+                };
+                let completed =
+                    solve_under(&[kept], &held_rounds, unbounded, Goal::Cost, &none_excluded);
+                if let Ok((_, completed)) = completed {
+                    if broken_rounds(&completed).is_empty() {
+                        return Ok(completed);
+                    }
+                }
+            }
+            held_rounds.extend(broken);
         }
     };
     // The cheapest plan within `limits`, all hard; `None` without one.
@@ -1025,7 +1070,6 @@ pub(crate) fn solve_within_latency_targets(
             })
             .collect()
     };
-    let unbounded = (None, None);
     let hard = limits_at(&|i| (targets[i].1, None));
     let met_all = cheapest(&hard, &mut |excluded| {
         solve(&hard, unbounded, Goal::Cost, excluded)
@@ -1065,12 +1109,7 @@ pub(crate) fn solve_within_latency_targets(
         // A group's ratio improves strictly until its least (Dinkelbach);
         // a query's latency is linear, so its first solve is its least.
         while least > stated.max(LEAST_LIMIT_MS) * (1.0 + TOLERANCE) {
-            let goal = Goal::LeastValue {
-                target,
-                ratio: least,
-            };
-            let solved = solve(&[], unbounded, goal, &none_excluded).map_err(milp)?;
-            let plan = plan_latency(selection, bounds, &readers, &rounds, &solved);
+            let plan = least_value(target, least).map_err(milp)?;
             let value = plan.value(target);
             found.push(plan);
             let improved = value < least * (1.0 - 1e-9);
@@ -1090,8 +1129,8 @@ pub(crate) fn solve_within_latency_targets(
             solve(&relaxed, unbounded, Goal::Cost, excluded)
         })?;
         if let Some(mut within) = within {
-            within.solved.solve_ms = solve_ms;
-            within.solved.solve_count = solve_count;
+            within.solved.solve_ms = solve_ms.get();
+            within.solved.solve_count = solve_count.get();
             return Ok(within);
         }
     }
@@ -1129,8 +1168,8 @@ pub(crate) fn solve_within_latency_targets(
         most_excess.1 = Some(excess_of(&closest, Excess::Unmeetable));
     }
     let mut solved = solve(&over, most_excess, Goal::Cost, &none_excluded).map_err(milp)?;
-    solved.solve_ms = solve_ms;
-    solved.solve_count = solve_count;
+    solved.solve_ms = solve_ms.get();
+    solved.solve_count = solve_count.get();
     Ok(SolvedWithinTargets { solved, pruned: 0 })
 }
 
