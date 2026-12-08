@@ -265,6 +265,7 @@ mod tests {
                         }],
                         rows_held: Some(1_000_000),
                         zipf_exponent_per_label: BTreeMap::new(),
+                        distinct_series_in_window: None,
                     },
                 )]),
                 heaviest_value_placeholders: Vec::new(),

@@ -2750,12 +2750,22 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         _ if reads_kept_rows => producers.first().map(|producer| producer.output_schema),
         _ => None,
     };
+    // The series rows are spread evenly over: those held, or by the declared
+    // number of distinct ones in a window.
+    let series_used = |source: &str| -> Option<f64> {
+        let declared = data.sources.get(source)?.distinct_series_in_window;
+        let held = series_held(source).map(|series| series as f64);
+        declared
+            .zip(rows_per_ms)
+            .and_then(|(declared, rows_per_ms)| raw_read::evenly_used_series(declared, rows_per_ms))
+            .or(held)
+    };
     let filtered_scan = match &node.payload {
         Payload::NonASAP(NonASAPOp::Scan { source, .. })
             if !ingestion && raw_read_schema.is_none() =>
         {
             filtered_read(table).map(|price| {
-                let series = series_held(source_name(source)).map(|series| series as f64);
+                let series = series_used(source_name(source));
                 // The rows read are those of the series its predicates select.
                 let rows_selected = scan_rows_read.unwrap_or(out.rows) as f64;
                 let share_selected = selected_by_predicate.as_ref().map_or(1.0, |s| s.share);
@@ -2778,7 +2788,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             rows: scan_rows_read.unwrap_or(input.rows),
             rows_per_ms,
             per_second,
-            series,
+            series: sources.first().and_then(|source| series_used(source)),
             label_columns: raw_read::label_columns(schema),
         };
         read.work(&price).map(|work| (price, work))

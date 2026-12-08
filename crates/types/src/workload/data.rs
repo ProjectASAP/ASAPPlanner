@@ -267,6 +267,13 @@ pub struct SourceFacts {
     /// without it every IN-list keeps k/N. Omitted from JSON when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub zipf_exponent_per_label: BTreeMap<String, f64>,
+    /// How many distinct series have a row in a window of a given length, on
+    /// average (default: not declared, and rows are taken as spread evenly over
+    /// the series). Skewed sources have far fewer: 99,805 of 800,000 series in 10
+    /// s, where evenly spread rows would reach 177,000. Series are counted as the
+    /// deployment holds them, one per series key when it declares one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct_series_in_window: Option<DistinctSeriesInWindow>,
     /// How many distinct combinations sets of labels (or columns) take
     /// together, for labels that depend on each other (default: none
     /// declared), e.g. `[{"labels": ["service", "endpoint"],
@@ -311,6 +318,15 @@ impl ValueMagnitudeRange {
     pub fn magnitude_ratio(&self) -> f64 {
         (self.max_abs / self.min_abs).max(1.0)
     }
+}
+
+/// The distinct series with a row in a window of `window_ms`
+/// (`SourceFacts::distinct_series_in_window`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DistinctSeriesInWindow {
+    pub window_ms: u64,
+    pub series: u64,
 }
 
 /// The distinct combinations of values a set of labels (or columns) of one

@@ -3005,6 +3005,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.049806849106240766),
             ],
             dependencies: vec![],
+            store: None,
         },
         ThreeQueries {
             range_minutes: [5, 4, 5],
@@ -3027,6 +3028,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.004347359972642117),
             ],
             dependencies: vec![(0, 1), (1, 2)],
+            store: None,
         },
     ];
     let mut breaches = Vec::new();
