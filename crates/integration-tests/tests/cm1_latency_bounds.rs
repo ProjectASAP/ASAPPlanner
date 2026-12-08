@@ -2208,8 +2208,9 @@ fn breach(bounds: &Bounds, chosen: &Combination, all: &[Combination]) -> Option<
         return Some("a round does not fit".into());
     }
     if let Some(cheapest) = bounds.cheapest(all) {
-        return (cheapest.on_chain != chosen.on_chain)
-            .then(|| format!("{:?} meets every target cheapest", cheapest.on_chain));
+        let (least, cost) = (cheapest.cost_per_second, chosen.cost_per_second);
+        let cheaper = !bounds.feasible(chosen) || cost > least * (1.0 + 1e-6);
+        return cheaper.then(|| format!("{:?} meets every target at {least}", cheapest.on_chain));
     }
     // The summed excess over the targets some plan meets, and over the least
     // of each other one.
@@ -2245,7 +2246,7 @@ fn breach(bounds: &Bounds, chosen: &Combination, all: &[Combination]) -> Option<
         "the targets no plan meets are not at their least"
     } else if of_chosen.0 >= of_best.0
         && of_chosen.1 >= of_best.1
-        && chosen.cost_per_second > best.cost_per_second * (1.0 + 1e-3)
+        && chosen.cost_per_second > best.cost_per_second * (1.0 + 1e-6)
     {
         "a plan as close costs less"
     } else {
@@ -2257,10 +2258,11 @@ fn breach(bounds: &Bounds, chosen: &Combination, all: &[Combination]) -> Option<
     ))
 }
 
-/// `max`, `min` and `sum` over 5 minutes of `m`, with their costs and
-/// targets.
+/// `max`, `min` and `sum` over ranges of `m`, with their costs and targets.
 #[derive(Debug, Clone)]
 struct ThreeQueries {
+    /// Per query, its range, minutes.
+    range_minutes: [u32; 3],
     /// Reading a raw sample at query time, ns.
     scan_ns: f64,
     /// Folding a raw row into `min` or `sum`, beyond `max`'s, ns.
@@ -2277,7 +2279,14 @@ struct ThreeQueries {
 }
 
 impl ThreeQueries {
-    const TEXTS: [&'static str; 3] = [MAX, MIN, "sum_over_time(m[5m])"];
+    fn texts(&self) -> [String; 3] {
+        let [max, min, sum] = self.range_minutes;
+        [
+            format!("max_over_time(m[{max}m])"),
+            format!("min_over_time(m[{min}m])"),
+            format!("sum_over_time(m[{sum}m])"),
+        ]
+    }
 
     /// The cost table: `sum` folds as `min` does.
     fn table(&self) -> Vec<Value> {
@@ -2307,15 +2316,18 @@ impl ThreeQueries {
     }
 
     fn entries(&self) -> Vec<Value> {
+        let texts = self.texts();
         (0..3)
-            .map(|q| every(Self::TEXTS[q], self.interval_ms[q], self.max_latency_ms[q]))
+            .map(|q| every(&texts[q], self.interval_ms[q], self.max_latency_ms[q]))
             .collect()
     }
 
     /// Every combination of the queries' plans.
     async fn combinations(&self) -> Vec<Combination> {
         let costs = cost_model_1(self.table(), json!({}));
-        combinations_of(self.entries(), &Self::TEXTS, &costs).await
+        let texts = self.texts();
+        let texts = [texts[0].as_str(), texts[1].as_str(), texts[2].as_str()];
+        combinations_of(self.entries(), &texts, &costs).await
     }
 
     fn bounds(&self) -> Bounds {
@@ -2351,9 +2363,13 @@ impl ThreeQueries {
             (Ok(Err(error)), _) => Some(error),
             (Ok(Ok(_)), None) => Some("a plan where no round fits".into()),
             (Ok(Ok(planned)), Some(_)) => {
-                let on_chain = on_chain_of(&planned, 3);
-                let chosen = all.iter().find(|c| c.on_chain == on_chain).unwrap();
-                breach(&self.bounds(), chosen, all)
+                // With several ranges a combination has more than one plan (the
+                // queries may share windows built at query time): the plan is
+                // judged by its own values, beside the enumerated ones.
+                let chosen = Combination::of(&planned, on_chain_of(&planned, 3), 3);
+                let mut all = all.to_vec();
+                all.push(chosen.clone());
+                breach(&self.bounds(), &chosen, &all)
             }
         }
     }
@@ -2382,6 +2398,7 @@ impl ThreeQueries {
 async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
     let cases = [
         ThreeQueries {
+            range_minutes: [5; 3],
             scan_ns: 98.54512159514333,
             fold_ns: 8.884536056116499,
             state_and_merge_ns: [
@@ -2399,6 +2416,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             dependencies: vec![(0, 1), (1, 2)],
         },
         ThreeQueries {
+            range_minutes: [5; 3],
             scan_ns: 8510.504948519007,
             fold_ns: 58.89667624829315,
             state_and_merge_ns: [
@@ -2417,6 +2435,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             dependencies: vec![(0, 1)],
         },
         ThreeQueries {
+            range_minutes: [5; 3],
             scan_ns: 58.08727059864248,
             fold_ns: 43.40573568719094,
             state_and_merge_ns: [
@@ -2435,6 +2454,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             dependencies: vec![(0, 1)],
         },
         ThreeQueries {
+            range_minutes: [5; 3],
             scan_ns: 792.1609168321538,
             fold_ns: 79.02901817992816,
             state_and_merge_ns: [
@@ -2452,6 +2472,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             dependencies: Vec::new(),
         },
         ThreeQueries {
+            range_minutes: [5; 3],
             scan_ns: 576.6,
             fold_ns: 75.2,
             state_and_merge_ns: [
@@ -2466,6 +2487,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             dependencies: Vec::new(),
         },
         ThreeQueries {
+            range_minutes: [5; 3],
             scan_ns: 0.024511029499878476,
             fold_ns: 31.978243342586843,
             state_and_merge_ns: [
@@ -2483,6 +2505,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             dependencies: Vec::new(),
         },
         ThreeQueries {
+            range_minutes: [5; 3],
             scan_ns: 0.08421011249638871,
             fold_ns: 22.910523365311853,
             state_and_merge_ns: [
@@ -2551,7 +2574,7 @@ async fn r3_a_limit_missed_by_little_is_seen() {
     }
 }
 
-/// Z. Random [`ThreeQueries`]: random costs (latencies from microseconds to
+/// Z. Random [`ThreeQueries`]: two or three ranges of one metric, random costs (latencies from microseconds to
 /// seconds), clocks, cores, dependencies and targets on queries and groups,
 /// each target 3 % to 1e-7 from some plan's latency. Enumeration finds no
 /// [`breach`]. A longer run: `CM1_RANDOM_CASES` and `CM1_RANDOM_SEED`.
@@ -2573,7 +2596,15 @@ async fn z_random_workloads_match_the_oracle() {
     for case in 0..setting("CM1_RANDOM_CASES", 8) {
         let state_ns = 10f64.powf(3.0 + 4.0 * uniform());
         let merge_ns = 10f64.powf(-1.0 + 4.2 * uniform());
+        // At least two ranges of the metric.
+        let range_minutes = loop {
+            let ranges = [(); 3].map(|()| [4, 5, 7, 20][(uniform() * 4.0) as usize]);
+            if ranges != [ranges[0]; 3] {
+                break ranges;
+            }
+        };
         let mut queries = ThreeQueries {
+            range_minutes,
             scan_ns: 10f64.powf(-2.0 + 6.0 * uniform()),
             fold_ns: 100.0 * uniform(),
             state_and_merge_ns: [(); 3].map(|()| {
