@@ -91,8 +91,10 @@ pub struct SelectedPlanReport {
     /// planned apart. Omitted when empty: every target is met.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exceeded_latency_targets: Vec<asap_cost::ExceededLatencyTarget>,
-    /// How far above its least an exceeded target's latency may be, relative
-    /// ([`asap_cost::LEAST_LATENCY_TOLERANCE`]); `None` when none is.
+    /// The most an exceeded target's latency may be above its least, relative
+    /// ([`asap_cost::LEAST_LATENCY_TOLERANCE`]): the plan is the cheapest
+    /// within a limit 0.05 % to 0.1 % above the least. `None` when no target
+    /// is exceeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub least_latency_tolerance: Option<f64>,
 }
