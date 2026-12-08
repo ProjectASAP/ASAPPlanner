@@ -40,7 +40,9 @@ use asap_types::workload::{DataWorkload, GroupLatencyBound};
 use super::super::accuracy::AccuracyRules;
 use super::super::dominance::{dominated_in_every_quantity, dominated_theta_families};
 use super::super::kept_results::{kept_result_terms, KeptResultVariables};
-use super::super::retention::{bounded_retention_without_cost_ms, resident_window_terms};
+use super::super::retention::{
+    bounded_retention_without_cost_ms, resident_window_terms, store_read_terms,
+};
 use super::{
     answering_executions, column_of, objective_scale, selected_executions_and_edges,
     selection_cost_per_second, selection_cost_terms, selection_model, solution_columns,
@@ -618,9 +620,10 @@ pub(crate) fn solve_cluster_selection(
         last.edges.iter().copied(),
         last.answering.iter().copied(),
     );
-    let retains_less_than_costed = !without_cost.is_empty();
+    let reads_fewer_rows_than_costed = !without_cost.is_empty();
     retention_ms.extend(without_cost);
     let solved = SolvedSelection {
+        reads_fewer_rows_than_costed,
         executions: last
             .selected
             .iter()
@@ -644,7 +647,6 @@ pub(crate) fn solve_cluster_selection(
             .map(|&(_, execution)| executions[execution])
             .collect(),
         retention_ms,
-        retains_less_than_costed,
         execution_positions: last.selected.clone(),
         edge_positions: last.edges.clone(),
         answering_positions: last.answering.clone(),

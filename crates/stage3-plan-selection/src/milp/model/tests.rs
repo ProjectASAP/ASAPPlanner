@@ -260,7 +260,6 @@ fn selection_inputs(
         newest_output_retention_ms: BTreeMap::new(),
         least_retention_ms_per_execution: Vec::new(),
         raw_data_source: BTreeMap::new(),
-        unbounded_raw_data_on_disk_cost_per_second: BTreeMap::new(),
         short_of_source_rows: BTreeMap::new(),
         ..ExecutionCosts::default()
     };
