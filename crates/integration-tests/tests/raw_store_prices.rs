@@ -92,6 +92,8 @@ pub(crate) struct RawStorePrices {
     /// (series of the source, ns per distinct series and label column).
     pub(crate) ns_per_new_label: Vec<(u64, f64)>,
     pub(crate) speedup: f64,
+    /// Times the measured price of a read with predicates.
+    pub(crate) filtered_factor: f64,
     pub(crate) bytes_per_row: f64,
     pub(crate) bytes_per_label_column: f64,
     pub(crate) extra_retention_ms: u64,
@@ -109,6 +111,7 @@ impl RawStorePrices {
                 .map(|&(series, ns)| (series, ns / measured::LABEL_COLUMNS))
                 .collect(),
             speedup: measured::SPEEDUP,
+            filtered_factor: 1.0,
             bytes_per_row: measured::BYTES_PER_ROW,
             bytes_per_label_column: measured::BYTES_PER_LABEL_COLUMN,
             extra_retention_ms: measured::EXTRA_RETENTION_MS,
@@ -125,6 +128,7 @@ impl RawStorePrices {
             ns_per_new_row: between(0.5, 3.0),
             ns_per_new_label: vec![(1_000, between(10.0, 3.0))],
             speedup: between(1.0, 1.0),
+            filtered_factor: between(0.01, 3.0),
             bytes_per_row: between(10.0, 1.0),
             bytes_per_label_column: between(1.0, 1.0),
             extra_retention_ms: between(1_000.0, 2.0) as u64,
@@ -160,15 +164,16 @@ impl RawStorePrices {
                 }),
             ));
         }
+        let factor = self.filtered_factor;
         operators.push(entry(
             "Scan",
             "query_time",
             json!({"ns_per_unit": 0.0, "filtered_read": {
-                "ns_per_series": measured::FILTERED_NS_PER_SERIES,
-                "ns_per_kept_series": measured::FILTERED_NS_PER_KEPT_SERIES,
-                "ns_per_kept_unit": measured::FILTERED_NS_PER_KEPT_ROW,
+                "ns_per_series": factor * measured::FILTERED_NS_PER_SERIES,
+                "ns_per_kept_series": factor * measured::FILTERED_NS_PER_KEPT_SERIES,
+                "ns_per_kept_unit": factor * measured::FILTERED_NS_PER_KEPT_ROW,
                 "ns_per_kept_unit_on_one_thread":
-                    measured::FILTERED_NS_PER_KEPT_ROW_ON_ONE_THREAD,
+                    factor * measured::FILTERED_NS_PER_KEPT_ROW_ON_ONE_THREAD,
                 "slice_ms": measured::SLICE_MS,
                 "speedup": measured::FILTERED_SPEEDUP,
             }}),
@@ -528,9 +533,8 @@ async fn p5_a_reader_is_costed_at_its_own_range() {
 
 /// P6. S8 with a price on the read: raw rows read 5 and 65 minutes back, and a
 /// shifted copy nothing selects that could read the whole day. The plan is no
-/// dearer than the store or the scans alone. Today selection costs each read
-/// over the day: at 10 ns a row and 10,000 ns a scanned row it picks the scans,
-/// 3,968.7 cost/s, where the store costs 3,923.5.
+/// dearer than the store or the scans alone. Selection costed each read over the
+/// whole day and picked dearer scans.
 #[tokio::test]
 async fn p6_a_priced_read_does_not_hide_the_store() {
     for (read_ns, scan_ns) in [
@@ -916,4 +920,47 @@ async fn p16_rows_kept_behind_a_filter_arrive_at_their_own_rate() {
         + measured::NS_PER_NEW_ROW * new_rows
         + ERROR_LOG_NS * series_in_slice(800e3, new_rows);
     assert_close("CPU", query_cpu_ms(&planned, 10_000), expected * 1e-6);
+}
+
+/// P17. A range filter keeps the rows of its range that the predicate below it
+/// keeps: `min` over 4 minutes of one of 20 values folds as many rows on a scan it
+/// shares with 20 minutes of the same as on its own. It folded five times as many,
+/// with the prices of this file and without.
+#[tokio::test]
+async fn p17_a_range_over_a_shared_filtered_read_keeps_its_own_rows() {
+    let short = r#"min_over_time(m{a="x"}[4m])"#;
+    let long = r#"min_over_time(m{a="x"}[20m])"#;
+    let mut operators = table(1.0, 1.0, 80.0);
+    for entry in &mut operators {
+        if entry["operator"] == "Scan" && entry["phase"] == "query_time" {
+            entry["ns_per_unit"] = json!(10_000.0);
+        }
+    }
+    let settings = cost_model_1(operators, json!({}));
+    let mut folds = Vec::new();
+    for queries in [vec![short], vec![short, long]] {
+        let entries = queries.iter().map(|query| every(query, 10_000, None));
+        let workload = workload(entries.collect(), json!([]), &[], 0).unwrap();
+        let capabilities = DeploymentCapabilities {
+            raw_data_retained: true,
+            excluded_candidates: serde_json::from_value(json!([
+                no_store(),
+                {"operator": "SummaryTumblingWindowChain"},
+                {"operator": "SummaryAgg"}
+            ]))
+            .unwrap(),
+            ..Default::default()
+        };
+        let planned = planned_with(&workload, &settings, &capabilities)
+            .await
+            .unwrap();
+        let scans = nodes(&planned, "Scan", "query_time").len();
+        assert_eq!(scans, 1, "instance: both read one scan");
+        let least = nodes(&planned, "Aggregate", "query_time")
+            .into_iter()
+            .map(|node| number(node, "cpu_core_seconds_per_second"))
+            .fold(f64::INFINITY, f64::min);
+        folds.push(least);
+    }
+    assert_close("min over 4 minutes", folds[1], folds[0]);
 }

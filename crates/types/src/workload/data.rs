@@ -572,6 +572,29 @@ impl DataWorkload {
             if facts.rows_held == Some(0) {
                 return Err(WorkloadError::ZeroRowsHeld);
             }
+            if let Some(DistinctSeriesInWindow { window_ms, series }) =
+                facts.distinct_series_in_window
+            {
+                let rows = super::bounds::source_rows_per_ms(&[source_name.as_str()].into(), self)
+                    .map(|rows_per_ms| (rows_per_ms * window_ms as f64).ceil());
+                let reason = if window_ms == 0 {
+                    Some("window_ms must be greater than zero")
+                } else if series == 0 {
+                    Some("series must be greater than zero")
+                } else if facts.series_count.is_some_and(|count| series > count) {
+                    Some("more series than the source's series_count")
+                } else if rows.is_some_and(|rows| series as f64 > rows) {
+                    Some("more series than rows that arrive in the window")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    return Err(WorkloadError::ImpossibleDistinctSeries {
+                        source_name: source_name.clone(),
+                        reason,
+                    });
+                }
+            }
             for set in &facts.distinct_values_per_label_set {
                 let error_labels = || set.labels.clone();
                 let mut distinct_labels: Vec<&String> = set.labels.iter().collect();
@@ -778,6 +801,43 @@ mod tests {
         };
         assert!(with(1).validate().is_ok());
         assert_eq!(with(0).validate(), Err(WorkloadError::ZeroRowsHeld));
+    }
+
+    /// A source of 1,000 series with a row a second has 10,000 rows in 10 s, of at
+    /// most 1,000 series, and 500 in half a second.
+    #[test]
+    fn distinct_series_in_a_window_must_be_possible() {
+        let with = |window_ms: u64, series: u64| {
+            let facts = SourceFacts {
+                series_count: Some(1_000),
+                sample_interval: Some(DurationMs(1_000)),
+                distinct_series_in_window: Some(DistinctSeriesInWindow { window_ms, series }),
+                ..SourceFacts::default()
+            };
+            let data = DataWorkload {
+                arrival: DataArrival::Ingesting {
+                    rows_per_second: 1_000.0,
+                    max_out_of_order_ms: None,
+                },
+                sources: BTreeMap::from([("m".to_string(), facts)]),
+                ..DataWorkload::default()
+            };
+            data.validate().map_err(|error| error.to_string())
+        };
+        assert_eq!(with(10_000, 1_000), Ok(()));
+        assert_eq!(with(500, 500), Ok(()));
+        for (window_ms, series, reason) in [
+            (0, 10, "window_ms must be greater than zero"),
+            (10_000, 0, "series must be greater than zero"),
+            (10_000, 1_001, "more series than the source's series_count"),
+            (500, 501, "more series than rows that arrive in the window"),
+        ] {
+            let error = with(window_ms, series).unwrap_err();
+            assert!(
+                error.contains("source m") && error.contains(reason),
+                "{error}"
+            );
+        }
     }
 
     /// A declared distinct-value count is positive: a label with no value

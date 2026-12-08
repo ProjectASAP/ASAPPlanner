@@ -440,6 +440,13 @@ impl DataPlaneExecution {
                 ));
             }
         }
+        let cached = self.bytes_per_cached_label_column;
+        if !(cached.is_finite() && cached >= 0.0) {
+            return Err(AnalyticalCostError::InvalidCalibration(
+                "data_plane_execution.bytes_per_cached_label_column",
+                cached,
+            ));
+        }
         for (name, threads) in [
             (
                 "data_plane_execution.ingest_threads",

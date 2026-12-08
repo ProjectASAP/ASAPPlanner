@@ -721,17 +721,6 @@ pub(crate) fn validate(
                 "measured_operation_costs.repeated_read.ns_per_new_label",
                 read.ns_per_new_label,
             )?;
-            let of_query_time_scan = entry.operator == OperatorKind::Scan
-                && entry.phase == Some(ExecutionTiming::QueryTime);
-            if !(read.speedup.is_finite() && read.speedup >= 1.0)
-                || read.slice_ms == 0
-                || !of_query_time_scan
-            {
-                return Err(AnalyticalCostError::InvalidCalibration(
-                    "measured_operation_costs.repeated_read",
-                    read.speedup,
-                ));
-            }
         }
         if let Some(read) = &entry.filtered_read {
             for ns in [
@@ -742,19 +731,8 @@ pub(crate) fn validate(
             ] {
                 check("measured_operation_costs.filtered_read", ns)?;
             }
-            let of_query_time_scan = entry.operator == OperatorKind::Scan
-                && entry.phase == Some(ExecutionTiming::QueryTime);
-            if !(read.speedup.is_finite() && read.speedup >= 1.0)
-                || read.slice_ms == 0
-                || !of_query_time_scan
-                || entry.repeated_read.is_some()
-            {
-                return Err(AnalyticalCostError::InvalidCalibration(
-                    "measured_operation_costs.filtered_read",
-                    read.speedup,
-                ));
-            }
         }
+        check_raw_read(table, entry)?;
         let families = [
             entry.sketch.is_some(),
             entry.exact.is_some(),
@@ -800,6 +778,61 @@ pub(crate) fn validate(
         }
     }
     Ok(())
+}
+
+/// Whether `entry` of `table`, when it prices a read of raw rows, says all it has to
+/// and nothing that is not read.
+fn check_raw_read(
+    table: &MeasuredOperationCosts,
+    entry: &OperatorCost,
+) -> Result<(), AnalyticalCostError> {
+    let of_read = |entry: &OperatorCost| match (&entry.repeated_read, &entry.filtered_read) {
+        (Some(read), _) => Some((read.slice_ms, read.speedup)),
+        (None, Some(read)) => Some((read.slice_ms, read.speedup)),
+        (None, None) => None,
+    };
+    let Some((slice_ms, speedup)) = of_read(entry) else {
+        return Ok(());
+    };
+    let filtered = entry.filtered_read.is_some();
+    let names_a_family = entry.sketch.is_some()
+        || entry.exact.is_some()
+        || entry.measure.is_some()
+        || !entry.measures.is_empty();
+    let unread_price = entry.ns_per_series != 0.0
+        || entry.ns_per_state_emitted != 0.0
+        || entry.memory_bytes_per_state.is_some()
+        || entry.stored_bytes_per_state.is_some()
+        || (filtered && (entry.ns_per_unit != 0.0 || entry.ns_per_invocation != 0.0));
+    let wrong = if filtered && entry.repeated_read.is_some() {
+        "an entry has both repeated_read and filtered_read"
+    } else if entry.operator != OperatorKind::Scan
+        || entry.phase != Some(ExecutionTiming::QueryTime)
+        || names_a_family
+    {
+        "repeated_read and filtered_read are for a query-time Scan without a family"
+    } else if !(speedup.is_finite() && speedup >= 1.0) {
+        "the speedup of repeated_read and filtered_read must be at least 1"
+    } else if slice_ms == 0 {
+        "the slice_ms of repeated_read and filtered_read must be greater than zero"
+    } else if table
+        .operators
+        .iter()
+        .filter_map(of_read)
+        .any(|(other_ms, _)| other_ms != slice_ms)
+    {
+        "entries for reading raw rows have different slice_ms"
+    } else if unread_price && filtered {
+        "an entry with filtered_read has another price, which would not be read"
+    } else if unread_price {
+        "an entry with repeated_read has a price other than ns_per_unit and \
+         ns_per_invocation, which would not be read"
+    } else if filtered && entry.measured_series_count.is_some() {
+        "an entry with filtered_read has a measured_series_count, which would not be read"
+    } else {
+        return Ok(());
+    };
+    Err(AnalyticalCostError::InvalidRawReadCost(wrong))
 }
 
 /// Which costs one node's CPU operations came from. A node is one operator
