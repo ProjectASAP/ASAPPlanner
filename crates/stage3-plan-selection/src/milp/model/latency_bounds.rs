@@ -156,6 +156,26 @@ impl LatencyModel<'_> {
             .map(|plan| plan.cost_per_second_without_request_overhead)
     }
 
+    /// The queries some row or the goal reads.
+    pub(super) fn queries_in_rows(&self, selection: &SelectionInputs<'_>) -> BTreeSet<usize> {
+        let goal_target = match self.goal {
+            Goal::LeastValue { target, .. } => Some(target),
+            Goal::Cost | Goal::Completion | Goal::LeastExcess(_) => None,
+        };
+        self.limits
+            .iter()
+            .map(|limit| limit.target)
+            .chain(goal_target)
+            .flat_map(|target| match target {
+                LatencyTarget::Query(query) => vec![query],
+                LatencyTarget::Group(group) => {
+                    answered(selection, &self.bounds.group_latency_bounds[group])
+                }
+            })
+            .chain(self.rounds.iter().flat_map(|round| round.queries.clone()))
+            .collect()
+    }
+
     /// How far above the optimum, relative to it, the solve may stop.
     pub(super) fn relative_gap(&self) -> f64 {
         match self.goal {
@@ -517,21 +537,7 @@ pub(crate) fn latency_bound_rows(
     let selectable = selection.selectable;
     let mut rows = Vec::new();
     // The readers some row or the goal reads.
-    let goal_target = match model.goal {
-        Goal::LeastValue { target, .. } => Some(target),
-        Goal::Cost | Goal::Completion | Goal::LeastExcess(_) => None,
-    };
-    let needed: BTreeSet<usize> = model
-        .limits
-        .iter()
-        .map(|limit| limit.target)
-        .chain(goal_target)
-        .flat_map(|target| match target {
-            LatencyTarget::Query(query) => vec![query],
-            LatencyTarget::Group(group) => answered(selection, &bounds.group_latency_bounds[group]),
-        })
-        .chain(model.rounds.iter().flat_map(|round| round.queries.clone()))
-        .collect();
+    let needed = model.queries_in_rows(selection);
     let readers: Vec<&Reader> = model
         .readers
         .iter()

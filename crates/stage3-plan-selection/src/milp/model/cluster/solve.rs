@@ -240,7 +240,13 @@ pub(super) fn build_and_solve(
         components,
         accuracy_rows,
         selection_variable_count,
-    } = selection_model(selection, kept, rules.as_ref(), &mut problem);
+    } = selection_model(
+        selection,
+        kept,
+        rules.as_ref(),
+        &mut problem,
+        &BTreeSet::new(),
+    );
     // Variable counts by family, for the solver log (`log_solver`).
     let mut families: Vec<(&str, usize)> = vec![
         ("selection (x, y, z, t, h, r, a)", selection_variable_count),
