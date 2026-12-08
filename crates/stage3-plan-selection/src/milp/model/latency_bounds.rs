@@ -38,6 +38,8 @@ use asap_cost::{
     dependency_chains, ingest_decode_cpu_core_seconds_per_second, request_fixed_cost,
     round_scenarios, CostInputs, LatencyTarget,
 };
+use asap_types::ir::properties::ExecutionTiming;
+use asap_types::stages::PhysicalCandidateId;
 use asap_types::workload::{
     greatest_common_divisor, DataWorkload, GroupLatencyBound, QueryDependency, QueryRecurrence,
     RepeatedDemand,
@@ -823,10 +825,18 @@ fn answered(selection: &SelectionInputs<'_>, group: &GroupLatencyBound) -> Vec<u
         .collect()
 }
 
+/// Whether candidate `v` is kept at ingestion time.
+fn kept_at_ingestion(selection: &SelectionInputs<'_>, v: PhysicalCandidateId) -> bool {
+    selection.physical.physical_candidates[v.0]
+        .physical_properties
+        .timing()
+        == ExecutionTiming::IngestionTime
+}
+
 /// $B(x)$: the plan's ingest and precompute CPU cores, those of its
-/// ingestion-time executions and of the edges into them, plus the decode of
-/// arriving samples every plan pays, each at the largest retention its
-/// readers may need (a row's coefficient cannot depend on $h_v$).
+/// ingestion-time executions at the retention $h_v$ their readers need and
+/// of the edges into them, plus the decode of arriving samples every plan
+/// pays.
 fn background_cores(
     selection: &SelectionInputs<'_>,
     bounds: &LatencyBoundInputs<'_>,
@@ -840,12 +850,18 @@ fn background_cores(
     ));
     for (index, &kept) in kept.iter().enumerate() {
         if kept && at_ingestion(selection, index) {
-            let cores = bounds.cpu.per_execution_at_largest_retention[index]
+            let cores = bounds.cpu.per_execution[index]
                 .as_ref()
                 .copied()
-                .unwrap_or(0.0)
-                .max(0.0);
+                .unwrap_or(0.0);
             background += cores * variables.x[index];
+        }
+    }
+    // What a store's CPU grows by with its retention.
+    for (v, h) in &variables.h {
+        let per_retained_second = bounds.cpu.retention_cost_per_retained_second.get(v);
+        if let (Some(&cores), true) = (per_retained_second, kept_at_ingestion(selection, *v)) {
+            background += cores * h.seconds();
         }
     }
     for (&position, &y) in &variables.y {
@@ -1075,13 +1091,14 @@ fn plan_latency(
         .execution_positions
         .iter()
         .filter(|&&index| at_ingestion(selection, index))
-        .filter_map(|&index| {
-            bounds.cpu.per_execution_at_largest_retention[index]
-                .as_ref()
-                .ok()
-        })
-        .map(|cores| cores.max(0.0))
+        .filter_map(|&index| bounds.cpu.per_execution[index].as_ref().ok())
         .sum::<f64>()
+        + solved
+            .retention_ms
+            .iter()
+            .filter(|(&v, _)| kept_at_ingestion(selection, v))
+            .map(|(&v, &ms)| bounds.cpu.retention_cost_per_second(v, ms))
+            .sum::<f64>()
         + solved
             .edge_positions
             .iter()

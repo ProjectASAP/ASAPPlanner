@@ -1740,6 +1740,61 @@ async fn x2_bad_dependencies_are_refused() {
     }
 }
 
+/// X5. A store's background cores are those of the rows its selected
+/// readers read back. `min` reads 5 minutes of raw rows kept at ingestion
+/// time (0.3 cores); `max` an hour earlier could read them too (65 minutes,
+/// 3.9 cores) but is cheaper on its chain. The plan fits one core; counted
+/// at the 65 minutes the store may have to keep, no plan would.
+#[tokio::test]
+async fn x5_a_store_counts_the_cores_of_the_retention_it_needs() {
+    let mut workload = workload(
+        vec![
+            every(MIN, 10_000, None),
+            every("max_over_time(m[5m] offset 1h)", 10_000, None),
+        ],
+        json!([]),
+        &[],
+        0,
+    )
+    .unwrap();
+    // The 65 minutes of rows a store read by both would keep.
+    let data = workload.data_workload.as_mut().unwrap();
+    data.sources.get_mut("m").unwrap().rows_held = Some(86_400_000);
+    let mut excluded = single_level();
+    excluded.push(json!({"operator": "Scan", "timing": "query_time"}));
+    excluded.push(json!({"summary_family": {"exact": "Min"}}));
+    // Shifted rows kept at ingestion time would read the store whole.
+    excluded.push(json!({"operator": "TimeShift", "timing": "ingestion_time"}));
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: true,
+        excluded_candidates: serde_json::from_value(Value::Array(excluded)).unwrap(),
+        ..Default::default()
+    };
+    // Reading the rows back costs nothing, so only their upkeep differs.
+    let mut table = table(0.0, 1_000.0, 0.0);
+    for entry in &mut table {
+        if entry["operator"] == "Scan" && entry["phase"] == "ingestion_time" {
+            entry["ns_per_unit"] = json!(1_000.0);
+        }
+    }
+    let settings = with_cores(table, Some(1));
+    let selected = planned_with(&workload, &settings, &capabilities)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    let nodes = selected.report["predicted_usage"]["per_node"]
+        .as_array()
+        .unwrap();
+    let store_cores: Vec<f64> = nodes
+        .iter()
+        .filter(|node| node["operator"] == "Scan" && node["cost_per_second"] != 0.0)
+        .map(|node| node["cpu_core_seconds_per_second"].as_f64().unwrap())
+        .collect();
+    assert!(
+        store_cores.len() == 1 && (store_cores[0] - 0.3).abs() < 1e-9,
+        "{store_cores:?}"
+    );
+}
+
 /// X4. Latency targets keep the selection small: eight queries over ranges
 /// of their own, each within a bound only its chain meets, and a group over
 /// them no plan meets. Executions only one query may read add no variable
