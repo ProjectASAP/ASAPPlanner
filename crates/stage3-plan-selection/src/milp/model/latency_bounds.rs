@@ -227,10 +227,13 @@ pub(crate) fn any_latency_bound(
         || cost_inputs.data_plane_execution.cpu_cores.is_some()
 }
 
-/// Each answered query's reach, fixed costs and clock.
+/// Each answered query's reach, fixed costs and clock; a query with a
+/// scalar root (`42`) reads nothing and takes its fixed costs.
 fn readers(selection: &SelectionInputs<'_>, cost_inputs: &CostInputs) -> Vec<Reader> {
     let selectable = selection.selectable;
-    let mut by_query: BTreeMap<QueryId, Vec<usize>> = BTreeMap::new();
+    let mut by_query: BTreeMap<QueryId, Vec<usize>> = (0..selection.entries.len())
+        .map(|query| (QueryId(query), Vec::new()))
+        .collect();
     for (query, answering) in selectable.answering() {
         by_query
             .entry(*query)
@@ -1292,10 +1295,9 @@ pub(crate) fn solve_within_latency_targets(
     let cheapest = |limits: &[TargetLimit], solve: &mut dyn FnMut(&[bool]) -> _| {
         let excluded = over_every_readers_bound(selection, bounds, &readers, &least_ms, limits);
         // A query none of whose plans is within its limit: no solve needed.
-        if readers
-            .iter()
-            .any(|reader| reader.answering.iter().all(|&index| excluded[index]))
-        {
+        if readers.iter().any(|reader| {
+            !reader.answering.is_empty() && reader.answering.iter().all(|&index| excluded[index])
+        }) {
             return Ok(None);
         }
         match solve(&excluded) {

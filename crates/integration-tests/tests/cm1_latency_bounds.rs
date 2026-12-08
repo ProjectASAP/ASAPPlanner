@@ -1796,6 +1796,46 @@ async fn x8_equal_queries_with_different_bounds_may_differ() {
     assert!(one.0 < both.0, "{one:?} {both:?}");
 }
 
+/// R1. A group may hold a query with a scalar root, which no plan reads
+/// anything for: the group's bound holds the other query as alone. (Such a
+/// query is planned and not yet installed, so the plan is read off
+/// `run_planning`.)
+#[tokio::test]
+async fn r1_a_group_may_hold_a_scalar_query() {
+    let chains = |queries: &[&str], bound: f64| {
+        let entries = queries.iter().map(|q| every(q, 10_000, None)).collect();
+        let group: Vec<usize> = (0..queries.len()).collect();
+        let groups = json!([{"query_indices": group, "max_latency_ms": bound}]);
+        let workload = workload(entries, groups, &[], 0).unwrap();
+        let settings = with_cores(table(100.0, 1_000_000.0, 0.0), Some(1));
+        let settings: CostInputs = serde_json::from_value(settings).unwrap();
+        let capabilities = DeploymentCapabilities {
+            raw_data_retained: true,
+            ..Default::default()
+        };
+        let models = PlanningModels::builtin()
+            .with_cost_inputs(&settings)
+            .with_deployment_capabilities(&capabilities);
+        let entries: Vec<_> = workload.query_workload.entries().collect();
+        let data = workload.data_workload.clone().unwrap();
+        let roots = lower_promql_roots(&workload).unwrap();
+        let groups = &workload.query_workload.group_latency_bounds;
+        let search = PlanSearchSettings::default();
+        let run = run_planning(roots, &entries, groups, &data, models, search).unwrap();
+        let (plan, _) = run.selection.expect("a plan is selected");
+        let nodes = serde_json::to_value(&plan.nodes).unwrap();
+        let chains = nodes.as_array().unwrap().iter().filter(|node| {
+            !node["payload"]["ASAP"]["SummaryTumblingWindowChain"].is_null()
+                && node["output_state"]["timing"] == "ingestion_time"
+        });
+        chains.count()
+    };
+    for (bound, expected) in [(1.0, 1), (1_000.0, 0)] {
+        assert_eq!(chains(&[MAX], bound), expected, "alone within {bound} ms");
+        assert_eq!(chains(&[MAX, "42"], bound), expected, "within {bound} ms");
+    }
+}
+
 /// X4. Latency targets keep the selection small: eight queries over ranges
 /// of their own, each within a bound only its chain meets, and a group over
 /// them no plan meets. Executions only one query may read add no variable
