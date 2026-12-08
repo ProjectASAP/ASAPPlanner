@@ -26,7 +26,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use asap_planner::{CostInputs, DeploymentCapabilities, PlanningModels};
+use asap_planner::{
+    run_planning, CostInputs, DeploymentCapabilities, PlanSearchSettings, PlanningModels,
+};
 use asap_planner_cli::planning_stages::{lower_promql_roots, run_planning_stages_over};
 use serde_json::{json, Value};
 
@@ -1619,6 +1621,79 @@ async fn b5_a_meetable_target_holds_against_an_unmeetable_one() {
     assert_matches_oracle("group unmeetable", selected, &bounds, &all);
 }
 
+/// B6. The order when the limits conflict: the summed excess over the
+/// meetable targets, then over the unmeetable ones, then cost. Over a grid
+/// of q0's, q1's and the group's bounds every plan is the oracle's, at the
+/// oracle's cost; the grid holds cases that would be planned otherwise with
+/// the unmeetable targets first, and with the cost before them.
+#[tokio::test]
+async fn b6_excesses_come_before_cost_and_the_meetable_ones_first() {
+    let (table, all) = conflict().await;
+    let (scans, chains) = (&all[0], &all[3]);
+    let between = |q: usize, share: f64| {
+        chains.latency_ms[q] + share * (scans.latency_ms[q] - chains.latency_ms[q])
+    };
+    let least_group = least(&conflict_bounds(None, 1.0), Target::Group(0), &all);
+    let (mut meetable_first, mut cost_last) = (0, 0);
+    for q0 in [0.5 * chains.latency_ms[0], between(0, 0.1), between(0, 0.9)] {
+        for q1 in [0.5 * chains.latency_ms[1], between(1, 0.1), between(1, 0.9)] {
+            for group in [0.5 * least_group, 1.01 * least_group] {
+                let bounds = Bounds {
+                    max_latency_ms: vec![Some(q0), Some(q1)],
+                    ..conflict_bounds(None, group)
+                };
+                // Per combination: its excess over the meetable targets and
+                // over the unmeetable ones, and its cost.
+                let sums: Vec<(f64, f64, f64)> = all
+                    .iter()
+                    .map(|c| {
+                        let mut sums = (0.0, 0.0, c.cost_per_second);
+                        for (target, bound) in bounds.targets() {
+                            let least = least(&bounds, target, &all);
+                            match Bounds::within(least, bound) {
+                                true => sums.0 += bounds.excess(target, bound, c),
+                                false => sums.1 += bounds.excess(target, least, c),
+                            }
+                        }
+                        sums
+                    })
+                    .collect();
+                let expected = bounds.best_effort(&all).unwrap();
+                let at = all
+                    .iter()
+                    .position(|c| c.on_chain == expected.on_chain)
+                    .unwrap();
+                let (meetable, unmeetable, cost) = sums[at];
+                if meetable.max(unmeetable) > 1e-3 {
+                    meetable_first += usize::from(sums.iter().any(|s| s.1 < unmeetable - 1e-3));
+                    cost_last += usize::from(sums.iter().any(|s| {
+                        (s.0 - meetable).abs() < 1e-9 && s.1 > unmeetable + 1e-3 && s.2 < cost
+                    }));
+                }
+                let workload = workload(
+                    vec![every(MAX, 10_000, Some(q0)), every(MIN, 10_000, Some(q1))],
+                    json!([{"query_indices": [0, 1], "max_latency_ms": group}]),
+                    &[],
+                    0,
+                )
+                .unwrap();
+                let selected = planned(&workload, &with_cores(table.clone(), Some(1))).await;
+                let planned_cost = selected
+                    .as_ref()
+                    .map(|planned| planned.report["cost_per_second"].as_f64().unwrap());
+                let label = format!("q0 {q0}, q1 {q1}, group {group}: {sums:?}");
+                assert!(
+                    (planned_cost.unwrap() - cost).abs() <= 1e-9 * cost,
+                    "{label}"
+                );
+                assert_matches_oracle(&label, selected, &bounds, &all);
+            }
+        }
+    }
+    assert!(meetable_first > 0, "instance: the meetable targets decide");
+    assert!(cost_last > 0, "instance: the unmeetable targets decide");
+}
+
 // ---------------------------------------------------------------------------
 // Regressions
 // ---------------------------------------------------------------------------
@@ -1663,6 +1738,56 @@ async fn x2_bad_dependencies_are_refused() {
             "{dependencies:?} must be refused"
         );
     }
+}
+
+/// X4. Latency targets keep the selection small: eight queries over ranges
+/// of their own, each within a bound only its chain meets, and a group over
+/// them no plan meets. Executions only one query may read add no variable
+/// for its reads, so the last solve has fewer variables than the model
+/// without targets (166 and 198; 240 with a variable per read), and the
+/// solves stay few (6).
+#[tokio::test]
+async fn x4_targets_no_plan_meets_keep_the_model_small() {
+    let (table, all) = conflict().await;
+    let chain = (all[0].latency_ms[0] + 9.0 * all[1].latency_ms[0]) / 10.0;
+    let solved = |bound: Option<f64>, group: Option<f64>| {
+        let entries = (0..8)
+            .map(|q| {
+                let query = format!("max_over_time(m[{}m])", 5 + q);
+                every(&query, 10_000, bound.map(|ms| ms * (5 + q) as f64 / 5.0))
+            })
+            .collect();
+        let groups = match group {
+            Some(ms) => json!([{"query_indices": [0, 1, 2, 3, 4, 5, 6, 7], "max_latency_ms": ms}]),
+            None => json!([]),
+        };
+        let workload = workload(entries, groups, &[], 0).unwrap();
+        let settings: CostInputs =
+            serde_json::from_value(with_cores(table.clone(), Some(1))).unwrap();
+        let capabilities = DeploymentCapabilities {
+            raw_data_retained: true,
+            excluded_candidates: serde_json::from_value(Value::Array(single_level())).unwrap(),
+            ..Default::default()
+        };
+        let models = PlanningModels::builtin()
+            .with_cost_inputs(&settings)
+            .with_deployment_capabilities(&capabilities);
+        let entries: Vec<_> = workload.query_workload.entries().collect();
+        let data = workload.data_workload.clone().unwrap();
+        let roots = lower_promql_roots(&workload).unwrap();
+        let groups = &workload.query_workload.group_latency_bounds;
+        let search = PlanSearchSettings::default();
+        let run = run_planning(roots, &entries, groups, &data, models, search).unwrap();
+        let (_, selection) = run.selection.expect("a plan is selected");
+        (selection.milp_solve_count, selection.milp_variable_count)
+    };
+    let without = solved(None, None);
+    let bounded = solved(Some(chain), Some(1.0));
+    assert!(
+        bounded.1 < without.1,
+        "variables with the targets and without: {bounded:?}, {without:?}"
+    );
+    assert!(bounded.0 <= 8, "solves: {bounded:?}");
 }
 
 /// X3. Raw rows kept at ingestion time, read back 5 minutes by one query
