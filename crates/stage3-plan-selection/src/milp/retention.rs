@@ -64,7 +64,7 @@ pub(crate) fn retention_variables(
     retained.sort_unstable();
     retained.dedup();
     // Per candidate, the longest need of (R)'s rows, in ms.
-    let mut longest_need_ms: HashMap<PhysicalCandidateId, u64> = HashMap::new();
+    let mut longest_need_ms: BTreeMap<PhysicalCandidateId, u64> = BTreeMap::new();
     let reads_back = inputs
         .selectable
         .reads_back(&inputs.costs.retention_need_ms_per_edge)
@@ -164,12 +164,12 @@ pub(crate) fn least_retention_ms(
     inputs: &SelectionInputs<'_>,
     edges: impl IntoIterator<Item = usize>,
     outputs: impl IntoIterator<Item = (QueryId, usize)>,
-) -> HashMap<PhysicalCandidateId, u64> {
+) -> BTreeMap<PhysicalCandidateId, u64> {
     let executions = inputs.selectable.executions();
     let retaining = &inputs.costs.retention_cost_per_retained_second;
     let edges: HashSet<usize> = edges.into_iter().collect();
     let outputs: HashSet<(QueryId, usize)> = outputs.into_iter().collect();
-    let mut retention_ms: HashMap<PhysicalCandidateId, u64> = HashMap::new();
+    let mut retention_ms: BTreeMap<PhysicalCandidateId, u64> = BTreeMap::new();
     for (index, reader, need_ms) in inputs
         .selectable
         .reads_back(&inputs.costs.retention_need_ms_per_edge)
@@ -194,7 +194,7 @@ pub(crate) fn bounded_retention_without_cost_ms(
     inputs: &SelectionInputs<'_>,
     edges: impl IntoIterator<Item = usize>,
     outputs: impl IntoIterator<Item = (QueryId, usize)>,
-) -> HashMap<PhysicalCandidateId, u64> {
+) -> BTreeMap<PhysicalCandidateId, u64> {
     let costs = inputs.costs;
     let edges: HashSet<usize> = edges.into_iter().collect();
     let outputs: HashSet<(QueryId, usize)> = outputs.into_iter().collect();
