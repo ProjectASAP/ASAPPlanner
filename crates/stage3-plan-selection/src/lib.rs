@@ -67,8 +67,8 @@ pub use milp::model::{
 };
 
 pub use report::{
-    large_peak_memory_warning, AcceptedAccuracy, ErrorSelectingPlan, LatencyStageSolves,
-    OptimalityGap, RejectionCause, Selection, MOST_SOLVES_PER_STAGE,
+    large_peak_memory_warning, AcceptedAccuracy, ErrorSelectingPlan, OptimalityGap, RejectionCause,
+    Selection,
 };
 
 /// Stage 3, plan selection: select one plan among `physical`'s candidates
@@ -267,9 +267,8 @@ pub fn select_plan(
     };
     // Each query's latency as cost model 1's latency rows count it, checked
     // below against `plan_cost`.
-    #[cfg_attr(not(debug_assertions), allow(unused))]
+    #[cfg(debug_assertions)]
     let mut values_under_targets = None;
-    let mut latency_search_solves = Vec::new();
     let (
         solved,
         mean_latency_ms,
@@ -333,8 +332,10 @@ pub fn select_plan(
                     cost_inputs,
                 ),
             })?;
-            values_under_targets = Some(selected.values);
-            latency_search_solves = selected.solves_per_stage;
+            #[cfg(debug_assertions)]
+            {
+                values_under_targets = Some(selected.values);
+            }
             (selected.solved, None, None, selected.pruned, None, None)
         }
         Some(limits) => {
@@ -520,7 +521,6 @@ pub fn select_plan(
         milp_construction_ms: solved.construction_ms,
         milp_solve_ms: solved.solve_ms,
         milp_solve_count: solved.solve_count,
-        latency_search_solves,
         selected_plan_mean_latency_ms: mean_latency_ms,
         selected_plan_latency_ms_per_query: latency_ms_per_query,
         milp_root_lp_mean_latency_ms: root_lp,

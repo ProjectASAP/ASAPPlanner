@@ -20,7 +20,7 @@
 //! solver's least tolerance; a second contradiction, or more than
 //! [`MOST_SOLVES_PER_STAGE`] solves, is an error that names the stage.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use asap_cost::{
     ingest_decode_cpu_core_seconds_per_second, LatencyLimit, LatencyTarget, LEAST_LATENCY_TOLERANCE,
@@ -31,7 +31,6 @@ use super::latency_bounds::{
     over_every_readers_bound, plan_latency, readers, Cut, Excess, Goal, LatencyBoundInputs,
     LatencyModel, LatencyValues, PlanLatency, Reader, Round, TargetLimit, MARGIN,
 };
-use crate::report::{LatencyStageSolves, MOST_SOLVES_PER_STAGE};
 
 use super::{
     solve_selection, solve_selection_for, SelectionInputs, SelectionMilpError, SolvedSelection,
@@ -57,14 +56,17 @@ pub(crate) enum LatencySelectionError {
     NotSettled { stage: &'static str, why: String },
 }
 
+/// The most solves of one run of a stage: past it, planning fails with an
+/// error that names the stage.
+const MOST_SOLVES_PER_STAGE: usize = 200;
+
 /// A plan selected under latency targets, and how many executions were
 /// left out before its solve for being over every reader's limit.
 pub(crate) struct SolvedWithinTargets {
     pub(crate) solved: SolvedSelection,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub(crate) values: LatencyValues,
     pub(crate) pruned: usize,
-    /// The solves of each stage, by its name.
-    pub(crate) solves_per_stage: Vec<LatencyStageSolves>,
 }
 
 /// One optimum to find among the plans that are accepted: every limit
@@ -90,6 +92,17 @@ enum Optimum {
     /// A target's value, within [`HALF_LEAST_TOLERANCE`]; a value the limit
     /// accepts is enough.
     Value(LatencyTarget, LatencyLimit),
+}
+
+/// One run of a [`Stage`]: what its next solve starts from.
+#[derive(Default)]
+struct Run {
+    /// [`over_every_readers_bound`] under the stage's limits.
+    excluded: Vec<bool>,
+    /// The cuts of plans the stage accepts, or whose sums it does not.
+    cuts: Vec<Cut>,
+    at_least_tolerance: bool,
+    solves: usize,
 }
 
 /// What keeps a plan from being accepted in a stage.
@@ -133,7 +146,6 @@ struct Search<'a> {
     /// The rounds that have rows in the solves for a target's least value,
     /// which leave the other queries' plans open.
     rounds_of_values: BTreeSet<usize>,
-    solves_per_stage: BTreeMap<&'static str, LatencyStageSolves>,
     solve_ms: u64,
     solve_count: usize,
 }
@@ -168,18 +180,6 @@ impl<'a> Search<'a> {
             });
             self.kept.len() - 1
         }
-    }
-
-    /// Counts one more solve of `stage`, the `nth` of this run of it.
-    fn count_solve(&mut self, stage: &'static str, nth: usize) {
-        let solves = self.solves_per_stage.entry(stage);
-        let solves = solves.or_insert(LatencyStageSolves {
-            stage,
-            solves: 0,
-            most_in_one_run: 0,
-        });
-        solves.solves += 1;
-        solves.most_in_one_run = solves.most_in_one_run.max(nth);
     }
 
     /// What keeps kept plan `plan` from being accepted in `stage`.
@@ -318,11 +318,11 @@ impl<'a> Search<'a> {
         }) {
             return Ok(None);
         }
-        // The cuts of plans `stage` accepts, or whose sums it does not.
-        let mut cuts_here: Vec<Cut> = Vec::new();
+        let mut run = Run {
+            excluded,
+            ..Run::default()
+        };
         let mut cut_off: BTreeSet<usize> = BTreeSet::new();
-        let mut at_least_tolerance = false;
-        let mut solves = 0;
         loop {
             let best = self.best(stage);
             if let Some(best) = best {
@@ -337,35 +337,29 @@ impl<'a> Search<'a> {
                     return Ok(Some(best));
                 }
             }
-            if solves == self.most_solves {
+            if run.solves >= self.most_solves {
                 return Err(LatencySelectionError::NotSettled {
                     stage: stage.name,
-                    why: format!("{solves} solves did not settle it"),
+                    why: format!("{} solves did not settle it", run.solves),
                 });
             }
-            solves += 1;
-            self.count_solve(stage.name, solves);
-            let (solved, least) = match self.solve_once(
-                stage,
-                best.filter(|best| !cut_off.contains(best)),
-                &excluded,
-                &cuts_here,
-                at_least_tolerance,
-            ) {
+            run.solves += 1;
+            let start = best.filter(|best| !cut_off.contains(best));
+            let (solved, least) = match self.solve_once(stage, &run, start) {
                 Ok(solved) => solved,
                 Err(SelectionMilpError::Infeasible) => {
                     // Every plan is cut off or refused. A kept one that is
                     // accepted and not cut off says otherwise.
                     match best.is_some_and(|best| !cut_off.contains(&best)) {
                         false => return Ok(best),
-                        true if at_least_tolerance => {
+                        true if run.at_least_tolerance => {
                             return Err(LatencySelectionError::NotSettled {
                                 stage: stage.name,
                                 why: "the solver found no plan where one is known".into(),
                             })
                         }
                         true => {
-                            at_least_tolerance = true;
+                            run.at_least_tolerance = true;
                             continue;
                         }
                     }
@@ -382,24 +376,24 @@ impl<'a> Search<'a> {
                 continue;
             }
             if cut_off.contains(&plan) {
-                if at_least_tolerance {
+                if run.at_least_tolerance {
                     return Err(LatencySelectionError::NotSettled {
                         stage: stage.name,
                         why: "the solver returned a plan that is cut off".into(),
                     });
                 }
-                at_least_tolerance = true;
+                run.at_least_tolerance = true;
                 continue;
             }
             cut_off.insert(plan);
-            self.cut_broken(stage, plan, &broken, &mut cuts_here);
+            self.cut_broken(stage, plan, &broken, &mut run)?;
             if let (Some(best), Some(least)) = (self.best(stage), least) {
                 if Self::settles(stage, self.score(stage, best), least) {
                     return Ok(Some(best));
                 }
             }
             if broken.is_empty() {
-                self.cut_accepted(stage, plan, &mut cuts_here);
+                self.cut_accepted(stage, plan, &mut run);
             }
         }
     }
@@ -412,8 +406,8 @@ impl<'a> Search<'a> {
         stage: &Stage<'_>,
         plan: usize,
         broken: &[Broken],
-        cuts_here: &mut Vec<Cut>,
-    ) {
+        run: &mut Run,
+    ) -> Result<(), LatencySelectionError> {
         for broken in broken {
             match *broken {
                 Broken::Limit(limit) => {
@@ -428,7 +422,7 @@ impl<'a> Search<'a> {
                     self.add_breakpoint(plan, |of, at| of.value_at(target, at), above_rows);
                 }
                 Broken::Sum(class, most) => {
-                    cuts_here.push(self.cut_for_sum(stage, plan, class));
+                    run.cuts.push(self.cut_for_sum(stage, plan, class));
                     let above_rows = most_admitted_sum(most) + MARGIN * (1.0 + most);
                     let sum = |of: &PlanLatency, at| of.excess_at(stage.limits, class, at);
                     self.add_breakpoint(plan, sum, above_rows);
@@ -442,7 +436,7 @@ impl<'a> Search<'a> {
                         // The goal leaves the other queries' plans open:
                         // another plan of this value may fit the rounds.
                         if !self.rounds_of_values.contains(&round) {
-                            self.complete(stage, plan, target);
+                            self.complete(stage, plan, target, run)?;
                             let value = self.kept[plan].latency.value(target);
                             let completed = self.best(stage);
                             if completed.is_none_or(|best| self.score(stage, best) > value) {
@@ -455,14 +449,21 @@ impl<'a> Search<'a> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Keeps some cheap plan with at most the value of `target` that kept
-    /// plan `plan` has, if a solve returns one.
-    fn complete(&mut self, stage: &Stage<'_>, plan: usize, target: LatencyTarget) {
+    /// plan `plan` has, if there is one: one more solve of `run`.
+    fn complete(
+        &mut self,
+        stage: &Stage<'_>,
+        plan: usize,
+        target: LatencyTarget,
+        run: &mut Run,
+    ) -> Result<(), LatencySelectionError> {
         let value = self.kept[plan].latency.value(target);
         if value == f64::MAX {
-            return;
+            return Ok(());
         }
         let limits = [TargetLimit {
             target,
@@ -475,37 +476,42 @@ impl<'a> Search<'a> {
             optimum: Optimum::Cost,
             ..*stage
         };
-        self.count_solve(stage.name, 1);
-        let none_excluded = vec![false; self.selection.selectable.executions().len()];
-        let completed = self.solve_goal(
+        run.solves += 1;
+        let of_completion = Run {
+            excluded: vec![false; self.selection.selectable.executions().len()],
+            ..Run::default()
+        };
+        match self.solve_goal(
             &completion,
+            &of_completion,
             &limits,
             &[],
             Goal::Completion,
             None,
-            &none_excluded,
-            &[],
-            false,
-        );
-        if let Ok(completed) = completed {
-            self.keep(completed);
+        ) {
+            Ok(completed) => {
+                self.keep(completed);
+                Ok(())
+            }
+            Err(SelectionMilpError::Infeasible) => Ok(()),
+            Err(error) => Err(LatencySelectionError::Milp(error)),
         }
     }
 
     /// Cuts off kept plan `plan`, which `stage` accepts: only a plan of a
     /// lower value or sum is of use beside it.
-    fn cut_accepted(&mut self, stage: &Stage<'_>, plan: usize, cuts_here: &mut Vec<Cut>) {
+    fn cut_accepted(&mut self, stage: &Stage<'_>, plan: usize, run: &mut Run) {
         let score = self.score(stage, plan);
         match stage.optimum {
             Optimum::Cost | Optimum::Any => {}
             Optimum::Excess(class) => {
-                cuts_here.push(self.cut_for_sum(stage, plan, class));
+                run.cuts.push(self.cut_for_sum(stage, plan, class));
                 let sum = |of: &PlanLatency, at| of.excess_at(stage.limits, class, at);
                 let nearly = score - 0.5 * HALF_LEAST_TOLERANCE * (1.0 + score);
                 self.add_breakpoint(plan, sum, nearly);
             }
             Optimum::Value(target, _) => {
-                cuts_here.push(self.cut_for(plan, std::iter::once(target)));
+                run.cuts.push(self.cut_for(plan, std::iter::once(target)));
                 let nearly = score * (1.0 - 0.5 * HALF_LEAST_TOLERANCE);
                 self.add_breakpoint(plan, |of, at| of.value_at(target, at), nearly);
             }
@@ -518,10 +524,8 @@ impl<'a> Search<'a> {
     fn solve_once(
         &self,
         stage: &Stage<'_>,
+        run: &Run,
         start: Option<usize>,
-        excluded: &[bool],
-        cuts_here: &[Cut],
-        at_least_tolerance: bool,
     ) -> Result<(SolvedSelection, Option<f64>), SelectionMilpError> {
         let minimizes_cost = matches!(stage.optimum, Optimum::Cost | Optimum::Any);
         // A least sum asks for the fewest background cores, so each other
@@ -563,33 +567,21 @@ impl<'a> Search<'a> {
                 (goal, Some(unit_ms))
             }
         };
-        let solved = self.solve_goal(
-            stage,
-            &held,
-            &rounds,
-            goal,
-            start,
-            excluded,
-            cuts_here,
-            at_least_tolerance,
-        )?;
+        let solved = self.solve_goal(stage, run, &held, &rounds, goal, start)?;
         let least = unit.map(|unit| solved.optimum * unit);
         Ok((solved, least))
     }
 
     /// One solve towards `goal` with the rows of `held` and of `rounds`, and
     /// every cut that holds under the limits of `stage`.
-    #[allow(clippy::too_many_arguments)]
     fn solve_goal(
         &self,
         stage: &Stage<'_>,
+        run: &Run,
         held: &[TargetLimit],
         rounds: &[usize],
         goal: Goal,
         start: Option<usize>,
-        excluded: &[bool],
-        cuts_here: &[Cut],
-        at_least_tolerance: bool,
     ) -> Result<SolvedSelection, SelectionMilpError> {
         let refused = |target: LatencyTarget, value: f64| {
             stage.limits.iter().any(|limit| {
@@ -603,7 +595,7 @@ impl<'a> Search<'a> {
             .map(|(_, _, cut)| cut);
         let cuts: Vec<&Cut> = of_targets
             .chain(&self.round_cuts)
-            .chain(cuts_here)
+            .chain(&run.cuts)
             .collect();
         let rounds: Vec<Round> = rounds.iter().map(|&r| self.rounds[r].clone()).collect();
         // Without a row it is the selection without latency bounds.
@@ -618,7 +610,7 @@ impl<'a> Search<'a> {
             (!no_rows).then_some(LatencyModel {
                 bounds: self.bounds,
                 readers: &self.readers,
-                excluded,
+                excluded: &run.excluded,
                 feasible: start.map(|plan| &self.kept[plan].solved),
                 background_breakpoints: &self.breakpoints,
                 least_ms: &self.least_ms,
@@ -627,7 +619,7 @@ impl<'a> Search<'a> {
                 most_excess: stage.most_excess,
                 cuts: &cuts,
                 goal,
-                at_least_tolerance,
+                at_least_tolerance: run.at_least_tolerance,
             }),
         )?;
         if matches!(goal, Goal::Completion) {
@@ -657,7 +649,6 @@ impl<'a> Search<'a> {
             solved,
             values: latency.into_values(),
             pruned: pruned.iter().filter(|&&pruned| pruned).count(),
-            solves_per_stage: self.solves_per_stage.into_values().collect(),
         }
     }
 }
@@ -749,7 +740,6 @@ pub(super) fn solve_in_at_most(
         broken_targets: Vec::new(),
         broken_rounds: BTreeSet::new(),
         rounds_of_values: BTreeSet::new(),
-        solves_per_stage: BTreeMap::new(),
         solve_ms: 0,
         solve_count: 0,
     };
