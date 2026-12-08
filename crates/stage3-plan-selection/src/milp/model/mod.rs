@@ -53,6 +53,7 @@ pub use independent_blocks::{
     last_selection_milp_blocks_over_one_column, with_selection_milp_solved_whole,
 };
 pub(crate) mod latency_bounds;
+pub(crate) mod latency_search;
 
 use latency_bounds::{latency_bound_rows, LatencyModel};
 
@@ -646,10 +647,9 @@ pub(crate) struct SolvedSelection {
     /// exactly and the MILP was solved again at
     /// [`LEAST_HIGHS_FEASIBILITY_TOLERANCE`].
     pub(crate) solve_count: usize,
-    /// How many of the latency model's background breakpoints after the
-    /// first the solver counts the plan's background as reaching; `None`
-    /// without one.
-    pub(crate) breakpoints_reached: Option<usize>,
+    /// The objective's value: the cost per second, less the request
+    /// overhead, or what a latency goal minimizes, in its rows' unit.
+    pub(crate) optimum: f64,
 }
 
 /// A selected $y_{\kappa,u,c,i}$: edge `edge` from execution `producer`
@@ -854,7 +854,7 @@ pub(crate) fn solve_selection_for(
         .chain(raw_data_rows.iter().map(|&(_, coefficient, _)| coefficient))
         .fold(0.0_f64, |largest, cost| largest.max(cost.abs()));
     let scale = objective_scale(largest);
-    let (latency_rows, latency_goal, breakpoints) = match latency {
+    let (latency_rows, latency_goal) = match latency {
         Some(model) => latency_bound_rows(inputs, &model, &variables, &kept, &mut problem),
         None => Default::default(),
     };
@@ -947,7 +947,7 @@ pub(crate) fn solve_selection_for(
     };
     // The MILP's optimum, unscaled, to check against `plan_cost`.
     let mut optimum_per_second;
-    let (selected, selected_edges, answering, breakpoints_reached) = loop {
+    let (selected, selected_edges, answering) = loop {
         let started = Instant::now();
         let solved = solve_by_blocks(&milp, &blocks, highs_settings, threads);
         solve_ms += started.elapsed().as_millis() as u64;
@@ -1002,9 +1002,7 @@ pub(crate) fn solve_selection_for(
                 .ok()
                 .map(|relaxed| relaxed.objective / scale);
             }
-            let reached = (!breakpoints.is_empty())
-                .then(|| breakpoints.iter().filter(|&&b| chosen(b)).count());
-            break (selected, selected_edges, answering, reached);
+            break (selected, selected_edges, answering);
         };
         if solve_count == 2 {
             return Err(below_solver_precision(query));
@@ -1053,7 +1051,10 @@ pub(crate) fn solve_selection_for(
         construction_ms,
         solve_ms,
         solve_count,
-        breakpoints_reached,
+        optimum: match minimizes_cost {
+            true => optimum_per_second,
+            false => optimum_per_second * scale,
+        },
     })
 }
 
