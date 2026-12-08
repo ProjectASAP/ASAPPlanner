@@ -3111,11 +3111,7 @@ fn a_cut_keeps_every_plan_of_a_lower_value() {
             }
             _ => panic!("settled in one solve"),
         }
-        let settled = limited(200).ok().expect("settled");
-        assert!(settled
-            .solves_per_stage
-            .iter()
-            .all(|s| s.most_in_one_run < 10));
+        assert!(limited(9).is_ok(), "settled in 9 solves a stage");
         // A's chain at ingestion time, B's at query time, then both.
         let cut = cut_of(&selection, &bounds, &plans[2].0, &[0], true);
         let lowers = edge_cores < 0.0;

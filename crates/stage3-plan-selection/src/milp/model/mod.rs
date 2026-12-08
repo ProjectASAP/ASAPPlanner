@@ -604,6 +604,7 @@ pub(crate) struct SolvedSelection {
     /// what its selected readers read
     /// ([`bounded_retention_without_cost_ms`]): the plan then costs at most
     /// the optimum.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub(crate) retains_less_than_costed: bool,
     /// The same by position: in `SelectableExecutions::executions`, in
     /// `SelectableExecutions::edges`, and per query output reference.
