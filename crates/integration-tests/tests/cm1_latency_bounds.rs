@@ -1836,6 +1836,33 @@ async fn r1_a_group_may_hold_a_scalar_query() {
     }
 }
 
+/// R7. A range request's work is every step's, however many threads run
+/// them: 61 steps of 30.3 ms are 1,848.3 core-ms. On one core the request
+/// takes 30.3 ms with 61 threads and its group 30.3 + 1,848.3 ms, as long as
+/// the work lasts; with one thread 1,848.3 + 1,848.3.
+#[tokio::test]
+async fn r7_a_range_request_s_work_is_every_step_s() {
+    for (threads, path) in [(1, 1_848.3), (4, 484.8), (61, 30.3)] {
+        let mut query = every(MAX, 60_000, None);
+        query["range_evaluation"] = json!({"step_ms": 60_000, "span_ms": 3_600_000});
+        let group = json!([{"query_indices": [0], "max_latency_ms": 1e-3}]);
+        let workload = workload(vec![query], group, &[], 0).unwrap();
+        let settings = cost_model_1(
+            table(100.0, 1_000_000.0, 0.0),
+            json!({"cpu_cores": 1, "query_threads": threads}),
+        );
+        let scan = planned_with(&workload, &settings, &forcing(&["max"], &[false]))
+            .await
+            .unwrap();
+        assert!((scan.query_ms(0, "query_execution_ms") - path).abs() < 1e-6);
+        let marked = exceeded_of(&scan);
+        assert!(
+            (marked[0].2 - path - 1_848.3).abs() < 1e-6,
+            "{threads} threads: {marked:?}"
+        );
+    }
+}
+
 /// X4. Latency targets keep the selection small: eight queries over ranges
 /// of their own, each within a bound only its chain meets, and a group over
 /// them no plan meets. Executions only one query may read add no variable

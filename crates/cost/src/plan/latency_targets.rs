@@ -182,7 +182,8 @@ pub fn exceeded_latency_targets(
             seen
         })
         .collect();
-    // The work of `queries` in core-ms, a node several of them reach once.
+    // The work of `queries` in core-ms, every step's, a node several of
+    // them reach once.
     let work_ms = |queries: &[usize]| -> f64 {
         let mut runs: BTreeMap<PhysicalASAPNodeId, f64> = BTreeMap::new();
         let mut requests = 0.0;
@@ -192,7 +193,7 @@ pub fn exceeded_latency_targets(
             for &node in reached.get(query).into_iter().flatten() {
                 let times = match across_evaluations.contains(&node) {
                     true => 1.0,
-                    false => fixed.step_rounds,
+                    false => fixed.steps,
                 };
                 let most = runs.entry(node).or_insert(0.0);
                 *most = most.max(times);

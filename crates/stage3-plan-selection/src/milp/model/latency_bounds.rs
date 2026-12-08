@@ -206,7 +206,9 @@ struct Reader {
     request_ms: f64,
     /// Its fixed CPU per request (every step's), ms.
     request_cpu_ms: f64,
-    /// Rounds of steps per request over the query threads.
+    /// Steps per request, each its CPU.
+    steps: f64,
+    /// Rounds of steps per request over the query threads, each its time.
     step_rounds: f64,
     /// Its clock: (interval, phase within the interval), ms; `None` for a
     /// query that does not repeat on a fixed interval.
@@ -279,6 +281,7 @@ fn readers(selection: &SelectionInputs<'_>, cost_inputs: &CostInputs) -> Vec<Rea
                 edges,
                 request_ms: fixed.latency_ms,
                 request_cpu_ms: fixed.cpu_ms,
+                steps: fixed.steps,
                 step_rounds: fixed.step_rounds,
                 clock,
             }
@@ -691,38 +694,48 @@ pub(crate) fn latency_bound_rows(
     let cores = cores.map(f64::from);
     let background = background_cores(selection, bounds, variables, kept);
     // The query-time work of the readers at `members` (positions in
-    // `readers`), an execution or edge several of them read once.
+    // `readers`), every step's, an execution or edge several of them read
+    // once, for the most steps any of them runs it: where their steps differ
+    // (`steps`, ascending), a variable per number of steps, each the steps
+    // above the one before.
     let work_of = |members: &[usize], problem: &mut ProblemVariables, rows: &mut Vec<_>| {
         let mut work = Expression::default();
-        let mut once: BTreeMap<(bool, usize), Variable> = BTreeMap::new();
+        let mut steps: Vec<f64> = members.iter().map(|&m| readers[m].steps).collect();
+        steps.sort_by(f64::total_cmp);
+        steps.dedup();
+        let mut once: BTreeMap<(bool, usize, usize), Variable> = BTreeMap::new();
         for &member in members {
             let reader = readers[member];
             work += reader.request_cpu_ms;
-            let runs = |index: usize| match once_per_request(selection, index) {
-                true => 1.0,
-                false => reader.step_rounds,
+            let mut use_once = |key: (bool, usize), index: usize, cpu_ms: f64, read: Variable| {
+                let runs = match once_per_request(selection, index) {
+                    true => &[1.0][..],
+                    false => &steps[..],
+                };
+                let mut before = 0.0;
+                for (level, &run) in runs.iter().enumerate() {
+                    if level > 0 && run > reader.steps {
+                        break;
+                    }
+                    let used = *once.entry((key.0, key.1, level)).or_insert_with(|| {
+                        let used = problem.add(variable().min(0).max(1));
+                        work += cpu_ms * (run - before) * used;
+                        used
+                    });
+                    rows.push(constraint!(used >= read));
+                    before = run;
+                }
             };
             for (&index, &read) in &reads[member].executions {
-                if at_ingestion(selection, index) {
-                    continue;
+                if !at_ingestion(selection, index) {
+                    let cpu_ms = work_ms(bounds.query_cpu_ms, index);
+                    use_once((false, index), index, cpu_ms, read);
                 }
-                let coefficient = work_ms(bounds.query_cpu_ms, index) * runs(index);
-                let used = *once.entry((false, index)).or_insert_with(|| {
-                    let used = problem.add(variable().min(0).max(1));
-                    work += coefficient * used;
-                    used
-                });
-                rows.push(constraint!(used >= read));
             }
             for (&position, &read) in &reads[member].edges {
                 let consumer = selectable.edges()[position].consumer;
-                let coefficient = edge_work_ms(bounds.query_cpu_ms, position) * runs(consumer);
-                let used = *once.entry((true, position)).or_insert_with(|| {
-                    let used = problem.add(variable().min(0).max(1));
-                    work += coefficient * used;
-                    used
-                });
-                rows.push(constraint!(used >= read));
+                let cpu_ms = edge_work_ms(bounds.query_cpu_ms, position);
+                use_once((true, position), consumer, cpu_ms, read);
             }
         }
         work
@@ -1004,9 +1017,11 @@ fn plan_latency(
     let read: BTreeMap<usize, WorkRead> = readers
         .iter()
         .map(|reader| {
+            // How often an execution runs: in rounds one after another, and
+            // in all.
             let runs = |index: usize| match once_per_request(selection, index) {
-                true => 1.0,
-                false => reader.step_rounds,
+                true => (1.0, 1.0),
+                false => (reader.step_rounds, reader.steps),
             };
             let mut work = WorkRead::new();
             let mut stack: Vec<usize> = solved
@@ -1019,17 +1034,17 @@ fn plan_latency(
                 if at_ingestion(selection, index) || work.contains_key(&(false, index)) {
                     continue;
                 }
-                let runs = runs(index);
+                let (rounds, steps) = runs(index);
                 work.insert(
                     (false, index),
-                    (work_ms(time, index) * runs, work_ms(cpu, index) * runs),
+                    (work_ms(time, index) * rounds, work_ms(cpu, index) * steps),
                 );
                 for &position in edges_into.get(&index).into_iter().flatten() {
                     work.insert(
                         (true, position),
                         (
-                            edge_work_ms(time, position) * runs,
-                            edge_work_ms(cpu, position) * runs,
+                            edge_work_ms(time, position) * rounds,
+                            edge_work_ms(cpu, position) * steps,
                         ),
                     );
                     stack.push(selectable.edges()[position].producer);
@@ -1054,10 +1069,14 @@ fn plan_latency(
     let cores = execution.cpu_cores.map(f64::from);
     // The CPU of `scenario`'s queries, what several of them read once.
     let work = |scenario: &[usize]| -> f64 {
-        let once: BTreeMap<(bool, usize), f64> = scenario
-            .iter()
-            .flat_map(|query| read[query].iter().map(|(&key, &(_, cpu))| (key, cpu)))
-            .collect();
+        let mut once: BTreeMap<(bool, usize), f64> = BTreeMap::new();
+        for (&key, &(_, cpu)) in scenario.iter().flat_map(|query| &read[query]) {
+            let most = once.entry(key).or_insert(cpu);
+            // The most steps of any query that reads it.
+            if cpu.abs() > most.abs() {
+                *most = cpu;
+            }
+        }
         let requests: f64 = scenario.iter().map(|query| request_cpu_ms[query]).sum();
         once.values().sum::<f64>() + requests
     };
@@ -1464,6 +1483,7 @@ mod tests {
             edges: Vec::new(),
             request_ms: 0.0,
             request_cpu_ms: 0.0,
+            steps: 1.0,
             step_rounds: 1.0,
             clock,
         }
