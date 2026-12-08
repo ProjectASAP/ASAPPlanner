@@ -224,8 +224,9 @@ pub struct OperatorCost {
     /// For a query-time `Scan`: what its price per sample leaves out, when the
     /// deployment keeps the columns of the raw rows it has read. Such an entry
     /// prices each read of raw rows without predicates, by a `Scan` or from raw
-    /// rows kept at ingestion time; the entries without it price a `Scan` with
-    /// predicates, and every `Scan` when no entry has it.
+    /// rows kept at ingestion time. A `Scan` with predicates is priced by the entry
+    /// with `filtered_read`, or without one by those that have neither, which
+    /// price every `Scan` when no entry has either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeated_read: Option<RepeatedRead>,
     /// For a query-time `Scan`: the price of one with predicates, instead of the
