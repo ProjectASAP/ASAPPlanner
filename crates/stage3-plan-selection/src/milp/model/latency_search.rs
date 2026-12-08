@@ -26,7 +26,8 @@
 use std::collections::BTreeSet;
 
 use asap_cost::{
-    ingest_decode_cpu_core_seconds_per_second, LatencyLimit, LatencyTarget, LEAST_LATENCY_TOLERANCE,
+    ingest_decode_cpu_core_seconds_per_second, LatencyLimit, LatencyTarget,
+    ALLOWED_ABOVE_LEAST_LATENCY,
 };
 
 use super::latency_bounds::{
@@ -39,12 +40,19 @@ use super::{
     solve_selection, solve_selection_for, SelectionInputs, SelectionMilpError, SolvedSelection,
 };
 
-/// Half of how far above its least a target's value, or a sum of excesses,
-/// may be, relative ([`LEAST_LATENCY_TOLERANCE`]). One half is how exactly
-/// the least is found: each further digit costs about as many solves again.
-/// The other is left to the cheapest plan, whose cost would otherwise depend
-/// on which of the nearly equal least plans a solve happened to return.
-const HALF_LEAST_TOLERANCE: f64 = 0.5 * LEAST_LATENCY_TOLERANCE;
+/// How exactly the least of a target's value, or of a sum of excesses, is found,
+/// relative: each further digit costs about as many solves again. A sum may then
+/// be as far above what was found, so that the cost does not depend on which of
+/// the nearly equal least plans a solve happened to return.
+const LEAST_PRECISION: f64 = 5e-4;
+
+/// The limit of a target no plan meets, whose least was found as `found_ms`: at
+/// most [`ALLOWED_ABOVE_LEAST_LATENCY`] above its least, which may be
+/// [`LEAST_PRECISION`] below that.
+fn limit_above_least_ms(found_ms: f64) -> f64 {
+    const { assert!(ALLOWED_ABOVE_LEAST_LATENCY > LEAST_PRECISION) };
+    found_ms * (1.0 + ALLOWED_ABOVE_LEAST_LATENCY) / (1.0 + LEAST_PRECISION)
+}
 
 /// Why no plan is selected under latency targets.
 pub(crate) enum LatencySelectionError {
@@ -90,9 +98,9 @@ enum Optimum {
     Cost,
     /// Some accepted plan is enough.
     Any,
-    /// A sum of excesses, within [`HALF_LEAST_TOLERANCE`].
+    /// A sum of excesses, within [`LEAST_PRECISION`].
     Excess(Excess),
-    /// A target's value, within [`HALF_LEAST_TOLERANCE`]; a value the limit
+    /// A target's value, within [`LEAST_PRECISION`]; a value the limit
     /// accepts is enough.
     Value(LatencyTarget, LatencyLimit),
 }
@@ -255,11 +263,9 @@ impl<'a> Search<'a> {
             // of tolerance: some excess is the least only when none is not
             // possible.
             Optimum::Excess(Excess::Meetable) if least <= MARGIN => score == 0.0,
-            Optimum::Excess(_) => {
-                score == 0.0 || score <= least + HALF_LEAST_TOLERANCE * (1.0 + least)
-            }
+            Optimum::Excess(_) => score == 0.0 || score <= least + LEAST_PRECISION * (1.0 + least),
             Optimum::Value(_, limit) => {
-                limit.accepts(score) || score <= least * (1.0 + HALF_LEAST_TOLERANCE)
+                limit.accepts(score) || score <= least * (1.0 + LEAST_PRECISION)
             }
         }
     }
@@ -516,12 +522,12 @@ impl<'a> Search<'a> {
             Optimum::Excess(class) => {
                 run.cuts.push(self.cut_for_sum(stage, plan, class));
                 let sum = |of: &PlanLatency, at| of.excess_at(stage.limits, class, at);
-                let nearly = score - 0.5 * HALF_LEAST_TOLERANCE * (1.0 + score);
+                let nearly = score - 0.5 * LEAST_PRECISION * (1.0 + score);
                 self.add_breakpoint(plan, sum, nearly);
             }
             Optimum::Value(target, _) => {
                 run.cuts.push(self.cut_for(plan, std::iter::once(target)));
-                let nearly = score * (1.0 - 0.5 * HALF_LEAST_TOLERANCE);
+                let nearly = score * (1.0 - 0.5 * LEAST_PRECISION);
                 self.add_breakpoint(plan, |of, at| of.value_at(target, at), nearly);
             }
         }
@@ -815,7 +821,8 @@ pub(super) fn solve_in_at_most(
             Err(error) => LatencySelectionError::Milp(error),
         });
     }
-    // Per target, its least achievable latency when no plan meets it.
+    // Per target that no plan meets, its least latency, and a limit above it
+    // within which the cheapest plan counts.
     let mut relaxed = stated.clone();
     let mut unmeetable = vec![false; targets.len()];
     for (position, &(target, limit)) in targets.iter().enumerate() {
@@ -832,7 +839,7 @@ pub(super) fn solve_in_at_most(
             continue;
         }
         // Its least may be as far below as it is found: within the limit?
-        if limit.accepts(value / (1.0 + HALF_LEAST_TOLERANCE) * (1.0 - MARGIN)) {
+        if limit.accepts(value / (1.0 + LEAST_PRECISION) * (1.0 - MARGIN)) {
             let alone = Stage {
                 name: "one target alone",
                 limits: &stated[position..=position],
@@ -844,7 +851,7 @@ pub(super) fn solve_in_at_most(
             }
         }
         unmeetable[position] = true;
-        relaxed[position].limit.ms = value * (1.0 + HALF_LEAST_TOLERANCE);
+        relaxed[position].limit.ms = limit_above_least_ms(value);
         relaxed[position].relaxed = true;
     }
     // A plan found since may meet every target after all; and the relaxed
@@ -856,7 +863,7 @@ pub(super) fn solve_in_at_most(
     }
     let any_unmeetable = unmeetable.iter().any(|&unmeetable| unmeetable);
     let within_relaxed = Stage {
-        name: "every limit, relaxed to its least",
+        name: "every limit, relaxed to near its least",
         limits: &relaxed,
         ..every_target
     };
@@ -885,7 +892,7 @@ pub(super) fn solve_in_at_most(
     // The most a sum may be given the plan of its least.
     let most = |search: &Search<'_>, stage: &Stage<'_>, plan: usize| {
         let least = search.score(stage, plan);
-        least + HALF_LEAST_TOLERANCE * (1.0 + least)
+        least + LEAST_PRECISION * (1.0 + least)
     };
     // The cheapest plan of the least sum over the relaxed targets, given the
     // most the other may be; `None` when no plan is accepted.

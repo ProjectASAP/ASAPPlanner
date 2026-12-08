@@ -1934,7 +1934,10 @@ async fn x9_the_same_input_gives_the_same_plan() {
     let bounds = conflict_bounds(Some(chain + 0.5 * (scan - chain)), least_group * 1.01);
     assert!(bounds.cheapest(&all).is_none(), "instance: a conflict");
     let first = plan_conflict(&table, &bounds).await.unwrap();
-    assert_eq!(first.report["least_latency_tolerance"], json!(1e-3));
+    assert_eq!(
+        first.report["allowed_above_least_latency"],
+        json!(asap_cost::ALLOWED_ABOVE_LEAST_LATENCY)
+    );
     for _ in 0..3 {
         let again = plan_conflict(&table, &bounds).await.unwrap();
         assert_eq!(
@@ -2014,10 +2017,19 @@ async fn r2_a_store_is_not_charged_for_readers_it_does_not_have() {
 /// Plan `workload` through `run_planning`: the selected plan's nodes and how
 /// many solves the selection took.
 fn selection_of(workload: &asap_planner::PlanningWorkload, settings: &Value) -> (Value, usize) {
+    selection_without(workload, settings, single_level())
+}
+
+/// [`selection_of`] without the candidates `excluded`.
+fn selection_without(
+    workload: &asap_planner::PlanningWorkload,
+    settings: &Value,
+    excluded: Vec<Value>,
+) -> (Value, usize) {
     let settings: CostInputs = serde_json::from_value(settings.clone()).unwrap();
     let capabilities = DeploymentCapabilities {
         raw_data_retained: true,
-        excluded_candidates: serde_json::from_value(Value::Array(single_level())).unwrap(),
+        excluded_candidates: serde_json::from_value(Value::Array(excluded)).unwrap(),
         ..Default::default()
     };
     let models = PlanningModels::builtin()
@@ -2190,6 +2202,113 @@ async fn r6_a_target_some_plan_meets_holds_in_a_conflict() {
     }
 }
 
+/// `max` over `m` and over `n`, each within `bounds[q]` ms, where its cheaper
+/// chain takes `slower` longer than its scan, relative: the plan and the scan's
+/// time, ms.
+async fn two_chains_slower_by(slower: f64, bounds: [f64; 2]) -> (Planned, f64) {
+    let plan = |merge_ns: f64, bounds: [f64; 2], chain: Option<bool>| async move {
+        let queries = [MAX.to_string(), MAX.replace("(m[", "(n[")];
+        let entries = queries.iter().zip(bounds);
+        let entries = entries.map(|(query, bound)| every(query, 10_000, Some(bound)));
+        let mut workload = workload(entries.collect(), json!([]), &[], 0).unwrap();
+        let sources = &mut workload.data_workload.as_mut().unwrap().sources;
+        sources.insert("n".into(), sources["m"].clone());
+        let mut settings = near_tie(1_000.0, merge_ns);
+        settings["data_plane_execution"] = json!({});
+        let capabilities = match chain {
+            Some(chain) => forcing(&["max"], &[chain]),
+            None => forcing(&[], &[]),
+        };
+        let planned = planned_with(&workload, &settings, &capabilities).await;
+        planned.unwrap_or_else(|error| panic!("{error}"))
+    };
+    let of = |planned: &Planned| planned.query_ms(0, "query_execution_ms");
+    let scan = of(&plan(500.0, [1e-3; 2], Some(false)).await);
+    let low = of(&plan(100.0, [1e-3; 2], Some(true)).await);
+    let high = of(&plan(700.0, [1e-3; 2], Some(true)).await);
+    let merge_ns = 100.0 + (scan * (1.0 + slower) - low) / (high - low) * 600.0;
+    (plan(merge_ns, bounds, None).await, scan)
+}
+
+/// A1. A target no plan meets may be as far above its least as allowed, for a
+/// cheaper plan, and no further. Each one by itself: two queries that both use
+/// nine tenths of it do, together more than one may. Both stay marked, against
+/// the limit stated.
+#[tokio::test]
+async fn a1_a_target_no_plan_meets_may_be_a_little_above_its_least() {
+    let allowed = asap_cost::ALLOWED_ABOVE_LEAST_LATENCY;
+    // The least is found to 0.05 %, and the limit is that much lower.
+    let surely = (1.0 + allowed) / 1.0005 - 1.0;
+    for (slower, chains) in [
+        (0.5 * surely, true),
+        (0.9 * surely, true),
+        (1.1 * allowed, false),
+    ] {
+        let (planned, scan) = two_chains_slower_by(slower, [1e-3; 2]).await;
+        let marked = exceeded_of(&planned);
+        assert_eq!(marked.len(), 2, "{marked:?}");
+        for query in 0..2 {
+            assert_eq!(planned.query_reads_a_view(query), chains, "{slower}");
+            assert_eq!(marked[query].1, 1e-3, "the limit stated");
+            let most = scan * (1.0 + allowed) * (1.0 + 1e-9);
+            assert!(marked[query].2 <= most, "{marked:?}, scan {scan}");
+        }
+    }
+}
+
+/// A2. A target some plan meets is met, also where the cheaper plan misses it by
+/// less than is allowed above a least, and where another target no plan meets
+/// makes use of that.
+#[tokio::test]
+async fn a2_the_allowance_is_never_used_for_a_target_that_can_be_met() {
+    let slower = 0.5 * asap_cost::ALLOWED_ABOVE_LEAST_LATENCY;
+    let (_, scan) = two_chains_slower_by(slower, [1e-3; 2]).await;
+    let between = scan * (1.0 + 0.5 * slower);
+    for other in [1e-3, 1e6] {
+        let (planned, _) = two_chains_slower_by(slower, [between, other]).await;
+        assert!(!planned.query_reads_a_view(0), "its scan meets the target");
+        assert!(planned.query_reads_a_view(1), "the cheaper chain");
+        assert_eq!(exceeded_of(&planned).len(), usize::from(other < 1.0));
+    }
+}
+
+/// A3. Two groups over their limits that clash by less than 0.1 %: `max` alone in
+/// one is fastest on its chain, whose upkeep takes 0.07 % of the two cores from
+/// `min` alone in the other. One plan has both within what is allowed above their
+/// least, so the search ends there and does not weigh one against the other. On a
+/// large workload that took minutes.
+#[tokio::test]
+async fn a3_a_tiny_clash_of_two_groups_is_no_conflict() {
+    let settings = with_cores(table(100.0, 40_000.0, 0.0), Some(2));
+    let mut excluded = single_level();
+    excluded.push(json!({"summary_family": {"exact": "Min"}, "timing": "ingestion_time"}));
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: true,
+        excluded_candidates: serde_json::from_value(Value::Array(excluded.clone())).unwrap(),
+        ..Default::default()
+    };
+    let within = |groups: &[usize]| {
+        let group = |query: &usize| json!({"query_indices": [query], "max_latency_ms": 1e-3});
+        let groups = Value::Array(groups.iter().map(group).collect());
+        let entries = vec![every(MAX, 10_000, None), every(MIN, 10_000, None)];
+        workload(entries, groups, &[], 0).unwrap()
+    };
+    let mut values = Vec::new();
+    for groups in [&[0][..], &[1], &[0, 1]] {
+        let planned = planned_with(&within(groups), &settings, &capabilities).await;
+        let marked = exceeded_of(&planned.unwrap());
+        values.extend(marked.iter().map(|target| target.2));
+    }
+    let [least_max, least_min, max, min] = values[..] else {
+        panic!("{values:?}")
+    };
+    assert!((max / least_max - 1.0).abs() < 1e-9, "{max} {least_max}");
+    let clash = min / least_min - 1.0;
+    assert!((5e-4..1e-3).contains(&clash), "instance: {clash}");
+    let (_, solves) = selection_without(&within(&[0, 1]), &settings, excluded);
+    assert!(solves <= 6, "{solves} solves");
+}
+
 /// R3. Limits well below a millisecond take as few solves as larger ones: a
 /// group of 0.42 ms over two chains that keep 1 of 56 cores busy, its bound
 /// halfway between its latency with that core and without. It took over 600
@@ -2264,13 +2383,19 @@ async fn r8_no_free_core_is_named() {
     }
 }
 
-/// What is wrong with `chosen` for `bounds`, by enumeration over `all`. The
-/// tolerance [`asap_cost::LEAST_LATENCY_TOLERANCE`] is only for a target no
-/// plan meets and for a sum of excesses: where some plan meets every target,
-/// the choice is the cheapest that does, and targets some plan meets together
-/// hold whatever the others do.
+/// What is wrong with `chosen` for `bounds`, by enumeration over `all`:
+///
+/// - where some plan meets every target, the choice is the cheapest that does;
+/// - targets some plan meets together hold, whatever the others do;
+/// - each target no plan meets may be [`asap_cost::ALLOWED_ABOVE_LEAST_LATENCY`]
+///   above its own least. Within that the cheapest plan counts; where no plan has
+///   all of them within it, the least sum of excesses over it.
+///
+/// The search finds a least to 0.05 %, so its limit may be that much lower.
 fn breach(bounds: &Bounds, chosen: &Combination, all: &[Combination]) -> Option<String> {
-    let tolerance = asap_cost::LEAST_LATENCY_TOLERANCE;
+    let (allowed, precision) = (asap_cost::ALLOWED_ABOVE_LEAST_LATENCY, 5e-4);
+    let tolerance = 2.0 * precision;
+    let lowest = (1.0 + allowed) / (1.0 + precision) * (1.0 - 1e-9) - 1.0;
     let rounds_only = Bounds {
         max_latency_ms: Vec::new(),
         groups: Vec::new(),
@@ -2285,42 +2410,42 @@ fn breach(bounds: &Bounds, chosen: &Combination, all: &[Combination]) -> Option<
         let cheaper = !bounds.feasible(chosen) || cost > least * (1.0 + 1e-6);
         return cheaper.then(|| format!("{:?} meets every target at {least}", cheapest.on_chain));
     }
-    // The summed excess over the targets some plan meets, and over the least
-    // of each other one.
+    // The summed excess over the targets some plan meets, and of each other one
+    // over `allowed` above its least.
     let least = |target| {
         let values = fitting.iter().map(|c| bounds.value(target, c));
         values.fold(f64::INFINITY, f64::min)
     };
     let targets = bounds.targets().into_iter();
     let targets: Vec<_> = targets.map(|(t, bound)| (t, bound, least(t))).collect();
-    let sums = |c: &Combination| {
+    let sums = |c: &Combination, allowed: f64| {
         let (mut meetable, mut unmeetable) = (0.0, 0.0);
         for &(target, bound, least) in &targets {
             if Bounds::within(least, bound) {
                 meetable += bounds.excess(target, bound, c);
             } else {
-                unmeetable += bounds.excess(target, least, c);
+                unmeetable += bounds.excess(target, least * (1.0 + allowed), c);
             }
         }
         (meetable, unmeetable)
     };
-    let of_chosen = sums(chosen);
+    let of_chosen = sums(chosen, allowed * (1.0 + 1e-9));
     let best = fitting
         .iter()
         .min_by(|a, b| {
-            let ((ma, ua), (mb, ub)) = (sums(a), sums(b));
+            let ((ma, ua), (mb, ub)) = (sums(a, lowest), sums(b, lowest));
             let cost = a.cost_per_second.total_cmp(&b.cost_per_second);
             ma.total_cmp(&mb).then(ua.total_cmp(&ub)).then(cost)
         })
         .unwrap();
-    let of_best = sums(best);
+    let of_best = sums(best, lowest);
     let unmeetable_count = bounds.targets().len() as f64;
     let what = if of_best.0 == 0.0 && of_chosen.0 > 0.0 {
         "targets that can be met together are not"
     } else if of_chosen.0 > of_best.0 + tolerance * (1.0 + of_best.0) {
         "the summed excess is not the least"
     } else if of_chosen.1 > of_best.1 + tolerance * (unmeetable_count + of_best.1) {
-        "the targets no plan meets are not at their least"
+        "the targets no plan meets are further above their least than allowed"
     } else if of_chosen.0 >= of_best.0
         && of_chosen.1 >= of_best.1
         && chosen.cost_per_second > best.cost_per_second * (1.0 + 1e-6)
