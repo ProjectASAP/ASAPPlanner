@@ -27,10 +27,9 @@ const MOST_SCENARIOS: usize = 256;
 /// what plan selection holds its rows to.
 pub const LATENCY_TARGET_TOLERANCE: f64 = 2e-6;
 
-/// How far above its least a latency target's value may be, relative, when
-/// no plan meets the target (or none meets it together with the others) and
-/// cost model 1 selects for the least: the plan is the cheapest one within
-/// it.
+/// How far above its least a latency target's value may be, relative, when no
+/// plan meets the target: the plan is the cheapest within a limit 0.05 % to
+/// 0.1 % above the least, depending on how exactly the least was found.
 pub const LEAST_LATENCY_TOLERANCE: f64 = 1e-3;
 
 /// What a latency target bounds. JSON: `{"query": 3}` or `{"group": 0}`.
