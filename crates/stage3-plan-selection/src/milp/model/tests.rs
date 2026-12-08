@@ -2945,7 +2945,7 @@ mod union_bound_oracle;
 ///   faster, and the cut leaves that plan.
 #[test]
 fn a_cut_keeps_every_plan_of_a_lower_value() {
-    use super::latency_bounds::{cut_of, plan_latency, readers, Chosen, LatencyBoundInputs};
+    use super::latency_bounds::{cut_of, plan_latency, readers, LatencyBoundInputs};
     use asap_cost::{CostInputs, LatencyTarget};
     use asap_types::workload::GroupLatencyBound;
 
@@ -3040,24 +3040,12 @@ fn a_cut_keeps_every_plan_of_a_lower_value() {
             kept_query_time_results: None,
             answer_cache: None,
         };
-        let cut_off = |cut: &super::latency_bounds::Cut, plan: &SolvedSelection| {
-            cut.chosen.iter().all(|chosen| match chosen {
-                Chosen::Execution(index) => plan.execution_positions.contains(index),
-                Chosen::Edge(position) => plan.edge_positions.contains(position),
-                Chosen::Output(query, index) => {
-                    plan.answering_positions.contains(&(*query, *index))
-                }
-            }) && !cut
-                .lowering
-                .iter()
-                .any(|index| plan.execution_positions.contains(index))
-        };
         for (plan, value) in &plans {
             let cut = cut_of(&selection, &bounds, plan, &[0], true);
-            assert!(cut_off(&cut, plan), "a cut takes its own plan");
+            assert!(cut.cuts_off(plan), "a cut takes its own plan");
             for (other, other_value) in &plans {
                 assert!(
-                    !cut_off(&cut, other) || *other_value >= value * (1.0 - 1e-12),
+                    !cut.cuts_off(other) || *other_value >= value * (1.0 - 1e-12),
                     "{edge_cores}: {value} ms cuts off {other_value} ms"
                 );
             }
@@ -3093,10 +3081,10 @@ fn a_cut_keeps_every_plan_of_a_lower_value() {
                 &exceeded,
                 exceeded.contains(&0),
             );
-            assert!(cut_off(&cut, solved));
+            assert!(cut.cuts_off(solved));
             for (other, (other_solved, _)) in plans.iter().enumerate() {
                 assert!(
-                    !cut_off(&cut, other_solved) || sum(other) >= sum(plan) - 1e-12,
+                    !cut.cuts_off(other_solved) || sum(other) >= sum(plan) - 1e-12,
                     "{edge_cores}: plan {plan} cuts off {other}"
                 );
             }
@@ -3119,6 +3107,6 @@ fn a_cut_keeps_every_plan_of_a_lower_value() {
         let cut = cut_of(&selection, &bounds, &plans[2].0, &[0], true);
         let lowers = edge_cores < 0.0;
         assert_eq!(plans[3].1 < plans[2].1, lowers, "{edge_cores}");
-        assert_eq!(cut_off(&cut, &plans[3].0), !lowers, "{edge_cores}");
+        assert_eq!(cut.cuts_off(&plans[3].0), !lowers, "{edge_cores}");
     }
 }
