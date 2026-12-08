@@ -2676,6 +2676,11 @@ impl ThreeQueries {
 ///     targets but 0.02 and 0.09 % dearer, as rows were relative to the limits.
 /// 17. With a raw store: three plans tie at the least excess. Two were cut off, which
 ///     excludes the third, and planning failed as if that one were still to be had.
+/// 18. Limits of 0.4 to 2.4 ms: the least sum of excesses came out as 3.09 where 2.67 is
+///     possible. The solver returned the plan it started from, with and without its
+///     aggregator.
+/// 19. Planning failed after 200 solves: many plans lie 0.002 % above a limit, just
+///     above what the rows admit, and each was cut off alone.
 #[tokio::test]
 async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
     let cases = [
@@ -3091,6 +3096,71 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 bytes_per_row: 84.05353561635843,
                 bytes_per_label_column: 2.557035613371945,
                 extra_retention_ms: 10615,
+            }),
+        },
+        ThreeQueries {
+            matchers: [r#"{a="y"}"#, r#"{a="x"}"#, r#"{a="y"}"#],
+            range_minutes: [5, 4, 5],
+            offset_minutes: [0, 60, 10],
+            read_ns: 407.5283053303625,
+            shift_ns: 67.46702544184865,
+            scan_ns: 0.01148869830564892,
+            fold_ns: 35.439446786148046,
+            state_and_merge_ns: [
+                (55371.35106356957, 664.8155231832188),
+                (25807.565461363472, 601.4486926949927),
+                (42556.83053567763, 552.4843915582717),
+            ],
+            interval_ms: [10000, 20000, 20000],
+            cpu_cores: 1,
+            max_latency_ms: [None, Some(0.35628164451099126), Some(2.4244917200315412)],
+            groups: vec![(vec![2], 0.8356312346551036)],
+            dependencies: vec![],
+            store: Some(RawStorePrices {
+                ns_per_arriving_row: 13.117637410089845,
+                ns_per_row: 42.44002846134588,
+                ns_per_read: 1338981.8446859708,
+                ns_per_new_row: 88.44103826732479,
+                ns_per_new_label: vec![(1000, 1078.674789727383)],
+                speedup: 5.592180648543638,
+                filtered_factor: 0.24701072036201308,
+                bytes_per_row: 97.51903454957832,
+                bytes_per_label_column: 2.7274846198612144,
+                extra_retention_ms: 9843,
+            }),
+        },
+        ThreeQueries {
+            matchers: [r#"{a="y"}"#, r#"{a="x"}"#, r#"{a="x"}"#],
+            range_minutes: [20, 5, 7],
+            offset_minutes: [0, 0, 0],
+            read_ns: 4.010178415077627,
+            shift_ns: 0.7733637015912949,
+            scan_ns: 0.2733289610503715,
+            fold_ns: 68.50836224575032,
+            state_and_merge_ns: [
+                (15527.73845469512, 12.136116196894568),
+                (14344.403247986122, 11.510320176046061),
+                (10972.993762847665, 12.771060691600267),
+            ],
+            interval_ms: [20000, 20000, 20000],
+            cpu_cores: 4,
+            max_latency_ms: [Some(0.03647139704242999), Some(1.0700163888990324), None],
+            groups: vec![
+                (vec![2], 0.016841430109670572),
+                (vec![0], 5.121499022046164),
+            ],
+            dependencies: vec![],
+            store: Some(RawStorePrices {
+                ns_per_arriving_row: 138.69515678891412,
+                ns_per_row: 2.570811151648638,
+                ns_per_read: 1595028.58801214,
+                ns_per_new_row: 8.860668361808191,
+                ns_per_new_label: vec![(1000, 6390.381834146916)],
+                speedup: 6.398925261284266,
+                filtered_factor: 0.019575581840997208,
+                bytes_per_row: 67.2478401575238,
+                bytes_per_label_column: 5.463532096682933,
+                extra_retention_ms: 9650,
             }),
         },
     ];
