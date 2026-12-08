@@ -173,7 +173,7 @@ pub(super) enum Chosen {
 }
 
 /// A row that cuts off a plan and every plan whose value of some target or
-/// round is no less for the same reason ([`PlanLatency::cut`]): not all of
+/// round is no less for the same reason ([`cut_of`]): not all of
 /// `chosen` are selected, or one of `lowering` is.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Cut {
@@ -1191,6 +1191,7 @@ pub(super) fn coinciding_clocks(readers: &[Reader]) -> Vec<Round> {
 /// A selection's latencies and background cores as the rows count them,
 /// checked against the report's.
 #[derive(Debug, Default)]
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub(crate) struct LatencyValues {
     /// Each answered query's latency, ms, by query.
     pub(crate) query_ms: BTreeMap<usize, f64>,

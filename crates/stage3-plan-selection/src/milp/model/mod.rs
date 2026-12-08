@@ -698,6 +698,7 @@ pub(crate) struct SolvedSelection {
     /// bounded ([`bounded_retention_without_cost_ms`]). Its readers are costed
     /// over every row it could retain, but filter only those the plan has it
     /// retain, so the plan costs at most the optimum. Its own cost is exact.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub(crate) reads_fewer_rows_than_costed: bool,
     /// The same by position: in `SelectableExecutions::executions`, in
     /// `SelectableExecutions::edges`, and per query output reference.
