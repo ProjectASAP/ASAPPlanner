@@ -40,7 +40,7 @@ use super::retention::{
 };
 use super::upper_bound::{dearer_than, dearer_than_a_feasible_plan};
 use crate::cost::ExecutionCosts;
-use crate::selectable::{Execution, QueryId, SelectableExecutions};
+use crate::selectable::{Execution, QueryId, ScanRead, SelectableExecutions};
 use independent_blocks::{
     independent_blocks, solution_with, solve_by_blocks, HighsSettings, Milp, MilpSolveError,
     MOST_BLOCK_SOLVER_THREADS,
@@ -336,6 +336,42 @@ fn use_constraints(
         .collect()
 }
 
+/// (L) Of the executions a shared `Scan` is split into by read length in one
+/// context (`SelectableExecutions::scans_by_length`), at most one is
+/// selected, $\sum_r x_r \le 1$, and only where a selected reader needs
+/// exactly its length, $x_r \le \sum y$ over the edges of that need (and
+/// $\sum z$ for length 0). As a reader may read only what is long enough, the
+/// one selected reads the longest any needs, as the plan's one node does.
+fn scan_length_constraints(
+    inputs: &SelectionInputs<'_>,
+    variables: &SelectionVariables,
+) -> Vec<Constraint> {
+    let selectable = inputs.selectable;
+    let mut rows = Vec::new();
+    for lengths in selectable.scans_by_length() {
+        let selected: Expression = lengths.iter().map(|&index| variables.x[index]).sum();
+        rows.push(constraint!(selected <= 1));
+        for &index in lengths {
+            let read = selectable.executions()[index].scan_read;
+            let mut needing: Expression = selectable
+                .edges_out_of(index)
+                .iter()
+                .filter(|&&position| selectable.scan_need(position) == read)
+                .filter_map(|position| variables.y.get(position))
+                .sum();
+            if read == Some(ScanRead::LastMs(0)) {
+                let outputs = variables.z.iter();
+                needing += outputs
+                    .filter(|((_, execution), _)| *execution == index)
+                    .map(|(_, &z)| z)
+                    .sum::<Expression>();
+            }
+            rows.push(constraint!(variables.x[index] <= needing));
+        }
+    }
+    rows
+}
+
 /// One row that keeps a source's raw data on disk, unscaled: ($r_s$,
 /// coefficient, variable) for $r_s \ge$ coefficient × variable.
 pub(super) type RawDataRow = (Variable, f64, Variable);
@@ -477,7 +513,7 @@ pub(super) fn selection_model(
 }
 
 /// The rows of the selection's structure, in order: (A), (B), (C)/(D),
-/// (E), (F), (R) and (X).
+/// (E), (F), (L), (R) and (X).
 pub(super) fn structure_constraints(
     inputs: &SelectionInputs<'_>,
     variables: &SelectionVariables,
@@ -489,6 +525,7 @@ pub(super) fn structure_constraints(
         query_coverage_constraints(inputs, variables),
         acyclicity_constraints(inputs, variables, components),
         use_constraints(inputs, variables),
+        scan_length_constraints(inputs, variables),
         retention_constraints(
             inputs,
             &variables.h,

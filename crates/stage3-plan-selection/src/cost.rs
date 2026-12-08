@@ -407,6 +407,12 @@ pub(crate) fn execution_quantities(
             *of_execution = of_execution.zip(read_ms).map(|(most, read)| most.max(read));
         }
     }
+    // One of the lengths a shared scan is split by.
+    for (execution, read_ms) in executions.iter().zip(&mut execution_read_ms) {
+        if let Some(read) = execution.scan_read {
+            *read_ms = read.ms();
+        }
+    }
     let baseline_scan_read_of =
         |v: PhysicalCandidateId| baseline_scan_read_ms.get(&v).copied().flatten();
     let nodes: Vec<PhysicalASAPDAGNode> = unretained_nodes
@@ -851,14 +857,16 @@ pub(crate) fn execution_quantities(
             let evaluation_grid = context_grid(selectable.executions()[consumer].context);
             let mut inputs = inputs_at(c, evaluation_grid)?;
             if !reads_one_batch_of(physical, &nodes, c, u) {
-                // A scan that is not materialized outputs what this consumer,
-                // its one reader, reads, not the most any consumer may read.
-                let scan_output = match scan_read_ms {
-                    Some(read_ms) if nodes[u.0].lifetime == Lifetime::None => {
-                        scan_output_reading(u, *read_ms)
-                    }
-                    _ => None,
-                };
+                // A scan outputs what it reads, not the most any consumer may
+                // read: one that is not materialized what this consumer, its
+                // one reader, reads; a shared one what its execution reads.
+                let scan_output = scan_read_ms.and_then(|read_ms| {
+                    let read_ms = match nodes[u.0].lifetime {
+                        Lifetime::None => read_ms,
+                        _ => execution_read_ms[producer],
+                    };
+                    scan_output_reading(u, read_ms)
+                });
                 inputs[e.input_index_of_consumer] = cover_output_at(u, evaluation_grid)
                     .or(scan_output)
                     .unwrap_or_else(|| {
