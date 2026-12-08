@@ -2831,6 +2831,69 @@ async fn s7_a_store_competes_with_the_scans_of_each_length() {
     assert_eq!(stores.len(), 2, "each wins somewhere");
 }
 
+/// S8. A store of raw rows is costed at what its selected readers read: the
+/// queries of R2 may also scan at query time, and the plan is the cheaper of
+/// the two, planned alone, though a copy nothing selects could read the whole
+/// day. The store was costed for the day, so a scan was chosen where the store
+/// is cheaper.
+#[tokio::test]
+async fn s8_a_store_is_costed_for_the_readers_it_has() {
+    let mut stores = BTreeSet::new();
+    for range_ns in [
+        10.0, 30.0, 100.0, 300.0, 1_000.0, 3_000.0, 10_000.0, 100_000.0,
+    ] {
+        let cost = |without: Option<Value>| {
+            let mut workload = workload(
+                vec![
+                    every(MIN, 10_000, None),
+                    every("max_over_time(m[5m] offset 1h)", 10_000, None),
+                ],
+                json!([]),
+                &[],
+                0,
+            )
+            .unwrap();
+            let data = workload.data_workload.as_mut().unwrap();
+            data.sources.get_mut("m").unwrap().rows_held = Some(86_400_000);
+            let mut excluded = vec![
+                json!({"operator": "SummaryTumblingWindowChain"}),
+                json!({"operator": "SummaryAgg"}),
+            ];
+            excluded.extend(without);
+            let capabilities = DeploymentCapabilities {
+                raw_data_retained: true,
+                excluded_candidates: serde_json::from_value(Value::Array(excluded)).unwrap(),
+                ..Default::default()
+            };
+            let mut table = table(0.0, 1_000.0, 0.0);
+            for entry in &mut table {
+                if entry["operator"] == "Scan" {
+                    let at_ingestion = entry["phase"] == "ingestion_time";
+                    entry["ns_per_unit"] = json!(if at_ingestion { 1_000.0 } else { range_ns });
+                }
+            }
+            table.push(
+                json!({"operator": "TimeShift", "phase": "ingestion_time", "ns_per_unit": 1e9}),
+            );
+            async move {
+                let settings = cost_model_1(table, json!({}));
+                let planned = planned_with(&workload, &settings, &capabilities).await;
+                let planned = planned.unwrap_or_else(|error| panic!("{error}"));
+                planned.report["cost_per_second"].as_f64().unwrap()
+            }
+        };
+        let free = cost(None).await;
+        let stored = cost(Some(json!({"operator": "Scan", "timing": "query_time"}))).await;
+        let scanned = cost(Some(no_store())).await;
+        assert!(
+            free <= stored.min(scanned) * (1.0 + 1e-9),
+            "{range_ns}: {free} stored {stored} scanned {scanned}"
+        );
+        stores.insert(stored < scanned);
+    }
+    assert_eq!(stores.len(), 2, "each wins somewhere");
+}
+
 /// X4. Latency targets keep the selection small: eight queries over ranges
 /// of their own, each within a bound only its chain meets, and a group over
 /// them no plan meets. Executions only one query may read add no variable

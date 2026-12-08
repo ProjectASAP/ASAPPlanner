@@ -167,12 +167,11 @@ pub(super) fn quantity_expression(
     let mut expression = Expression::default();
     // Per source, the most raw data a selected scan keeps.
     let mut most_of_source: BTreeMap<&Source, Variable> = BTreeMap::new();
-    let (terms, raw_data_rows) =
-        selection_cost_terms(selectable, costs, variables, kept, |source| {
-            *most_of_source
-                .entry(source)
-                .or_insert_with(|| problem.add(variable().min(0)))
-        });
+    let (terms, raw_data_rows) = selection_cost_terms(costs, variables, kept, |source| {
+        *most_of_source
+            .entry(source)
+            .or_insert_with(|| problem.add(variable().min(0)))
+    });
     for (coefficient, variable) in terms {
         expression += coefficient * variable;
     }
@@ -200,6 +199,9 @@ pub(super) fn quantity_expression(
         resident_window_terms(costs, selectable, &variables.y, &variables.z, problem, rows)
     {
         expression += cost_of_most_windows * share;
+    }
+    for (_, most, share) in store_read_terms(costs, &variables.y, &variables.z, problem, rows) {
+        expression += most * share;
     }
     expression
 }

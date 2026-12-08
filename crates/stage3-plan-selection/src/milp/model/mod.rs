@@ -36,7 +36,8 @@ use super::graph::Components;
 use super::kept_results::{kept_result_terms, kept_results_quantity, KeptResultVariables};
 use super::retention::{
     bounded_retention_without_cost_ms, least_retention_ms, resident_window_terms,
-    resident_windows_quantity, retention_constraints, retention_variables, RetentionShare,
+    resident_windows_quantity, retention_constraints, retention_variables, store_read_terms,
+    store_use_beyond_least, RetentionShare,
 };
 use super::upper_bound::{dearer_than, dearer_than_a_feasible_plan};
 use crate::cost::ExecutionCosts;
@@ -383,15 +384,12 @@ pub(super) type RawDataRow = (Variable, f64, Variable);
 /// scan, and the rows ($r_s$, coefficient, variable) that keep each
 /// source's raw data on disk once, for the selected scan that keeps the
 /// most: $r_s \ge \pi_v h_v$ for each query-time `Scan` $v$ of source $s$
-/// with $h_v$ (and $\pi_v > 0$), $r_s \ge d_v x_{\kappa,v}$ for each kept
-/// execution of one without, $d_v$ its cost per second of the raw data it
-/// keeps retaining everything, and $r_s \ge d_e w_e$ for each read $e$
-/// (edge $y$ or output $z$) of a scan whose raw data is not linear in its
-/// retention ([`ExecutionCosts::raw_data_reads`]). `raw_data_on_disk_of`
+/// with $h_v$ (and $\pi_v > 0$), and $r_s \ge d_e w_e$ for each read $e$
+/// (edge $y$ or output $z$) of one without, or whose raw data is not linear
+/// in its retention ([`ExecutionCosts::raw_data_reads`]). `raw_data_on_disk_of`
 /// gives source $s$'s $r_s$: cost model 1's one objective holds it in
 /// [`SelectionVariables`]; cost model 3 adds one per quantity.
 pub(super) fn selection_cost_terms<'c>(
-    selectable: &SelectableExecutions,
     costs: &'c ExecutionCosts,
     variables: &SelectionVariables,
     kept: &[bool],
@@ -421,15 +419,6 @@ pub(super) fn selection_cost_terms<'c>(
             terms.push((cost_per_retained_second(v) * h.longest_need_s, h.share));
         }
     }
-    let mut executions_of: HashMap<PhysicalCandidateId, Vec<usize>> = HashMap::new();
-    for (index, execution) in selectable.executions().iter().enumerate() {
-        if kept[index] {
-            executions_of
-                .entry(execution.candidate)
-                .or_default()
-                .push(index);
-        }
-    }
     let mut raw_data_rows = Vec::new();
     let mut scans: Vec<(&PhysicalCandidateId, &Source)> = costs.raw_data_source.iter().collect();
     scans.sort_unstable_by_key(|(v, _)| **v);
@@ -439,10 +428,6 @@ pub(super) fn selection_cost_terms<'c>(
             let per_retained_second = cost_per_retained_second(v);
             if per_retained_second > 0.0 {
                 raw_data_rows.push((r, per_retained_second * h.longest_need_s, h.share));
-            }
-        } else if let Some(&d) = costs.unbounded_raw_data_on_disk_cost_per_second.get(v) {
-            for &index in executions_of.get(v).into_iter().flatten() {
-                raw_data_rows.push((r, d, variables.x[index]));
             }
         }
     }
@@ -637,11 +622,11 @@ pub(crate) struct SolvedSelection {
     /// The execution answering each of `SelectableExecutions::answering`,
     /// in its order.
     pub(crate) outputs: Vec<Execution>,
-    /// Whether some candidate is costed retaining everything but keeps only
-    /// what its selected readers read
-    /// ([`bounded_retention_without_cost_ms`]): the plan then costs at most
-    /// the optimum.
-    pub(crate) retains_less_than_costed: bool,
+    /// Whether the plan reads a store or scan without $h_v$ whose reads are all
+    /// bounded ([`bounded_retention_without_cost_ms`]). Its readers are costed
+    /// over every row it could retain, but filter only those the plan has it
+    /// retain, so the plan costs at most the optimum. Its own cost is exact.
+    pub(crate) reads_fewer_rows_than_costed: bool,
     /// The same by position: in `SelectableExecutions::executions`, in
     /// `SelectableExecutions::edges`, and per query output reference.
     pub(crate) execution_positions: Vec<usize>,
@@ -842,6 +827,14 @@ pub(crate) fn solve_selection_for(
         &mut problem,
         &mut resident_rows,
     );
+    // Stores without $h_v$, by what their selected readers read.
+    let store_terms = store_read_terms(
+        costs,
+        &variables.y,
+        &variables.z,
+        &mut problem,
+        &mut resident_rows,
+    );
     // The data plane's result and answer caches.
     let kept_terms = kept_result_terms(
         inputs,
@@ -874,11 +867,15 @@ pub(crate) fn solve_selection_for(
     );
     // The objective's terms per second, unscaled: (cost, variable). A
     // query-time scan's retention is in its source's r_s.
-    let (mut terms, raw_data_rows) =
-        selection_cost_terms(inputs.selectable, costs, &variables, &kept, |source| {
-            variables.raw_data_on_disk[source]
-        });
+    let (mut terms, raw_data_rows) = selection_cost_terms(costs, &variables, &kept, |source| {
+        variables.raw_data_on_disk[source]
+    });
     terms.extend(resident_terms);
+    terms.extend(
+        store_terms
+            .into_iter()
+            .map(|(_, most, share)| (most, share)),
+    );
     terms.extend(kept_terms);
     // Scaled by the largest coefficient kept, the raw-data rows' included.
     let largest = terms
@@ -1050,7 +1047,7 @@ pub(crate) fn solve_selection_for(
         selected_edges.iter().copied(),
         answering.iter().copied(),
     );
-    let retains_less_than_costed = !without_cost.is_empty();
+    let reads_fewer_rows_than_costed = !without_cost.is_empty();
     retention_ms.extend(without_cost);
     Ok(SolvedSelection {
         executions: selected.iter().map(|&index| executions[index]).collect(),
@@ -1072,7 +1069,7 @@ pub(crate) fn solve_selection_for(
             .collect(),
         retention_ms,
         cost_per_second_without_request_overhead,
-        retains_less_than_costed,
+        reads_fewer_rows_than_costed,
         execution_positions: selected,
         edge_positions: selected_edges,
         answering_positions: answering,
@@ -1118,16 +1115,6 @@ pub(crate) fn selection_cost_per_second(
             None => retention_cost_per_second += cost,
         }
     }
-    for &index in selected {
-        let v = inputs.selectable.executions()[index].candidate;
-        if let (Some(source), Some(&cost)) = (
-            costs.raw_data_source.get(&v),
-            costs.unbounded_raw_data_on_disk_cost_per_second.get(&v),
-        ) {
-            let kept = raw_data_on_disk.entry(source).or_default();
-            *kept = kept.max(cost);
-        }
-    }
     let selected_edges: HashSet<usize> = edges.iter().copied().collect();
     let selected_outputs: HashSet<(QueryId, usize)> = answering.iter().copied().collect();
     for read in &costs.raw_data_reads {
@@ -1149,6 +1136,9 @@ pub(crate) fn selection_cost_per_second(
             .sum::<f64>()
         + retention_cost_per_second
         + raw_data_on_disk.values().sum::<f64>()
+        + store_use_beyond_least(costs, &selected_edges, &selected_outputs)
+            .values()
+            .sum::<f64>()
         + resident_windows_quantity(costs, inputs.selectable, edges, answering)
         + kept_results_quantity(inputs, costs, selected, answering, &retention_ms);
     (cost, retention_ms)

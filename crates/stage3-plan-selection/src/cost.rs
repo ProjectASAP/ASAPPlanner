@@ -124,17 +124,13 @@ pub(crate) struct ExecutionCosts {
     /// disk, which a plan keeps once per source for the selected scan that
     /// keeps the most, as `plan_cost` charges it ($r_s$).
     pub(crate) raw_data_source: BTreeMap<PhysicalCandidateId, Source>,
-    /// The cost per second of the raw data a query-time `Scan` without
-    /// $h_v$ keeps on disk, retaining everything.
-    pub(crate) unbounded_raw_data_on_disk_cost_per_second: BTreeMap<PhysicalCandidateId, f64>,
-    /// Each read of a query-time `Scan` whose raw data on disk is not
-    /// linear in its retention, with what that read alone keeps: such a
-    /// scan keeps `min(rows per second × retention, rows the source holds)`
-    /// (`asap_cost`), so its $\pi_v$ is 0 and its raw data is charged per
-    /// read, $r_s \ge d_e w_e$ for the read's edge or output $w_e$.
+    /// Each read of a query-time `Scan` without $h_v$, or whose raw data on
+    /// disk is not linear in its retention, with what that read alone keeps.
+    /// The second keeps `min(rows per second × retention, rows the source
+    /// holds)` (`asap_cost`), so its $\pi_v$ is 0. The raw data of both is
+    /// charged per read, $r_s \ge d_e w_e$ for the read's edge or output $w_e$.
     pub(crate) raw_data_reads: Vec<RawDataRead>,
-    /// Each read of a store without $h_v$ ([`StoreRead`]). The latency rows
-    /// read it; the objective charges such a store retaining everything.
+    /// Each read of a store without $h_v$ ([`StoreRead`]).
     pub(crate) reads_of_stores_without_bound: Vec<StoreRead>,
     /// Each query-time computation not offered because it would read
     /// fewer raw rows than arrive over its range
@@ -196,21 +192,22 @@ impl ExecutionCosts {
 }
 
 /// A read of a store kept across evaluations that has no $h_v$, because some
-/// consumer could read it whole: the store is costed retaining everything,
-/// but a plan retains what its selected readers read. Each read alone makes
-/// the store use `used` of the quantity, so the store uses the most of its
-/// selected reads. Example: raw rows of a day that two queries read 5 and 65
-/// minutes back, and an unselected copy could read whole: 65 minutes'.
+/// consumer could read it whole. A plan retains what its selected readers
+/// read, so the store uses the most of what each alone makes it use. Its own
+/// share (`ExecutionCosts::per_execution`) is the least of them, and a read
+/// uses `beyond_least` more. Example: raw rows of a day that two queries read
+/// 5 and 65 minutes back, and a copy could read whole: the share of 5 minutes,
+/// and an hour's more when the second reads it.
 #[derive(Debug, Clone)]
 pub(crate) struct StoreRead {
     /// The store's execution, by position.
     pub(crate) execution: usize,
     pub(crate) reader: Reader,
-    pub(crate) used: f64,
+    pub(crate) beyond_least: f64,
 }
 
-/// A read of a query-time `Scan` whose raw data on disk is not linear in
-/// its retention ([`ExecutionCosts::raw_data_reads`]).
+/// A read of a query-time `Scan` whose raw data on disk is charged per read
+/// ([`ExecutionCosts::raw_data_reads`]).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RawDataRead {
     /// The scan's execution, by position in
@@ -679,7 +676,8 @@ pub(crate) fn execution_quantities(
     }
     // What each read of a store without $h_v$ alone makes it use
     // ([`StoreRead`]).
-    let mut reads_of_stores_without_bound = Vec::new();
+    let mut reads_of_stores_without_bound: Vec<StoreRead> = Vec::new();
+    let mut least_used_by_store: BTreeMap<usize, f64> = BTreeMap::new();
     for (execution, reader, need_ms) in selectable.reads_back(&retention_need_ms_per_edge) {
         let v = executions[execution].candidate;
         if most_read_ms.get(&v) != Some(&None) || own_execution.get(&v) != Some(&execution) {
@@ -694,16 +692,21 @@ pub(crate) fn execution_quantities(
             cost(v, &node, inputs, whole.per_second).ok()
         });
         let used = retaining.as_ref().unwrap_or(whole);
+        let used = used.own + used.raw_data;
+        let least = least_used_by_store.entry(execution).or_insert(used);
+        *least = least.min(used);
+        // The least taken off below.
         reads_of_stores_without_bound.push(StoreRead {
             execution,
             reader,
-            used: used.own + used.raw_data,
+            beyond_least: used,
         });
     }
-    // Each query-time scan's source and, without $h_v$, the raw data it
-    // keeps on disk retaining everything.
+    for read in &mut reads_of_stores_without_bound {
+        read.beyond_least -= least_used_by_store[&read.execution];
+    }
+    // Each query-time scan's source.
     let mut raw_data_source = BTreeMap::new();
-    let mut unbounded_raw_data_on_disk_cost_per_second = BTreeMap::new();
     for v in (0..count)
         .filter(|&v| query_time_scan[v])
         .map(PhysicalCandidateId)
@@ -711,36 +714,29 @@ pub(crate) fn execution_quantities(
         let Some(Ok(scan)) = &usage[v.0] else {
             continue;
         };
-        let Some((source, _)) = scan.raw_scan else {
-            continue;
-        };
-        raw_data_source.insert(v, source.clone());
-        if !retention_cost_per_retained_second.contains_key(&v) {
-            if let Some(Ok(at_rate)) = baseline[v.0]
-                .as_ref()
-                .map(|inputs| cost(v, &nodes[v.0], inputs, 1.0))
-            {
-                unbounded_raw_data_on_disk_cost_per_second.insert(v, at_rate.raw_data);
-            }
+        if let Some((source, _)) = scan.raw_scan {
+            raw_data_source.insert(v, source.clone());
         }
     }
     // A scan whose raw data is not linear in its retention: the source
     // holds fewer rows than its largest retention keeps by rate, so
     // `π_v h_v` would miss what it keeps. Its `π_v` becomes 0 and each of
     // its reads is charged what that read alone keeps.
-    let raw_data_at = |v: PhysicalCandidateId, retention_ms: u64, scan_read_ms: Option<u64>| {
-        let inputs = baseline[v.0].as_ref()?;
-        cost_reading(
-            v,
-            &node_retaining(v, Some(retention_ms)),
-            inputs,
-            1.0,
-            scan_read_ms,
-            None,
-        )
-        .ok()
-        .map(|at_rate| at_rate.raw_data)
-    };
+    // `retention_ms` `None`: it retains everything.
+    let raw_data_at =
+        |v: PhysicalCandidateId, retention_ms: Option<u64>, scan_read_ms: Option<u64>| {
+            let inputs = baseline[v.0].as_ref()?;
+            cost_reading(
+                v,
+                &node_retaining(v, retention_ms),
+                inputs,
+                1.0,
+                scan_read_ms,
+                None,
+            )
+            .ok()
+            .map(|at_rate| at_rate.raw_data)
+        };
     let mut not_linear: HashSet<PhysicalCandidateId> = HashSet::new();
     // A not-linear scan's raw data at its largest retention: what a read
     // is charged when costing it at its own need fails.
@@ -759,8 +755,8 @@ pub(crate) fn execution_quantities(
         let scan_read_ms = baseline_scan_read_of(v);
         // Left as costed when its raw data cannot be costed here.
         let (Some(at_most), Some(longer)) = (
-            raw_data_at(v, most_read_ms, scan_read_ms),
-            raw_data_at(v, most_read_ms + delta_ms, scan_read_ms),
+            raw_data_at(v, Some(most_read_ms), scan_read_ms),
+            raw_data_at(v, Some(most_read_ms + delta_ms), scan_read_ms),
         ) else {
             continue;
         };
@@ -777,9 +773,11 @@ pub(crate) fn execution_quantities(
     let mut raw_data_reads = Vec::new();
     for (execution, reader, need_ms) in selectable.reads_back(&retention_need_ms_per_edge) {
         let v = executions[execution].candidate;
-        let (true, Some(need_ms)) = (not_linear.contains(&v), need_ms) else {
+        let without_bound = raw_data_source.contains_key(&v)
+            && !retention_cost_per_retained_second.contains_key(&v);
+        if !without_bound && (!not_linear.contains(&v) || need_ms.is_none()) {
             continue;
-        };
+        }
         // What the reader reads in one run: an edge's consumer what it
         // reads back; a query output reads the scan's own rows, nothing
         // back (`read_back_ms` of a root).
@@ -787,7 +785,7 @@ pub(crate) fn execution_quantities(
             Reader::Edge(position) => scan_read_ms_per_edge[position].flatten(),
             Reader::Output(_) => Some(0),
         };
-        let retention_ms = need_ms.max(newest_output_retention_ms[&v]);
+        let retention_ms = need_ms.map(|need_ms| need_ms.max(newest_output_retention_ms[&v]));
         if let Some(raw_data_kept) =
             raw_data_at(v, retention_ms, scan_read_ms).or(raw_data_at_most_read.get(&v).copied())
         {
@@ -815,10 +813,14 @@ pub(crate) fn execution_quantities(
         .collect();
     let per_execution: Vec<Result<f64, String>> = executions
         .iter()
+        .enumerate()
         .zip(&at_rate)
-        .map(|(execution, at_rate)| {
+        .map(|((index, execution), at_rate)| {
             let &QuantityAtRate { own, raw_data, .. } = at_rate.as_ref().map_err(Clone::clone)?;
             let v = execution.candidate;
+            if let Some(&least) = least_used_by_store.get(&index) {
+                return Ok(least);
+            }
             let per_retained_second = retention_cost_per_retained_second.get(&v);
             Ok(if query_time_scan[v.0] {
                 // A query-time scan's raw data is charged per source.
@@ -918,7 +920,6 @@ pub(crate) fn execution_quantities(
         newest_output_retention_ms,
         least_retention_ms_per_execution: Vec::new(),
         raw_data_source,
-        unbounded_raw_data_on_disk_cost_per_second,
         raw_data_reads,
         reads_of_stores_without_bound,
         short_of_source_rows,

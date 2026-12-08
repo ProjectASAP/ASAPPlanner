@@ -52,6 +52,7 @@ use asap_types::workload::{
 
 use super::{at_ingestion, once_per_request, SelectionInputs, SelectionVariables, SolvedSelection};
 use crate::cost::ExecutionCosts;
+use crate::milp::retention::{store_read_terms, store_use_beyond_least};
 use crate::selectable::{QueryId, Reader as SelectableReader};
 
 /// The most distinct clocks whose coinciding sets are enumerated; with
@@ -1087,24 +1088,15 @@ fn background_cores(
         bounds.data,
         bounds.cost_inputs,
     ));
-    // A store without h_v: the most of its selected reads.
-    let mut stores: BTreeMap<usize, Variable> = BTreeMap::new();
-    for read in &bounds.cpu.reads_of_stores_without_bound {
-        let selected = read
-            .reader
-            .variable(read.execution, &variables.y, &variables.z);
-        if let (Some(selected), true) = (selected, at_ingestion(selection, read.execution)) {
-            let store = *stores
-                .entry(read.execution)
-                .or_insert_with(|| problem.add(variable().min(0)));
-            rows.push(constraint!(store >= read.used * selected));
+    for (store, most, share) in
+        store_read_terms(bounds.cpu, &variables.y, &variables.z, problem, rows)
+    {
+        if at_ingestion(selection, store) {
+            background += most * share;
         }
     }
-    for &store in stores.values() {
-        background += store;
-    }
     for (index, &kept) in kept.iter().enumerate() {
-        if kept && at_ingestion(selection, index) && !stores.contains_key(&index) {
+        if kept && at_ingestion(selection, index) {
             let cores = bounds.cpu.per_execution[index]
                 .as_ref()
                 .copied()
@@ -1380,18 +1372,15 @@ pub(super) fn cut_of(
         for read in &cpu.reads_of_stores_without_bound {
             if read.reader.is_selected(read.execution, &edges, &outputs) {
                 let by = chosen_read(read.reader, read.execution);
-                let most = most_used.entry(read.execution).or_insert((read.used, by));
-                if read.used > most.0 {
-                    *most = (read.used, by);
+                let most = most_used
+                    .entry(read.execution)
+                    .or_insert((read.beyond_least, by));
+                if read.beyond_least > most.0 {
+                    *most = (read.beyond_least, by);
                 }
             }
         }
         chosen.extend(most_used.into_values().map(|(_, read)| read));
-        let stores: BTreeSet<usize> = cpu
-            .reads_of_stores_without_bound
-            .iter()
-            .map(|read| read.execution)
-            .collect();
         for index in 0..selectable.executions().len() {
             if !at_ingestion(selection, index) {
                 continue;
@@ -1399,7 +1388,7 @@ pub(super) fn cut_of(
             if selected.contains(&index) {
                 chosen.insert(Chosen::Execution(index));
                 chosen.extend(inputs_of(index).map(Chosen::Edge));
-            } else if least_background_share(selection, cpu, index, &stores) < 0.0 {
+            } else if least_background_share(selection, cpu, index) < 0.0 {
                 lowering.push(index);
             }
         }
@@ -1409,22 +1398,16 @@ pub(super) fn cut_of(
 
 /// The least ingestion-time execution `index` adds to the background, cores:
 /// its own at the least retention any reader needs, and per input the least
-/// edge. One of the `stores` without a bound uses what its readers read, at
-/// least 0.
+/// edge.
 fn least_background_share(
     selection: &SelectionInputs<'_>,
     cpu: &ExecutionCosts,
     index: usize,
-    stores: &BTreeSet<usize>,
 ) -> f64 {
     let v = selection.selectable.executions()[index].candidate;
-    let own = match (&cpu.per_execution[index], stores.contains(&index)) {
-        (Ok(own), false) => {
-            let least_ms = cpu.least_retention_ms_per_execution[index].unwrap_or(0);
-            own + cpu.retention_cost_per_second(v, least_ms)
-        }
-        _ => 0.0,
-    };
+    let least_ms = cpu.least_retention_ms_per_execution[index].unwrap_or(0);
+    let own = cpu.per_execution[index].as_ref().copied().unwrap_or(0.0)
+        + cpu.retention_cost_per_second(v, least_ms);
     let inputs = least_edge_share_ms(selection, cpu, index);
     own + inputs.iter().sum::<f64>()
 }
@@ -1534,17 +1517,11 @@ pub(super) fn plan_latency(
         .collect();
     let edges: HashSet<usize> = solved.edge_positions.iter().copied().collect();
     let outputs: HashSet<(QueryId, usize)> = solved.answering_positions.iter().copied().collect();
-    let mut stores: BTreeMap<usize, f64> = BTreeMap::new();
-    for read in &bounds.cpu.reads_of_stores_without_bound {
-        if read.reader.is_selected(read.execution, &edges, &outputs) {
-            let most = stores.entry(read.execution).or_default();
-            *most = most.max(read.used);
-        }
-    }
+    let stores = store_use_beyond_least(bounds.cpu, &edges, &outputs);
     let background: f64 = solved
         .execution_positions
         .iter()
-        .filter(|&&index| at_ingestion(selection, index) && !stores.contains_key(&index))
+        .filter(|&&index| at_ingestion(selection, index))
         .filter_map(|&index| bounds.cpu.per_execution[index].as_ref().ok())
         .sum::<f64>()
         + solved
