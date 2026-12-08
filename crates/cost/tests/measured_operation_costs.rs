@@ -39,6 +39,8 @@ fn kll_entry(
         ns_per_state_emitted: 0.0,
         measured_series_count: None,
         measures: Vec::new(),
+        repeated_read: None,
+        filtered_read: None,
     }
 }
 
@@ -193,6 +195,8 @@ fn full_table() -> MeasuredOperationCosts {
                 ns_per_state_emitted: 0.0,
                 measured_series_count: None,
                 measures: Vec::new(),
+                repeated_read: None,
+                filtered_read: None,
             },
             OperatorCost {
                 operator: OperatorKind::Aggregate,
@@ -208,6 +212,8 @@ fn full_table() -> MeasuredOperationCosts {
                 ns_per_state_emitted: 0.0,
                 measured_series_count: None,
                 measures: Vec::new(),
+                repeated_read: None,
+                filtered_read: None,
             },
             OperatorCost {
                 operator: OperatorKind::Scan,
@@ -223,6 +229,8 @@ fn full_table() -> MeasuredOperationCosts {
                 ns_per_state_emitted: 0.0,
                 measured_series_count: None,
                 measures: Vec::new(),
+                repeated_read: None,
+                filtered_read: None,
             },
         ],
         ns_per_evaluation: 50_000.0,

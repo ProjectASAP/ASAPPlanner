@@ -32,7 +32,6 @@ use asap_cost::plan::kept_results::computed_range;
 use asap_cost::{
     refresh_queue, request_fixed_cost, requests_per_second, ClusterLimits, CostInputs,
 };
-use asap_types::ir::operator::Source;
 use asap_types::plan::materialized_view::RefreshWindow;
 use asap_types::stages::MemoGroupId;
 use asap_types::workload::{DataWorkload, GroupLatencyBound};
@@ -46,7 +45,7 @@ use super::{
     selection_cost_terms, selection_model, solution_columns, structure_constraints,
     SelectionInputs, SelectionMilpError, SelectionModel, SelectionVariables, SolvedSelection,
 };
-use crate::cost::ExecutionCosts;
+use crate::cost::{ExecutionCosts, OncePerSource};
 use crate::selectable::QueryId;
 
 mod exclusions;

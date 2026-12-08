@@ -131,7 +131,10 @@ pub(crate) struct ExecutionCosts {
     /// The second keeps `min(rows per second × retention, rows the source
     /// holds)` (`asap_cost`), so its $\pi_v$ is 0. The raw data of both is
     /// charged per read, $r_s \ge d_e w_e$ for the read's edge or output $w_e$.
-    pub(crate) raw_data_reads: Vec<RawDataRead>,
+    ///
+    /// Also each read of raw rows that builds columns
+    /// (`NodeResourceUsageAndCost::columns_built`), charged in the same way.
+    pub(crate) charged_once_per_source: Vec<ChargedRead>,
     /// Each read of a store without $h_v$ ([`StoreRead`]).
     pub(crate) reads_of_stores_without_bound: Vec<StoreRead>,
     /// Each query-time computation not offered because it would read
@@ -166,6 +169,19 @@ pub(crate) struct ExecutionCosts {
 }
 
 impl ExecutionCosts {
+    /// The executions that build columns from the raw rows they read, by
+    /// position: what one pays for them depends on the plan's other reads.
+    pub(crate) fn building_columns(&self, selectable: &SelectableExecutions) -> BTreeSet<usize> {
+        let reads = self.charged_once_per_source.iter();
+        reads
+            .filter(|read| matches!(read.charge, OncePerSource::Columns(_)))
+            .filter_map(|read| match read.reader {
+                Reader::Edge(position) => Some(selectable.edges()[position].consumer),
+                Reader::Output(_) => None,
+            })
+            .collect()
+    }
+
     /// What candidate `v` retains, in ms, for a read needing `need_ms`: at
     /// least its newest output ([`Self::newest_output_retention_ms`]),
     /// which a store always keeps.
@@ -208,20 +224,26 @@ pub(crate) struct StoreRead {
     pub(crate) beyond_least: f64,
 }
 
-/// A read of a query-time `Scan` whose raw data on disk is charged per read
-/// ([`ExecutionCosts::raw_data_reads`]).
+/// What a plan pays once per source, for the selected read that needs the most.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum OncePerSource {
+    /// The raw data query-time scans read.
+    RawData(Source),
+    /// Building the columns of the source (by name) that reads of raw rows use.
+    Columns(String),
+}
+
+/// A read of raw rows with what it alone makes a plan pay once per source
+/// ([`ExecutionCosts::charged_once_per_source`]).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct RawDataRead {
-    /// The scan's execution, by position in
-    /// `SelectableExecutions::executions`.
+pub(crate) struct ChargedRead {
+    /// The execution read, by position in `SelectableExecutions::executions`.
     pub(crate) execution: usize,
     /// The edge or query output that reads it.
     pub(crate) reader: Reader,
-    /// The source whose raw data it keeps.
-    pub(crate) source: Source,
-    /// The raw data it keeps for this reader alone, at the reader's
-    /// retention need, in the costed quantity (cost per second, or bytes).
-    pub(crate) raw_data_kept: f64,
+    pub(crate) charge: OncePerSource,
+    /// In the costed quantity (cost per second, bytes or cores).
+    pub(crate) quantity: f64,
 }
 
 /// A candidate costed at a rate (`execution_quantities`'s `cost_reading`;
@@ -232,6 +254,8 @@ pub(crate) struct RawDataRead {
 struct QuantityAtRate {
     own: f64,
     raw_data: f64,
+    /// The source whose columns it builds, and what that takes.
+    columns: Option<(String, f64)>,
     per_second: f64,
     kept_result_bytes: f64,
     output_bytes: f64,
@@ -422,9 +446,10 @@ pub(crate) fn execution_quantities(
             *of_execution = of_execution.zip(read_ms).map(|(most, read)| most.max(read));
         }
     }
-    // A shared one's length.
+    // The length of a shared one, and of a node that reads what its readers
+    // read, which reads as much of raw rows kept at ingestion time.
     for (execution, read_ms) in executions.iter().zip(&mut execution_read_ms) {
-        if let (Some(read), true) = (execution.read_back, query_time_scan[execution.candidate.0]) {
+        if let Some(read) = execution.read_back {
             *read_ms = read.ms();
         }
     }
@@ -481,6 +506,13 @@ pub(crate) fn execution_quantities(
             Ok(QuantityAtRate {
                 own,
                 raw_data,
+                columns: usage
+                    .columns_built
+                    .map(|(source, ms_per_second)| {
+                        let built = columns_quantity(quantity, ms_per_second, cost_inputs);
+                        (source.to_string(), built)
+                    })
+                    .filter(|(_, built)| *built > 0.0),
                 per_second,
                 kept_result_bytes: usage.kept_result_bytes,
                 output_bytes: usage.output_facts.statistics.bytes as f64,
@@ -598,21 +630,21 @@ pub(crate) fn execution_quantities(
                     .filter_map(|&edge| {
                         let need = read_need(physical, u, Some(read), edge);
                         let producer = physical.edge(edge).producer_candidate_id;
-                        output_by_length.get(&(producer, need))
+                        let of_length = |read| output_by_length.get(&(producer, read));
+                        of_length(need).or_else(|| of_length(read))
                     })
                     .max_by_key(|output| output.output_facts.statistics.bytes);
                 if let Some(largest) = at_length {
                     *input = largest.clone();
                 }
             }
-            let scan_read_ms = query_time_scan[u.0].then(|| read.ms()).flatten();
             let costed = cost_node(
                 physical,
                 u,
                 &nodes[u.0],
                 &inputs,
                 1.0,
-                scan_read_ms,
+                read.ms(),
                 None,
                 data,
                 cost_inputs,
@@ -827,7 +859,7 @@ pub(crate) fn execution_quantities(
             raw_data_at_most_read.insert(v, at_most);
         }
     }
-    let mut raw_data_reads = Vec::new();
+    let mut charged_once_per_source = Vec::new();
     for (execution, reader, need_ms) in selectable.reads_back(&retention_need_ms_per_edge) {
         let v = executions[execution].candidate;
         let without_bound = raw_data_source.contains_key(&v)
@@ -846,11 +878,11 @@ pub(crate) fn execution_quantities(
         if let Some(raw_data_kept) =
             raw_data_at(v, retention_ms, scan_read_ms).or(raw_data_at_most_read.get(&v).copied())
         {
-            raw_data_reads.push(RawDataRead {
+            charged_once_per_source.push(ChargedRead {
                 execution,
                 reader,
-                source: raw_data_source[&v].clone(),
-                raw_data_kept,
+                charge: OncePerSource::RawData(raw_data_source[&v].clone()),
+                quantity: raw_data_kept,
             });
         }
     }
@@ -896,6 +928,21 @@ pub(crate) fn execution_quantities(
             })
         })
         .collect();
+    // A query that answers with a scan's rows.
+    for (query, answering) in selectable.answering() {
+        for &execution in answering {
+            let scan = query_time_scan[executions[execution].candidate.0];
+            let at_rate = at_rate[execution].as_ref().ok().filter(|_| scan);
+            if let Some((source, quantity)) = at_rate.and_then(|at_rate| at_rate.columns.clone()) {
+                charged_once_per_source.push(ChargedRead {
+                    execution,
+                    reader: Reader::Output(*query),
+                    charge: OncePerSource::Columns(source),
+                    quantity,
+                });
+            }
+        }
+    }
     let per_edge: Vec<Option<f64>> = selectable
         .edges()
         .iter()
@@ -915,6 +962,10 @@ pub(crate) fn execution_quantities(
                 per_second,
                 ..
             } = at_rate[consumer].as_ref().ok()?;
+            let mut columns = match query_time_scan[u.0] {
+                true => at_rate[producer].as_ref().ok()?.columns.clone(),
+                false => None,
+            };
             let produced = usage[u.0].as_ref()?.as_ref().ok()?;
             // At the consumer's context grid, as its own cost (`at_rate`).
             let evaluation_grid = context_grid(selectable.executions()[consumer].context);
@@ -938,7 +989,7 @@ pub(crate) fn execution_quantities(
                 &nodes[c.0],
                 &inputs,
                 per_second,
-                baseline_scan_read_of(c),
+                execution_read_ms[consumer],
                 evaluation_grid,
             )
             .ok()?;
@@ -951,7 +1002,7 @@ pub(crate) fn execution_quantities(
                         per_second: scan_per_second,
                         ..
                     } = at_rate[producer].as_ref().ok()?;
-                    let reading_own = cost_reading(
+                    let reading = cost_reading(
                         u,
                         &nodes[u.0],
                         baseline[u.0].as_ref()?,
@@ -960,12 +1011,21 @@ pub(crate) fn execution_quantities(
                         // A scan's cost does not depend on its readers' grid.
                         None,
                     )
-                    .ok()?
-                    .own;
-                    reading_own - scan_own
+                    .ok()?;
+                    columns = reading.columns;
+                    reading.own - scan_own
                 }
                 _ => 0.0,
             };
+            // Of kept rows the consumer builds them.
+            if let Some((source, quantity)) = with_u.columns.or(columns) {
+                charged_once_per_source.push(ChargedRead {
+                    execution: producer,
+                    reader: Reader::Edge(position),
+                    charge: OncePerSource::Columns(source),
+                    quantity,
+                });
+            }
             Some(with_u.own + with_u.raw_data - own - raw_data + scan_read)
         })
         .collect();
@@ -978,7 +1038,7 @@ pub(crate) fn execution_quantities(
         newest_output_retention_ms,
         least_retention_ms_per_execution: Vec::new(),
         raw_data_source,
-        raw_data_reads,
+        charged_once_per_source,
         reads_of_stores_without_bound,
         short_of_source_rows,
         resident_reads: Vec::new(),
@@ -1352,7 +1412,8 @@ fn logical_output<'a: 'b, 'b, 'c>(
 /// Candidate `v`'s usage as `node` over `inputs`, computed `per_second`
 /// times per second, over its refresh window at ingestion time
 /// ([`ingestion_window_ms`]) or, for a
-/// query-time `Scan`, `scan_read_ms` per execution.
+/// query-time `Scan` or a node that reads what its readers read of raw rows
+/// kept at ingestion time, `scan_read_ms` per execution.
 #[allow(clippy::too_many_arguments)]
 fn cost_node<'a>(
     physical: &PhysicalASAPMemoCandidates,
@@ -1446,13 +1507,10 @@ fn quantity_of(
     Ok(match quantity {
         Quantity::CostPerSecond => return cost_per_second(usage, cost_inputs),
         Quantity::QueryMsPerRun | Quantity::QueryCpuMsPerRun if !query_time => (0.0, 0.0),
-        Quantity::QueryMsPerRun => {
-            let table = &cost_inputs.measured_operation_costs;
-            (
-                usage.work_ms_per_execution / table.query_time_speedup(usage.cost.operator),
-                0.0,
-            )
-        }
+        Quantity::QueryMsPerRun => (
+            usage.work_ms_per_execution / usage.cost.query_time_speedup,
+            0.0,
+        ),
         Quantity::QueryCpuMsPerRun => (usage.work_ms_per_execution, 0.0),
         // With the merging of the partial copies of its newest window.
         Quantity::RefreshWallMsPerWindow => {
@@ -1479,6 +1537,24 @@ fn quantity_of(
             raw_bytes_in(StorageMedium::Disk),
         ),
     })
+}
+
+/// `ms_per_second` of CPU that builds columns, in `quantity`.
+fn columns_quantity(quantity: Quantity, ms_per_second: f64, cost_inputs: &CostInputs) -> f64 {
+    match quantity {
+        Quantity::CostPerSecond => {
+            let unit_cost = cost_inputs.cost_model.per_node_unit_costs();
+            unit_cost.map_or(0.0, |unit_cost| {
+                unit_cost.cost_per_cpu_op * ms_per_second / cost_inputs.resource_speed.ms_per_cpu_op
+            })
+        }
+        Quantity::CpuCoreSecondsPerSecond => ms_per_second / 1_000.0,
+        Quantity::QueryMsPerRun
+        | Quantity::QueryCpuMsPerRun
+        | Quantity::RefreshWallMsPerWindow
+        | Quantity::PeakMemoryBytes
+        | Quantity::DiskBytes => 0.0,
+    }
 }
 
 /// A candidate's cost per second from its usage under cost model 1: its

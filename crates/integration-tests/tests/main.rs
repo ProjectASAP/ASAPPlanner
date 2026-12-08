@@ -39,6 +39,7 @@ mod plan_sharing;
 mod production_rollup_workloads;
 mod promql_series_execution;
 mod promql_to_post_asap;
+mod raw_store_prices;
 mod rollup_controlled;
 mod scan;
 mod schema;

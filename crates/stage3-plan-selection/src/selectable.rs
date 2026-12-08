@@ -62,6 +62,7 @@ use asap_types::workload::{
     greatest_common_divisor, QueryRecurrence, QueryWorkloadEntry, RepeatedDemand,
 };
 
+use crate::plan::candidate_node;
 use crate::retention::edge_scan_read_ms;
 
 /// A query, by index in the workload.
@@ -117,9 +118,6 @@ pub(crate) enum ReadBack {
     LastMs(u64),
     /// Every row there is.
     Whole,
-    /// Every row a producer below keeps across evaluations, however far back
-    /// that goes: what a `TimeShift` or chain over such a producer outputs.
-    AsKept,
 }
 
 impl ReadBack {
@@ -132,7 +130,7 @@ impl ReadBack {
     pub(crate) fn ms(self) -> Option<u64> {
         match self {
             Self::LastMs(ms) => Some(ms),
-            Self::Whole | Self::AsKept => None,
+            Self::Whole => None,
         }
     }
 }
@@ -233,9 +231,22 @@ pub(crate) struct SelectableExecutions {
     read_need_of_edge: BTreeMap<usize, ReadBack>,
 }
 
+/// Whether `v` keeps raw rows at ingestion time
+/// (`PhysicalASAPDAGNode::keeps_raw_rows_at_ingestion`): a query-time reader
+/// reads those of its range.
+fn keeps_raw_rows(physical: &PhysicalASAPMemoCandidates, v: PhysicalCandidateId) -> bool {
+    let input = (physical.input_count(v) > 0)
+        .then(|| physical.admissible_edges_into(v, 0).first())
+        .flatten()
+        .map(|&edge| physical.operator(physical.edge(edge).producer_candidate_id));
+    let inputs: Vec<usize> = (0..physical.input_count(v)).collect();
+    candidate_node(physical, v, v.0, &inputs).keeps_raw_rows_at_ingestion(input)
+}
+
 /// Whether `v` runs at query time, is not kept across evaluations, and outputs
 /// the raw rows, or windows of them, that its readers read: a `Scan`, and over
-/// one a node that reads what its readers read
+/// one or over raw rows kept at ingestion time a node that reads what its
+/// readers read
 /// ([`InputRows::WhatItsReadersRead`]: a `TimeShift` or a chain). What such a
 /// node costs and outputs depends on how far back its selected readers read.
 fn outputs_what_its_readers_read(
@@ -258,9 +269,10 @@ fn outputs_what_its_readers_read(
             && open.insert(v)
             && (0..physical.input_count(v)).any(|input| {
                 let edges = physical.admissible_edges_into(v, input);
-                edges
-                    .iter()
-                    .any(|&edge| of(physical, physical.edge(edge).producer_candidate_id, open))
+                edges.iter().any(|&edge| {
+                    let producer = physical.edge(edge).producer_candidate_id;
+                    keeps_raw_rows(physical, producer) || of(physical, producer, open)
+                })
             })
     }
     of(physical, v, &mut BTreeSet::new())
@@ -323,8 +335,9 @@ impl SplitByReadBack {
     ///   reader's edge carries its read.
     /// - A `TimeShift` or chain hands on what it gets: it reads a producer of
     ///   exactly its own length, shifted. It may go further back than its
-    ///   readers need, as far as a producer it shares with others, or as one
-    ///   kept across evaluations ([`ReadBack::AsKept`]).
+    ///   readers need, as far as a producer it shares with others. Raw rows kept
+    ///   at ingestion time can be read at any length, so over them it goes as
+    ///   far as its readers need.
     /// - Any other consumer may read one of at least the length it needs, a
     ///   query output (which reads nothing back) any.
     ///
@@ -358,12 +371,11 @@ impl SplitByReadBack {
         };
         let hands_on =
             |v: PhysicalCandidateId| as_read.contains(&v) && !physical.is_query_time_scan(v);
-        // Each execution's producers to split, each one's consumers that hand
-        // on, and the latter that may read a producer kept across evaluations.
+        // Each execution's producers to split, and each one's consumers that
+        // hand on.
         let mut split_producers: BTreeMap<Execution, Vec<(PhysicalEdgeId, Execution)>> =
             BTreeMap::new();
         let mut handing_on: BTreeMap<Execution, Vec<Execution>> = BTreeMap::new();
-        let mut of_kept_rows: BTreeSet<Execution> = BTreeSet::new();
         for &(consumer, edge, producer) in &edges {
             if is_split(producer.candidate) {
                 let producers = split_producers.entry(consumer).or_default();
@@ -371,8 +383,6 @@ impl SplitByReadBack {
                 if hands_on(consumer.candidate) {
                     handing_on.entry(producer).or_default().push(consumer);
                 }
-            } else if hands_on(consumer.candidate) && !as_read.contains(&producer.candidate) {
-                of_kept_rows.insert(consumer);
             }
         }
         // The lengths of each execution split: what its readers need, and what
@@ -394,20 +404,12 @@ impl SplitByReadBack {
                 add(execution, ReadBack::LastMs(0), &mut open);
             }
         }
-        for &execution in &of_kept_rows {
-            add(execution, ReadBack::AsKept, &mut open);
-        }
         while let Some(execution) = open.pop() {
             let unsplit = Execution {
                 read_back: None,
                 ..execution
             };
-            // Kept rows come from below: no scan is read for them.
-            let producers = match execution.read_back {
-                Some(ReadBack::AsKept) => None,
-                _ => split_producers.get(&unsplit),
-            };
-            for &(edge, producer) in producers.into_iter().flatten() {
+            for &(edge, producer) in split_producers.get(&unsplit).into_iter().flatten() {
                 let need = read_need(physical, execution.candidate, execution.read_back, edge);
                 add(producer, need, &mut open);
             }
@@ -440,23 +442,31 @@ impl SplitByReadBack {
         for (consumer, edge, producer) in edges {
             let consumers: Vec<Execution> = variants_of(consumer);
             for consumer in consumers {
-                let of_kept_rows = consumer.read_back == Some(ReadBack::AsKept);
                 if !as_read.contains(&producer.candidate) {
-                    if of_kept_rows || !hands_on(consumer.candidate) {
-                        split.insert((consumer, edge, producer));
+                    let key = (consumer, edge, producer);
+                    // Any length can be read of kept rows.
+                    if let (true, Some(read)) = (hands_on(consumer.candidate), consumer.read_back) {
+                        need_of_edge.insert(key, read);
                     }
+                    split.insert(key);
                     continue;
                 }
                 let need = read_need(physical, consumer.candidate, consumer.read_back, edge);
                 let producers: Vec<Execution> = variants_of(producer);
                 for producer in producers {
                     let long_enough = match producer.read_back {
-                        None => !of_kept_rows,
+                        None => true,
                         Some(read) if hands_on(consumer.candidate) => read == need,
                         Some(read) => read >= need,
                     };
                     if long_enough {
                         let key = (consumer, edge, producer);
+                        // One with one reader reads that one's range, however
+                        // far back it lies.
+                        let need = match (producer.read_back, consumer.read_back) {
+                            (None, Some(read)) if hands_on(consumer.candidate) => read,
+                            _ => need,
+                        };
                         need_of_edge.insert(key, need);
                         split.insert(key);
                     }

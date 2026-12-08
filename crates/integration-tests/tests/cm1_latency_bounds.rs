@@ -37,6 +37,8 @@ use asap_types::stages::{MemoGroupId, PhysicalASAPMemoCandidates, PhysicalCandid
 use asap_types::workload::{QueryRecurrence, RepeatedDemand};
 use serde_json::{json, Value};
 
+use crate::raw_store_prices::RawStorePrices;
+
 use crate::lowest_mean_latency_common::{
     cost_inputs, every, max_min_table, over_m, planned_with, usage_over_time, Planned,
 };
@@ -54,19 +56,19 @@ const MIN: &str = "min_over_time(m[5m])";
 /// refreshes 1,000 states per 10 s window at `state_ns` each, so it costs
 /// more per second than the scan but its query-time read is short; a
 /// scanned `min` folds each row `min_ns` slower than `max`.
-fn table(scan_ns: f64, state_ns: f64, min_ns: f64) -> Vec<Value> {
+pub(crate) fn table(scan_ns: f64, state_ns: f64, min_ns: f64) -> Vec<Value> {
     max_min_table(scan_ns, state_ns, min_ns)
 }
 
 /// Cost model 1 with `table` and `data_plane_execution` (JSON, `{}` for
 /// the default).
-fn cost_model_1(table: Vec<Value>, data_plane_execution: Value) -> Value {
+pub(crate) fn cost_model_1(table: Vec<Value>, data_plane_execution: Value) -> Value {
     cost_inputs(usage_over_time(), table, json!({}), data_plane_execution)
 }
 
 /// [`cost_model_1`] with the deployment's `cpu_cores` (the input this work
 /// adds), or without the field.
-fn with_cores(table: Vec<Value>, cpu_cores: Option<u32>) -> Value {
+pub(crate) fn with_cores(table: Vec<Value>, cpu_cores: Option<u32>) -> Value {
     cost_model_1(
         table,
         match cpu_cores {
@@ -80,7 +82,7 @@ fn with_cores(table: Vec<Value>, cpu_cores: Option<u32>) -> Value {
 /// group latency bounds, `dependencies` as `(upstream, dependent)` pairs
 /// (the field this work adds; omitted when empty) and the last
 /// `optional_query_count` entries optional.
-fn workload(
+pub(crate) fn workload(
     entries: Vec<Value>,
     groups: Value,
     dependencies: &[(usize, usize)],
@@ -113,7 +115,7 @@ fn alternative(query: &str, choice: &str, fraction: f64, max_latency_ms: Option<
 
 /// No wider window levels or covers: each query then has one chain plan,
 /// so the combinations are every plan's latencies, the least included.
-fn single_level() -> Vec<Value> {
+pub(crate) fn single_level() -> Vec<Value> {
     vec![
         json!({"operator": "SummaryMergeWindows"}),
         json!({"operator": "TimeRangeCover"}),
@@ -163,12 +165,12 @@ fn forcing(measures: &[&str], on_chain: &[bool]) -> DeploymentCapabilities {
 
 /// One plan of all queries, with what the oracle reads from its cost.
 #[derive(Debug, Clone)]
-struct Combination {
+pub(crate) struct Combination {
     /// Per query, whether it reads a chain built at ingestion.
     on_chain: Vec<bool>,
     /// Per query, `l_q`: the report's `query_execution_ms`.
-    latency_ms: Vec<f64>,
-    cost_per_second: f64,
+    pub(crate) latency_ms: Vec<f64>,
+    pub(crate) cost_per_second: f64,
     /// CPU cores of the ingestion-time nodes.
     background_cores: f64,
     /// Per query-time node of the plan: its work per step (ms) and the
@@ -285,7 +287,7 @@ impl Combination {
 
 /// A latency target: query `q`'s or group `g`'s.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Target {
+pub(crate) enum Target {
     Query(usize),
     Group(usize),
 }
@@ -595,7 +597,11 @@ impl<'p> PlanCount<'p> {
 
 /// Every plan of the workload `entries` without the candidates `excluded`,
 /// whatever the bounds in `entries`.
-fn every_plan_of(entries: &[Value], cost_inputs: &Value, excluded: Vec<Value>) -> Vec<Combination> {
+pub(crate) fn every_plan_of(
+    entries: &[Value],
+    cost_inputs: &Value,
+    excluded: Vec<Value>,
+) -> Vec<Combination> {
     let workload = workload(entries.to_vec(), json!([]), &[], 0).unwrap();
     let cost_inputs: CostInputs = serde_json::from_value(cost_inputs.clone()).unwrap();
     let capabilities = DeploymentCapabilities {
@@ -664,7 +670,7 @@ fn sweep(values: &[f64]) -> Vec<f64> {
 }
 
 /// The report's exceeded latency targets.
-fn exceeded_of(planned: &Planned) -> Vec<(Target, f64, f64)> {
+pub(crate) fn exceeded_of(planned: &Planned) -> Vec<(Target, f64, f64)> {
     planned.report["exceeded_latency_targets"]
         .as_array()
         .into_iter()
@@ -2462,7 +2468,7 @@ fn breach(bounds: &Bounds, chosen: &Combination, all: &[Combination]) -> Option<
 
 /// `max`, `min` and `sum` over ranges of `m`, with their costs and targets.
 #[derive(Debug, Clone)]
-struct ThreeQueries {
+pub(crate) struct ThreeQueries {
     /// Per query, its range and offset, minutes.
     range_minutes: [u32; 3],
     offset_minutes: [u32; 3],
@@ -2483,6 +2489,9 @@ struct ThreeQueries {
     max_latency_ms: [Option<f64>; 3],
     groups: Vec<(Vec<usize>, f64)>,
     dependencies: Vec<(usize, usize)>,
+    /// What keeping raw rows in a store and reading them costs; `None`: no
+    /// store may be used.
+    store: Option<RawStorePrices>,
 }
 
 impl ThreeQueries {
@@ -2538,21 +2547,30 @@ impl ThreeQueries {
             .collect()
     }
 
-    /// Without raw rows kept in a store, as they are or shifted: their readers
-    /// are costed over every row one could keep. Nor states built at query
-    /// time without a chain, which read the rows an `Aggregate` reads: a few
-    /// hundred plans are left.
-    fn excluded() -> Vec<Value> {
+    /// Without states built at query time without a chain, which read the rows
+    /// an `Aggregate` reads, and without shifted raw rows kept in a store: a few
+    /// hundred plans are left. Without any store unless it has prices.
+    fn excluded(&self) -> Vec<Value> {
         let mut excluded = single_level();
-        excluded.push(no_store());
         excluded.push(json!({"operator": "TimeShift", "timing": "ingestion_time"}));
         excluded.push(json!({"operator": "SummaryAgg"}));
+        if self.store.is_none() {
+            excluded.push(no_store());
+        }
         excluded
     }
 
+    /// Its cost inputs with `cpu_cores` when given.
+    fn settings(&self, cpu_cores: Option<u32>) -> Value {
+        let settings = with_cores(self.table(), cpu_cores);
+        match &self.store {
+            Some(prices) => prices.added_to(settings),
+            None => settings,
+        }
+    }
+
     fn every_plan(&self) -> Vec<Combination> {
-        let costs = cost_model_1(self.table(), json!({}));
-        every_plan_of(&self.entries(), &costs, Self::excluded())
+        every_plan_of(&self.entries(), &self.settings(None), self.excluded())
     }
 
     fn bounds(&self) -> Bounds {
@@ -2577,10 +2595,10 @@ impl ThreeQueries {
             .collect();
         let groups = Value::Array(groups);
         let workload = workload(self.entries(), groups, &self.dependencies, 0).unwrap();
-        let settings = with_cores(self.table(), Some(self.cpu_cores));
+        let settings = self.settings(Some(self.cpu_cores));
         let capabilities = DeploymentCapabilities {
             raw_data_retained: true,
-            excluded_candidates: serde_json::from_value(Value::Array(Self::excluded())).unwrap(),
+            excluded_candidates: serde_json::from_value(Value::Array(self.excluded())).unwrap(),
             ..Default::default()
         };
         let selected = planned_with(&workload, &settings, &capabilities).await;
@@ -2670,6 +2688,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 67.65660648158087),
             ],
             dependencies: vec![(0, 1), (1, 2)],
+            store: None,
         },
         ThreeQueries {
             range_minutes: [5; 3],
@@ -2692,6 +2711,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 3579.155989966492),
             ],
             dependencies: vec![(0, 1)],
+            store: None,
         },
         ThreeQueries {
             range_minutes: [5; 3],
@@ -2714,6 +2734,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 22.15800629627791),
             ],
             dependencies: vec![(0, 1)],
+            store: None,
         },
         ThreeQueries {
             range_minutes: [5; 3],
@@ -2735,6 +2756,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 1.1382550103674263),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
             range_minutes: [5; 3],
@@ -2753,6 +2775,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             max_latency_ms: [Some(168.5), Some(2.17), Some(2.996)],
             groups: vec![(vec![0, 1], 77.0)],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
             range_minutes: [5; 3],
@@ -2774,6 +2797,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0, 1], 23.98337977551966),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
             range_minutes: [5; 3],
@@ -2796,6 +2820,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![2], 18.885981013877224),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
             range_minutes: [7, 7, 5],
@@ -2818,6 +2843,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.7640775687376513),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
             range_minutes: [7, 7, 20],
@@ -2841,6 +2867,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.007343782927501225),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
             range_minutes: [7, 4, 5],
@@ -2863,6 +2890,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 566.2157461540078),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
             range_minutes: [7, 20, 5],
@@ -2885,6 +2913,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![2], 0.021827048960566114),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
             range_minutes: [7, 20, 5],
@@ -2907,6 +2936,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![2], 0.0034155358029918574),
             ],
             dependencies: vec![(0, 1)],
+            store: None,
         },
         ThreeQueries {
             range_minutes: [20, 5, 5],
@@ -2929,6 +2959,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.00434058417625052),
             ],
             dependencies: vec![],
+            store: None,
         },
         ThreeQueries {
             range_minutes: [7, 20, 7],
@@ -2951,6 +2982,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.002740425364363459),
             ],
             dependencies: vec![(0, 1)],
+            store: None,
         },
         ThreeQueries {
             range_minutes: [20, 4, 4],
@@ -3054,6 +3086,17 @@ async fn r3_a_limit_missed_by_little_is_seen() {
 /// run: `CM1_RANDOM_CASES` and `CM1_RANDOM_SEED`.
 #[tokio::test]
 async fn z_random_workloads_match_the_oracle() {
+    random_comparison(false).await;
+}
+
+/// ZS. [`z_random_workloads_match_the_oracle`] where raw rows may be kept in a
+/// store, with random prices for keeping and reading them.
+#[tokio::test]
+async fn zs_random_workloads_with_raw_stores_match_the_oracle() {
+    random_comparison(true).await;
+}
+
+async fn random_comparison(with_stores: bool) {
     let setting = |name: &str, default: u64| {
         std::env::var(name).map_or(default, |value| value.parse().unwrap())
     };
@@ -3106,7 +3149,11 @@ async fn z_random_workloads_match_the_oracle() {
             max_latency_ms: [None; 3],
             groups: Vec::new(),
             dependencies: Vec::new(),
+            store: None,
         };
+        if with_stores {
+            queries.store = Some(RawStorePrices::random(&mut uniform));
+        }
         let all = queries.every_plan();
         for variant in 0..6 {
             queries.dependencies = match uniform() {
@@ -3278,7 +3325,7 @@ fn scans_ms(planned: &Planned) -> Vec<f64> {
 }
 
 /// The exclusion of raw rows kept in a store.
-fn no_store() -> Value {
+pub(crate) fn no_store() -> Value {
     json!({"operator": "Scan", "timing": "ingestion_time", "kept_across_evaluations": true})
 }
 
