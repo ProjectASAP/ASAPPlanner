@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::accuracy::AccuracyRules;
 use super::model::{has_one_reader, selection_cost_per_second, SelectionInputs};
 use super::COST_RELATIVE_TOLERANCE;
-use crate::selectable::QueryId;
+use crate::selectable::{QueryId, ScanRead};
 
 /// How many times the greedy plan is rebuilt without an execution that
 /// made it infeasible before giving up on a bound.
@@ -124,7 +124,8 @@ pub(crate) fn dearer_than(inputs: &SelectionInputs<'_>, bound: f64) -> Vec<bool>
 /// added. When that gives an execution with one reader per context a
 /// second consumer, closes a cycle, or reuses a tree with an execution
 /// the query must not read, the plan is rebuilt with that execution left
-/// out of the query's trees. `None` when no feasible plan is found that
+/// out of the query's trees. A shared scan its trees read at several lengths
+/// is read at the longest. `None` when no feasible plan is found that
 /// way, or when the plan found misses an accuracy target under (K)
 /// (`rules`, [`AccuracyRules::selection_meets_targets`]): the cheapest
 /// readouts of a ratio may each meet their level and compose above the
@@ -176,6 +177,7 @@ fn feasible_plan_cost_per_second(
                 continue 'repair;
             }
         }
+        plan.read_each_scan_at_one_length(inputs, &mut answering)?;
         if rules.is_some_and(|rules| {
             rules
                 .selection_meets_targets(inputs, &plan.edges, &answering)
@@ -260,6 +262,49 @@ struct GreedyPlan {
 }
 
 impl GreedyPlan {
+    /// Has the readers of each shared scan (and the query outputs
+    /// `answering`) read it at the longest length any of them needs, as (L)
+    /// requires; `None` when that is not costed.
+    fn read_each_scan_at_one_length(
+        &mut self,
+        inputs: &SelectionInputs<'_>,
+        answering: &mut [(QueryId, usize)],
+    ) -> Option<()> {
+        let selectable = inputs.selectable;
+        for lengths in selectable.scans_by_length() {
+            if !lengths.iter().any(|index| self.executions.contains(index)) {
+                continue;
+            }
+            let reads =
+                |position: &usize| lengths.contains(&selectable.edges()[*position].producer);
+            let needs = self.edges.iter().filter(|&position| reads(position));
+            let longest_need = needs
+                .filter_map(|&position| selectable.scan_need(position))
+                .max()
+                .unwrap_or(ScanRead::LastMs(0));
+            let scan = *lengths
+                .iter()
+                .find(|&&index| selectable.executions()[index].scan_read == Some(longest_need))?;
+            inputs.costs.per_execution[scan].as_ref().ok()?;
+            for position in self.edges.iter_mut().filter(|position| reads(position)) {
+                let edge = selectable.edges()[*position];
+                *position = *selectable.edges_out_of(scan).iter().find(|&&other| {
+                    let other = selectable.edges()[other];
+                    (other.consumer, other.edge) == (edge.consumer, edge.edge)
+                })?;
+                inputs.costs.per_edge[*position]?;
+            }
+            for (_, execution) in answering.iter_mut() {
+                if lengths.contains(execution) {
+                    *execution = scan;
+                }
+            }
+            self.executions.retain(|index| !lengths.contains(index));
+            self.executions.push(scan);
+        }
+        Some(())
+    }
+
     /// The empty plan over `count` executions.
     fn new(count: usize) -> Self {
         Self {

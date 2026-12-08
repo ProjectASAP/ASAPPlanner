@@ -490,7 +490,8 @@ fn a_result_also_read_outside_the_choice_gets_no_streamed_copy() {
 /// Without exclusive alternatives no streamed copy is offered: `m[5m]` and
 /// `m[10m]` every 10 s and the same two every 20 s, the scan offered
 /// `None` and `OneEvaluation`, have exactly the executions they had
-/// before copies existed (one per candidate and context), and the 20 s
+/// before copies existed (one per candidate and context, the shared scan one
+/// per length it may read, 5 and 10 minutes), and the 20 s
 /// context still shares the 10 s one's variables.
 #[test]
 fn without_alternatives_no_copy_is_offered_and_equivalent_contexts_stay_shared() {
@@ -514,8 +515,9 @@ fn without_alternatives_no_copy_is_offered_and_equivalent_contexts_stay_shared()
     let entries = vec![every(10_000), every(10_000), every(20_000), every(20_000)];
     let (selectable, costs) =
         selection_inputs(&physical, &entries, &[1.0, 2.0, 1.0, 1.0], &[], &[]);
-    // Two contexts, each running all four candidates once.
-    assert_eq!(selectable.executions().len(), 8);
+    // Two contexts, each running all four candidates once, the shared scan
+    // at two lengths.
+    assert_eq!(selectable.executions().len(), 10);
     let inputs = SelectionInputs {
         physical: &physical,
         entries: &entries,
@@ -524,14 +526,14 @@ fn without_alternatives_no_copy_is_offered_and_equivalent_contexts_stay_shared()
         kept_query_time_results: None,
         answer_cache: None,
     };
-    let shared = copies_in_equivalent_contexts(&inputs, &[true; 8], None, &BTreeSet::new());
+    let shared = copies_in_equivalent_contexts(&inputs, &[true; 10], None, &BTreeSet::new());
     let copies = shared
         .original_of_execution
         .iter()
         .enumerate()
         .filter(|(index, original)| index != *original)
         .count();
-    assert_eq!(copies, 4);
+    assert_eq!(copies, 5);
 }
 
 /// The same two queries every 10 s and every 15 s: two contexts, each
@@ -1368,8 +1370,9 @@ fn a_none_execution_its_one_evaluation_twin_dominates_is_left_out() {
 /// cost: a None execution is read exactly once (F), which is all the
 /// `OneEvaluation` one can be. `m[5m]` every 10 s over a scan offered with
 /// ℓ = None (v0, cost 1) and `OneEvaluation` (v1, cost 2): v1 is left out.
-/// With a second reader of the scan (`m[10m]`), v1 may be read twice, which
-/// v0 cannot be: v1 is kept, and the optimum reads it from both.
+/// With a second reader of the scan (`m[10m]`), v1 at its length of 10 minutes
+/// may be read twice, which v0 cannot be: it is kept, and the optimum reads it
+/// from both. At 5 minutes only `m[5m]` can read it, so that one is left out.
 #[test]
 fn a_one_evaluation_execution_read_at_most_once_is_left_out_for_its_cheaper_none_twin() {
     let left_out_and_selected = |second_reader: bool| {
@@ -1413,7 +1416,7 @@ fn a_one_evaluation_execution_read_at_most_once_is_left_out_for_its_cheaper_none
         )
     };
     assert_eq!(left_out_and_selected(false), (vec![1], vec![0, 2]));
-    assert_eq!(left_out_and_selected(true), (vec![], vec![1, 2, 3]));
+    assert_eq!(left_out_and_selected(true), (vec![1], vec![1, 2, 3]));
 }
 
 /// The same query `m[5m]` every 10 s and every 20 s: two evaluation

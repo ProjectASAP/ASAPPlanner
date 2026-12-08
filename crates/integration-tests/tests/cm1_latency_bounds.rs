@@ -2688,6 +2688,149 @@ async fn s2_two_ranges_are_read_at_the_least_cost() {
     assert!((cost - 7.27).abs() < 0.05, "{cost}");
 }
 
+/// S3. A scan two queries share reads the longest range of the two, not an
+/// hour because a third, on a chain, could read it. It costs the same as with
+/// the third on another metric, at every target.
+#[tokio::test]
+async fn s3_a_shared_scan_is_costed_at_its_selected_readers_range() {
+    for (scan_ns, range_ns) in [(100.0, 1.0), (100.0, 50.0), (30.0, 100.0)] {
+        for bound in [None, Some(36.0), Some(80.0)] {
+            let cost = |long: &'static str| {
+                let entries = vec![
+                    every(MAX, 10_000, bound),
+                    every("max_over_time(m[4m])", 10_000, None),
+                    every(long, 10_000, None),
+                ];
+                let mut table = table(range_ns, 100_000.0, 0.0);
+                for entry in &mut table {
+                    if entry["operator"] == "Scan" && entry["phase"] == "query_time" {
+                        entry["ns_per_unit"] = json!(scan_ns);
+                    }
+                }
+                let max = json!({"summary_family": {"exact": "Max"}, "timing": "ingestion_time"});
+                let kept = json!({"operator": "Scan", "timing": "ingestion_time", "kept_across_evaluations": true});
+                cost_without(entries, table, vec![max, kept])
+            };
+            let (same, other) = (
+                cost("min_over_time(m[1h])").await,
+                cost("min_over_time(n[1h])").await,
+            );
+            assert!(
+                same.1 == other.1 && (same.0 / other.0 - 1.0).abs() < 1e-2,
+                "{scan_ns} {range_ns} {bound:?}: {same:?} {other:?}"
+            );
+        }
+    }
+}
+
+/// Plan `entries` with a query-time scan of 100 ns a sample and a range filter
+/// of 1 ns, so that sharing a scan pays, without the candidates `excluded`.
+async fn over_shared_scans(entries: Vec<Value>, scan_ns: f64, excluded: Vec<Value>) -> Planned {
+    let workload = workload(entries, json!([]), &[], 0).unwrap();
+    let mut table = table(1.0, 1_000_000.0, 0.0);
+    for entry in &mut table {
+        if entry["operator"] == "Scan" && entry["phase"] == "query_time" {
+            entry["ns_per_unit"] = json!(scan_ns);
+        }
+    }
+    let mut all = single_level();
+    for exact in ["Max", "Min"] {
+        all.push(json!({"summary_family": {"exact": exact}, "timing": "ingestion_time"}));
+    }
+    all.extend(excluded);
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: true,
+        excluded_candidates: serde_json::from_value(Value::Array(all)).unwrap(),
+        ..Default::default()
+    };
+    planned_with(&workload, &cost_model_1(table, json!({})), &capabilities)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// The query-time scans of a plan, each its time per run, ms, ascending.
+fn scans_ms(planned: &Planned) -> Vec<f64> {
+    let nodes = planned.report["predicted_usage"]["per_node"].as_array();
+    let mut scans: Vec<f64> = nodes
+        .unwrap()
+        .iter()
+        .filter(|node| node["operator"] == "Scan")
+        .filter_map(|node| node["query_ms_per_step"].as_f64())
+        .filter(|&ms| ms > 0.0)
+        .collect();
+    scans.sort_by(f64::total_cmp);
+    scans
+}
+
+/// The exclusion of raw rows kept in a store.
+fn no_store() -> Value {
+    json!({"operator": "Scan", "timing": "ingestion_time", "kept_across_evaluations": true})
+}
+
+/// S4. A scan shared by ranges of 4 minutes, 5 minutes and an hour reads the
+/// hour, once: 3.6 million samples at 100 ns.
+#[tokio::test]
+async fn s4_a_shared_scan_reads_its_longest_reader() {
+    let entries = vec![
+        every(MAX, 10_000, None),
+        every("max_over_time(m[4m])", 10_000, None),
+        every("min_over_time(m[1h])", 10_000, None),
+    ];
+    let planned = over_shared_scans(entries, 100.0, vec![no_store()]).await;
+    let scans = scans_ms(&planned);
+    assert_eq!(scans.len(), 1, "{scans:?}");
+    assert!((scans[0] - 360.0).abs() < 1.0, "{scans:?}");
+}
+
+/// S6. Each context has its own length: every 10 s ranges of 4 and 5 minutes,
+/// every 20 s the same two and an hour. The scan of the first reads 5 minutes
+/// (30 ms), that of the second the hour (360 ms).
+#[tokio::test]
+async fn s6_a_shared_scan_has_its_own_length_in_each_context() {
+    let entries = vec![
+        every(MAX, 10_000, None),
+        every("max_over_time(m[4m])", 10_000, None),
+        every(MAX, 20_000, None),
+        every("max_over_time(m[4m])", 20_000, None),
+        every("min_over_time(m[1h])", 20_000, None),
+    ];
+    let planned = over_shared_scans(entries, 100.0, vec![no_store()]).await;
+    let scans = scans_ms(&planned);
+    assert_eq!(scans.len(), 2, "{scans:?}");
+    assert!((scans[0] - 30.0).abs() < 1.0, "{scans:?}");
+    assert!((scans[1] - 360.0).abs() < 1.0, "{scans:?}");
+}
+
+/// S7. Raw rows kept in a store compete with the scans of each length: the
+/// plan is the cheaper of the two, planned alone, and which one that is
+/// changes with the cost of a scan.
+#[tokio::test]
+async fn s7_a_store_competes_with_the_scans_of_each_length() {
+    let mut stores = BTreeSet::new();
+    for scan_ns in [0.1, 1.0, 10.0, 100.0, 1_000.0, 10_000.0] {
+        let entries = || {
+            vec![
+                every(MAX, 10_000, None),
+                every("max_over_time(m[4m])", 10_000, None),
+                every("min_over_time(m[1h])", 20_000, None),
+            ]
+        };
+        let cost = |planned: &Planned| planned.report["cost_per_second"].as_f64().unwrap();
+        let scan = json!({"operator": "Scan", "timing": "query_time"});
+        let free = over_shared_scans(entries(), scan_ns, Vec::new()).await;
+        let scanned = cost(&over_shared_scans(entries(), scan_ns, vec![no_store()]).await);
+        let stored = cost(&over_shared_scans(entries(), scan_ns, vec![scan]).await);
+        let least = scanned.min(stored);
+        assert!(
+            cost(&free) <= least * (1.0 + 1e-9),
+            "{scan_ns}: {} scanned {scanned} stored {stored}",
+            cost(&free)
+        );
+        stores.insert(stored < scanned);
+    }
+    assert_eq!(stores.len(), 2, "each wins somewhere");
+}
+
 /// X4. Latency targets keep the selection small: eight queries over ranges
 /// of their own, each within a bound only its chain meets, and a group over
 /// them no plan meets. Executions only one query may read add no variable
