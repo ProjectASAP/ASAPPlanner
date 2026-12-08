@@ -275,9 +275,30 @@ fn work_ms(costs: &ExecutionCosts, index: usize) -> f64 {
         .max(0.0)
 }
 
-/// Edge `position`'s producer-dependent share of `costs`, ms.
+/// Edge `position`'s producer-dependent share of `costs`, ms: its
+/// consumer's time reading that producer less its time reading the one
+/// the consumer's own share assumes, so it may be negative.
 fn edge_work_ms(costs: &ExecutionCosts, position: usize) -> f64 {
-    costs.per_edge[position].unwrap_or(0.0).max(0.0)
+    costs.per_edge[position].unwrap_or(0.0)
+}
+
+/// Per input of execution `index`, the least any edge into it takes off
+/// the execution's time, at most 0, ms.
+fn least_edge_share_ms(
+    selection: &SelectionInputs<'_>,
+    query_ms: &ExecutionCosts,
+    index: usize,
+) -> Vec<f64> {
+    let selectable = selection.selectable;
+    (0..selectable.input_count(index))
+        .map(|input| {
+            selectable
+                .edges_into(index, input)
+                .iter()
+                .map(|&position| edge_work_ms(query_ms, position))
+                .fold(0.0, f64::min)
+        })
+        .collect()
 }
 
 /// Per execution, its least query-time latency, ms: its own time and, per
@@ -300,8 +321,11 @@ fn least_query_ms(selection: &SelectionInputs<'_>, query_ms: &ExecutionCosts) ->
             return 0.0;
         }
         let selectable = selection.selectable;
-        let mut largest_input = 0.0_f64;
-        for input in 0..selectable.input_count(index) {
+        let shares = least_edge_share_ms(selection, query_ms, index);
+        let all_shares: f64 = shares.iter().sum();
+        // The inputs' largest, each with the most the others may take off.
+        let mut largest_input = all_shares;
+        for (input, share) in shares.iter().enumerate() {
             let cheapest = selectable
                 .edges_into(index, input)
                 .iter()
@@ -313,11 +337,11 @@ fn least_query_ms(selection: &SelectionInputs<'_>, query_ms: &ExecutionCosts) ->
                 })
                 .fold(f64::INFINITY, f64::min);
             if cheapest.is_finite() {
-                largest_input = largest_input.max(cheapest);
+                largest_input = largest_input.max(cheapest + all_shares - share);
             }
         }
         open.remove(&index);
-        let value = work_ms(query_ms, index) + largest_input;
+        let value = (work_ms(query_ms, index) + largest_input).max(0.0);
         least[index] = Some(value);
         value
     }
@@ -453,8 +477,16 @@ fn unreadable_within(
     let mut above: BTreeMap<usize, f64> = reader.answering.iter().map(|&e| (e, 0.0)).collect();
     let mut open: Vec<usize> = reader.answering.clone();
     let through = |above: &BTreeMap<usize, f64>, position: usize| -> Option<f64> {
-        let consumer = selectable.edges()[position].consumer;
-        let taken_by = |costs| work_ms(costs, consumer) + edge_work_ms(costs, position);
+        let edge = selectable.edges()[position];
+        let consumer = edge.consumer;
+        let input = selection.physical.edge(edge.edge).input_index_of_consumer;
+        // The consumer's time with this producer, the other inputs taking
+        // off the most they may.
+        let taken_by = |costs| {
+            let shares = least_edge_share_ms(selection, costs, consumer);
+            let others = shares.iter().sum::<f64>() - shares[input];
+            (work_ms(costs, consumer) + others + edge_work_ms(costs, position)).max(0.0)
+        };
         let cpu = per_cpu_ms * taken_by(bounds.query_cpu_ms);
         Some(above.get(&consumer)? + taken_by(bounds.query_ms) + cpu)
     };
@@ -641,7 +673,7 @@ pub(crate) fn latency_bound_rows(
                     rows.push(constraint!(producer >= read));
                 }
                 *flow += read;
-                let d = bounds.query_ms.per_edge[position].unwrap_or(0.0).max(0.0);
+                let d = edge_work_ms(bounds.query_ms, position);
                 latency += d * runs(edge.consumer) * read;
                 edges.insert(position, read);
             }
@@ -688,6 +720,7 @@ pub(crate) fn latency_bound_rows(
     let work_of = |members: &[usize], problem: &mut ProblemVariables, rows: &mut Vec<_>| {
         let mut work = Expression::default();
         let mut once: BTreeMap<(bool, usize), Variable> = BTreeMap::new();
+        let mut reads_of_shares: BTreeMap<usize, Expression> = BTreeMap::new();
         for &member in members {
             let reader = readers[member];
             work += reader.request_cpu_ms;
@@ -715,8 +748,15 @@ pub(crate) fn latency_bound_rows(
                     work += coefficient * used;
                     used
                 });
-                rows.push(constraint!(used >= read));
+                // A share that takes work off counts only where it is read.
+                match coefficient < 0.0 {
+                    true => *reads_of_shares.entry(position).or_insert(-1.0 * used) += read,
+                    false => rows.push(constraint!(used >= read)),
+                }
             }
+        }
+        for (_, reads_less_used) in reads_of_shares {
+            rows.push(constraint!(reads_less_used >= 0.0));
         }
         work
     };
@@ -866,7 +906,7 @@ fn background_cores(
     }
     for (&position, &y) in &variables.y {
         if at_ingestion(selection, selectable.edges()[position].consumer) {
-            background += bounds.cpu.per_edge[position].unwrap_or(0.0).max(0.0) * y;
+            background += edge_work_ms(bounds.cpu, position) * y;
         }
     }
     background
@@ -953,6 +993,8 @@ pub(crate) enum LatencySelectionError {
 /// left out before its solve for being over every reader's limit.
 pub(crate) struct SolvedWithinTargets {
     pub(crate) solved: SolvedSelection,
+    /// Each answered query's latency as the rows count it, ms, by query.
+    pub(crate) query_ms: BTreeMap<usize, f64>,
     pub(crate) pruned: usize,
 }
 
@@ -1103,8 +1145,7 @@ fn plan_latency(
             .edge_positions
             .iter()
             .filter(|&&position| at_ingestion(selection, selectable.edges()[position].consumer))
-            .filter_map(|&position| bounds.cpu.per_edge[position])
-            .map(|cores| cores.max(0.0))
+            .map(|&position| edge_work_ms(bounds.cpu, position))
             .sum::<f64>()
         + ingest_decode_cpu_core_seconds_per_second(bounds.data, bounds.cost_inputs);
     PlanLatency {
@@ -1312,7 +1353,12 @@ pub(crate) fn solve_within_latency_targets(
         match solve(&excluded) {
             Ok(solved) => {
                 let pruned = excluded.iter().filter(|&&excluded| excluded).count();
-                Ok(Some(SolvedWithinTargets { solved, pruned }))
+                let plan = plan_latency(selection, bounds, &readers, &rounds, &solved);
+                Ok(Some(SolvedWithinTargets {
+                    solved,
+                    query_ms: plan.query_ms,
+                    pruned,
+                }))
             }
             Err(SelectionMilpError::Infeasible) => Ok(None),
             Err(error) => Err(LatencySelectionError::Milp(error)),
@@ -1455,7 +1501,11 @@ pub(crate) fn solve_within_latency_targets(
         if needed_rounds.len() == rounds_before {
             solved.solve_ms = solve_ms.get();
             solved.solve_count = solve_count.get();
-            return Ok(SolvedWithinTargets { solved, pruned: 0 });
+            return Ok(SolvedWithinTargets {
+                solved,
+                query_ms: plan.query_ms,
+                pruned: 0,
+            });
         }
     }
 }
