@@ -36,7 +36,7 @@
 //! ([`over_every_readers_bound`]).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use good_lp::{constraint, variable, Constraint, Expression, ProblemVariables, Variable};
 
@@ -754,7 +754,7 @@ pub(crate) fn latency_bound_rows(
         .map(|(position, reader)| (reader.query.0, position))
         .collect();
     let cores = cores.map(f64::from);
-    let background = background_cores(selection, bounds, variables, kept);
+    let background = background_cores(selection, bounds, variables, kept, problem, &mut rows);
     // The query-time work of the readers at `members` (positions in
     // `readers`), every step's, an execution or edge several of them read
     // once, for the most steps any of them runs it: where their steps differ
@@ -956,20 +956,40 @@ fn kept_at_ingestion(selection: &SelectionInputs<'_>, v: PhysicalCandidateId) ->
 /// $B(x)$: the plan's ingest and precompute CPU cores, those of its
 /// ingestion-time executions at the retention $h_v$ their readers need and
 /// of the edges into them, plus the decode of arriving samples every plan
-/// pays.
+/// pays. Where a store has no $h_v$, what its selected readers read
+/// (`ExecutionCosts::reads_of_stores_without_bound`), a variable added to
+/// `problem` with its rows.
 fn background_cores(
     selection: &SelectionInputs<'_>,
     bounds: &LatencyBoundInputs<'_>,
     variables: &SelectionVariables,
     kept: &[bool],
+    problem: &mut ProblemVariables,
+    rows: &mut Vec<Constraint>,
 ) -> Expression {
     let selectable = selection.selectable;
     let mut background = Expression::from(ingest_decode_cpu_core_seconds_per_second(
         bounds.data,
         bounds.cost_inputs,
     ));
+    // A store without h_v: the most of its selected reads.
+    let mut stores: BTreeMap<usize, Variable> = BTreeMap::new();
+    for read in &bounds.cpu.reads_of_stores_without_bound {
+        let selected = read
+            .reader
+            .variable(read.execution, &variables.y, &variables.z);
+        if let (Some(selected), true) = (selected, at_ingestion(selection, read.execution)) {
+            let store = *stores
+                .entry(read.execution)
+                .or_insert_with(|| problem.add(variable().min(0)));
+            rows.push(constraint!(store >= read.used * selected));
+        }
+    }
+    for &store in stores.values() {
+        background += store;
+    }
     for (index, &kept) in kept.iter().enumerate() {
-        if kept && at_ingestion(selection, index) {
+        if kept && at_ingestion(selection, index) && !stores.contains_key(&index) {
             let cores = bounds.cpu.per_execution[index]
                 .as_ref()
                 .copied()
@@ -1073,9 +1093,20 @@ pub(crate) enum LatencySelectionError {
 /// left out before its solve for being over every reader's limit.
 pub(crate) struct SolvedWithinTargets {
     pub(crate) solved: SolvedSelection,
-    /// Each answered query's latency as the rows count it, ms, by query.
-    pub(crate) query_ms: BTreeMap<usize, f64>,
+    pub(crate) values: LatencyValues,
     pub(crate) pruned: usize,
+}
+
+/// A selection's latencies and background cores as the rows count them,
+/// checked against the report's.
+#[derive(Debug, Default)]
+pub(crate) struct LatencyValues {
+    /// Each answered query's latency, ms, by query.
+    pub(crate) query_ms: BTreeMap<usize, f64>,
+    /// Each group's latency, ms, by group; infinite when no core is free.
+    pub(crate) group_ms: Vec<f64>,
+    /// The cores ingest and precompute keep busy.
+    pub(crate) background_cores: f64,
 }
 
 /// What a selection's targets come to, read off the selection itself.
@@ -1114,6 +1145,16 @@ impl PlanLatency {
                 Some(p) => path + work / (p - background),
             })
             .fold(0.0, f64::max)
+    }
+
+    fn into_values(self) -> LatencyValues {
+        LatencyValues {
+            group_ms: (0..self.group_parts.len())
+                .map(|group| self.group_value(group, self.background))
+                .collect(),
+            background_cores: self.background,
+            query_ms: self.query_ms,
+        }
     }
 
     /// Whether `rounds[round]` fits its interval.
@@ -1289,10 +1330,19 @@ fn plan_latency(
                 .collect()
         })
         .collect();
+    let edges: HashSet<usize> = solved.edge_positions.iter().copied().collect();
+    let outputs: HashSet<(QueryId, usize)> = solved.answering_positions.iter().copied().collect();
+    let mut stores: BTreeMap<usize, f64> = BTreeMap::new();
+    for read in &bounds.cpu.reads_of_stores_without_bound {
+        if read.reader.is_selected(read.execution, &edges, &outputs) {
+            let most = stores.entry(read.execution).or_default();
+            *most = most.max(read.used);
+        }
+    }
     let background: f64 = solved
         .execution_positions
         .iter()
-        .filter(|&&index| at_ingestion(selection, index))
+        .filter(|&&index| at_ingestion(selection, index) && !stores.contains_key(&index))
         .filter_map(|&index| bounds.cpu.per_execution[index].as_ref().ok())
         .sum::<f64>()
         + solved
@@ -1306,6 +1356,11 @@ fn plan_latency(
             .iter()
             .filter(|&&position| at_ingestion(selection, selectable.edges()[position].consumer))
             .map(|&position| edge_work_ms(bounds.cpu, position))
+            .sum::<f64>()
+        + stores
+            .iter()
+            .filter(|(&index, _)| at_ingestion(selection, index))
+            .map(|(_, &cores)| cores)
             .sum::<f64>()
         + ingest_decode_cpu_core_seconds_per_second(bounds.data, bounds.cost_inputs);
     PlanLatency {
@@ -1552,7 +1607,7 @@ pub(crate) fn solve_within_latency_targets(
                 let plan = plan_latency(selection, bounds, &readers, &rounds, &solved);
                 Ok(Some(SolvedWithinTargets {
                     solved,
-                    query_ms: plan.query_ms,
+                    values: plan.into_values(),
                     pruned,
                 }))
             }
@@ -1725,7 +1780,7 @@ pub(crate) fn solve_within_latency_targets(
             solved.solve_count = solve_count.get();
             return Ok(SolvedWithinTargets {
                 solved,
-                query_ms: plan.query_ms,
+                values: plan.into_values(),
                 pruned: 0,
             });
         }

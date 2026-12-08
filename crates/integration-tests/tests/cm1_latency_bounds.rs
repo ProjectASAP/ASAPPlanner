@@ -1869,6 +1869,72 @@ async fn x9_the_same_input_gives_the_same_plan() {
     }
 }
 
+/// R2. A store some reader could read whole counts the background cores of
+/// what its selected readers read. `min` reads back 5 minutes of raw rows
+/// and `max` 65 minutes (an hour earlier): 3.9 cores, though a shifted copy
+/// at ingestion time, which nothing selects, could read the whole day. The
+/// plan is the same on 4 cores, on 100 and without a stated count; on 3 no
+/// round fits. So too without such a copy, where the store's cores follow the
+/// retention it is given.
+#[tokio::test]
+async fn r2_a_store_is_not_charged_for_readers_it_does_not_have() {
+    for copy_at_ingestion in [true, false] {
+        let planned_on = |cores: Option<u32>| {
+            let mut workload = workload(
+                vec![
+                    every(MIN, 10_000, None),
+                    every("max_over_time(m[5m] offset 1h)", 10_000, None),
+                ],
+                json!([]),
+                &[],
+                0,
+            )
+            .unwrap();
+            let data = workload.data_workload.as_mut().unwrap();
+            data.sources.get_mut("m").unwrap().rows_held = Some(86_400_000);
+            let mut excluded = vec![
+                json!({"operator": "Scan", "timing": "query_time"}),
+                json!({"operator": "SummaryTumblingWindowChain"}),
+                json!({"operator": "SummaryAgg"}),
+            ];
+            if !copy_at_ingestion {
+                excluded.push(json!({"operator": "TimeShift", "timing": "ingestion_time"}));
+            }
+            let capabilities = DeploymentCapabilities {
+                raw_data_retained: true,
+                excluded_candidates: serde_json::from_value(Value::Array(excluded)).unwrap(),
+                ..Default::default()
+            };
+            let mut table = table(0.0, 1_000.0, 0.0);
+            for entry in &mut table {
+                if entry["operator"] == "Scan" && entry["phase"] == "ingestion_time" {
+                    entry["ns_per_unit"] = json!(1_000.0);
+                }
+            }
+            table.push(
+                json!({"operator": "TimeShift", "phase": "ingestion_time", "ns_per_unit": 1e9}),
+            );
+            async move { planned_with(&workload, &with_cores(table, cores), &capabilities).await }
+        };
+        let free = planned_on(None).await.unwrap();
+        let cores = free.report["predicted_usage"]["cpu_core_seconds_per_second"]
+            .as_f64()
+            .unwrap();
+        assert!((3.9..4.0).contains(&cores), "instance: {cores} cores");
+        for enough in [4, 100] {
+            let planned = planned_on(Some(enough))
+                .await
+                .unwrap_or_else(|error| panic!("{enough} cores: {error}"));
+            assert_eq!(planned.report, free.report, "{enough} cores");
+        }
+        let error = planned_on(Some(3))
+            .await
+            .err()
+            .expect("3 cores are too few");
+        assert!(error.contains("LatencyOverRepeatInterval"), "{error}");
+    }
+}
+
 /// R1. A group may hold a query with a scalar root, which no plan reads
 /// anything for: the group's bound holds the other query as alone. (Such a
 /// query is planned and not yet installed, so the plan is read off
