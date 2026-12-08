@@ -657,6 +657,7 @@ pub(crate) fn solve_cluster_selection(
         construction_ms: (started.elapsed().as_millis() as u64).saturating_sub(solve_ms),
         solve_ms,
         solve_count,
+        breakpoints_reached: None,
     };
     let mean_latency_lower_bound_ms =
         (weighted_lower_bound / weights.max(f64::MIN_POSITIVE)).min(mean_latency_ms);

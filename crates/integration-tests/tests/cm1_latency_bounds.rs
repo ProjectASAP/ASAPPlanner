@@ -2240,9 +2240,9 @@ fn breach(bounds: &Bounds, chosen: &Combination, all: &[Combination]) -> Option<
     let unmeetable_count = bounds.targets().len() as f64;
     let what = if of_best.0 == 0.0 && of_chosen.0 > 0.0 {
         "targets that can be met together are not"
-    } else if of_chosen.0 > of_best.0 + tolerance {
+    } else if of_chosen.0 > of_best.0 + tolerance * (1.0 + of_best.0) {
         "the summed excess is not the least"
-    } else if of_chosen.1 > of_best.1 + tolerance * unmeetable_count {
+    } else if of_chosen.1 > of_best.1 + tolerance * (unmeetable_count + of_best.1) {
         "the targets no plan meets are not at their least"
     } else if of_chosen.0 >= of_best.0
         && of_chosen.1 >= of_best.1
@@ -2256,6 +2256,105 @@ fn breach(bounds: &Bounds, chosen: &Combination, all: &[Combination]) -> Option<
         "{what}: {:?} {of_chosen:?} cost {}, oracle {:?} {of_best:?} cost {}",
         chosen.on_chain, chosen.cost_per_second, best.on_chain, best.cost_per_second
     ))
+}
+
+/// Add `sum_over_time` to `table`, at the costs of `min_over_time`.
+fn with_sum(table: &mut Vec<Value>) {
+    let mut of_sum: Vec<Value> = Vec::new();
+    for entry in table.iter() {
+        if entry["exact"] == "Min" || entry["measure"] == "min" {
+            let text = entry.to_string().replace("\"Min\"", "\"Sum\"");
+            of_sum.push(serde_json::from_str(&text.replace("\"min\"", "\"sum\"")).unwrap());
+        }
+    }
+    table.extend(of_sum);
+}
+
+/// R3, where few cores are free. `min`'s bound needs its chain, which keeps
+/// 0.95 of the one core busy. `max` is cheapest scanned, but its group is then
+/// 4e-6 over its bound, and the breakpoint that says so lies closer to the
+/// plan than the solver's default tolerance. `max` reads its chain.
+#[tokio::test]
+async fn r3_a_limit_missed_by_little_is_seen() {
+    for min_state_ns in [
+        9_000_000.0,
+        9_500_000.0,
+        9_700_000.0,
+        9_800_000.0,
+        9_850_000.0,
+    ] {
+        let mut table = table(100.0, min_state_ns, 0.0);
+        for entry in &mut table {
+            if entry["exact"] == "Max" && entry.get("ns_per_state_emitted").is_some() {
+                entry["ns_per_state_emitted"] = json!(100_000.0);
+            }
+        }
+        let costs = cost_model_1(table.clone(), json!({}));
+        let all = combinations(&[MAX, MIN], &costs).await;
+        let scanned = all.iter().find(|c| c.on_chain == [false, true]).unwrap();
+        let bound = scanned.graham_ms(&[0], &[], Some(1)) / (1.0 + 4e-6);
+        let bounds = Bounds {
+            max_latency_ms: vec![None, Some(5.0)],
+            groups: vec![(vec![0], bound)],
+            choice: vec![None; 2],
+            cpu_cores: Some(1),
+            interval_ms: 10_000.0,
+            ..Bounds::default()
+        };
+        let entries = vec![every(MAX, 10_000, None), every(MIN, 10_000, Some(5.0))];
+        let group = json!([{"query_indices": [0], "max_latency_ms": bound}]);
+        let workload = workload(entries, group, &[], 0).unwrap();
+        let planned = planned(&workload, &with_cores(table, Some(1))).await;
+        let on_chain = on_chain_of(&planned.unwrap(), 2);
+        let chosen = all.iter().find(|c| c.on_chain == on_chain).unwrap();
+        assert_eq!(breach(&bounds, chosen, &all), None, "{min_state_ns}");
+    }
+}
+
+/// R3, a sum of excesses where few cores are free. With two of three chains
+/// 0.96 of the one core is busy and a group takes seconds. The sum was found
+/// to 0.05 % of a limit, not of the value, so a breakpoint lay within 1e-6
+/// cores of the plan it was for, and the plan's excess counted as none.
+#[tokio::test]
+async fn r3_a_breakpoint_close_to_its_plan_is_reached() {
+    let mut table = table(576.6, 1.0, 75.2);
+    with_sum(&mut table);
+    for entry in &mut table {
+        let (state_ns, merge_ns) = match entry["exact"].as_str() {
+            Some("Max") => (10_879_000.0, 142.1),
+            Some("Min") => (7_802_000.0, 106.6),
+            _ => (11_486_000.0, 156.8),
+        };
+        if entry["operator"] == "SummaryMerge" {
+            entry["ns_per_unit"] = json!(merge_ns);
+        }
+        if entry.get("ns_per_state_emitted").is_some() {
+            entry["ns_per_state_emitted"] = json!(state_ns);
+        }
+    }
+    let queries = [MAX, MIN, "sum_over_time(m[5m])"];
+    let entries = |bounds: [Option<f64>; 3]| -> Vec<Value> {
+        (0..3)
+            .map(|q| every(queries[q], 20_000, bounds[q]))
+            .collect()
+    };
+    let costs = cost_model_1(table.clone(), json!({}));
+    let all = combinations_of(entries([None; 3]), &queries, &costs).await;
+    let max_latency_ms = [Some(168.5), Some(2.17), Some(2.996)];
+    let bounds = Bounds {
+        max_latency_ms: max_latency_ms.to_vec(),
+        groups: vec![(vec![0, 1], 77.0)],
+        choice: vec![None; 3],
+        cpu_cores: Some(1),
+        interval_ms: 20_000.0,
+        ..Bounds::default()
+    };
+    let group = json!([{"query_indices": [0, 1], "max_latency_ms": 77.0}]);
+    let workload = workload(entries(max_latency_ms), group, &[], 0).unwrap();
+    let planned = planned(&workload, &with_cores(table, Some(1))).await;
+    let on_chain = on_chain_of(&planned.unwrap(), 3);
+    let chosen = all.iter().find(|c| c.on_chain == on_chain).unwrap();
+    assert_eq!(breach(&bounds, chosen, &all), None);
 }
 
 /// Z. Random workloads of three queries on two clocks, with random costs,
@@ -2287,14 +2386,7 @@ async fn z_random_workloads_match_the_oracle() {
             state_ns,
             100.0 * uniform(),
         );
-        let mut of_sum: Vec<Value> = Vec::new();
-        for entry in &table {
-            if entry["exact"] == "Min" || entry["measure"] == "min" {
-                let text = entry.to_string().replace("\"Min\"", "\"Sum\"");
-                of_sum.push(serde_json::from_str(&text.replace("\"min\"", "\"sum\"")).unwrap());
-            }
-        }
-        table.extend(of_sum);
+        with_sum(&mut table);
         for entry in &mut table {
             if entry["operator"] == "SummaryMerge" {
                 entry["ns_per_unit"] = json!(merge_ns * (0.8 + 0.4 * uniform()));

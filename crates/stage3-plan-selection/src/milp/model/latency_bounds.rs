@@ -75,6 +75,11 @@ const TOLERANCE: f64 = asap_cost::LATENCY_TARGET_TOLERANCE;
 /// the limit, well within [`TOLERANCE`].
 const LIMIT_IN_ROWS: f64 = 100.0;
 
+/// The least distance from a plan's background to a breakpoint below it,
+/// relative to the cores: twenty times what the solver's least feasibility
+/// tolerance, 1e-10, can hide.
+const LEAST_BREAKPOINT_STEP: f64 = 2e-9;
+
 /// The relative gap a [`Goal::Completion`] solve stops at. Its plan shows
 /// only that a least latency fits the rounds: the latency is held by a row,
 /// so no gap changes it, and no such plan is returned.
@@ -166,6 +171,9 @@ pub(crate) struct LatencyModel<'a> {
     /// `(Meetable, Unmeetable)`; `None`: no bound.
     most_excess: (Option<f64>, Option<f64>),
     goal: Goal,
+    /// Solve at the solver's least feasibility tolerance: its default let a
+    /// plan pass a breakpoint its background reaches.
+    pub(super) at_least_tolerance: bool,
 }
 
 impl LatencyModel<'_> {
@@ -610,14 +618,15 @@ struct ReadVariables {
 
 /// The latency rows of `model` over the selection's `variables` and the
 /// executions `kept`, their variables added to `problem`, and the goal's
-/// expression (empty when the goal is the cost).
+/// expression (empty when the goal is the cost), and per breakpoint after the
+/// first whether the background reaches it (empty when no group is read).
 pub(crate) fn latency_bound_rows(
     selection: &SelectionInputs<'_>,
     model: &LatencyModel<'_>,
     variables: &SelectionVariables,
     kept: &[bool],
     problem: &mut ProblemVariables,
-) -> (Vec<Constraint>, Expression) {
+) -> (Vec<Constraint>, Expression, Vec<Variable>) {
     let bounds = model.bounds;
     let selectable = selection.selectable;
     let mut rows = Vec::new();
@@ -969,7 +978,7 @@ pub(crate) fn latency_bound_rows(
             }
         }
     }
-    (rows, goal)
+    (rows, goal, reaches)
 }
 
 /// The queries of `group` the plan answers.
@@ -1191,6 +1200,16 @@ impl PlanLatency {
             .sum()
     }
 
+    /// Whether the background is clearly above more of the `known`
+    /// breakpoints after the first than the `counted` ones.
+    fn reaches_more_than(&self, counted: usize, known: &[f64]) -> bool {
+        let clearly = self.cores.unwrap_or(0.0) * 0.5 * LEAST_BREAKPOINT_STEP;
+        let reached = known[1..]
+            .iter()
+            .filter(|&&b| b + clearly < self.background);
+        reached.count() > counted
+    }
+
     /// The last of `breakpoints` (ascending) the background reaches.
     fn last_reached(&self, breakpoints: &[f64]) -> f64 {
         breakpoints
@@ -1263,13 +1282,13 @@ fn missing_breakpoints(
         return Vec::new();
     }
     let reached = plan.last_reached(known);
+    let highest = plan.background - LEAST_BREAKPOINT_STEP * cores;
+    if reached >= highest {
+        return Vec::new();
+    }
     let mut breakpoints = Vec::new();
     let mut at_least = |measure: &dyn Fn(f64) -> f64, threshold: f64| {
-        breakpoints.extend(least_background(
-            (reached, plan.background),
-            measure,
-            threshold,
-        ));
+        breakpoints.extend(least_background((reached, highest), measure, threshold));
     };
     let broken = 1.0 + TOLERANCE;
     for limit in limits.iter().filter(|limit| limit.excess.is_none()) {
@@ -1285,7 +1304,7 @@ fn missing_breakpoints(
     ] {
         let sum = |background| plan.excess_at(limits, class, background);
         let of_plan = sum(plan.background);
-        if let Some(most) = most.filter(|most| of_plan > most + TOLERANCE) {
+        if let Some(most) = most.filter(|most| of_plan > most + TOLERANCE * (1.0 + most)) {
             at_least(&sum, most + 0.5 * (of_plan - most));
         }
     }
@@ -1294,8 +1313,9 @@ fn missing_breakpoints(
         Goal::LeastExcess(class) => {
             let sum = |background| plan.excess_at(limits, class, background);
             let of_plan = sum(plan.background);
-            if of_plan - sum(reached) > HALF_LEAST_TOLERANCE {
-                at_least(&sum, of_plan - 0.5 * HALF_LEAST_TOLERANCE);
+            let tolerance = HALF_LEAST_TOLERANCE * (1.0 + of_plan);
+            if of_plan - sum(reached) > tolerance {
+                at_least(&sum, of_plan - 0.5 * tolerance);
             }
         }
         Goal::LeastValue {
@@ -1320,15 +1340,18 @@ fn missing_breakpoints(
 }
 
 /// The least background in `(low, high]` at which `measure`, which grows with
-/// it, is at least `threshold`; `None` when it is at `low` already (the rows
-/// have it, and the solver held them to its tolerance) or not at `high`.
+/// it, is at least `threshold`, or `high` when it is nowhere; `None` when it
+/// is at `low` already: the rows have it.
 fn least_background(
     (mut low, mut high): (f64, f64),
     measure: &dyn Fn(f64) -> f64,
     threshold: f64,
 ) -> Option<f64> {
-    if measure(low) >= threshold || measure(high) < threshold {
+    if measure(low) >= threshold {
         return None;
+    }
+    if measure(high) < threshold {
+        return Some(high);
     }
     for _ in 0..100 {
         let middle = 0.5 * (low + high);
@@ -1585,6 +1608,7 @@ pub(crate) fn solve_within_latency_targets(
             Goal::LeastValue { target, .. } => Some(plan.value(target)),
         };
         let mut best: Option<(f64, SolvedSelection, PlanLatency)> = None;
+        let mut at_least_tolerance = false;
         loop {
             let known = breakpoints.borrow().clone();
             let solved = solve_selection_for(
@@ -1601,11 +1625,27 @@ pub(crate) fn solve_within_latency_targets(
                     rounds: &held_rounds,
                     most_excess,
                     goal,
+                    at_least_tolerance,
                 }),
             )?;
             solve_ms.set(solve_ms.get() + solved.solve_ms);
             solve_count.set(solve_count.get() + solved.solve_count);
             let plan = plan_latency(selection, bounds, &readers, &rounds, &solved);
+            // The solver may take a plan just above a breakpoint for one
+            // below it, and then counts its groups too low.
+            if solved
+                .breakpoints_reached
+                .is_some_and(|counted| plan.reaches_more_than(counted, &known))
+            {
+                if at_least_tolerance {
+                    return Err(SelectionMilpError::Solver(format!(
+                        "a background of {} cores is not told from the breakpoints {known:?}",
+                        plan.background
+                    )));
+                }
+                at_least_tolerance = true;
+                continue;
+            }
             let missing = missing_breakpoints(&plan, held, most_excess, goal, &known);
             // A plan that breaks a limit in the report's values is none.
             let holds =
@@ -1850,7 +1890,8 @@ pub(crate) fn solve_within_latency_targets(
         .collect();
     // The most a sum may be given the plan of its least.
     let most = |plan: &PlanLatency, held: &[TargetLimit], of: Excess| {
-        Some(plan.excess_at(held, of, plan.background) + HALF_LEAST_TOLERANCE)
+        let least = plan.excess_at(held, of, plan.background);
+        Some(least + HALF_LEAST_TOLERANCE * (1.0 + least))
     };
     let mut conflict = !any_unmeetable;
     let mut few_first = few.len() < in_conflict.len();
