@@ -4,7 +4,7 @@
 //! executions $x_{\kappa,v}$ and edges $y_{\kappa,u,c,i}$ it selects over
 //! are [`crate::selectable::SelectableExecutions`]'s, in [`super::model`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use good_lp::{constraint, variable, Constraint, Expression, ProblemVariables, Variable};
 
@@ -198,7 +198,7 @@ pub(crate) fn bounded_retention_without_cost_ms(
     let costs = inputs.costs;
     let edges: HashSet<usize> = edges.into_iter().collect();
     let outputs: HashSet<(QueryId, usize)> = outputs.into_iter().collect();
-    let mut retention_ms: HashMap<PhysicalCandidateId, Option<u64>> = HashMap::new();
+    let mut retention_ms: BTreeMap<PhysicalCandidateId, Option<u64>> = BTreeMap::new();
     for (index, reader, need_ms) in inputs
         .selectable
         .reads_back(&costs.retention_need_ms_per_edge)
@@ -298,7 +298,7 @@ pub(crate) fn resident_windows_quantity(
 ) -> f64 {
     let edges: HashSet<usize> = edges.iter().copied().collect();
     let outputs: HashSet<(QueryId, usize)> = outputs.iter().copied().collect();
-    let mut most: HashMap<PhysicalCandidateId, f64> = HashMap::new();
+    let mut most: BTreeMap<PhysicalCandidateId, f64> = BTreeMap::new();
     for read in &costs.resident_reads {
         if !read.reader.is_selected(read.execution, &edges, &outputs) {
             continue;
