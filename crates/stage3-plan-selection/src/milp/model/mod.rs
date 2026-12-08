@@ -464,8 +464,8 @@ pub(super) type RawDataRow = (Variable, f64, Variable);
 /// in its retention. The columns reads of raw rows build are charged as the second
 /// ([`ExecutionCosts::charged_once_per_source`]). `most_of` gives $r_s$: cost model 1's one objective holds it in
 /// [`SelectionVariables`]; cost model 3 adds one per quantity.
-pub(super) fn selection_cost_terms<'c>(
-    costs: &'c ExecutionCosts,
+pub(super) fn selection_cost_terms(
+    costs: &ExecutionCosts,
     variables: &SelectionVariables,
     kept: &[bool],
     mut most_of: impl FnMut(&OncePerSource) -> Variable,

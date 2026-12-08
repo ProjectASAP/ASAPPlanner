@@ -224,8 +224,9 @@ pub struct OperatorCost {
     /// For a query-time `Scan`: what its price per sample leaves out, when the
     /// deployment keeps the columns of the raw rows it has read. Such an entry
     /// prices each read of raw rows without predicates, by a `Scan` or from raw
-    /// rows kept at ingestion time; the entries without it price a `Scan` with
-    /// predicates, and every `Scan` when no entry has it.
+    /// rows kept at ingestion time. A `Scan` with predicates is priced by the entry
+    /// with `filtered_read`, or without one by those that have neither, which
+    /// price every `Scan` when no entry has either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeated_read: Option<RepeatedRead>,
     /// For a query-time `Scan`: the price of one with predicates, instead of the
@@ -431,15 +432,8 @@ pub fn lookup_at_scale(
                     .zip(high.stored_bytes_per_state)
                     .map(|(a, b)| mix(a, b)),
                 ns_per_state_emitted: mix(low.ns_per_state_emitted, high.ns_per_state_emitted),
-                repeated_read: low
-                    .repeated_read
-                    .zip(high.repeated_read)
-                    .map(|(low, high)| RepeatedRead {
-                        ns_per_new_unit: mix(low.ns_per_new_unit, high.ns_per_new_unit),
-                        ns_per_new_label: mix(low.ns_per_new_label, high.ns_per_new_label),
-                        slice_ms: low.slice_ms,
-                        speedup: mix(low.speedup, high.speedup),
-                    }),
+                // Its entries have a lookup of their own.
+                repeated_read: None,
                 outside_measured_scale: false,
             })
         }

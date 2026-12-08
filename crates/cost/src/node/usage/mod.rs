@@ -761,7 +761,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 Payload::NonASAP(NonASAPOp::TimeRange { range, .. }) => {
                     u64::try_from(range.as_millis()).ok()
                 }
-                _ => window_ms,
+                Payload::NonASAP(_) | Payload::ASAP(_) => window_ms,
             };
             of_its_range = producers
                 .iter()
@@ -2752,8 +2752,10 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         {
             Some(&node.output_schema)
         }
-        _ if reads_kept_rows => producers.first().map(|producer| producer.output_schema),
-        _ => None,
+        Payload::NonASAP(_) | Payload::ASAP(_) if reads_kept_rows => {
+            producers.first().map(|producer| producer.output_schema)
+        }
+        Payload::NonASAP(_) | Payload::ASAP(_) => None,
     };
     // The series rows are spread evenly over: those held, or by the declared
     // number of distinct ones in a window.
@@ -2784,7 +2786,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 (UnitPrice::default(), scan.work(&price))
             })
         }
-        _ => None,
+        Payload::NonASAP(_) | Payload::ASAP(_) => None,
     };
     let raw_read = raw_read_schema.and_then(|schema| {
         let series = sources.first().and_then(|source| series_held(source));
