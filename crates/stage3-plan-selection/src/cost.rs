@@ -62,6 +62,7 @@ use asap_cost::{
 };
 use asap_types::ir::operator::Source;
 use asap_types::ir::properties::ExecutionTiming;
+use asap_types::ir::{NonASAPOp, Operator};
 use asap_types::plan::materialized_view::RefreshWindow;
 use asap_types::plan::physical_asap_dag::{
     PhysicalASAPDAGNode, PhysicalASAPNodeId, PhysicalASAPOperatorPayload,
@@ -70,6 +71,7 @@ use asap_types::stages::{
     queries_of_context, EvaluationGrid, ExecutionContext, Lifetime, Memo, MemoGroupId,
     PhysicalASAPMemoCandidates, PhysicalCandidateId, PhysicalEdgeId, StorageMedium,
 };
+use asap_types::workload::bounds::source_name;
 use asap_types::workload::{DataWorkload, QueryWorkloadEntry};
 
 use crate::plan::candidate_node;
@@ -354,7 +356,21 @@ pub(crate) fn execution_quantities(
         .iter()
         .map(|(&v, &newest_ms)| (v, Some(newest_ms)))
         .collect();
-    for (index, _, need_ms) in selectable.reads_back(&retention_need_ms_per_edge) {
+    // A reader that could read raw rows whole cannot be costed when their source
+    // does not say how many it holds: it is left out, not the rows it would read.
+    let cannot_be_read_whole: Vec<bool> = (0..count)
+        .map(|v| {
+            retains_rows[v] && raw_rows_of_unknown_number(physical, PhysicalCandidateId(v), data)
+        })
+        .collect();
+    let left_out = |position: usize| {
+        let (_, u) = producer_of(position);
+        cannot_be_read_whole[u.0] && retention_need_ms_per_edge[position].is_none()
+    };
+    for (index, reader, need_ms) in selectable.reads_back(&retention_need_ms_per_edge) {
+        if matches!(reader, Reader::Edge(position) if left_out(position)) {
+            continue;
+        }
         if let Some(most) = most_read_ms.get_mut(&executions[index].candidate) {
             *most = most.zip(need_ms).map(|(most, need)| most.max(need));
         }
@@ -389,7 +405,7 @@ pub(crate) fn execution_quantities(
         .map(|execution| query_time_scan[execution.candidate.0].then_some(0))
         .collect();
     for (position, read_ms) in scan_read_ms_per_edge.iter().enumerate() {
-        let Some(read_ms) = *read_ms else {
+        let Some(read_ms) = read_ms.filter(|_| !left_out(position)) else {
             continue;
         };
         let producer = selectable.edges()[position].producer;
@@ -889,6 +905,9 @@ pub(crate) fn execution_quantities(
             let (consumer, producer) = (edge.consumer, edge.producer);
             let e = physical.edge(edge.edge);
             let (u, c) = (e.producer_candidate_id, e.consumer_candidate_id);
+            if left_out(position) {
+                return None;
+            }
             per_execution[producer].as_ref().ok()?;
             let &QuantityAtRate {
                 own,
@@ -1359,6 +1378,30 @@ fn cost_node<'a>(
         data,
         cost_inputs,
     )
+}
+
+/// Whether `v` is a `Scan`, or a `TimeShift` over one, of a source that does not
+/// say how many rows it holds (`rows_held`).
+fn raw_rows_of_unknown_number(
+    physical: &PhysicalASAPMemoCandidates,
+    v: PhysicalCandidateId,
+    data: &DataWorkload,
+) -> bool {
+    let scanned = |v: PhysicalCandidateId| match physical.operator(v) {
+        Operator::NonASAP(NonASAPOp::Scan { source, .. }) => Some(source_name(source)),
+        _ => None,
+    };
+    let source = match physical.operator(v) {
+        Operator::NonASAP(NonASAPOp::TimeShift { .. }) => physical
+            .admissible_edges_into(v, 0)
+            .iter()
+            .find_map(|&edge| scanned(physical.edge(edge).producer_candidate_id)),
+        _ => scanned(v),
+    };
+    source.is_some_and(|source| {
+        let facts = data.sources.get(source);
+        facts.and_then(|facts| facts.rows_held).is_none()
+    })
 }
 
 /// The time between two outputs of ingestion-time candidate `v`: the
