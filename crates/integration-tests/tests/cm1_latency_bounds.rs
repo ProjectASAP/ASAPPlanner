@@ -33,6 +33,8 @@ use asap_planner_cli::planning_stages::{lower_promql_roots, run_planning_stages_
 use asap_stage3_plan_selection::test_support::every_plan;
 use asap_types::ir::properties::ExecutionTiming;
 use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
+use asap_types::stages::{MemoGroupId, PhysicalASAPMemoCandidates, PhysicalCandidateId};
+use asap_types::workload::{QueryRecurrence, RepeatedDemand};
 use serde_json::{json, Value};
 
 use crate::lowest_mean_latency_common::{
@@ -501,6 +503,96 @@ fn combinations_of(entries: &[Value], cost_inputs: &Value) -> Vec<Combination> {
     plans
 }
 
+/// The number of plans Stage 2's output allows, counted from its admissible edges
+/// alone: without what selection can cost, or how it splits candidates into
+/// executions. A query-time candidate runs once per clock that reads it, one kept
+/// across evaluations once.
+struct PlanCount<'p> {
+    physical: &'p PhysicalASAPMemoCandidates,
+    /// Per query, its clock and the candidates that may answer it.
+    queries: Vec<(u64, Vec<PhysicalCandidateId>)>,
+    /// How many readers each run selected so far has.
+    readers: BTreeMap<(PhysicalCandidateId, Option<u64>), usize>,
+    count: usize,
+}
+
+impl<'p> PlanCount<'p> {
+    fn of(physical: &'p PhysicalASAPMemoCandidates, clocks: &[u64]) -> usize {
+        let answers = |group: MemoGroupId| {
+            let candidates = (0..physical.physical_candidates.len()).map(PhysicalCandidateId);
+            let answers = candidates.filter(|v| {
+                let candidate = &physical.physical_candidates[v.0];
+                let properties = candidate.physical_properties;
+                candidate.logical_candidate_id.group == group
+                    && properties.timing() == ExecutionTiming::QueryTime
+                    && !properties.is_across_evaluations()
+            });
+            answers.collect()
+        };
+        let outputs = physical.logical_candidates.memo.output_groups();
+        let mut count = PlanCount {
+            physical,
+            queries: outputs
+                .into_iter()
+                .map(|(query, group)| (clocks[query], answers(group)))
+                .collect(),
+            readers: BTreeMap::new(),
+            count: 0,
+        };
+        count.answer(0);
+        count.count
+    }
+
+    fn answer(&mut self, query: usize) {
+        match self.queries.get(query).cloned() {
+            None => self.count += 1,
+            Some((clock, answers)) => {
+                for v in answers {
+                    self.read(v, clock, &[], query + 1);
+                }
+            }
+        }
+    }
+
+    /// Adds a reader on `clock` to `v`, then a producer for each of `open` (a
+    /// consumer, its clock and its input) and for its own inputs when it is new.
+    fn read(
+        &mut self,
+        v: PhysicalCandidateId,
+        clock: u64,
+        open: &[(PhysicalCandidateId, u64, usize)],
+        next_query: usize,
+    ) {
+        let properties = self.physical.physical_candidates[v.0].physical_properties;
+        let per_clock = properties.timing() == ExecutionTiming::QueryTime
+            && !properties.is_across_evaluations();
+        let run = (v, per_clock.then_some(clock));
+        let readers = self.readers.get(&run).copied().unwrap_or(0);
+        if readers > 0 && properties.has_one_reader_per_context() {
+            return;
+        }
+        let mut open = open.to_vec();
+        if readers == 0 {
+            let inputs = 0..self.physical.input_count(v);
+            open.extend(inputs.map(|input| (v, clock, input)));
+        }
+        self.readers.insert(run, readers + 1);
+        match open.split_last() {
+            None => self.answer(next_query),
+            Some((&(consumer, clock, input), open)) => {
+                for &edge in self.physical.admissible_edges_into(consumer, input) {
+                    let producer = self.physical.edge(edge).producer_candidate_id;
+                    self.read(producer, clock, open, next_query);
+                }
+            }
+        }
+        match readers {
+            0 => self.readers.remove(&run),
+            _ => self.readers.insert(run, readers),
+        };
+    }
+}
+
 /// Every plan of the workload `entries` without the candidates `excluded`,
 /// whatever the bounds in `entries`.
 fn every_plan_of(entries: &[Value], cost_inputs: &Value, excluded: Vec<Value>) -> Vec<Combination> {
@@ -521,7 +613,27 @@ fn every_plan_of(entries: &[Value], cost_inputs: &Value, excluded: Vec<Value>) -
     let until = RunUntil::Stage2;
     let run = run_planning_until(&roots, &entries, &[], data, models, search, until).unwrap();
     let physical = run.physical_asap_candidates.unwrap();
-    every_plan(&physical, &entries, data, &cost_inputs)
+    let plans = every_plan(&physical, &entries, data, &cost_inputs);
+    // An alternative of an exclusive choice may also read copies of its own,
+    // which selection adds to Stage 2's edges.
+    let alternatives = entries.iter().any(|entry| {
+        matches!(
+            entry.recurrence,
+            QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+                exclusive_group: Some(_),
+                ..
+            })
+        )
+    });
+    if !alternatives {
+        let clocks: Vec<u64> = entries
+            .iter()
+            .map(|entry| entry.evaluation_grid().period_ms)
+            .collect();
+        let count = PlanCount::of(&physical, &clocks);
+        assert_eq!(plans.len(), count, "plans Stage 2's edges allow");
+    }
+    plans
         .iter()
         .map(|dag| {
             let (cost, _) = plan_cost(dag, &entries, data, &cost_inputs).unwrap();
@@ -2814,6 +2926,48 @@ fn scans_ms(planned: &Planned) -> Vec<f64> {
 /// The exclusion of raw rows kept in a store.
 fn no_store() -> Value {
     json!({"operator": "Scan", "timing": "ingestion_time", "kept_across_evaluations": true})
+}
+
+/// S11. S8's store stays when the source does not say how many rows it holds. A
+/// shifted copy nothing selects could read it whole, which cannot be costed then:
+/// the copy is left out, not the store. 39,609 cost/s was selected, where the
+/// store costs 3,916.
+#[tokio::test]
+async fn s11_a_store_stays_when_one_reader_cannot_be_costed() {
+    let cost = |rows_held: Option<u64>| async move {
+        let entries = vec![
+            every(MIN, 10_000, None),
+            every("max_over_time(m[5m] offset 1h)", 10_000, None),
+        ];
+        let mut workload = workload(entries, json!([]), &[], 0).unwrap();
+        let data = workload.data_workload.as_mut().unwrap();
+        data.sources.get_mut("m").unwrap().rows_held = rows_held;
+        let mut table = table(0.0, 1_000.0, 0.0);
+        for entry in &mut table {
+            if entry["operator"] == "Scan" {
+                let at_ingestion = entry["phase"] == "ingestion_time";
+                entry["ns_per_unit"] = json!(if at_ingestion { 1_000.0 } else { 100_000.0 });
+            }
+        }
+        table.push(json!({"operator": "TimeShift", "phase": "ingestion_time", "ns_per_unit": 1e9}));
+        let capabilities = DeploymentCapabilities {
+            raw_data_retained: true,
+            excluded_candidates: serde_json::from_value(json!([
+                {"operator": "SummaryTumblingWindowChain"},
+                {"operator": "SummaryAgg"}
+            ]))
+            .unwrap(),
+            ..Default::default()
+        };
+        let settings = cost_model_1(table, json!({}));
+        let planned = planned_with(&workload, &settings, &capabilities).await;
+        planned.unwrap().report["cost_per_second"].as_f64().unwrap()
+    };
+    let (declared, unknown) = (cost(Some(86_400_000)).await, cost(None).await);
+    assert!(
+        (unknown / declared - 1.0).abs() < 1e-9,
+        "{unknown}, not {declared}"
+    );
 }
 
 /// S9. As S1 under an offset: the rows pass a `TimeShift` at query time, which
