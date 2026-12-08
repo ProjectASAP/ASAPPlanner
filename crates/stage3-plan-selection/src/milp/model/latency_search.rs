@@ -16,8 +16,11 @@
 //!   conflict, the least excess is found next, and a kept plan without one
 //!   says they do not.
 //!
-//! A solve that contradicts a kept plan or a cut is repeated once at the
-//! solver's least tolerance; a second contradiction, or more than
+//! The solver can lose the optimum, so the least cost is solved for in two ways
+//! ([`LatencyModel::without_aggregator`]) and the better plan taken.
+//!
+//! A solve that contradicts a kept plan or a cut is repeated once at a tighter
+//! tolerance; a second contradiction, or more than
 //! [`MOST_SOLVES_PER_STAGE`] solves, is an error that names the stage.
 
 use std::collections::BTreeSet;
@@ -35,6 +38,16 @@ use super::latency_bounds::{
 use super::{
     solve_selection, solve_selection_for, SelectionInputs, SelectionMilpError, SolvedSelection,
 };
+
+/// How far from a whole number a solve leaves an integer column. At HiGHS's
+/// default of 1e-6 a least excess came out as 9.8e-4 where 1.2e-4 is possible,
+/// and as 0 with columns 4e-8 off; at 1e-7 still as 0 in some solves. From 1e-8
+/// on it is right.
+const INTEGER_TOLERANCE: f64 = 1e-8;
+
+/// [`INTEGER_TOLERANCE`] of the second try, when a solve contradicts a plan
+/// that is known.
+const INTEGER_TOLERANCE_OF_RETRY: f64 = 1e-9;
 
 /// Half of how far above its least a target's value, or a sum of excesses,
 /// may be, relative ([`LEAST_LATENCY_TOLERANCE`]). One half is how exactly
@@ -95,14 +108,28 @@ enum Optimum {
 }
 
 /// One run of a [`Stage`]: what its next solve starts from.
-#[derive(Default)]
 struct Run {
     /// [`over_every_readers_bound`] under the stage's limits.
     excluded: Vec<bool>,
     /// The cuts of plans the stage accepts, or whose sums it does not.
     cuts: Vec<Cut>,
-    at_least_tolerance: bool,
+    /// [`LatencyModel::integer_tolerance`].
+    integer_tolerance: f64,
+    /// The least cost is found and solved for once more, the other way.
+    checks_cost: bool,
     solves: usize,
+}
+
+impl Run {
+    fn new(excluded: Vec<bool>) -> Self {
+        Self {
+            excluded,
+            cuts: Vec::new(),
+            integer_tolerance: INTEGER_TOLERANCE,
+            checks_cost: false,
+            solves: 0,
+        }
+    }
 }
 
 /// What keeps a plan from being accepted in a stage.
@@ -318,10 +345,7 @@ impl<'a> Search<'a> {
         }) {
             return Ok(None);
         }
-        let mut run = Run {
-            excluded,
-            ..Run::default()
-        };
+        let mut run = Run::new(excluded);
         let mut cut_off: BTreeSet<usize> = BTreeSet::new();
         loop {
             let best = self.best(stage);
@@ -347,19 +371,20 @@ impl<'a> Search<'a> {
             let start = best.filter(|best| !cut_off.contains(best));
             let (solved, least) = match self.solve_once(stage, &run, start) {
                 Ok(solved) => solved,
+                Err(SelectionMilpError::Infeasible) if run.checks_cost => return Ok(best),
                 Err(SelectionMilpError::Infeasible) => {
                     // Every plan is cut off or refused. A kept one that is
                     // accepted and not cut off says otherwise.
                     match best.is_some_and(|best| !cut_off.contains(&best)) {
                         false => return Ok(best),
-                        true if run.at_least_tolerance => {
+                        true if run.integer_tolerance < INTEGER_TOLERANCE => {
                             return Err(LatencySelectionError::NotSettled {
                                 stage: stage.name,
                                 why: "the solver found no plan where one is known".into(),
                             })
                         }
                         true => {
-                            run.at_least_tolerance = true;
+                            run.integer_tolerance = INTEGER_TOLERANCE_OF_RETRY;
                             continue;
                         }
                     }
@@ -370,19 +395,24 @@ impl<'a> Search<'a> {
             let broken = self.broken(stage, plan);
             if broken.is_empty() && matches!(stage.optimum, Optimum::Cost) {
                 if least.is_some() {
-                    return Ok(self.best(stage));
+                    // Without limits it only gives the next stages a plan.
+                    if run.checks_cost || stage.limits.is_empty() {
+                        return Ok(self.best(stage));
+                    }
+                    run.checks_cost = true;
+                    continue;
                 }
                 // Some plan to start from; its cost is not the least yet.
                 continue;
             }
             if cut_off.contains(&plan) {
-                if run.at_least_tolerance {
+                if run.integer_tolerance < INTEGER_TOLERANCE {
                     return Err(LatencySelectionError::NotSettled {
                         stage: stage.name,
                         why: "the solver returned a plan that is cut off".into(),
                     });
                 }
-                run.at_least_tolerance = true;
+                run.integer_tolerance = INTEGER_TOLERANCE_OF_RETRY;
                 continue;
             }
             cut_off.insert(plan);
@@ -477,10 +507,8 @@ impl<'a> Search<'a> {
             ..*stage
         };
         run.solves += 1;
-        let of_completion = Run {
-            excluded: vec![false; self.selection.selectable.executions().len()],
-            ..Run::default()
-        };
+        let execution_count = self.selection.selectable.executions().len();
+        let of_completion = Run::new(vec![false; execution_count]);
         match self.solve_goal(
             &completion,
             &of_completion,
@@ -619,7 +647,8 @@ impl<'a> Search<'a> {
                 most_excess: stage.most_excess,
                 cuts: &cuts,
                 goal,
-                at_least_tolerance: run.at_least_tolerance,
+                integer_tolerance: run.integer_tolerance,
+                checks_cost: run.checks_cost,
             }),
         )?;
         if matches!(goal, Goal::Completion) {
