@@ -95,11 +95,17 @@ pub(crate) const FILTER_OPERATIONS_PER_ROW: f64 = 1.0;
 /// equality's one (see `FILTER_OPERATIONS_PER_ROW`; fitted 2.4).
 pub(crate) const FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE: f64 = 2.4;
 
+/// The most comparisons an IN-list of constants is charged: a longer list is one
+/// hash lookup per row, whatever its length. 1 + 3 x 2.4 = 8.2 ns, where a lookup
+/// measured 3 to 11 ns per row of text with up to 3,000 distinct values and about 7
+/// of integers.
+const MOST_COMPARED_VALUES_OF_AN_IN_LIST: u32 = 3;
+
 /// The operations one row read costs a filter, or a scan's predicates,
 /// evaluating `predicates` (their conjunction): `FILTER_OPERATIONS_PER_ROW`
 /// and `FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE` per value each row is
 /// compared with ([`compared_values`]). None without a predicate. Example:
-/// `host IN (10 values)` costs 1 + 10 x 2.4 = 25 per row.
+/// `host IN (2 values)` costs 1 + 2 x 2.4 = 5.8 per row, `host IN (10 values)` 8.2.
 pub(crate) fn filter_terms_per_row<'e, C: 'e, Col: 'e>(
     predicates: impl IntoIterator<Item = &'e ScalarExpr<C, Col>>,
     data: &DataWorkload,
@@ -125,7 +131,8 @@ fn literal<C, Col>(expression: &ScalarExpr<C, Col>) -> Option<&ScalarValue> {
     }
 }
 
-/// The values a row is compared with evaluating `predicate`: an IN-list's
+/// The values a row is compared with evaluating `predicate`: an IN-list's, for
+/// constants at most [`MOST_COMPARED_VALUES_OF_AN_IN_LIST`], as its
 /// expected values ([`DataWorkload::expected_in_list_size`]), one per comparison, null test or subquery membership, summed
 /// over a conjunction or disjunction; a literal, a column or a computed
 /// value compares nothing.
@@ -137,9 +144,9 @@ fn compared_values<'p, C, Col>(predicate: &'p ScalarExpr<C, Col>, data: &DataWor
         Some(data.expected_in_list_size(values.into_iter()) as f64)
     };
     match predicate {
-        ScalarExpr::InList { list, .. } => {
-            expected(list.iter().map(literal).collect()).unwrap_or(list.len() as f64)
-        }
+        ScalarExpr::InList { list, .. } => expected(list.iter().map(literal).collect())
+            .map(|values| values.min(f64::from(MOST_COMPARED_VALUES_OF_AN_IN_LIST)))
+            .unwrap_or(list.len() as f64),
         ScalarExpr::BoolOr(items) if !data.expected_binding_sizes.is_empty() => {
             let equals = |item: &'p ScalarExpr<C, Col>| {
                 if let ScalarExpr::Compare {
