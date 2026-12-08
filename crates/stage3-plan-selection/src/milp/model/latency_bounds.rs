@@ -50,6 +50,7 @@ use asap_types::workload::{
     RepeatedDemand,
 };
 
+use super::independent_blocks::Aggregator;
 use super::{at_ingestion, once_per_request, SelectionInputs, SelectionVariables, SolvedSelection};
 use crate::cost::ExecutionCosts;
 use crate::milp::retention::{store_read_terms, store_use_beyond_least};
@@ -76,9 +77,10 @@ const LEAST_LIMIT_MS: f64 = 1e-6;
 ///   one solver seed took over 20 minutes for that, not one.
 pub(super) const MARGIN: f64 = 1e-5;
 
-/// What a target's rows are scaled to: its limit is this much. The solver
-/// holds a row to 1e-6 (HiGHS's `mip_feasibility_tolerance`), so to 1e-8 of
-/// the limit, well within [`MARGIN`].
+/// What a target's rows are scaled to: the most its value may be, its limit and
+/// the excess allowed ([`LatencyModel::most_in_limits`]), is this much. The solver
+/// holds a row to 1e-6 (HiGHS's `mip_feasibility_tolerance`), so to 1e-8 of that,
+/// well within [`MARGIN`].
 const LIMIT_IN_ROWS: f64 = 100.0;
 
 /// The relative gap a [`Goal::Completion`] solve stops at: it only asks for
@@ -183,6 +185,21 @@ pub(super) struct Cut {
     pub(super) lowering: Vec<usize>,
 }
 
+impl Cut {
+    /// Whether it cuts off `plan`: the one it was made for, or another that has
+    /// all of `chosen` and none of `lowering`.
+    pub(super) fn cuts_off(&self, plan: &SolvedSelection) -> bool {
+        self.chosen.iter().all(|chosen| match chosen {
+            Chosen::Execution(index) => plan.execution_positions.contains(index),
+            Chosen::Edge(position) => plan.edge_positions.contains(position),
+            Chosen::Output(query, index) => plan.answering_positions.contains(&(*query, *index)),
+        }) && !self
+            .lowering
+            .iter()
+            .any(|index| plan.execution_positions.contains(index))
+    }
+}
+
 /// What one solve with latency rows reads: the inputs, each answered
 /// query's reach, the executions left out before the MILP, the targets'
 /// limits, the most each excess sum may be, the cuts and the goal.
@@ -206,8 +223,8 @@ pub(crate) struct LatencyModel<'a> {
     pub(super) most_excess: (Option<f64>, Option<f64>),
     pub(super) cuts: &'a [&'a Cut],
     pub(super) goal: Goal,
-    /// Solve at the solver's least feasibility tolerance.
-    pub(super) at_least_tolerance: bool,
+    /// Whether it repeats a solve whose result contradicts a known plan.
+    pub(super) repeats: bool,
 }
 
 impl LatencyModel<'_> {
@@ -232,6 +249,18 @@ impl LatencyModel<'_> {
             Some(Excess::Meetable) => self.most_excess.0,
             Some(Excess::Unmeetable) => self.most_excess.1,
         }
+    }
+
+    /// The most a target whose excess counts in `class` may be, in its limits:
+    /// what its rows and the sum are relative to. Relative to the limit alone, a
+    /// limit of microseconds beside reads of minutes gives coefficients of 1e9,
+    /// in which the solver's tolerance hides real differences.
+    pub(super) fn most_in_limits(most_excess: (Option<f64>, Option<f64>), class: Excess) -> f64 {
+        let most = match class {
+            Excess::Meetable => most_excess.0,
+            Excess::Unmeetable => most_excess.1,
+        };
+        1.0 + most.unwrap_or(0.0)
     }
 
     /// The target the solve minimizes, if one.
@@ -278,6 +307,19 @@ impl LatencyModel<'_> {
     fn most_in_rows_ms(limit: LatencyLimit, excess: f64) -> f64 {
         let least_ms = limit.ms.max(LEAST_LIMIT_MS);
         limit.most_accepted_ms().max(LEAST_LIMIT_MS) + least_ms * (excess + 2.0 * MARGIN)
+    }
+
+    /// With it HiGHS 1.15 can return the plan it starts from as the optimum
+    /// although that plan meets every row and the rows admit a better one: in 23
+    /// of 2,456 solves for a target's least value over random workloads, and in
+    /// none without it. For the least cost either way loses the optimum, in about
+    /// one solve in 10,000.
+    pub(super) fn aggregator(&self) -> Aggregator {
+        match self.goal {
+            Goal::LeastValue { .. } | Goal::LeastExcess(_) => Aggregator::Off,
+            Goal::Cost => Aggregator::OnAndOff,
+            Goal::Completion => Aggregator::On,
+        }
     }
 
     /// How far above the optimum, relative to it, the solve may stop.
@@ -967,11 +1009,14 @@ pub(crate) fn latency_bound_rows(
         }
         parts
     };
-    // Rows relative to their limit, so one tolerance fits every target.
+    // Rows relative to the most their target may be, so one tolerance fits every
+    // target; the sums of excesses in the same unit.
     let (mut meetable, mut unmeetable) = (Expression::default(), Expression::default());
+    let most_in_limits = |class| LatencyModel::most_in_limits(model.most_excess, class);
     for limit in model.limits {
         let limit_ms = limit.limit.ms.max(LEAST_LIMIT_MS);
-        let admitted = limit.most_admitted_ms() / limit_ms;
+        let most_ms_in_rows = limit_ms * limit.excess.map_or(1.0, most_in_limits);
+        let admitted = limit.most_admitted_ms() / most_ms_in_rows;
         let within = match limit.excess {
             None => Expression::from(admitted),
             Some(sum) => {
@@ -986,16 +1031,20 @@ pub(crate) fn latency_bound_rows(
         let most_ms = model
             .most_excess_of(limit)
             .map(|excess| LatencyModel::most_in_rows_ms(limit.limit, excess));
-        let unit_ms = limit_ms / LIMIT_IN_ROWS;
+        let unit_ms = most_ms_in_rows / LIMIT_IN_ROWS;
         for part in parts_of(limit.target, unit_ms, most_ms, problem, &mut rows) {
             rows.push(constraint!(part <= LIMIT_IN_ROWS * within.clone()));
         }
     }
     let (most_meetable, most_unmeetable) = model.most_excess;
-    for (sum, most) in [(&meetable, most_meetable), (&unmeetable, most_unmeetable)] {
+    for (sum, most, class) in [
+        (&meetable, most_meetable, Excess::Meetable),
+        (&unmeetable, most_unmeetable, Excess::Unmeetable),
+    ] {
         if let Some(most) = most {
+            let most = most_admitted_sum(most) / most_in_limits(class);
             rows.push(constraint!(
-                LIMIT_IN_ROWS * sum.clone() <= LIMIT_IN_ROWS * most_admitted_sum(most)
+                LIMIT_IN_ROWS * sum.clone() <= LIMIT_IN_ROWS * most
             ));
         }
     }

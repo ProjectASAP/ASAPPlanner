@@ -179,12 +179,39 @@ pub(super) fn independent_blocks(milp: &Milp) -> MilpBlocks {
     }
 }
 
+/// The aggregator's bit in HiGHS's `presolve_rule_off`
+/// (`kPresolveRuleAggregator`).
+const PRESOLVE_AGGREGATOR: i32 = 1 << 12;
+
+/// Whether HiGHS presolves with its aggregator, a rule that substitutes
+/// variables through equations. Either way it can lose the optimum or fail, and
+/// rarely both ways on one model, so no block's result rests on one way alone
+/// where that matters ([`solve_block`]).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(super) enum Aggregator {
+    #[default]
+    On,
+    Off,
+    /// Both, at the same time: the lower objective counts.
+    OnAndOff,
+}
+
+/// The integer tolerance of a solve that repeats one HiGHS got wrong. At 1e-8
+/// and below it fails more often (1 and 4 of 720 random workloads, none at
+/// 1e-7).
+pub(super) const INTEGER_TOLERANCE_OF_REPEAT: f64 = 1e-7;
+
 /// How HiGHS solves each block.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(super) struct HighsSettings<'a> {
     /// HiGHS's primal and MIP feasibility tolerance; its default when
     /// `None`.
     pub(super) feasibility_tolerance: Option<f64>,
+    /// How far from a whole number an integer column may be
+    /// (`mip_feasibility_tolerance` alone); `feasibility_tolerance` when that is
+    /// less, or HiGHS's default of 1e-6 without either.
+    pub(super) integer_tolerance: Option<f64>,
+    pub(super) aggregator: Aggregator,
     /// Solve the LP relaxation instead of the MILP.
     pub(super) relaxation: bool,
     /// How far above the optimum, relative to it, a block's solve may stop;
@@ -332,9 +359,71 @@ const HIGHS_PRIMAL_FEASIBILITY_TOLERANCE: f64 = 1e-7;
 /// A solved block's column values (in its column order) and objective.
 type BlockResult = Result<(Vec<f64>, f64), MilpSolveError>;
 
+/// Solves `block` of `milp`, with and without the aggregator as `settings` say.
+/// Further ways are tried until one finds a solution: the other way, then
+/// without the start and at [`INTEGER_TOLERANCE_OF_REPEAT`]. That there is none
+/// is the result only when two ways say so, and a failure of HiGHS only when
+/// every way ends in one or they do not agree.
+///
+/// Of two solutions the lower objective counts, the first at a tie, so the result
+/// does not depend on which is found first.
+fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) -> BlockResult {
+    let way = |aggregator| HighsSettings {
+        aggregator,
+        ..settings
+    };
+    let (on, off) = (way(Aggregator::On), way(Aggregator::Off));
+    let repeat = HighsSettings {
+        start: None,
+        integer_tolerance: Some(INTEGER_TOLERANCE_OF_REPEAT),
+        ..off
+    };
+    let solve = |settings| solve_one_way(milp, block, settings);
+    let (mut results, others) = match settings.aggregator {
+        Aggregator::On => (vec![solve(on)], vec![off, repeat]),
+        Aggregator::Off => (vec![solve(off)], vec![on, repeat]),
+        Aggregator::OnAndOff => {
+            let both = std::thread::scope(|scope| {
+                let with = scope.spawn(|| solve(on));
+                let without = solve(off);
+                vec![with.join().expect("a block solver thread"), without]
+            });
+            (both, vec![repeat])
+        }
+    };
+    let mut others = others.into_iter();
+    loop {
+        let found = results.iter().filter_map(|result| result.as_ref().ok());
+        if let Some(best) = found.min_by(|a, b| a.1.total_cmp(&b.1)) {
+            return Ok(best.clone());
+        }
+        let without_solution = results.iter().filter(|result| {
+            matches!(
+                result,
+                Err(MilpSolveError::Status(
+                    HighsModelStatus::Infeasible | HighsModelStatus::UnboundedOrInfeasible
+                ))
+            )
+        });
+        if without_solution.count() >= 2 {
+            return Err(MilpSolveError::Status(HighsModelStatus::Infeasible));
+        }
+        match others.next() {
+            Some(settings) => results.push(solve(settings)),
+            None => {
+                let failure = |result: &BlockResult| {
+                    matches!(result, Err(MilpSolveError::Solver(_))).then(|| result.clone())
+                };
+                let last = results.last().expect("a result").clone();
+                return results.iter().find_map(failure).unwrap_or(last);
+            }
+        }
+    }
+}
+
 /// Solves `block` of `milp` as its own HiGHS problem: its columns and rows
 /// in their order in `milp`, at gap 0 on one thread.
-fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) -> BlockResult {
+fn solve_one_way(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) -> BlockResult {
     let mut problem = highs::RowProblem::default();
     let mut position = std::collections::HashMap::with_capacity(block.columns.len());
     let columns: Vec<highs::Col> = block
@@ -375,6 +464,13 @@ fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) -> B
     if let Some(tolerance) = settings.feasibility_tolerance {
         model.set_option("primal_feasibility_tolerance", tolerance);
         model.set_option("mip_feasibility_tolerance", tolerance);
+    }
+    if let Some(tolerance) = settings.integer_tolerance {
+        let least = settings.feasibility_tolerance.unwrap_or(tolerance);
+        model.set_option("mip_feasibility_tolerance", tolerance.min(least));
+    }
+    if settings.aggregator == Aggregator::Off {
+        model.set_option("presolve_rule_off", PRESOLVE_AGGREGATOR);
     }
     if settings.relaxation {
         model.set_option("solve_relaxation", true);

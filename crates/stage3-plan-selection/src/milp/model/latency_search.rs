@@ -16,8 +16,11 @@
 //!   conflict, the least excess is found next, and a kept plan without one
 //!   says they do not.
 //!
-//! A solve that contradicts a kept plan or a cut is repeated once at the
-//! solver's least tolerance; a second contradiction, or more than
+//! The solver can lose the optimum or fail, so the least cost is solved for in two
+//! ways, and "no plan" counts only when two solves say so (`Aggregator`).
+//!
+//! A solve that contradicts a kept plan or a cut is repeated once at a tighter
+//! integer tolerance; a second contradiction, or more than
 //! [`MOST_SOLVES_PER_STAGE`] solves, is an error that names the stage.
 
 use std::collections::BTreeSet;
@@ -95,14 +98,25 @@ enum Optimum {
 }
 
 /// One run of a [`Stage`]: what its next solve starts from.
-#[derive(Default)]
 struct Run {
     /// [`over_every_readers_bound`] under the stage's limits.
     excluded: Vec<bool>,
     /// The cuts of plans the stage accepts, or whose sums it does not.
     cuts: Vec<Cut>,
-    at_least_tolerance: bool,
+    /// [`LatencyModel::repeats`].
+    repeats: bool,
     solves: usize,
+}
+
+impl Run {
+    fn new(excluded: Vec<bool>) -> Self {
+        Self {
+            excluded,
+            cuts: Vec::new(),
+            repeats: false,
+            solves: 0,
+        }
+    }
 }
 
 /// What keeps a plan from being accepted in a stage.
@@ -318,10 +332,7 @@ impl<'a> Search<'a> {
         }) {
             return Ok(None);
         }
-        let mut run = Run {
-            excluded,
-            ..Run::default()
-        };
+        let mut run = Run::new(excluded);
         let mut cut_off: BTreeSet<usize> = BTreeSet::new();
         loop {
             let best = self.best(stage);
@@ -344,22 +355,26 @@ impl<'a> Search<'a> {
                 });
             }
             run.solves += 1;
-            let start = best.filter(|best| !cut_off.contains(best));
+            // One as good as a plan cut off may be cut off with it.
+            let start = best.filter(|&best| {
+                let plan = &self.kept[best].solved;
+                !cut_off.contains(&best) && !run.cuts.iter().any(|cut| cut.cuts_off(plan))
+            });
             let (solved, least) = match self.solve_once(stage, &run, start) {
                 Ok(solved) => solved,
                 Err(SelectionMilpError::Infeasible) => {
                     // Every plan is cut off or refused. A kept one that is
                     // accepted and not cut off says otherwise.
-                    match best.is_some_and(|best| !cut_off.contains(&best)) {
+                    match start.is_some() {
                         false => return Ok(best),
-                        true if run.at_least_tolerance => {
+                        true if run.repeats => {
                             return Err(LatencySelectionError::NotSettled {
                                 stage: stage.name,
                                 why: "the solver found no plan where one is known".into(),
                             })
                         }
                         true => {
-                            run.at_least_tolerance = true;
+                            run.repeats = true;
                             continue;
                         }
                     }
@@ -376,13 +391,13 @@ impl<'a> Search<'a> {
                 continue;
             }
             if cut_off.contains(&plan) {
-                if run.at_least_tolerance {
+                if run.repeats {
                     return Err(LatencySelectionError::NotSettled {
                         stage: stage.name,
                         why: "the solver returned a plan that is cut off".into(),
                     });
                 }
-                run.at_least_tolerance = true;
+                run.repeats = true;
                 continue;
             }
             cut_off.insert(plan);
@@ -477,10 +492,8 @@ impl<'a> Search<'a> {
             ..*stage
         };
         run.solves += 1;
-        let of_completion = Run {
-            excluded: vec![false; self.selection.selectable.executions().len()],
-            ..Run::default()
-        };
+        let execution_count = self.selection.selectable.executions().len();
+        let of_completion = Run::new(vec![false; execution_count]);
         match self.solve_goal(
             &completion,
             &of_completion,
@@ -529,15 +542,23 @@ impl<'a> Search<'a> {
     ) -> Result<(SolvedSelection, Option<f64>), SelectionMilpError> {
         let minimizes_cost = matches!(stage.optimum, Optimum::Cost | Optimum::Any);
         // A least sum asks for the fewest background cores, so each other
-        // query moves towards its own target and needs its row.
+        // query moves towards its own target and needs its row. An excess that
+        // is neither minimized nor bounded holds nothing back, and nothing says
+        // how large it gets, which its row would have to be relative to.
+        let counts = |class: Excess| {
+            let bound = match class {
+                Excess::Meetable => stage.most_excess.0,
+                Excess::Unmeetable => stage.most_excess.1,
+            };
+            bound.is_some() || matches!(stage.optimum, Optimum::Excess(of) if of == class)
+        };
         let held: Vec<TargetLimit> = stage
             .limits
             .iter()
             .copied()
-            .filter(|limit| {
-                !minimizes_cost
-                    || limit.excess.is_some()
-                    || self.broken_targets.contains(&limit.target)
+            .filter(|limit| match limit.excess {
+                Some(class) => counts(class),
+                None => !minimizes_cost || self.broken_targets.contains(&limit.target),
             })
             .collect();
         let rounds = match stage.optimum {
@@ -555,7 +576,11 @@ impl<'a> Search<'a> {
                 (Goal::Completion, None)
             }
             Optimum::Cost | Optimum::Any => (Goal::Cost, Some(1.0)),
-            Optimum::Excess(class) => (Goal::LeastExcess(class), Some(1.0)),
+            Optimum::Excess(class) => {
+                let goal = Goal::LeastExcess(class);
+                let most = self.most_excess(stage, goal);
+                (goal, Some(LatencyModel::most_in_limits(most, class)))
+            }
             Optimum::Value(target, limit) => {
                 let most_ms = self.best(stage).map(|best| self.score(stage, best));
                 let unit_ms = LatencyModel::unit_ms(most_ms.unwrap_or(limit.ms));
@@ -570,6 +595,25 @@ impl<'a> Search<'a> {
         let solved = self.solve_goal(stage, run, &held, &rounds, goal, start)?;
         let least = unit.map(|unit| solved.optimum * unit);
         Ok((solved, least))
+    }
+
+    /// The most each sum of excesses may be in a solve of `stage` towards `goal`:
+    /// the sum minimized no more than the best known plan has. The rows are
+    /// relative to it ([`LatencyModel::most_in_limits`]).
+    fn most_excess(&self, stage: &Stage<'_>, goal: Goal) -> (Option<f64>, Option<f64>) {
+        let mut most = stage.most_excess;
+        if let Goal::LeastExcess(class) = goal {
+            let known = self.best(stage).map(|best| self.score(stage, best));
+            if let Some(known) = known {
+                let of_class = match class {
+                    Excess::Meetable => &mut most.0,
+                    Excess::Unmeetable => &mut most.1,
+                };
+                let known = known + 3.0 * MARGIN * (1.0 + known);
+                *of_class = Some(of_class.map_or(known, |most| most.min(known)));
+            }
+        }
+        most
     }
 
     /// One solve towards `goal` with the rows of `held` and of `rounds`, and
@@ -616,10 +660,10 @@ impl<'a> Search<'a> {
                 least_ms: &self.least_ms,
                 limits: held,
                 rounds: &rounds,
-                most_excess: stage.most_excess,
+                most_excess: self.most_excess(stage, goal),
                 cuts: &cuts,
                 goal,
-                at_least_tolerance: run.at_least_tolerance,
+                repeats: run.repeats,
             }),
         )?;
         if matches!(goal, Goal::Completion) {

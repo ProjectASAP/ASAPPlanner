@@ -43,8 +43,8 @@ use super::upper_bound::{dearer_than, dearer_than_a_feasible_plan};
 use crate::cost::ExecutionCosts;
 use crate::selectable::{Execution, QueryId, ReadBack, SelectableExecutions};
 use independent_blocks::{
-    independent_blocks, solution_with, solve_by_blocks, HighsSettings, Milp, MilpSolveError,
-    MOST_BLOCK_SOLVER_THREADS,
+    independent_blocks, solution_with, solve_by_blocks, Aggregator, HighsSettings, Milp,
+    MilpSolveError, INTEGER_TOLERANCE_OF_REPEAT, MOST_BLOCK_SOLVER_THREADS,
 };
 
 pub(crate) mod cluster;
@@ -1054,9 +1054,10 @@ pub(crate) fn solve_selection_for(
     let blocks = independent_blocks(&milp);
     let mut highs_settings = HighsSettings {
         relative_gap: latency.map_or(0.0, |model| model.relative_gap()),
-        feasibility_tolerance: latency
-            .is_some_and(|model| model.at_least_tolerance)
-            .then_some(LEAST_HIGHS_FEASIBILITY_TOLERANCE),
+        integer_tolerance: latency
+            .is_some_and(|model| model.repeats)
+            .then_some(INTEGER_TOLERANCE_OF_REPEAT),
+        aggregator: latency.map_or(Aggregator::OnAndOff, |model| model.aggregator()),
         ..HighsSettings::default()
     };
     let threads = std::thread::available_parallelism()
@@ -1100,6 +1101,8 @@ pub(crate) fn solve_selection_for(
             .logical_candidates
             .failure_probability_bound(query.0),
     };
+    let exact = highs_settings.relative_gap == 0.0;
+    let mut lost_least_cost = false;
     // The MILP's optimum, unscaled, to check against `plan_cost`.
     let mut optimum_per_second;
     let (selected, selected_edges, answering) = loop {
@@ -1113,6 +1116,22 @@ pub(crate) fn solve_selection_for(
         let columns: Vec<f64> = match solved {
             Ok(solved) => {
                 optimum_per_second = solved.objective / scale;
+                // The least cost is at most that of a plan known before. One
+                // above it is solved for once more, without the start and at a
+                // tighter integer tolerance. The known plan is no way out: it
+                // may be far dearer than the least.
+                let known = upper_bound_per_second.filter(|_| minimizes_cost && exact);
+                if known.is_some_and(|known| dearer_than_known(optimum_per_second, known)) {
+                    if lost_least_cost {
+                        return Err(SelectionMilpError::Solver(
+                            "its least cost is above that of a known plan".into(),
+                        ));
+                    }
+                    lost_least_cost = true;
+                    highs_settings.start = None;
+                    highs_settings.integer_tolerance = Some(INTEGER_TOLERANCE_OF_REPEAT);
+                    continue;
+                }
                 solved.columns
             }
             // At LEAST_HIGHS_FEASIBILITY_TOLERANCE no plan meets every
@@ -1150,6 +1169,7 @@ pub(crate) fn solve_selection_for(
                     &blocks,
                     HighsSettings {
                         relaxation: true,
+                        aggregator: Aggregator::On,
                         ..highs_settings
                     },
                     threads,
@@ -1159,7 +1179,7 @@ pub(crate) fn solve_selection_for(
             }
             break (selected, selected_edges, answering);
         };
-        if solve_count == 2 {
+        if missed_at_default_tolerance.is_some() {
             return Err(below_solver_precision(query));
         }
         missed_at_default_tolerance = Some(query);
@@ -1180,6 +1200,12 @@ pub(crate) fn solve_selection_for(
         },
         ..SolvedSelection::of(inputs, selected, selected_edges, answering)
     })
+}
+
+/// Whether the solver's least cost is above that of a known plan, beyond its
+/// tolerances.
+fn dearer_than_known(least: f64, known: f64) -> bool {
+    least > known + 1e-6 * known.abs().max(1e-9)
 }
 
 /// The cost per second of a selection, less the request overhead every
