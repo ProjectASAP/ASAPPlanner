@@ -77,9 +77,10 @@ const LEAST_LIMIT_MS: f64 = 1e-6;
 ///   one solver seed took over 20 minutes for that, not one.
 pub(super) const MARGIN: f64 = 1e-5;
 
-/// What a target's rows are scaled to: its limit is this much. The solver
-/// holds a row to 1e-6 (HiGHS's `mip_feasibility_tolerance`), so to 1e-8 of
-/// the limit, well within [`MARGIN`].
+/// What a target's rows are scaled to: the most its value may be, its limit and
+/// the excess allowed ([`LatencyModel::most_in_limits`]), is this much. The solver
+/// holds a row to 1e-6 (HiGHS's `mip_feasibility_tolerance`), so to 1e-8 of that,
+/// well within [`MARGIN`].
 const LIMIT_IN_ROWS: f64 = 100.0;
 
 /// The relative gap a [`Goal::Completion`] solve stops at: it only asks for
@@ -233,6 +234,18 @@ impl LatencyModel<'_> {
             Some(Excess::Meetable) => self.most_excess.0,
             Some(Excess::Unmeetable) => self.most_excess.1,
         }
+    }
+
+    /// The most a target whose excess counts in `class` may be, in its limits:
+    /// what its rows and the sum are relative to. Relative to the limit alone, a
+    /// limit of microseconds beside reads of minutes gives coefficients of 1e9,
+    /// in which the solver's tolerance hides real differences.
+    pub(super) fn most_in_limits(most_excess: (Option<f64>, Option<f64>), class: Excess) -> f64 {
+        let most = match class {
+            Excess::Meetable => most_excess.0,
+            Excess::Unmeetable => most_excess.1,
+        };
+        1.0 + most.unwrap_or(0.0)
     }
 
     /// The target the solve minimizes, if one.
@@ -981,11 +994,14 @@ pub(crate) fn latency_bound_rows(
         }
         parts
     };
-    // Rows relative to their limit, so one tolerance fits every target.
+    // Rows relative to the most their target may be, so one tolerance fits every
+    // target; the sums of excesses in the same unit.
     let (mut meetable, mut unmeetable) = (Expression::default(), Expression::default());
+    let most_in_limits = |class| LatencyModel::most_in_limits(model.most_excess, class);
     for limit in model.limits {
         let limit_ms = limit.limit.ms.max(LEAST_LIMIT_MS);
-        let admitted = limit.most_admitted_ms() / limit_ms;
+        let most_ms_in_rows = limit_ms * limit.excess.map_or(1.0, most_in_limits);
+        let admitted = limit.most_admitted_ms() / most_ms_in_rows;
         let within = match limit.excess {
             None => Expression::from(admitted),
             Some(sum) => {
@@ -1000,16 +1016,20 @@ pub(crate) fn latency_bound_rows(
         let most_ms = model
             .most_excess_of(limit)
             .map(|excess| LatencyModel::most_in_rows_ms(limit.limit, excess));
-        let unit_ms = limit_ms / LIMIT_IN_ROWS;
+        let unit_ms = most_ms_in_rows / LIMIT_IN_ROWS;
         for part in parts_of(limit.target, unit_ms, most_ms, problem, &mut rows) {
             rows.push(constraint!(part <= LIMIT_IN_ROWS * within.clone()));
         }
     }
     let (most_meetable, most_unmeetable) = model.most_excess;
-    for (sum, most) in [(&meetable, most_meetable), (&unmeetable, most_unmeetable)] {
+    for (sum, most, class) in [
+        (&meetable, most_meetable, Excess::Meetable),
+        (&unmeetable, most_unmeetable, Excess::Unmeetable),
+    ] {
         if let Some(most) = most {
+            let most = most_admitted_sum(most) / most_in_limits(class);
             rows.push(constraint!(
-                LIMIT_IN_ROWS * sum.clone() <= LIMIT_IN_ROWS * most_admitted_sum(most)
+                LIMIT_IN_ROWS * sum.clone() <= LIMIT_IN_ROWS * most
             ));
         }
     }
