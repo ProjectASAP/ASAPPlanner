@@ -46,6 +46,9 @@ use super::{
 /// the nearly equal least plans a solve happened to return.
 const LEAST_PRECISION: f64 = 5e-4;
 
+/// How far a solver's least value may be above the true one, relative.
+const VALUE_ROUNDING: f64 = 1e-7;
+
 /// The limit of a target no plan meets, whose least was found as `found_ms`: at
 /// most [`ALLOWED_ABOVE_LEAST_LATENCY`] above its least, which may be
 /// [`LEAST_PRECISION`] below that.
@@ -110,8 +113,8 @@ enum Optimum {
     Any,
     /// A sum of excesses, within [`LEAST_PRECISION`].
     Excess(Excess),
-    /// A target's value, within [`LEAST_PRECISION`]; a value the limit
-    /// accepts is enough.
+    /// A target's value, within [`LEAST_PRECISION`] and known to be above the
+    /// limit; a value the limit accepts is enough.
     Value(LatencyTarget, LatencyLimit),
 }
 
@@ -274,8 +277,12 @@ impl<'a> Search<'a> {
             // possible.
             Optimum::Excess(Excess::Meetable) if least <= MARGIN => score == 0.0,
             Optimum::Excess(_) => score == 0.0 || score <= least + LEAST_PRECISION * (1.0 + least),
+            // Near its limit, whether a target can be met is not a matter of
+            // precision either: the least has to be above it.
             Optimum::Value(_, limit) => {
-                limit.accepts(score) || score <= least * (1.0 + LEAST_PRECISION)
+                limit.accepts(score)
+                    || (score <= least * (1.0 + LEAST_PRECISION)
+                        && !limit.accepts(least * (1.0 - VALUE_ROUNDING)))
             }
         }
     }
@@ -542,9 +549,11 @@ impl<'a> Search<'a> {
                 let nearly = score - 0.5 * LEAST_PRECISION * (1.0 + score);
                 self.add_breakpoint(plan, sum, nearly);
             }
-            Optimum::Value(target, _) => {
+            Optimum::Value(target, limit) => {
                 run.cuts.push(self.cut_for(plan, std::iter::once(target)));
-                let nearly = score * (1.0 - 0.5 * LEAST_PRECISION);
+                // Also above its limit, which it misses.
+                let above_limit = 0.5 * (limit.ms + score);
+                let nearly = above_limit.max(score * (1.0 - 0.5 * LEAST_PRECISION));
                 self.add_breakpoint(plan, |of, at| of.value_at(target, at), nearly);
             }
         }
@@ -854,18 +863,6 @@ pub(super) fn solve_in_at_most(
         let value = search.kept[plan].latency.value(target);
         if limit.accepts(value) {
             continue;
-        }
-        // Its least may be as far below as it is found: within the limit?
-        if limit.accepts(value / (1.0 + LEAST_PRECISION) * (1.0 - MARGIN)) {
-            let alone = Stage {
-                name: "one target alone",
-                limits: &stated[position..=position],
-                most_excess: unbounded,
-                optimum: Optimum::Any,
-            };
-            if search.solve(&alone)?.is_some() {
-                continue;
-            }
         }
         unmeetable[position] = true;
         relaxed[position].limit.ms = limit_above_least_ms(value);

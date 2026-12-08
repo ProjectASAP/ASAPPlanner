@@ -2681,6 +2681,8 @@ impl ThreeQueries {
 ///     aggregator.
 /// 19. Planning failed after 200 solves: many plans lie 0.002 % above a limit, just
 ///     above what the rows admit, and each was cut off alone.
+/// 20, 21. Planning failed where many plans lie within 0.001 % above a limit of 1.7 and
+///     36 ms: the search asked for any plan within it, and got them one by one.
 #[tokio::test]
 async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
     let cases = [
@@ -3162,6 +3164,62 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 bytes_per_label_column: 5.463532096682933,
                 extra_retention_ms: 9650,
             }),
+        },
+        ThreeQueries {
+            matchers: [r#"{a="x"}"#, r#"{a="x"}"#, ""],
+            range_minutes: [7, 4, 20],
+            offset_minutes: [0, 10, 0],
+            read_ns: 501.9969667759059,
+            shift_ns: 26.575452857971644,
+            scan_ns: 2428.092108186079,
+            fold_ns: 11.143652491476663,
+            state_and_merge_ns: [
+                (13297.025409638874, 987.1834589838718),
+                (30837.82546641423, 1253.6590699139108),
+                (27872.71492969114, 1026.9148916729225),
+            ],
+            interval_ms: [20000, 10000, 10000],
+            cpu_cores: 2,
+            max_latency_ms: [Some(52.185559853443074), None, Some(309.8855158960347)],
+            groups: vec![
+                (vec![0, 1, 2], 470.14585498897696),
+                (vec![0, 1], 233.76769811047856),
+                (vec![2], 632.6881279949805),
+                (vec![0], 1.7370029329706218),
+            ],
+            dependencies: vec![(0, 1), (1, 2)],
+            store: Some(RawStorePrices {
+                ns_per_arriving_row: 26.273144870843335,
+                ns_per_row: 245.7504150067511,
+                ns_per_read: 13271.422364557793,
+                ns_per_new_row: 18.979392717252427,
+                ns_per_new_label: vec![(1000, 2664.406114372459)],
+                speedup: 9.370438996218573,
+                filtered_factor: 0.02308813357943721,
+                bytes_per_row: 16.976632261802784,
+                bytes_per_label_column: 6.4793477652054765,
+                extra_retention_ms: 88302,
+            }),
+        },
+        ThreeQueries {
+            matchers: ["", r#"{a="x"}"#, r#"{a="x"}"#],
+            range_minutes: [7, 5, 7],
+            offset_minutes: [0, 0, 0],
+            read_ns: 39.051390004103375,
+            shift_ns: 17.22406651733561,
+            scan_ns: 28.819266179585025,
+            fold_ns: 35.53001057923137,
+            state_and_merge_ns: [
+                (1169.8640822188638, 1185.907219069797),
+                (2853.2717171685226, 1058.1434154598767),
+                (2248.265537194385, 980.7684969130745),
+            ],
+            interval_ms: [10000, 20000, 20000],
+            cpu_cores: 4,
+            max_latency_ms: [None, Some(2.361164726915424), Some(2.1920954381671756)],
+            groups: vec![(vec![2], 1.2891371392403723), (vec![0], 36.1568070285918)],
+            dependencies: vec![],
+            store: None,
         },
     ];
     let mut breaches = Vec::new();
