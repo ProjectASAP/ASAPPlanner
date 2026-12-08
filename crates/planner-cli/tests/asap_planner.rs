@@ -2793,7 +2793,7 @@ fn an_exceeded_latency_target_is_in_the_text_and_json_output() {
         .unwrap_or_else(|| panic!("{text}"));
     assert!(line.contains("0.000001 ms"), "{line}");
     let document = document_of(&args);
-    let tolerance = &document["stage3_plan_selection"]["least_latency_tolerance"];
+    let tolerance = &document["stage3_plan_selection"]["allowed_above_least_latency"];
     assert_eq!(*tolerance, 1e-3);
     let marked = &document["stage3_plan_selection"]["exceeded_latency_targets"];
     assert_eq!(marked[0]["target"]["query"], 0, "{marked}");

@@ -74,10 +74,13 @@ pub fn group_latency_ms(
     }
 }
 
-/// How far above its least a latency target's value may be, relative, when no
-/// plan meets the target: the plan is the cheapest within a limit 0.05 % to
-/// 0.1 % above the least, depending on how exactly the least was found.
-pub const LEAST_LATENCY_TOLERANCE: f64 = 1e-3;
+/// How far above its least latency a target that no plan meets may be, relative,
+/// for a cheaper plan. It holds for each such target by itself, against its own
+/// least, and never for a target that some plan meets.
+///
+/// Example: a target of 1,000 ms whose least is 2,500 ms gets the cheapest plan
+/// within 2,525 ms, and is reported as exceeded against 1,000 ms.
+pub const ALLOWED_ABOVE_LEAST_LATENCY: f64 = 1e-2;
 
 /// What a latency target bounds. JSON: `{"query": 3}` or `{"group": 0}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

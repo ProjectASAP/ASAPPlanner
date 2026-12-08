@@ -445,8 +445,8 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
                 &data,
                 &cost_inputs,
             );
-            report.least_latency_tolerance = (!report.exceeded_latency_targets.is_empty())
-                .then_some(asap_cost::LEAST_LATENCY_TOLERANCE);
+            report.allowed_above_least_latency = (!report.exceeded_latency_targets.is_empty())
+                .then_some(asap_cost::ALLOWED_ABOVE_LEAST_LATENCY);
             report
         });
     let exceeded_latency_targets = selected_plan_report
@@ -522,8 +522,8 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
                     json!(exceeded_latency_targets),
                 );
                 stage3.insert(
-                    "least_latency_tolerance".into(),
-                    json!(asap_cost::LEAST_LATENCY_TOLERANCE),
+                    "allowed_above_least_latency".into(),
+                    json!(asap_cost::ALLOWED_ABOVE_LEAST_LATENCY),
                 );
             }
             // The same assumed facts as records, for a machine reader.

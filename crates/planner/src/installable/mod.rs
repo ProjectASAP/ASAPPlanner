@@ -91,12 +91,11 @@ pub struct SelectedPlanReport {
     /// planned apart. Omitted when empty: every target is met.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exceeded_latency_targets: Vec<asap_cost::ExceededLatencyTarget>,
-    /// The most an exceeded target's latency may be above its least, relative
-    /// ([`asap_cost::LEAST_LATENCY_TOLERANCE`]): the plan is the cheapest
-    /// within a limit 0.05 % to 0.1 % above the least. `None` when no target
-    /// is exceeded.
+    /// How far above its least latency an exceeded target that no plan meets may
+    /// be, relative ([`asap_cost::ALLOWED_ABOVE_LEAST_LATENCY`]): the plan is the
+    /// cheapest within that. `None` when no target is exceeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub least_latency_tolerance: Option<f64>,
+    pub allowed_above_least_latency: Option<f64>,
 }
 
 /// What Stage 3 predicts the selected plan uses, per second of wall time
@@ -360,8 +359,8 @@ pub(crate) fn installable_with_report(
         data,
         cost_inputs,
     );
-    report.least_latency_tolerance =
-        (!report.exceeded_latency_targets.is_empty()).then_some(asap_cost::LEAST_LATENCY_TOLERANCE);
+    report.allowed_above_least_latency = (!report.exceeded_latency_targets.is_empty())
+        .then_some(asap_cost::ALLOWED_ABOVE_LEAST_LATENCY);
     let installable = installable_plan_of(plan, entries).map_err(PlanError::Installable)?;
     Ok((installable, report))
 }
@@ -806,7 +805,7 @@ pub fn selected_plan_report(
         assumed_data_facts,
         optimality_gap: None,
         exceeded_latency_targets: Vec::new(),
-        least_latency_tolerance: None,
+        allowed_above_least_latency: None,
     }
 }
 
