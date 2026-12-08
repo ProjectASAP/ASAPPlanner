@@ -542,15 +542,23 @@ impl<'a> Search<'a> {
     ) -> Result<(SolvedSelection, Option<f64>), SelectionMilpError> {
         let minimizes_cost = matches!(stage.optimum, Optimum::Cost | Optimum::Any);
         // A least sum asks for the fewest background cores, so each other
-        // query moves towards its own target and needs its row.
+        // query moves towards its own target and needs its row. An excess that
+        // is neither minimized nor bounded holds nothing back, and its row could
+        // only be badly scaled ([`Self::most_excess`]).
+        let counts = |class: Excess| {
+            let bound = match class {
+                Excess::Meetable => stage.most_excess.0,
+                Excess::Unmeetable => stage.most_excess.1,
+            };
+            bound.is_some() || matches!(stage.optimum, Optimum::Excess(of) if of == class)
+        };
         let held: Vec<TargetLimit> = stage
             .limits
             .iter()
             .copied()
-            .filter(|limit| {
-                !minimizes_cost
-                    || limit.excess.is_some()
-                    || self.broken_targets.contains(&limit.target)
+            .filter(|limit| match limit.excess {
+                Some(class) => counts(class),
+                None => !minimizes_cost || self.broken_targets.contains(&limit.target),
             })
             .collect();
         let rounds = match stage.optimum {

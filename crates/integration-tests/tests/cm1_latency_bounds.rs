@@ -2405,6 +2405,8 @@ impl ThreeQueries {
 /// 12. The same with limits of microseconds beside reads of seconds: 7.6e-3 and
 ///     3.8e-3.
 /// 13. The solver failed in a solve that already ran without its aggregator.
+/// 14. The solver failed in every setting: the rows had coefficients of 5e9 for
+///     targets whose excess the solve neither minimizes nor bounds.
 #[tokio::test]
 async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
     let cases = [
@@ -2687,6 +2689,28 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.00434058417625052),
             ],
             dependencies: vec![],
+        },
+        ThreeQueries {
+            range_minutes: [7, 20, 7],
+            offset_minutes: [10, 0, 10],
+            read_ns: 105604.5565297403,
+            shift_ns: 0.562056701704863,
+            scan_ns: 0.4606617879391818,
+            fold_ns: 85.19106602978994,
+            state_and_merge_ns: [
+                (673.4306030937064, 0.004656349061684237),
+                (1275.2641322653446, 0.004060487529908973),
+                (561.805092168609, 0.003582283951629172),
+            ],
+            interval_ms: [120000, 120000, 120000],
+            cpu_cores: 3,
+            max_latency_ms: [Some(0.0020473773968518105), Some(126829.15407503846), None],
+            groups: vec![
+                (vec![0, 1, 2], 312766.5779134305),
+                (vec![2], 0.0026731090243311767),
+                (vec![0], 0.002740425364363459),
+            ],
+            dependencies: vec![(0, 1)],
         },
     ];
     let mut breaches = Vec::new();
