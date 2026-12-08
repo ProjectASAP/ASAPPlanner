@@ -3450,7 +3450,7 @@ fn a_scan_charges_its_predicates_per_row_and_compared_value() {
             (CostConstant::FilterOperationsPerRow, 10_000.0),
             (
                 CostConstant::FilterOperationsPerRowPerComparedValue,
-                100_000.0
+                30_000.0
             ),
         ]
         .into()
@@ -3466,10 +3466,8 @@ fn a_scan_charges_its_predicates_per_row_and_compared_value() {
 /// A `Filter` over 100,000 rows of `auth` charges
 /// `FILTER_OPERATIONS_PER_ROW` per row it reads and
 /// `FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE` per value compared: `host
-/// IN (10 values)` 100,000 and 1,000,000 units; `TRUE` (no value
-/// compared) 100,000 and none. The reference executor measures 25.7 ns per
-/// row for a 10-value IN-list and 3.5 for one value (2,000,000 rows in
-/// batches of 10,000), 1 + 2.4 per value.
+/// IN (2 values)` 100,000 and 200,000 units; `host IN (10 values)`, a hash
+/// lookup, 100,000 and 300,000; `TRUE` (no value compared) 100,000 and none.
 #[test]
 fn a_filter_charges_each_row_and_each_value_it_compares() {
     let settings = CostInputs::default();
@@ -3495,12 +3493,23 @@ fn a_filter_charges_each_row_and_each_value_it_compares() {
         .units_per_constant
     };
     assert_eq!(
+        terms_of(in_list(HOST, "h", 2)),
+        [
+            (CostConstant::FilterOperationsPerRow, 100_000.0),
+            (
+                CostConstant::FilterOperationsPerRowPerComparedValue,
+                200_000.0
+            ),
+        ]
+        .into()
+    );
+    assert_eq!(
         terms_of(in_list(HOST, "h", 10)),
         [
             (CostConstant::FilterOperationsPerRow, 100_000.0),
             (
                 CostConstant::FilterOperationsPerRowPerComparedValue,
-                1_000_000.0
+                300_000.0
             ),
         ]
         .into()
@@ -5455,11 +5464,11 @@ fn a_filter_keeps_its_in_list_share_of_rows() {
         auth_schema(),
     );
     let all = filtered(&all, auth_rows(&rows, 100_000), &data, &settings);
-    // Each of the 100,000 rows is compared with the 10 values.
+    // A lookup for each of the 100,000 rows.
     assert_close(
         usage.cpu_ops_per_second - all.cpu_ops_per_second,
         100_000.0
-            * 10.0
+            * 3.0
             * crate::node::operations_per_unit::FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE,
         1e-9,
         "the IN-list's compared values",
@@ -5542,7 +5551,7 @@ fn a_query_time_scan_keeps_its_predicates_share() {
 
 /// U5. An ingestion-time scan under `host IN (10 values)` sees every
 /// arriving row (10,000 a second, the CPU of an unfiltered scan plus its
-/// predicate on each, 1 + 10 x 2.4 operations) and passes on the 10 a
+/// predicate on each, 1 + 3 x 2.4 operations) and passes on the 10 a
 /// second of the selected hosts, at 0.01 rows per ms.
 #[test]
 fn an_ingestion_time_scan_reads_every_arriving_row() {
@@ -5560,7 +5569,7 @@ fn an_ingestion_time_scan_reads_every_arriving_row() {
     assert_eq!(usage.output_facts.raw_rows_per_ms, Some(0.01));
     assert_close(
         usage.cpu_ops_per_second,
-        all.cpu_ops_per_second + 10_000.0 * (1.0 + 10.0 * 2.4),
+        all.cpu_ops_per_second + 10_000.0 * (1.0 + 3.0 * 2.4),
         1e-9,
         "every arriving row and its predicate",
     );
@@ -5848,7 +5857,7 @@ fn an_undeclared_column_keeps_every_row() {
     let cost_per_op = crate::ResourceUnitCost::illustrative().cost_per_cpu_op;
     assert_close(
         selected.cost.cost_per_second.unwrap() - every.cost.cost_per_second.unwrap(),
-        100_000.0 * 10.0 * FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE * cost_per_op,
+        100_000.0 * 3.0 * FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE * cost_per_op,
         1e-6,
         "the filter's compared values",
     );
@@ -5876,7 +5885,7 @@ fn an_undeclared_column_keeps_every_row() {
     assert_close(
         selected_cost - every_cost,
         6_000_000.0
-            * (FILTER_OPERATIONS_PER_ROW + 10.0 * FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE)
+            * (FILTER_OPERATIONS_PER_ROW + 3.0 * FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE)
             * cost_per_op,
         1e-6,
         "the scan's predicate",
