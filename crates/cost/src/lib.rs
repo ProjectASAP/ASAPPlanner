@@ -56,6 +56,6 @@ pub use plan::cost::{
 };
 pub use plan::latency_targets::{
     dependency_chains, exceeded_latency_targets, round_scenarios, ExceededLatencyTarget,
-    LatencyTarget, LEAST_LATENCY_TOLERANCE,
+    LatencyTarget, LATENCY_TARGET_TOLERANCE, LEAST_LATENCY_TOLERANCE,
 };
 pub use resources::ResourceUsage;
