@@ -23,6 +23,62 @@ use crate::{CostInputs, CostModel};
 /// alternative counts together (an over-estimate of the work).
 const MOST_SCENARIOS: usize = 256;
 
+/// A latency target's limit, ms, and the one definition of when a plan's
+/// value is within it: the report's marks and every step of plan selection
+/// use it.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct LatencyLimit {
+    pub ms: f64,
+}
+
+impl LatencyLimit {
+    /// How far above the limit an accepted value may be, relative.
+    pub const TOLERANCE: f64 = 2e-6;
+
+    /// The most an accepted value may be, ms.
+    pub fn most_accepted_ms(self) -> f64 {
+        self.ms * (1.0 + Self::TOLERANCE)
+    }
+
+    /// Whether a value of `ms` is within the limit.
+    pub fn accepts(self, ms: f64) -> bool {
+        ms <= self.most_accepted_ms()
+    }
+
+    /// How far a value of `ms` is above the limit, relative to it (to 1e-6
+    /// ms for a smaller limit); 0 when accepted.
+    ///
+    /// Example: 12 ms against 10 ms is 0.2; 10.00001 ms is accepted, so 0.
+    pub fn excess(self, ms: f64) -> f64 {
+        match self.accepts(ms) {
+            true => 0.0,
+            false => (ms - self.ms) / self.ms.max(1e-6),
+        }
+    }
+}
+
+/// A group's latency in one scenario, ms: its critical path, and its CPU
+/// work over the cores that `background_cores` leave free ($CP + W / (P -
+/// B)$). The path alone without a core count; `f64::MAX` when no core is
+/// free: its queries never finish.
+pub fn group_latency_ms(
+    critical_path_ms: f64,
+    work_ms: f64,
+    cpu_cores: Option<f64>,
+    background_cores: f64,
+) -> f64 {
+    match cpu_cores.map(|cores| cores - background_cores) {
+        None => critical_path_ms,
+        Some(free) if free > 0.0 => critical_path_ms + work_ms / free,
+        Some(_) => f64::MAX,
+    }
+}
+
+/// How far above its least a latency target's value may be, relative, when no
+/// plan meets the target: the plan is the cheapest within a limit 0.05 % to
+/// 0.1 % above the least, depending on how exactly the least was found.
+pub const LEAST_LATENCY_TOLERANCE: f64 = 1e-3;
+
 /// What a latency target bounds. JSON: `{"query": 3}` or `{"group": 0}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -135,8 +191,7 @@ pub fn exceeded_latency_targets(
     }
     let latency = &cost.usage.latency_per_query;
     let query_ms = |query: usize| latency.get(query).map_or(0.0, |l| l.query_execution_ms);
-    // Over the target by more than the solver's tolerance.
-    let over = |predicted: f64, target: f64| predicted > target * (1.0 + 2e-6);
+    let over = |predicted_ms: f64, ms: f64| !LatencyLimit { ms }.accepts(predicted_ms);
     let mut exceeded = Vec::new();
     for (query, entry) in entries.iter().enumerate() {
         let Some(target) = entry.requirements.max_latency_ms else {
@@ -212,10 +267,7 @@ pub fn exceeded_latency_targets(
         .map(|node| node.cpu_core_seconds_per_second)
         .sum::<f64>()
         + ingest_decode_cpu_core_seconds_per_second(data, cost_inputs);
-    let free_cores = cost_inputs
-        .data_plane_execution
-        .cpu_cores
-        .map(|cores| f64::from(cores) - background);
+    let cores = cost_inputs.data_plane_execution.cpu_cores.map(f64::from);
     for (group, bound) in group_latency_bounds.iter().enumerate() {
         let members: Vec<usize> = bound
             .query_indices
@@ -230,12 +282,7 @@ pub fn exceeded_latency_targets(
                     .iter()
                     .map(|chain| chain.iter().map(|&query| query_ms(query)).sum())
                     .fold(0.0, f64::max);
-                match free_cores {
-                    None => critical_path,
-                    Some(free) if free > 0.0 => critical_path + work_ms(scenario) / free,
-                    // No core is left for queries: they never finish.
-                    Some(_) => f64::MAX,
-                }
+                group_latency_ms(critical_path, work_ms(scenario), cores, background)
             })
             .fold(0.0, f64::max);
         if over(predicted, bound.max_latency_ms) {

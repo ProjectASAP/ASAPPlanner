@@ -67,6 +67,7 @@ fn a_merge_over_a_chain_s_windows_outputs_one_state_per_group() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -185,6 +186,7 @@ fn an_operator_keeping_its_input_window_over_a_chain_or_its_windows_selects_what
                 raw_rows_short_of_range: None,
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
+                window_states: None,
                 states_last_merged: false,
                 state_input_rows: None,
                 kept_values_per_column: BTreeMap::new(),
@@ -253,6 +255,7 @@ fn a_merge_over_a_chain_s_windows_is_costed_by_the_chain_s_family() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -335,6 +338,7 @@ fn a_project_or_filter_over_states_passes_their_family_on() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: true,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -421,6 +425,7 @@ fn a_merge_over_a_rate_chain_s_windows_is_costed_by_the_rate_accumulator() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -502,6 +507,7 @@ fn raw_rows<'a>(
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -778,6 +784,7 @@ fn a_query_time_chain_pays_the_time_range_over_the_rows_it_reads() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -1041,6 +1048,7 @@ fn a_merge_reading_one_state_per_group_passes_it_through() {
                 raw_rows_short_of_range: None,
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
+                window_states: None,
                 states_last_merged: false,
                 state_input_rows: Some(StateInputRows {
                     folded_rows_per_state: Some((100) as f64),
@@ -1692,6 +1700,7 @@ fn a_kmv_rollup_merge_costs_per_hash_it_inserts() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: Some(rows),
             kept_values_per_column: BTreeMap::new(),
@@ -1773,6 +1782,7 @@ fn a_rollup_merges_its_states_when_its_group_estimate_ties_its_input() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: Some(rows),
             kept_values_per_column: BTreeMap::new(),
@@ -1847,6 +1857,7 @@ fn query_time_memory_is_held_only_while_the_node_computes() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -1992,6 +2003,7 @@ fn an_ingestion_time_view_of_raw_rows_keeps_the_rows_its_retention_covers() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2068,6 +2080,7 @@ fn a_view_without_retention_is_not_costed() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2152,6 +2165,7 @@ fn a_view_over_an_ingestion_time_chain_keeps_one_output_per_chain_window() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2229,6 +2243,7 @@ fn ddsketch_build_cost(
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2463,6 +2478,7 @@ fn ddsketch_assumed_facts_over_sources(
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
         },
@@ -2663,6 +2679,7 @@ fn kll_merge_cpu_ops_over(k: u32, window_ms: u64, range_s: u64) -> f64 {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2793,6 +2810,7 @@ fn a_finalize_charges_each_group_its_measured_time() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2854,6 +2872,7 @@ fn a_per_series_aggregate_charges_the_labels_it_carries() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2980,6 +2999,7 @@ fn a_merge_over_several_inputs_sizes_its_state_for_all_of_them() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: Some(rows),
             kept_values_per_column: BTreeMap::new(),
@@ -2999,6 +3019,7 @@ fn a_merge_over_several_inputs_sizes_its_state_for_all_of_them() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: Some(StateInputRows {
                 folded_rows_per_state: Some((100) as f64),
@@ -3079,6 +3100,7 @@ fn kll_estimate_us_per_group(producer: Payload, rows_per_state: u64, state_bytes
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             // A merge leaves its states merged.
             states_last_merged: matches!(
                 states.payload,
@@ -3647,6 +3669,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                 raw_rows_short_of_range: None,
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
+                window_states: None,
                 states_last_merged: false,
                 state_input_rows: Some(rows_per_state),
                 kept_values_per_column: BTreeMap::new(),
@@ -3799,6 +3822,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                 raw_rows_short_of_range: None,
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
+                window_states: None,
                 states_last_merged: false,
                 state_input_rows: Some(kmv_rows),
                 kept_values_per_column: BTreeMap::new(),
@@ -3878,6 +3902,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                     raw_rows_short_of_range: None,
                     state_data_span_ms: None,
                     raw_rows_shifted_back_ms: 0,
+                    window_states: None,
                     states_last_merged: false,
                     state_input_rows: Some(StateInputRows {
                         folded_rows_per_state: Some((rows_per_state) as f64),
@@ -3921,6 +3946,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                 raw_rows_short_of_range: None,
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
+                window_states: None,
                 states_last_merged: false,
                 state_input_rows: None,
                 kept_values_per_column: BTreeMap::new(),
@@ -4177,6 +4203,7 @@ fn rows_of<'a>(producer: &'a PhysicalASAPDAGNode, rows: u64) -> ProducerOutput<'
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
         },
@@ -4414,6 +4441,7 @@ fn counter_sketch_charges_ms(shape: &CounterSketchShape) -> CounterSketchCharges
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -4708,6 +4736,7 @@ fn a_ddsketch_build_holds_open_states_and_keeps_sealed_ones() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
         },
@@ -4795,6 +4824,7 @@ fn a_measured_ddsketch_state_size_replaces_the_estimate() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
         },
@@ -5011,6 +5041,171 @@ fn ingestion_and_query_time_chains_over_a_fractional_rate_fold_the_same_rows() {
     );
     assert_eq!(at_ingestion, (667, Some(4)));
     assert_eq!(at_query_time, (200_000, Some(4)));
+}
+
+/// Counts of failed logins by `user`: 400,000 users, rows arriving at
+/// `rows_per_second`, through the operators `steps` names over a chain of
+/// 10 s windows built at ingestion (`ingestion`) or at query time over an
+/// hour of rows. Each step's output rows, and the rows its states fold in
+/// all.
+fn login_counts(rows_per_second: u64, ingestion: bool, steps: &[&str]) -> Vec<(u64, f64)> {
+    use asap_types::ir::schema::DataType;
+    let settings = CostInputs::default();
+    let data: DataWorkload = serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": rows_per_second as f64}},
+        "sources": {"login_fail": {"distinct_values_per_label": {"user": 400_000}}}
+    }))
+    .unwrap();
+    let count = FieldDataType::ExactAggregate(ExactKind::Count, ExactParams::Count);
+    let user = Field::new("user", FieldDataType::Plain(DataType::Utf8), false);
+    let states = Schema::new(vec![
+        user.clone(),
+        Field::new("count", count.clone(), false),
+    ]);
+    let hour = Duration::from_secs(3_600);
+    let window_at =
+        |output_state: ExecutionDataState, payload: ASAPOp<usize>| PhysicalASAPDAGNode {
+            retention_ms: Some(3_600_000),
+            output_state,
+            output_schema: states.clone(),
+            ..node(Payload::ASAP(payload))
+        };
+    let chain_state = match ingestion {
+        true => ExecutionDataState::INGESTION_SUMMARY,
+        false => ExecutionDataState::QUERY_ROWS,
+    };
+    let mut nodes = vec![
+        PhysicalASAPDAGNode {
+            output_schema: Schema::new(vec![user]),
+            ..node(metric_scan("login_fail"))
+        },
+        window_at(
+            chain_state,
+            ASAPOp::SummaryTumblingWindowChain {
+                child: 0,
+                summary_type: count,
+                input: SummaryUpdate::column(ColumnRef::SampleValue),
+                reduction: Reduction::by(vec![0]),
+                filter: None,
+                tumbling_window_width_ms: 10_000,
+            },
+        ),
+    ];
+    nodes.extend(steps.iter().map(|&step| match step {
+        "wider" => window_at(
+            ExecutionDataState::INGESTION_SUMMARY,
+            ASAPOp::SummaryMergeWindows {
+                child: 0,
+                tumbling_window_width_ms: 60_000,
+            },
+        ),
+        "hour" => PhysicalASAPDAGNode {
+            output_schema: states.clone(),
+            ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+                range: hour,
+                kind: TimeRangeKind::Range,
+                child: 0,
+            }))
+        },
+        "40 users" => PhysicalASAPDAGNode {
+            output_schema: states.clone(),
+            ..node(Payload::NonASAP(NonASAPOp::Filter {
+                pred: asap_types::ir::Predicate(in_list(0, "u", 40)),
+                child: 0,
+            }))
+        },
+        "merge" => PhysicalASAPDAGNode {
+            output_schema: states.clone(),
+            ..node(Payload::ASAP(ASAPOp::SummaryMerge {
+                children: vec![0],
+                group_by: None,
+            }))
+        },
+        other => panic!("{other}"),
+    }));
+    let (rows, span_ms) = match ingestion {
+        true => (rows_per_second, 1_000),
+        false => (rows_per_second * 3_600, 3_600_000),
+    };
+    let mut input = raw_rows(&nodes[0], "login_fail", rows, span_ms);
+    input.output_facts.unchanged_columns = ["user"].into();
+    let mut outputs = Vec::new();
+    for node in &nodes[1..] {
+        let window_ms = Some(10_000);
+        let inputs = [input];
+        let usage = node_resource_usage_and_cost(
+            node,
+            &inputs,
+            (1, 1.0),
+            window_ms,
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap();
+        let rows = usage.output_facts.statistics.rows;
+        let folded = usage.output_facts.state_input_rows.unwrap();
+        outputs.push((rows, rows as f64 * folded.folded_rows_per_state.unwrap()));
+        input = produced(node, &usage);
+    }
+    outputs
+}
+
+/// C1. A chain's window holds at most as many keyed groups as rows fall in
+/// it, whichever builds it: 20,000 rows a second in 10 s windows are
+/// 200,000 states a window, at ingestion time and over an hour of rows read
+/// at query time alike.
+#[test]
+fn c1_a_window_holds_the_same_groups_at_either_timing() {
+    for ingestion in [true, false] {
+        assert_eq!(login_counts(20_000, ingestion, &[])[0].0, 200_000);
+    }
+}
+
+/// C2. An hour of those windows merged holds every user, not one window's:
+/// 400,000 groups folding the hour's 72,000,000 rows, from either chain.
+#[test]
+fn c2_a_merge_holds_the_groups_of_all_its_windows() {
+    for ingestion in [true, false] {
+        let merged = login_counts(20_000, ingestion, &["hour", "merge"])[2];
+        assert_eq!(merged.0, 400_000, "ingestion: {ingestion}");
+        assert!((merged.1 - 72e6).abs() < 1.0, "{merged:?}");
+    }
+}
+
+/// C3. A 60 s window merged from 10 s ones holds the users of its 1,200,000
+/// rows, and the hour of them every user.
+#[test]
+fn c3_a_wider_window_holds_the_groups_of_its_narrower_ones() {
+    let outputs = login_counts(20_000, true, &["wider", "hour", "merge"]);
+    assert_eq!(outputs[1].0, 400_000);
+    assert!((outputs[1].1 - 1.2e6).abs() < 1.0, "{outputs:?}");
+    assert_eq!(outputs[3].0, 400_000);
+    assert!((outputs[3].1 - 72e6).abs() < 1.0, "{outputs:?}");
+}
+
+/// C4. Fewer rows than users: 10 a second reach at most 100 users a window
+/// and 36,000 an hour.
+#[test]
+fn c4_sparse_keys_stay_within_the_rows() {
+    for ingestion in [true, false] {
+        let outputs = login_counts(10, ingestion, &["hour", "merge"]);
+        assert_eq!((outputs[0].0, outputs[2].0), (100, 36_000));
+    }
+}
+
+/// C5. Forty users kept below the merge or above it: 40 groups folding the
+/// same rows, 40 of 400,000 users' share of the hour's.
+#[test]
+fn c5_a_key_filter_below_or_above_the_merge_keeps_the_same_groups() {
+    for ingestion in [true, false] {
+        let below = login_counts(20_000, ingestion, &["hour", "40 users", "merge"])[3];
+        let above = login_counts(20_000, ingestion, &["hour", "merge", "40 users"])[3];
+        for kept in [below, above] {
+            assert_eq!(kept.0, 40, "{below:?} {above:?}");
+            assert!((kept.1 - 7_200.0).abs() < 1e-6, "{below:?} {above:?}");
+        }
+    }
 }
 
 /// A projection that computes a column keeps the rows an `Aggregate` folded
@@ -5480,6 +5675,7 @@ fn a_merge_by_key_over_a_filtered_state_merges_the_kept_states() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
             states_last_merged: true,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),

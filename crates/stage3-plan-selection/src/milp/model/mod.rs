@@ -49,6 +49,7 @@ use independent_blocks::{
 pub(crate) mod cluster;
 mod independent_blocks;
 pub(crate) mod latency_bounds;
+pub(crate) mod latency_search;
 
 use latency_bounds::{latency_bound_rows, LatencyModel};
 
@@ -603,6 +604,7 @@ pub(crate) struct SolvedSelection {
     /// what its selected readers read
     /// ([`bounded_retention_without_cost_ms`]): the plan then costs at most
     /// the optimum.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub(crate) retains_less_than_costed: bool,
     /// The same by position: in `SelectableExecutions::executions`, in
     /// `SelectableExecutions::edges`, and per query output reference.
@@ -611,7 +613,7 @@ pub(crate) struct SolvedSelection {
     pub(crate) answering_positions: Vec<(QueryId, usize)>,
     /// $h_v$ in ms of each selected candidate with $h_v$: the least (R)
     /// allows for the selection.
-    pub(crate) retention_ms: HashMap<PhysicalCandidateId, u64>,
+    pub(crate) retention_ms: BTreeMap<PhysicalCandidateId, u64>,
     /// The optimum, unscaled: the selected plan's cost per second, less
     /// the request overhead every plan pays.
     pub(crate) cost_per_second_without_request_overhead: f64,
@@ -642,6 +644,9 @@ pub(crate) struct SolvedSelection {
     /// exactly and the MILP was solved again at
     /// [`LEAST_HIGHS_FEASIBILITY_TOLERANCE`].
     pub(crate) solve_count: usize,
+    /// The objective's value: the cost per second, less the request
+    /// overhead, or what a latency goal minimizes, in its rows' unit.
+    pub(crate) optimum: f64,
 }
 
 /// A selected $y_{\kappa,u,c,i}$: edge `edge` from execution `producer`
@@ -890,6 +895,9 @@ pub(crate) fn solve_selection_for(
     let blocks = independent_blocks(&milp);
     let mut highs_settings = HighsSettings {
         relative_gap: latency.map_or(0.0, |model| model.relative_gap()),
+        feasibility_tolerance: latency
+            .is_some_and(|model| model.at_least_tolerance)
+            .then_some(LEAST_HIGHS_FEASIBILITY_TOLERANCE),
         ..HighsSettings::default()
     };
     let threads = std::thread::available_parallelism()
@@ -1040,6 +1048,10 @@ pub(crate) fn solve_selection_for(
         construction_ms,
         solve_ms,
         solve_count,
+        optimum: match minimizes_cost {
+            true => optimum_per_second,
+            false => optimum_per_second * scale,
+        },
     })
 }
 
@@ -1055,7 +1067,7 @@ pub(crate) fn selection_cost_per_second(
     selected: &[usize],
     edges: &[usize],
     answering: &[(QueryId, usize)],
-) -> (f64, HashMap<PhysicalCandidateId, u64>) {
+) -> (f64, BTreeMap<PhysicalCandidateId, u64>) {
     let costs = inputs.costs;
     let retention_ms = least_retention_ms(inputs, edges.iter().copied(), answering.iter().copied());
     let mut raw_data_on_disk: BTreeMap<&Source, f64> = BTreeMap::new();

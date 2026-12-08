@@ -49,9 +49,8 @@ use crate::cost::{execution_costs, execution_quantities, Quantity};
 use crate::milp::model::cluster::{
     solve_cluster_selection, ClusterInputs, ClusterSelectionError, FeasiblePlan,
 };
-use crate::milp::model::latency_bounds::{
-    any_latency_bound, solve_within_latency_targets, LatencyBoundInputs, LatencySelectionError,
-};
+use crate::milp::model::latency_bounds::{any_latency_bound, LatencyBoundInputs};
+use crate::milp::model::latency_search::{solve_within_latency_targets, LatencySelectionError};
 use crate::milp::model::{
     solve_selection, solve_selection_for, SelectionInputs, SelectionMilpError,
 };
@@ -260,6 +259,10 @@ pub fn select_plan(
             failure_probability_bound,
         },
     };
+    // Each query's latency as cost model 1's latency rows count it, checked
+    // below against `plan_cost`.
+    #[cfg(debug_assertions)]
+    let mut values_under_targets = None;
     let (
         solved,
         mean_latency_ms,
@@ -307,17 +310,26 @@ pub fn select_plan(
             )
             .map_err(|error| match error {
                 LatencySelectionError::Milp(error) => milp_error(error),
-                LatencySelectionError::RoundsDoNotFit => {
-                    ErrorSelectingPlan::NoValidCandidate(vec![report::Rejection {
-                        id: "the plan".into(),
-                        cause: RejectionCause::LatencyOverRepeatInterval,
-                        reason: format!(
-                            "no plan fits every round of its clock in its interval on {} cores",
-                            cost_inputs.data_plane_execution.cpu_cores.unwrap_or(0)
-                        ),
-                    }])
+                LatencySelectionError::RoundsDoNotFit => no_plan_on_the_cores(
+                    RejectionCause::LatencyOverRepeatInterval,
+                    "no plan fits every round of its clock in its interval",
+                    data,
+                    cost_inputs,
+                ),
+                LatencySelectionError::NotSettled { stage, why } => {
+                    ErrorSelectingPlan::LatencySearchNotSettled { stage, why }
                 }
+                LatencySelectionError::NoFreeCore => no_plan_on_the_cores(
+                    RejectionCause::LatencyBoundExceeded,
+                    "no plan leaves a core for a group with a latency bound",
+                    data,
+                    cost_inputs,
+                ),
             })?;
+            #[cfg(debug_assertions)]
+            {
+                values_under_targets = Some(selected.values);
+            }
             (selected.solved, None, None, selected.pruned, None, None)
         }
         Some(limits) => {
@@ -440,6 +452,16 @@ pub fn select_plan(
                 "the MILP's optimum {optimum}/s is not plan_cost {plan_cost}/s of the selected plan"
             );
         }
+        if let Some(values) = &values_under_targets {
+            check_latency_values(
+                values,
+                &plan,
+                &cost,
+                (entries, group_latency_bounds, query_dependencies),
+                data,
+                cost_inputs,
+            );
+        }
         if let Some(milp_mean_ms) = mean_latency_ms {
             let latencies = &cost.usage.latency_per_query;
             let weights: f64 = latencies
@@ -506,4 +528,95 @@ pub fn select_plan(
         executions_pruned_by_latency_bound: pruned_by_latency_bound,
     };
     Ok((plan, selection))
+}
+
+/// No plan is valid for `cause`, as `what` says, on the deployment's cores:
+/// the error, with the cores that decoding arriving samples alone keeps busy.
+fn no_plan_on_the_cores(
+    cause: RejectionCause,
+    what: &str,
+    data: &DataWorkload,
+    cost_inputs: &CostInputs,
+) -> ErrorSelectingPlan {
+    let cores = cost_inputs.data_plane_execution.cpu_cores.unwrap_or(0);
+    let decode = asap_cost::ingest_decode_cpu_core_seconds_per_second(data, cost_inputs);
+    let decoding = match decode > 0.0 {
+        true => format!("; decoding arriving samples alone keeps {decode:.2} of them busy"),
+        false => String::new(),
+    };
+    ErrorSelectingPlan::NoValidCandidate(vec![report::Rejection {
+        id: "the plan".into(),
+        cause,
+        reason: format!("{what} on {cores} cores{decoding}"),
+    }])
+}
+
+/// Debug check: the latencies and background cores the latency rows count
+/// for the selected plan are those the report gives. With a window cache the
+/// rows count the most a query may read from disk, the report the mean, so
+/// they may only be above it.
+#[cfg(debug_assertions)]
+fn check_latency_values(
+    values: &milp::model::latency_bounds::LatencyValues,
+    plan: &PhysicalASAPDAG,
+    cost: &asap_cost::PlanCost,
+    (entries, groups, dependencies): (
+        &[QueryWorkloadEntry],
+        &[GroupLatencyBound],
+        &[QueryDependency],
+    ),
+    data: &DataWorkload,
+    cost_inputs: &CostInputs,
+) {
+    let cached = cost_inputs.data_plane_execution.view_window_cache.is_some();
+    let check = |what: String, rows: f64, report: f64| {
+        let slack = 1e-6 * report.abs().max(1.0);
+        assert!(
+            rows == report || rows >= report - slack && (cached || rows <= report + slack),
+            "{what}: {rows} in the latency rows, {report} in the report"
+        );
+    };
+    for (&query, &rows) in &values.query_ms {
+        let report = cost.usage.latency_per_query[query].query_execution_ms;
+        check(format!("query {query}, ms"), rows, report);
+    }
+    let at_ingestion = cost
+        .per_node
+        .values()
+        .filter(|node| node.timing == asap_types::ir::properties::ExecutionTiming::IngestionTime);
+    let background = at_ingestion
+        .map(|node| node.cpu_core_seconds_per_second)
+        .sum::<f64>()
+        + asap_cost::ingest_decode_cpu_core_seconds_per_second(data, cost_inputs);
+    check(
+        "background cores".into(),
+        values.background_cores,
+        background,
+    );
+    // Every group's reported latency: each is over a bound of 0.
+    let unbounded: Vec<GroupLatencyBound> = groups
+        .iter()
+        .map(|group| GroupLatencyBound {
+            max_latency_ms: 0.0,
+            ..group.clone()
+        })
+        .collect();
+    for target in asap_cost::exceeded_latency_targets(
+        plan,
+        cost,
+        entries,
+        &unbounded,
+        dependencies,
+        data,
+        cost_inputs,
+    ) {
+        if let asap_cost::LatencyTarget::Group(group) = target.target {
+            let rows = values.group_ms[group].min(f64::MAX);
+            check(
+                format!("group {group}, ms"),
+                rows,
+                target.predicted_latency_ms,
+            );
+        }
+    }
 }

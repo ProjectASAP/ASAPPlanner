@@ -50,7 +50,7 @@
 //! consumers reads it unbounded (a `Scan` read whole, a `TimeShift`
 //! anchored with `@`) has no $h_v$: it is costed retaining everything.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use asap_cost::node::analytical::AnalyticalCostError;
 use asap_cost::plan::execution_demand::{
@@ -101,7 +101,7 @@ pub(crate) struct ExecutionCosts {
     /// candidate that retains rows (`PhysicalASAPDAGNode::retains_rows`)
     /// only within a bound: it has $h_v$ and constraint (R). One whose
     /// consumer reads it unbounded is costed retaining everything.
-    pub(crate) retention_cost_per_retained_second: HashMap<PhysicalCandidateId, f64>,
+    pub(crate) retention_cost_per_retained_second: BTreeMap<PhysicalCandidateId, f64>,
     /// $\operatorname{need}_{\kappa,u,c,i}$ in ms of each edge, by position
     /// in `SelectableExecutions::edges` ([`edge_retention_need_ms`]);
     /// `None` when its producer retains no rows or the edge reads it
@@ -115,7 +115,7 @@ pub(crate) struct ExecutionCosts {
     /// output ([`Self::retention_ms_for_need`]). Example: an ingestion-time
     /// chain of 60 s windows read only at its newest window retains 60 s,
     /// not 0.
-    pub(crate) newest_output_retention_ms: HashMap<PhysicalCandidateId, u64>,
+    pub(crate) newest_output_retention_ms: BTreeMap<PhysicalCandidateId, u64>,
     /// The least retention, in ms, over each execution's costed reads
     /// ([`Self::retention_ms_for_need`] of each), by position in
     /// `SelectableExecutions::executions` ([`least_retention_ms_per_execution`]).
@@ -123,21 +123,24 @@ pub(crate) struct ExecutionCosts {
     /// The source of each query-time `Scan`: its retention is raw data on
     /// disk, which a plan keeps once per source for the selected scan that
     /// keeps the most, as `plan_cost` charges it ($r_s$).
-    pub(crate) raw_data_source: HashMap<PhysicalCandidateId, Source>,
+    pub(crate) raw_data_source: BTreeMap<PhysicalCandidateId, Source>,
     /// The cost per second of the raw data a query-time `Scan` without
     /// $h_v$ keeps on disk, retaining everything.
-    pub(crate) unbounded_raw_data_on_disk_cost_per_second: HashMap<PhysicalCandidateId, f64>,
+    pub(crate) unbounded_raw_data_on_disk_cost_per_second: BTreeMap<PhysicalCandidateId, f64>,
     /// Each read of a query-time `Scan` whose raw data on disk is not
     /// linear in its retention, with what that read alone keeps: such a
     /// scan keeps `min(rows per second × retention, rows the source holds)`
     /// (`asap_cost`), so its $\pi_v$ is 0 and its raw data is charged per
     /// read, $r_s \ge d_e w_e$ for the read's edge or output $w_e$.
     pub(crate) raw_data_reads: Vec<RawDataRead>,
+    /// Each read of a store without $h_v$ ([`StoreRead`]). The latency rows
+    /// read it; the objective charges such a store retaining everything.
+    pub(crate) reads_of_stores_without_bound: Vec<StoreRead>,
     /// Each query-time computation not offered because it would read
     /// fewer raw rows than arrive over its range
     /// ([`AnalyticalCostError::FewerSourceRowsThanItsRange`]), with that
     /// shortfall: reported as `PruneReason::ReadsFewerSourceRowsThanItsRange`.
-    pub(crate) short_of_source_rows: HashMap<PhysicalCandidateId, RawRowsShortOfRange>,
+    pub(crate) short_of_source_rows: BTreeMap<PhysicalCandidateId, RawRowsShortOfRange>,
     /// Under the data plane's window cache, each read of an in-memory
     /// ingestion-time view's execution with the windows it keeps resident
     /// in memory ([`resident_reads`]); empty without the cache.
@@ -147,7 +150,7 @@ pub(crate) struct ExecutionCosts {
     /// mean resident windows), or its bytes (peak memory, over each read's
     /// most); absent for the other quantities. The view's execution and
     /// $\pi_v$ charge its retained windows as disk.
-    pub(crate) per_resident_window: HashMap<PhysicalCandidateId, f64>,
+    pub(crate) per_resident_window: BTreeMap<PhysicalCandidateId, f64>,
     /// The bytes of results each execution keeps after its evaluation times
     /// (`DataPlaneExecution::kept_query_time_results`; in its
     /// `per_execution` already), by position in
@@ -190,6 +193,20 @@ impl ExecutionCosts {
                 per_retained_second * ms_to_seconds(retention_ms)
             })
     }
+}
+
+/// A read of a store kept across evaluations that has no $h_v$, because some
+/// consumer could read it whole: the store is costed retaining everything,
+/// but a plan retains what its selected readers read. Each read alone makes
+/// the store use `used` of the quantity, so the store uses the most of its
+/// selected reads. Example: raw rows of a day that two queries read 5 and 65
+/// minutes back, and an unselected copy could read whole: 65 minutes'.
+#[derive(Debug, Clone)]
+pub(crate) struct StoreRead {
+    /// The store's execution, by position.
+    pub(crate) execution: usize,
+    pub(crate) reader: Reader,
+    pub(crate) used: f64,
 }
 
 /// A read of a query-time `Scan` whose raw data on disk is not linear in
@@ -321,7 +338,7 @@ pub(crate) fn execution_quantities(
         .collect();
     // Δ of each candidate that retains rows, the newest output a store
     // always keeps (`ExecutionCosts::newest_output_retention_ms`).
-    let newest_output_retention_ms: HashMap<PhysicalCandidateId, u64> = (0..count)
+    let newest_output_retention_ms: BTreeMap<PhysicalCandidateId, u64> = (0..count)
         .filter(|&v| retains_rows[v])
         .map(PhysicalCandidateId)
         .map(|v| {
@@ -336,7 +353,7 @@ pub(crate) fn execution_quantities(
     // The most any consumer of each candidate that retains rows reads back
     // ($h_v$ at its largest), at least its newest output: `None` when one
     // reads it unbounded.
-    let mut most_read_ms: HashMap<PhysicalCandidateId, Option<u64>> = newest_output_retention_ms
+    let mut most_read_ms: BTreeMap<PhysicalCandidateId, Option<u64>> = newest_output_retention_ms
         .iter()
         .map(|(&v, &newest_ms)| (v, Some(newest_ms)))
         .collect();
@@ -360,7 +377,7 @@ pub(crate) fn execution_quantities(
         .collect();
     // Each query-time `Scan`'s read for its baseline output (what its
     // consumers' baselines read): the most any of its consumers reads.
-    let mut baseline_scan_read_ms: HashMap<PhysicalCandidateId, Option<u64>> = (0..count)
+    let mut baseline_scan_read_ms: BTreeMap<PhysicalCandidateId, Option<u64>> = (0..count)
         .filter(|&v| query_time_scan[v])
         .map(|v| (PhysicalCandidateId(v), Some(0)))
         .collect();
@@ -466,7 +483,7 @@ pub(crate) fn execution_quantities(
     let mut usage: Vec<Option<Result<NodeResourceUsageAndCost<'_>, String>>> =
         (0..count).map(|_| None).collect();
     let mut baseline: Vec<Option<Vec<ProducerOutput<'_>>>> = vec![None; count];
-    let mut short_of_source_rows = HashMap::new();
+    let mut short_of_source_rows = BTreeMap::new();
     for group in order {
         for &v in &candidates_of_group[group.0 as usize] {
             baseline[v.0] = baseline_inputs(memo, physical, &group_payloads, &nodes, &usage, v);
@@ -585,7 +602,7 @@ pub(crate) fn execution_quantities(
         .collect();
     // The one execution of each candidate materialized across evaluations,
     // by position.
-    let own_execution: HashMap<PhysicalCandidateId, usize> = executions
+    let own_execution: BTreeMap<PhysicalCandidateId, usize> = executions
         .iter()
         .enumerate()
         .filter(|(_, execution)| {
@@ -601,7 +618,7 @@ pub(crate) fn execution_quantities(
     // retention's largest; its whole own cost when it is materialized, its
     // raw data on disk for a query-time scan (each of its runs reads what
     // it reads at that retention, ρ_κ c_{κ,v}).
-    let mut retention_cost_per_retained_second = HashMap::new();
+    let mut retention_cost_per_retained_second = BTreeMap::new();
     for (&v, &most_read_ms) in &most_read_ms {
         let Some(most_read_ms) = most_read_ms else {
             continue;
@@ -638,10 +655,33 @@ pub(crate) fn execution_quantities(
             retention_cost_per_retained_second.insert(v, per_retained_second.max(0.0));
         }
     }
+    // What each read of a store without $h_v$ alone makes it use
+    // ([`StoreRead`]).
+    let mut reads_of_stores_without_bound = Vec::new();
+    for (execution, reader, need_ms) in selectable.reads_back(&retention_need_ms_per_edge) {
+        let v = executions[execution].candidate;
+        if most_read_ms.get(&v) != Some(&None) || own_execution.get(&v) != Some(&execution) {
+            continue;
+        }
+        let Ok(whole) = &at_rate[execution] else {
+            continue;
+        };
+        let retaining = need_ms.and_then(|need_ms| {
+            let node = node_retaining(v, Some(need_ms.max(newest_output_retention_ms[&v])));
+            let inputs = baseline[v.0].as_ref()?;
+            cost(v, &node, inputs, whole.per_second).ok()
+        });
+        let used = retaining.as_ref().unwrap_or(whole);
+        reads_of_stores_without_bound.push(StoreRead {
+            execution,
+            reader,
+            used: used.own + used.raw_data,
+        });
+    }
     // Each query-time scan's source and, without $h_v$, the raw data it
     // keeps on disk retaining everything.
-    let mut raw_data_source = HashMap::new();
-    let mut unbounded_raw_data_on_disk_cost_per_second = HashMap::new();
+    let mut raw_data_source = BTreeMap::new();
+    let mut unbounded_raw_data_on_disk_cost_per_second = BTreeMap::new();
     for v in (0..count)
         .filter(|&v| query_time_scan[v])
         .map(PhysicalCandidateId)
@@ -682,7 +722,7 @@ pub(crate) fn execution_quantities(
     let mut not_linear: HashSet<PhysicalCandidateId> = HashSet::new();
     // A not-linear scan's raw data at its largest retention: what a read
     // is charged when costing it at its own need fails.
-    let mut raw_data_at_most_read: HashMap<PhysicalCandidateId, f64> = HashMap::new();
+    let mut raw_data_at_most_read: BTreeMap<PhysicalCandidateId, f64> = BTreeMap::new();
     for (&v, per_retained_second) in retention_cost_per_retained_second.iter_mut() {
         if !raw_data_source.contains_key(&v) {
             continue;
@@ -847,9 +887,10 @@ pub(crate) fn execution_quantities(
         raw_data_source,
         unbounded_raw_data_on_disk_cost_per_second,
         raw_data_reads,
+        reads_of_stores_without_bound,
         short_of_source_rows,
         resident_reads: Vec::new(),
-        per_resident_window: HashMap::new(),
+        per_resident_window: BTreeMap::new(),
         kept_result_bytes_per_execution: Vec::new(),
         answer_bytes_per_execution: Vec::new(),
         per_kept_byte: match quantity {
@@ -1162,6 +1203,14 @@ fn logical_output<'a: 'b, 'b, 'c>(
             known.output_facts.family = usage.output_facts.family;
             known.output_facts.state_input_rows = usage.output_facts.state_input_rows;
         }
+        known.output_facts.window_states = known
+            .output_facts
+            .window_states
+            .zip(usage.output_facts.window_states)
+            .map(|(known, other)| asap_cost::WindowStates {
+                key_groups: known.key_groups.max(other.key_groups),
+                states: known.states.max(other.states),
+            });
         known.output_facts.raw_rows_span_ms = known
             .output_facts
             .raw_rows_span_ms

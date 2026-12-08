@@ -2,7 +2,7 @@
 //! costs: which executions and edges its optimum selects, its retention,
 //! and the plan built from it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use asap_types::accuracy::{
     AccuracyMetric, AccuracyScope, AccuracyTarget, FailureProbabilityBound,
@@ -209,7 +209,7 @@ fn selection_inputs(
             physical.physical_candidates[execution.candidate.0].logical_candidate_id,
         )
     });
-    let retention_cost_per_retained_second: HashMap<PhysicalCandidateId, f64> = retention
+    let retention_cost_per_retained_second: BTreeMap<PhysicalCandidateId, f64> = retention
         .iter()
         .map(|&(v, per_retained_second)| (PhysicalCandidateId(v), per_retained_second))
         .collect();
@@ -257,11 +257,11 @@ fn selection_inputs(
             })
             .collect(),
         retention_cost_per_retained_second,
-        newest_output_retention_ms: HashMap::new(),
+        newest_output_retention_ms: BTreeMap::new(),
         least_retention_ms_per_execution: Vec::new(),
-        raw_data_source: HashMap::new(),
-        unbounded_raw_data_on_disk_cost_per_second: HashMap::new(),
-        short_of_source_rows: HashMap::new(),
+        raw_data_source: BTreeMap::new(),
+        unbounded_raw_data_on_disk_cost_per_second: BTreeMap::new(),
+        short_of_source_rows: BTreeMap::new(),
         ..ExecutionCosts::default()
     };
     costs.least_retention_ms_per_execution = least_retention_ms_per_execution(&selectable, &costs);
@@ -774,7 +774,7 @@ fn resident_windows_are_a_share_of_the_most_any_read_keeps() {
         })
         .collect();
     assert_eq!(costs.resident_reads.len(), 2);
-    costs.per_resident_window = HashMap::from([(PhysicalCandidateId(1), 2.0)]);
+    costs.per_resident_window = BTreeMap::from([(PhysicalCandidateId(1), 2.0)]);
     let mut problem = ProblemVariables::new();
     let y: BTreeMap<usize, Variable> = (0..selectable.edges().len())
         .map(|position| (position, problem.add(variable().binary())))
@@ -1766,6 +1766,98 @@ fn memo_with_non_negative_series(series: &[(&str, u64)]) -> Memo {
             .insert("value".to_string(), ValueSign::NonNegative);
     }
     Memo::new(&data)
+}
+
+/// Six metrics, each with one query over its last 5 minutes of raw rows:
+/// every build of the model puts each source's raw-data variable in the same
+/// column, so the solver sees the same model on every run. (Costs kept in a
+/// hash map gave the columns another order from run to run.)
+#[test]
+fn every_build_of_the_model_orders_its_raw_data_alike() {
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let series: Vec<(&str, u64)> = names.iter().map(|&name| (name, 1_000)).collect();
+    let mut data = series_workload(&series);
+    for facts in data.sources.values_mut() {
+        facts.sample_interval = Some(asap_types::workload::DurationMs(1_000));
+    }
+    let mut memo = Memo::new(&data);
+    for name in names {
+        let rows = scan_group(&mut memo, name, &["job"], vec![]);
+        let last_5m = range(&mut memo, 300, rows);
+        query(&mut memo, last_5m, None);
+    }
+    let candidates: Vec<_> = every_candidate(&memo);
+    let physical = physical(memo, &candidates);
+    let entries = every_10s(names.len());
+    let raw_data_columns = || -> Vec<(Source, usize)> {
+        let (selectable, _) =
+            selection_inputs(&physical, &entries, &vec![1.0; candidates.len()], &[], &[]);
+        let cost_inputs = asap_cost::CostInputs::default();
+        let costs =
+            crate::cost::execution_costs(&physical, &selectable, &entries, &data, &cost_inputs);
+        let inputs = SelectionInputs {
+            physical: &physical,
+            entries: &entries,
+            selectable: &selectable,
+            costs: &costs,
+            kept_query_time_results: None,
+            answer_cache: None,
+        };
+        let kept = vec![true; selectable.executions().len()];
+        let mut problem = ProblemVariables::new();
+        let model = selection_model(&inputs, &kept, None, &mut problem, &BTreeSet::new());
+        let column_of = column_of(&problem);
+        let raw_data = model.variables.raw_data_on_disk.iter();
+        raw_data
+            .map(|(source, variable)| (source.clone(), column_of[variable]))
+            .collect()
+    };
+    let first = raw_data_columns();
+    assert_eq!(first.len(), names.len(), "instance: a variable per source");
+    for _ in 0..16 {
+        assert_eq!(raw_data_columns(), first);
+    }
+}
+
+/// Twelve chains, each retained at its own cost per second: a plan's cost is
+/// the same to the last bit however often it is summed, as later solves'
+/// rows are built from it.
+#[test]
+fn a_plan_s_cost_is_summed_in_one_order() {
+    let mut memo = empty_memo();
+    let (mut candidates, mut retention) = (Vec::new(), Vec::new());
+    for i in 0..12_u64 {
+        let m = scan_group(&mut memo, &format!("m{i}"), &["job"], vec![]);
+        candidates.push((own_candidate(m), NONE));
+        let chain = group(
+            &mut memo,
+            Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
+                child: m,
+                summary_type: FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum),
+                input: SummaryUpdate::column(ColumnRef::SampleValue),
+                reduction: Reduction::PerEntity,
+                filter: None,
+                tumbling_window_width_ms: 10_000,
+            }),
+        );
+        let last = range(&mut memo, 60 * (i as i64 + 1), chain);
+        query(&mut memo, last, None);
+        retention.push((candidates.len(), 0.1 * 1.7_f64.powi(i as i32)));
+        candidates.push((own_candidate(chain), ACROSS_EVALUATIONS));
+        candidates.push((own_candidate(last), NONE));
+    }
+    let physical = physical(memo, &candidates);
+    let weights = vec![0.0; candidates.len()];
+    let cost_bits = || {
+        let (solved, _) = solve(&physical, &every_10s(12), &weights, &[], &retention);
+        let solved = solved.unwrap();
+        assert_eq!(solved.retention_ms.len(), 12, "instance: twelve stores");
+        solved.cost_per_second_without_request_overhead.to_bits()
+    };
+    let first = cost_bits();
+    for _ in 0..32 {
+        assert_eq!(cost_bits(), first);
+    }
 }
 
 /// Every candidate of `memo` at query time, `OneEvaluation`.
@@ -2838,3 +2930,192 @@ fn a_per_value_failure_probability_below_the_solver_precision_is_an_error() {
 }
 
 mod union_bound_oracle;
+
+/// The cut of a plan keeps every plan of a lower value. Queries A and B each
+/// read a chain of their own, built at ingestion time or at query time, on
+/// one core; A is in a group. Building B's chain at ingestion time adds
+/// `0.1 + edge` cores to the background:
+///
+/// - 0.1: the group only gets slower, so the cut of A's chain at ingestion
+///   time with B's at query time takes both plans;
+/// - -0.2, its edge taking off more than the chain adds: the group gets
+///   faster, and the cut leaves that plan.
+#[test]
+fn a_cut_keeps_every_plan_of_a_lower_value() {
+    use super::latency_bounds::{cut_of, plan_latency, readers, Chosen, LatencyBoundInputs};
+    use asap_cost::{CostInputs, LatencyTarget};
+    use asap_types::workload::GroupLatencyBound;
+
+    let mut memo = empty_memo();
+    let m = scan(&mut memo);
+    let mut ranges = Vec::new();
+    let mut offered = vec![(own_candidate(m), NONE), (own_candidate(m), ONE_EVALUATION)];
+    for width_ms in [10_000, 20_000] {
+        let chain = group(
+            &mut memo,
+            Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
+                child: m,
+                summary_type: FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum),
+                input: SummaryUpdate::column(ColumnRef::SampleValue),
+                reduction: Reduction::PerEntity,
+                filter: None,
+                tumbling_window_width_ms: width_ms,
+            }),
+        );
+        offered.push((own_candidate(chain), ACROSS_EVALUATIONS));
+        offered.push((own_candidate(chain), NONE));
+        ranges.push(range(&mut memo, 300, chain));
+    }
+    for &range in &ranges {
+        offered.push((own_candidate(range), NONE));
+        query(&mut memo, range, None);
+    }
+    // 0 and 1: the scan at ingestion and query time; 2 and 3: A's chain; 4
+    // and 5: B's; 6 and 7: the ranges.
+    let mut physical = physical(memo, &offered);
+    for (v, lifetime) in [(0, NONE), (2, ACROSS_EVALUATIONS), (4, ACROSS_EVALUATIONS)] {
+        physical.physical_candidates[v].physical_properties =
+            PhysicalProperties::new(ExecutionTiming::IngestionTime, lifetime).unwrap();
+    }
+    let entries = [every(20_000), every(20_000)];
+    let across_timings = [(1, 2), (1, 4), (0, 3), (0, 5)].map(|edge| (edge, 1e3));
+    let mut cost_inputs = CostInputs::default();
+    cost_inputs.data_plane_execution.cpu_cores = Some(1);
+    let group = GroupLatencyBound {
+        query_indices: vec![0],
+        max_latency_ms: 1.0,
+    };
+    for edge_cores in [0.0, -0.3] {
+        let of = |w: &[f64], edges: &[((usize, usize), f64)]| {
+            selection_inputs(&physical, &entries, w, edges, &[])
+        };
+        let (selectable, query_ms) = of(&[0.0, 5.0, 0.0, 5.0, 0.0, 5.0, 1.0, 1.0], &[]);
+        let (_, cpu) = of(
+            &[0.1, 0.0, 0.3, 0.0, 0.1, 0.0, 0.0, 0.0],
+            &[((0, 4), edge_cores)],
+        );
+        let data = DataWorkload::default();
+        let bounds = LatencyBoundInputs {
+            query_ms: &query_ms,
+            query_cpu_ms: &query_ms,
+            cpu: &cpu,
+            group_latency_bounds: std::slice::from_ref(&group),
+            query_dependencies: &[],
+            cost_inputs: &cost_inputs,
+            data: &data,
+        };
+        // Each plan, forced by what the other chain of a query costs.
+        let plans: Vec<(SolvedSelection, f64)> = [(false, false), (false, true), (true, false)]
+            .into_iter()
+            .chain([(true, true)])
+            .map(|(a, b)| {
+                let dear = |chosen: bool| if chosen { 1.0 } else { 100.0 };
+                let w = [1.0, 1.0, dear(a), dear(!a), dear(b), dear(!b), 1.0, 1.0];
+                let (_, costs) = of(&w, &across_timings);
+                let selection = SelectionInputs {
+                    physical: &physical,
+                    entries: &entries,
+                    selectable: &selectable,
+                    costs: &costs,
+                    kept_query_time_results: None,
+                    answer_cache: None,
+                };
+                let solved = solve_selection(&selection).unwrap();
+                let chosen = candidates(&solved);
+                assert_eq!((chosen.contains(&2), chosen.contains(&4)), (a, b));
+                let readers = readers(&selection, &cost_inputs);
+                let latency = plan_latency(&selection, &bounds, &readers, &[], &solved);
+                (solved, latency.value(LatencyTarget::Group(0)))
+            })
+            .collect();
+        let (_, costs) = of(&[1.0; 8], &across_timings);
+        let selection = SelectionInputs {
+            physical: &physical,
+            entries: &entries,
+            selectable: &selectable,
+            costs: &costs,
+            kept_query_time_results: None,
+            answer_cache: None,
+        };
+        let cut_off = |cut: &super::latency_bounds::Cut, plan: &SolvedSelection| {
+            cut.chosen.iter().all(|chosen| match chosen {
+                Chosen::Execution(index) => plan.execution_positions.contains(index),
+                Chosen::Edge(position) => plan.edge_positions.contains(position),
+                Chosen::Output(query, index) => {
+                    plan.answering_positions.contains(&(*query, *index))
+                }
+            }) && !cut
+                .lowering
+                .iter()
+                .any(|index| plan.execution_positions.contains(index))
+        };
+        for (plan, value) in &plans {
+            let cut = cut_of(&selection, &bounds, plan, &[0], true);
+            assert!(cut_off(&cut, plan), "a cut takes its own plan");
+            for (other, other_value) in &plans {
+                assert!(
+                    !cut_off(&cut, other) || *other_value >= value * (1.0 - 1e-12),
+                    "{edge_cores}: {value} ms cuts off {other_value} ms"
+                );
+            }
+        }
+        // A sum over A's group and B's own latency, each with a limit between
+        // its values: cut off for the targets a plan exceeds, only plans of
+        // at least its sum go, whatever becomes of the target it meets.
+        let readers_of = readers(&selection, &cost_inputs);
+        let values: Vec<[f64; 2]> = plans
+            .iter()
+            .map(|(plan, _)| {
+                let latency = plan_latency(&selection, &bounds, &readers_of, &[], plan);
+                [LatencyTarget::Group(0), LatencyTarget::Query(1)].map(|t| latency.value(t))
+            })
+            .collect();
+        let middle = |target: usize| {
+            let of = values.iter().map(|values| values[target]);
+            0.5 * (of.clone().fold(f64::MAX, f64::min) + of.fold(0.0, f64::max))
+        };
+        let limits = [0, 1].map(|target| asap_cost::LatencyLimit { ms: middle(target) });
+        let excess = |plan: usize, target: usize| limits[target].excess(values[plan][target]);
+        let sum = |plan: usize| excess(plan, 0) + excess(plan, 1);
+        for (plan, (solved, _)) in plans.iter().enumerate() {
+            let exceeded: Vec<usize> = (0..2).filter(|&t| excess(plan, t) > 0.0).collect();
+            if exceeded.is_empty() {
+                continue;
+            }
+            // Target 0 is query 0's group, target 1 query 1.
+            let cut = cut_of(
+                &selection,
+                &bounds,
+                solved,
+                &exceeded,
+                exceeded.contains(&0),
+            );
+            assert!(cut_off(&cut, solved));
+            for (other, (other_solved, _)) in plans.iter().enumerate() {
+                assert!(
+                    !cut_off(&cut, other_solved) || sum(other) >= sum(plan) - 1e-12,
+                    "{edge_cores}: plan {plan} cuts off {other}"
+                );
+            }
+        }
+        // No plan meets 1 ms, and the cheapest is not the fastest: one solve
+        // a stage does not settle it, and the error says which.
+        let limited =
+            |most| super::latency_search::solve_in_at_most(&selection, &bounds, false, most);
+        match limited(1) {
+            Err(super::latency_search::LatencySelectionError::NotSettled { stage, why }) => {
+                assert_eq!(
+                    (stage, why.as_str()),
+                    ("every target", "1 solves did not settle it")
+                );
+            }
+            _ => panic!("settled in one solve"),
+        }
+        assert!(limited(9).is_ok(), "settled in 9 solves a stage");
+        // A's chain at ingestion time, B's at query time, then both.
+        let cut = cut_of(&selection, &bounds, &plans[2].0, &[0], true);
+        let lowers = edge_cores < 0.0;
+        assert_eq!(plans[3].1 < plans[2].1, lowers, "{edge_cores}");
+        assert_eq!(cut_off(&cut, &plans[3].0), !lowers, "{edge_cores}");
+    }
+}
