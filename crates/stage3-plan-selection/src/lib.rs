@@ -263,7 +263,7 @@ pub fn select_plan(
     // Each query's latency as cost model 1's latency rows count it, checked
     // below against `plan_cost`.
     #[cfg_attr(not(debug_assertions), allow(unused))]
-    let mut query_ms_under_targets = std::collections::BTreeMap::new();
+    let mut values_under_targets = None;
     let (
         solved,
         mean_latency_ms,
@@ -322,7 +322,7 @@ pub fn select_plan(
                     }])
                 }
             })?;
-            query_ms_under_targets = selected.query_ms;
+            values_under_targets = Some(selected.values);
             (selected.solved, None, None, selected.pruned, None, None)
         }
         Some(limits) => {
@@ -445,15 +445,14 @@ pub fn select_plan(
                 "the MILP's optimum {optimum}/s is not plan_cost {plan_cost}/s of the selected plan"
             );
         }
-        // With a window cache the rows count the most a query may read from
-        // disk, `plan_cost` the mean.
-        for (&query, &milp_ms) in &query_ms_under_targets {
-            let plan_ms = cost.usage.latency_per_query[query].query_execution_ms;
-            let slack = 1e-6 * plan_ms.max(1.0);
-            let cached = cost_inputs.data_plane_execution.view_window_cache.is_some();
-            assert!(
-                milp_ms >= plan_ms - slack && (cached || milp_ms <= plan_ms + slack),
-                "query {query}: {milp_ms} ms in the latency rows, {plan_ms} ms in plan_cost"
+        if let Some(values) = &values_under_targets {
+            check_latency_values(
+                values,
+                &plan,
+                &cost,
+                (entries, group_latency_bounds, query_dependencies),
+                data,
+                cost_inputs,
             );
         }
         if let Some(milp_mean_ms) = mean_latency_ms {
@@ -522,4 +521,74 @@ pub fn select_plan(
         executions_pruned_by_latency_bound: pruned_by_latency_bound,
     };
     Ok((plan, selection))
+}
+
+/// Debug check: the latencies and background cores the latency rows count
+/// for the selected plan are those the report gives. With a window cache the
+/// rows count the most a query may read from disk, the report the mean, so
+/// they may only be above it.
+#[cfg(debug_assertions)]
+fn check_latency_values(
+    values: &milp::model::latency_bounds::LatencyValues,
+    plan: &PhysicalASAPDAG,
+    cost: &asap_cost::PlanCost,
+    (entries, groups, dependencies): (
+        &[QueryWorkloadEntry],
+        &[GroupLatencyBound],
+        &[QueryDependency],
+    ),
+    data: &DataWorkload,
+    cost_inputs: &CostInputs,
+) {
+    let cached = cost_inputs.data_plane_execution.view_window_cache.is_some();
+    let check = |what: String, rows: f64, report: f64| {
+        let slack = 1e-6 * report.abs().max(1.0);
+        assert!(
+            rows == report || rows >= report - slack && (cached || rows <= report + slack),
+            "{what}: {rows} in the latency rows, {report} in the report"
+        );
+    };
+    for (&query, &rows) in &values.query_ms {
+        let report = cost.usage.latency_per_query[query].query_execution_ms;
+        check(format!("query {query}, ms"), rows, report);
+    }
+    let at_ingestion = cost
+        .per_node
+        .values()
+        .filter(|node| node.timing == asap_types::ir::properties::ExecutionTiming::IngestionTime);
+    let background = at_ingestion
+        .map(|node| node.cpu_core_seconds_per_second)
+        .sum::<f64>()
+        + asap_cost::ingest_decode_cpu_core_seconds_per_second(data, cost_inputs);
+    check(
+        "background cores".into(),
+        values.background_cores,
+        background,
+    );
+    // Every group's reported latency: each is over a bound of 0.
+    let unbounded: Vec<GroupLatencyBound> = groups
+        .iter()
+        .map(|group| GroupLatencyBound {
+            max_latency_ms: 0.0,
+            ..group.clone()
+        })
+        .collect();
+    for target in asap_cost::exceeded_latency_targets(
+        plan,
+        cost,
+        entries,
+        &unbounded,
+        dependencies,
+        data,
+        cost_inputs,
+    ) {
+        if let asap_cost::LatencyTarget::Group(group) = target.target {
+            let rows = values.group_ms[group].min(f64::MAX);
+            check(
+                format!("group {group}, ms"),
+                rows,
+                target.predicted_latency_ms,
+            );
+        }
+    }
 }
