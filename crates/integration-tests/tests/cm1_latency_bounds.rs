@@ -1665,6 +1665,190 @@ async fn b6_excesses_come_before_cost_and_the_meetable_ones_first() {
 }
 
 // ---------------------------------------------------------------------------
+// Memory and disk capacity
+// ---------------------------------------------------------------------------
+
+/// [`cost_model_1`] on a deployment of `memory` and `disk` bytes (the
+/// inputs this work adds), or without a field.
+fn within_capacity(table: Vec<Value>, memory: Option<u64>, disk: Option<u64>) -> Value {
+    let mut execution = json!({});
+    for (field, bytes) in [
+        ("memory_capacity_bytes", memory),
+        ("disk_capacity_bytes", disk),
+    ] {
+        if let Some(bytes) = bytes {
+            execution[field] = json!(bytes);
+        }
+    }
+    cost_model_1(table, execution)
+}
+
+/// The predicted peak memory of `planned`, bytes.
+fn peak_of(planned: &Planned) -> u64 {
+    planned.report["predicted_usage"]["peak_memory_bytes"]
+        .as_u64()
+        .unwrap()
+}
+
+fn cost_of(planned: &Planned) -> f64 {
+    planned.report["cost_per_second"].as_f64().unwrap()
+}
+
+/// `max` and `min` every 10 s without a bound, chains dear.
+fn max_min_workload() -> (Vec<Value>, asap_planner::PlanningWorkload) {
+    let entries = vec![every(MAX, 10_000, None), every(MIN, 10_000, None)];
+    (
+        table(100.0, 1_000_000.0, 3_333.0),
+        workload(entries, json!([]), &[], 0).unwrap(),
+    )
+}
+
+/// M1. A capacity the plan is far below changes nothing: the plan and the
+/// report of a deployment without one.
+#[tokio::test]
+async fn m1_a_capacity_no_plan_reaches_changes_nothing() {
+    let (table, workload) = max_min_workload();
+    let free = planned(&workload, &within_capacity(table.clone(), None, None))
+        .await
+        .unwrap();
+    let ample = Some(1_000_000_000_000_000);
+    let within = planned(&workload, &within_capacity(table, ample, ample))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        serde_json::to_value(&within.plan).unwrap(),
+        serde_json::to_value(&free.plan).unwrap()
+    );
+    assert_eq!(within.report, free.report);
+}
+
+/// M2. The cheapest plan (both queries on one shared scan) peaks at
+/// 9,657,032 bytes. It is selected with exactly that much memory as the
+/// capacity. With one byte less, and again with one byte less than each plan
+/// then selected, the plan fits, costs no less than the one before, and no
+/// more than any combination of scans and chains that fits.
+#[tokio::test]
+async fn m2_the_cheapest_plan_that_fits_is_selected() {
+    let (table, workload) = max_min_workload();
+    let free = planned(&workload, &within_capacity(table.clone(), None, None))
+        .await
+        .unwrap();
+    let just = within_capacity(table.clone(), Some(peak_of(&free)), None);
+    let just_fits = planned(&workload, &just)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(just_fits.report, free.report);
+    let mut combinations = Vec::new();
+    for on_chain in [[false, false], [true, false], [false, true], [true, true]] {
+        let forced = planned_with(
+            &workload,
+            &within_capacity(table.clone(), None, None),
+            &forcing(&["max", "min"], &on_chain),
+        )
+        .await
+        .unwrap();
+        combinations.push((peak_of(&forced), cost_of(&forced)));
+    }
+    let (mut peak, mut cost) = (peak_of(&free), cost_of(&free));
+    for _ in 0..2 {
+        let capacity = peak - 1;
+        let over = within_capacity(table.clone(), Some(capacity), None);
+        let smaller = planned(&workload, &over).await.unwrap();
+        assert!(peak_of(&smaller) <= capacity, "{}", peak_of(&smaller));
+        assert!(cost_of(&smaller) >= cost * (1.0 - 1e-9));
+        for &(_, other) in combinations.iter().filter(|(peak, _)| *peak <= capacity) {
+            assert!(
+                cost_of(&smaller) <= other * (1.0 + 1e-9),
+                "{} {combinations:?}",
+                cost_of(&smaller)
+            );
+        }
+        (peak, cost) = (peak_of(&smaller), cost_of(&smaller));
+    }
+}
+
+/// M3. A target's least latency is that of the plans that fit. `max` within
+/// 15 ms is met by its chain alone. With the chain's peak as the capacity it
+/// is; with one byte less the scan is the fastest that fits, and the target
+/// is marked at the scan's 30.3 ms.
+#[tokio::test]
+async fn m3_a_least_latency_is_one_a_plan_that_fits_reaches() {
+    let table = table(100.0, 1_000_000.0, 3_333.0);
+    let workload = workload(vec![every(MAX, 10_000, Some(15.0))], json!([]), &[], 0).unwrap();
+    let chain = planned(&workload, &within_capacity(table.clone(), None, None))
+        .await
+        .unwrap();
+    assert_eq!(on_chain_of(&chain, 1), [true], "instance");
+    let peak = peak_of(&chain);
+    let fits = planned(&workload, &within_capacity(table.clone(), Some(peak), None))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(on_chain_of(&fits, 1), [true]);
+    assert!(exceeded_of(&fits).is_empty());
+    let over = within_capacity(table, Some(peak - 1), None);
+    let slower = planned(&workload, &over).await.unwrap();
+    assert!(peak_of(&slower) < peak);
+    assert_eq!(on_chain_of(&slower, 1), [false]);
+    let marked = exceeded_of(&slower);
+    assert_eq!(marked.len(), 1, "{marked:?}");
+    assert!((marked[0].2 - 30.3).abs() < 0.01, "{marked:?}");
+}
+
+/// M4. Where no plan fits, planning fails and names the resource and the
+/// capacity; an unmeetable latency target beside it does not turn the error
+/// into a plan.
+#[tokio::test]
+async fn m4_no_plan_that_fits_is_an_error() {
+    let table = table(100.0, 1_000_000.0, 3_333.0);
+    for bound in [None, Some(1e-3)] {
+        let workload = workload(vec![every(MAX, 10_000, bound)], json!([]), &[], 0).unwrap();
+        let error = planned(&workload, &within_capacity(table.clone(), Some(1), None))
+            .await
+            .err()
+            .expect("no plan fits one byte");
+        assert!(error.contains("OverClusterCapacity"), "{error}");
+        assert!(error.contains("memory capacity of 1 byte"), "{error}");
+    }
+}
+
+/// M5. Disk is bounded alike: the scans read 9,600,000 bytes of raw rows
+/// kept on disk, the two chains none. With one byte less than the rows take,
+/// and raw rows not kept in memory either, both queries read chains, at
+/// about twice the cost.
+#[tokio::test]
+async fn m5_disk_is_bounded_alike() {
+    let (table, workload) = max_min_workload();
+    let mut excluded = single_level();
+    excluded.push(json!({"operator": "Scan", "timing": "ingestion_time",
+                         "kept_across_evaluations": true}));
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: true,
+        excluded_candidates: serde_json::from_value(Value::Array(excluded)).unwrap(),
+        ..Default::default()
+    };
+    let disk_of = |planned: &Planned| {
+        planned.report["predicted_usage"]["disk_bytes"]
+            .as_u64()
+            .unwrap()
+    };
+    let without = within_capacity(table.clone(), None, None);
+    let free = planned_with(&workload, &without, &capabilities)
+        .await
+        .unwrap();
+    let disk = disk_of(&free);
+    assert!(disk > 0, "instance: the scans keep raw rows on disk");
+    let just = within_capacity(table.clone(), None, Some(disk));
+    let just_fits = planned_with(&workload, &just, &capabilities)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(just_fits.report, free.report);
+    let over = within_capacity(table, None, Some(disk - 1));
+    let chains = planned_with(&workload, &over, &capabilities).await.unwrap();
+    assert_eq!(on_chain_of(&chains, 2), [true, true]);
+    assert_eq!(disk_of(&chains), 0);
+}
+
+// ---------------------------------------------------------------------------
 // Regressions
 // ---------------------------------------------------------------------------
 

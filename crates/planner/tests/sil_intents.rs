@@ -416,6 +416,63 @@ async fn exceeded_latency_targets_are_named_by_the_intents_ids() {
     }
 }
 
+/// M6. Query at a time plans each query alone, so each fits the deployment's
+/// memory and the plans together may not. The report then says so, with the
+/// capacity and what the whole plan is predicted to need; it never passes
+/// for one that fits. Planned jointly, the intent fits and nothing is marked.
+#[tokio::test]
+async fn m6_query_at_a_time_over_capacity_is_marked() {
+    let program = "q1: SELECT host, count(*) AS c FROM flows
+             WHERE ts > $now - INTERVAL '10 minutes' GROUP BY host REQUIRE EXACT;
+         q2: SELECT user, count(*) AS c FROM auth
+             WHERE ts > $now - INTERVAL '10 minutes' GROUP BY user REQUIRE EXACT;";
+    let intents = parse_intents(&intent_text(program)).expect("a well-formed intent");
+    let data = data(300, 1000, 1000.0);
+    let planned = |mode, capacity: Option<u64>| {
+        let (intents, data) = (&intents, &data);
+        async move {
+            let mut execution = serde_json::json!({});
+            if let Some(bytes) = capacity {
+                execution["memory_capacity_bytes"] = bytes.into();
+            }
+            let settings = serde_json::json!({"data_plane_execution": execution});
+            let settings: asap_planner::CostInputs =
+                serde_json::from_value(settings).unwrap_or_else(|error| panic!("{error}"));
+            let models = PlanningModels::builtin().with_cost_inputs(&settings);
+            let options = IntentPlanningOptions {
+                mode,
+                ..Default::default()
+            };
+            let (_, report) = plan_intents(intents, &catalog(), data, models, &options)
+                .await
+                .unwrap_or_else(|error| panic!("{mode:?}: {error}"));
+            serde_json::to_value(report).unwrap()
+        }
+    };
+    let peak_of = |report: &serde_json::Value| {
+        report["predicted_usage"]["peak_memory_bytes"]
+            .as_u64()
+            .unwrap()
+    };
+    let apart = IntentPlanningMode::QueryAtATime;
+    let free = planned(apart, None).await;
+    let peak = peak_of(&free);
+    assert!(free["exceeded_capacities"].is_null());
+    let fits = planned(apart, Some(peak)).await;
+    assert!(fits["exceeded_capacities"].is_null(), "{fits}");
+    let over = planned(apart, Some(peak - 1)).await;
+    assert_eq!(peak_of(&over), peak, "each query still fits alone");
+    assert_eq!(
+        over["exceeded_capacities"],
+        serde_json::json!([
+            {"resource": "memory", "capacity_bytes": peak - 1, "predicted_bytes": peak}
+        ])
+    );
+    let joint = planned(IntentPlanningMode::IntentOnDemandHoles, Some(peak - 1)).await;
+    assert!(peak_of(&joint) < peak);
+    assert!(joint["exceeded_capacities"].is_null());
+}
+
 /// q2 is lowered with `$Y` substituted, so its own LIMIT bounds `$U`.
 #[tokio::test]
 async fn binding_size_propagates_down_a_chain() {
