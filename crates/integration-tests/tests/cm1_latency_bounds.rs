@@ -2626,6 +2626,68 @@ async fn z_random_workloads_match_the_oracle() {
     assert!(checked > 0 && breaches.is_empty(), "{breaches:#?}");
 }
 
+/// Plan `entries` over `m` and `n`, alike, without the candidates
+/// `excluded`: its cost per second and how many targets it is over. In a debug build planning fails when the
+/// solver's optimum is not that cost.
+async fn cost_without(
+    entries: Vec<Value>,
+    table: Vec<Value>,
+    excluded: Vec<Value>,
+) -> (f64, usize) {
+    let mut workload = workload(entries, json!([]), &[], 0).unwrap();
+    let sources = &mut workload.data_workload.as_mut().unwrap().sources;
+    sources.insert("n".into(), sources["m"].clone());
+    let mut all = single_level();
+    all.extend(excluded);
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: true,
+        excluded_candidates: serde_json::from_value(Value::Array(all)).unwrap(),
+        ..Default::default()
+    };
+    let planned = planned_with(&workload, &cost_model_1(table, json!({})), &capabilities).await;
+    let planned = planned.unwrap_or_else(|error| panic!("{error}"));
+    let marked = exceeded_of(&planned).len();
+    (planned.report["cost_per_second"].as_f64().unwrap(), marked)
+}
+
+/// S1. A raw read is costed over its own range, whatever else reads the
+/// metric: `max` over 5 minutes within 35 ms costs the same beside a query
+/// over an hour of its own metric and of another. It was counted as an hour's
+/// scan, 360 ms, and got a chain: 136.6 cost/s, not 39.4.
+#[tokio::test]
+async fn s1_a_scan_is_costed_at_its_consumers_range() {
+    let cost = |long: &'static str| {
+        let entries = vec![every(MAX, 10_000, Some(35.0)), every(long, 10_000, None)];
+        let min = json!({"summary_family": {"exact": "Min"}, "timing": "ingestion_time"});
+        cost_without(entries, table(100.0, 1_000_000.0, 0.0), vec![min])
+    };
+    let (same, other) = (
+        cost("min_over_time(m[1h])").await,
+        cost("min_over_time(n[1h])").await,
+    );
+    assert_eq!((same.1, other.1), (0, 0));
+    assert!((same.0 / other.0 - 1.0).abs() < 1e-2, "{same:?} {other:?}");
+}
+
+/// S2. Without a target: `max` over 5 and 7 minutes read the raw rows at the
+/// least cost, 7.27 cost/s, not both through one range of 7 minutes (8.47).
+#[tokio::test]
+async fn s2_two_ranges_are_read_at_the_least_cost() {
+    let entries = vec![
+        every(MAX, 10_000, None),
+        every("max_over_time(m[7m])", 10_000, None),
+    ];
+    let max = json!({"summary_family": {"exact": "Max"}, "timing": "ingestion_time"});
+    let mut table = table(100.0, 4_000.0, 0.0);
+    for entry in &mut table {
+        if entry["operator"] == "SummaryMerge" {
+            entry["ns_per_unit"] = json!(633.0);
+        }
+    }
+    let (cost, _) = cost_without(entries, table, vec![max]).await;
+    assert!((cost - 7.27).abs() < 0.05, "{cost}");
+}
+
 /// X4. Latency targets keep the selection small: eight queries over ranges
 /// of their own, each within a bound only its chain meets, and a group over
 /// them no plan meets. Executions only one query may read add no variable
