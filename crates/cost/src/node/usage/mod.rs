@@ -2748,7 +2748,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     };
     // A read of raw rows without predicates, where the table prices it as a
     // repeated one: by a query-time scan, or of kept rows by the node that reads
-    // them. It replaces the node's own price.
+    // them.
     let raw_read_schema = match &node.payload {
         Payload::NonASAP(NonASAPOp::Scan { predicates, .. })
             if !ingestion && predicates.is_empty() =>
@@ -2805,7 +2805,13 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         read.work(&price).map(|work| (price, work))
     });
     let raw_read = raw_read.or(filtered_scan);
-    let measured_unit_cost = match raw_read {
+    // A scan is the read. Any other node reads kept rows and does its own work.
+    let is_scan = matches!(node.payload, Payload::NonASAP(NonASAPOp::Scan { .. }));
+    let (scan_read, read_of_kept_rows) = match is_scan {
+        true => (raw_read, None),
+        false => (None, raw_read),
+    };
+    let measured_unit_cost = match scan_read {
         Some((price, _)) => Some(price),
         None => measured_unit_cost,
     };
@@ -2819,7 +2825,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             cost_source = NodeCostSource::Measured;
             // At ingestion time, the states emitted at window closes too:
             // the formula's emit term, plus the measured cost per state.
-            let measured_ms = match raw_read {
+            let measured_ms = match scan_read {
                 Some((_, work)) => work.cpu_ms,
                 None => {
                     (units as f64 * unit.ns_per_unit
@@ -2831,7 +2837,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 }
             };
             fit.record(measured_ms * per_second, formula_ms * per_second);
-            detail += &match raw_read {
+            detail += &match scan_read {
                 Some(_) => format!("; measured read of raw rows, {measured_ms:.3} ms"),
                 None => format!(
                     "; measured {units} x {:.3} ns + {:.3} ns",
@@ -2857,10 +2863,30 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         }
         None => estimate,
     };
+    let own_ms = match scan_read {
+        Some(_) => 0.0,
+        None => {
+            estimate.cpu_ops() * speed.ms_per_cpu_op
+                + estimate.scan_bytes() as f64 * speed.ms_per_scanned_byte
+        }
+    };
+    let estimate = match read_of_kept_rows {
+        Some((_, work)) => {
+            detail += &format!("; reads kept rows, {:.3} ms", work.cpu_ms);
+            ResourceEstimate::new(
+                estimate.cpu_ops() + work.cpu_ms / speed.ms_per_cpu_op,
+                estimate.peak_memory_bytes(),
+                estimate.scan_bytes(),
+            )
+        }
+        None => estimate,
+    };
     let node_ms = estimate.cpu_ops() * speed.ms_per_cpu_op
         + estimate.scan_bytes() as f64 * speed.ms_per_scanned_byte;
     let query_time_speedup = match raw_read {
-        Some((_, work)) if work.wall_ms > 0.0 => work.cpu_ms / work.wall_ms,
+        Some((_, work)) if work.wall_ms > 0.0 => {
+            node_ms / (own_ms / table.query_time_speedup(operator) + work.wall_ms)
+        }
         _ => table.query_time_speedup(operator),
     };
     // A node reading summary states or a chain's windows works on closed
@@ -3386,8 +3412,10 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             assumed_data_facts,
             phase_times,
             query_time_speedup,
-            priced_outside_measured_scale: measured_unit_cost
-                .is_some_and(|unit| unit.outside_measured_scale),
+            priced_outside_measured_scale: [measured_unit_cost, raw_read.map(|(price, _)| price)]
+                .iter()
+                .flatten()
+                .any(|unit| unit.outside_measured_scale),
             memory_and_disk: NodeMemoryAndDisk {
                 average_memory_bytes,
                 peak_memory_bytes,

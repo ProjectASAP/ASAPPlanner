@@ -964,3 +964,53 @@ async fn p17_a_range_over_a_shared_filtered_read_keeps_its_own_rows() {
     }
     assert_close("min over 4 minutes", folds[1], folds[0]);
 }
+
+/// P18. A chain built at query time from a store reads the rows and builds its
+/// states: both cost what they cost over a scan, where the scan reads and the chain
+/// builds. Its building was free over a store.
+#[tokio::test]
+async fn p18_building_states_from_a_store_costs_the_read_and_the_building() {
+    let mut operators = table(0.0, 1.0, 0.0);
+    for entry in &mut operators {
+        let chain = entry["operator"] == "SummaryTumblingWindowChain";
+        if chain && entry["phase"] != "ingestion_time" {
+            entry["ns_per_unit"] = json!(500.0);
+        }
+    }
+    let settings = cost_model_1(operators, json!({}));
+    let settings = RawStorePrices::measured().added_to(settings);
+    let mut cpu = Vec::new();
+    for other in [
+        json!({"operator": "Scan", "timing": "query_time"}),
+        no_store(),
+    ] {
+        let mut excluded = single_level();
+        excluded.extend([
+            other,
+            json!({"operator": "SummaryAgg"}),
+            json!({"aggregate_measure": "max", "timing": "query_time"}),
+            json!({"operator": "SummaryTumblingWindowChain", "timing": "ingestion_time"}),
+        ]);
+        let capabilities = DeploymentCapabilities {
+            raw_data_retained: true,
+            excluded_candidates: serde_json::from_value(Value::Array(excluded)).unwrap(),
+            ..Default::default()
+        };
+        let entries = vec![every("max_over_time(m[5m])", 10_000, None)];
+        let workload = workload(entries, json!([]), &[], 0).unwrap();
+        let planned = planned_with(&workload, &settings, &capabilities)
+            .await
+            .unwrap();
+        let chains = nodes(&planned, "SummaryTumblingWindowChain", "query_time");
+        assert_eq!(chains.len(), 1, "instance: a chain at query time");
+        let latency_ms = planned.query_ms(0, "query_execution_ms");
+        cpu.push((query_cpu_ms(&planned, 10_000), latency_ms));
+    }
+    let (stored, scanned) = (cpu[0], cpu[1]);
+    assert!(
+        scanned.0 > 300_000.0 * 500.0 * 1e-6,
+        "instance: {scanned:?}"
+    );
+    assert_close("CPU", stored.0, scanned.0);
+    assert_close("latency", stored.1, scanned.1);
+}
