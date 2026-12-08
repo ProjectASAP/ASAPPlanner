@@ -1768,6 +1768,98 @@ fn memo_with_non_negative_series(series: &[(&str, u64)]) -> Memo {
     Memo::new(&data)
 }
 
+/// Six metrics, each with one query over its last 5 minutes of raw rows:
+/// every build of the model puts each source's raw-data variable in the same
+/// column, so the solver sees the same model on every run. (Costs kept in a
+/// hash map gave the columns another order from run to run.)
+#[test]
+fn every_build_of_the_model_orders_its_raw_data_alike() {
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let series: Vec<(&str, u64)> = names.iter().map(|&name| (name, 1_000)).collect();
+    let mut data = series_workload(&series);
+    for facts in data.sources.values_mut() {
+        facts.sample_interval = Some(asap_types::workload::DurationMs(1_000));
+    }
+    let mut memo = Memo::new(&data);
+    for name in names {
+        let rows = scan_group(&mut memo, name, &["job"], vec![]);
+        let last_5m = range(&mut memo, 300, rows);
+        query(&mut memo, last_5m, None);
+    }
+    let candidates: Vec<_> = every_candidate(&memo);
+    let physical = physical(memo, &candidates);
+    let entries = every_10s(names.len());
+    let raw_data_columns = || -> Vec<(Source, usize)> {
+        let (selectable, _) =
+            selection_inputs(&physical, &entries, &vec![1.0; candidates.len()], &[], &[]);
+        let cost_inputs = asap_cost::CostInputs::default();
+        let costs =
+            crate::cost::execution_costs(&physical, &selectable, &entries, &data, &cost_inputs);
+        let inputs = SelectionInputs {
+            physical: &physical,
+            entries: &entries,
+            selectable: &selectable,
+            costs: &costs,
+            kept_query_time_results: None,
+            answer_cache: None,
+        };
+        let kept = vec![true; selectable.executions().len()];
+        let mut problem = ProblemVariables::new();
+        let model = selection_model(&inputs, &kept, None, &mut problem, &BTreeSet::new());
+        let column_of = column_of(&problem);
+        let raw_data = model.variables.raw_data_on_disk.iter();
+        raw_data
+            .map(|(source, variable)| (source.clone(), column_of[variable]))
+            .collect()
+    };
+    let first = raw_data_columns();
+    assert_eq!(first.len(), names.len(), "instance: a variable per source");
+    for _ in 0..16 {
+        assert_eq!(raw_data_columns(), first);
+    }
+}
+
+/// Twelve chains, each retained at its own cost per second: a plan's cost is
+/// the same to the last bit however often it is summed, as later solves'
+/// rows are built from it.
+#[test]
+fn a_plan_s_cost_is_summed_in_one_order() {
+    let mut memo = empty_memo();
+    let (mut candidates, mut retention) = (Vec::new(), Vec::new());
+    for i in 0..12_u64 {
+        let m = scan_group(&mut memo, &format!("m{i}"), &["job"], vec![]);
+        candidates.push((own_candidate(m), NONE));
+        let chain = group(
+            &mut memo,
+            Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
+                child: m,
+                summary_type: FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum),
+                input: SummaryUpdate::column(ColumnRef::SampleValue),
+                reduction: Reduction::PerEntity,
+                filter: None,
+                tumbling_window_width_ms: 10_000,
+            }),
+        );
+        let last = range(&mut memo, 60 * (i as i64 + 1), chain);
+        query(&mut memo, last, None);
+        retention.push((candidates.len(), 0.1 * 1.7_f64.powi(i as i32)));
+        candidates.push((own_candidate(chain), ACROSS_EVALUATIONS));
+        candidates.push((own_candidate(last), NONE));
+    }
+    let physical = physical(memo, &candidates);
+    let weights = vec![0.0; candidates.len()];
+    let cost_bits = || {
+        let (solved, _) = solve(&physical, &every_10s(12), &weights, &[], &retention);
+        let solved = solved.unwrap();
+        assert_eq!(solved.retention_ms.len(), 12, "instance: twelve stores");
+        solved.cost_per_second_without_request_overhead.to_bits()
+    };
+    let first = cost_bits();
+    for _ in 0..32 {
+        assert_eq!(cost_bits(), first);
+    }
+}
+
 /// Every candidate of `memo` at query time, `OneEvaluation`.
 fn every_candidate(memo: &Memo) -> Vec<(CandidateForMemoGroupId, Lifetime)> {
     memo.groups()
