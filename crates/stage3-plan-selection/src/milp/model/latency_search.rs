@@ -272,6 +272,19 @@ impl<'a> Search<'a> {
         )
     }
 
+    /// The cut of kept plan `plan` for its sum of excesses over the limits of
+    /// `class`: for the values of the targets it exceeds. A plan cut off has at
+    /// least their excesses, and no target's is less than 0, so at least the
+    /// sum. The targets `plan` meets are left out, or each way to meet them
+    /// would need a cut of its own.
+    fn cut_for_sum(&self, stage: &Stage<'_>, plan: usize, class: Excess) -> Cut {
+        let latency = &self.kept[plan].latency;
+        let exceeded = stage.limits.iter().filter(|limit| {
+            limit.excess == Some(class) && limit.limit.excess(latency.value(limit.target)) > 0.0
+        });
+        self.cut_for(plan, exceeded.map(|limit| limit.target))
+    }
+
     /// Adds the breakpoint at which `measure` of kept plan `plan` is
     /// `threshold`, if the rows do not count it so already.
     fn add_breakpoint(
@@ -414,9 +427,7 @@ impl<'a> Search<'a> {
                     self.add_breakpoint(plan, |of, at| of.value_at(target, at), above_rows);
                 }
                 Broken::Sum(class, most) => {
-                    let of_class = |limit: &&TargetLimit| limit.excess == Some(class);
-                    let targets = stage.limits.iter().filter(of_class);
-                    cuts_here.push(self.cut_for(plan, targets.map(|limit| limit.target)));
+                    cuts_here.push(self.cut_for_sum(stage, plan, class));
                     let above_rows = most + 2.0 * MARGIN * (1.0 + most);
                     let sum = |of: &PlanLatency, at| of.excess_at(stage.limits, class, at);
                     self.add_breakpoint(plan, sum, above_rows);
@@ -486,9 +497,7 @@ impl<'a> Search<'a> {
         match stage.optimum {
             Optimum::Cost | Optimum::Any => {}
             Optimum::Excess(class) => {
-                let of_class = |limit: &&TargetLimit| limit.excess == Some(class);
-                let targets = stage.limits.iter().filter(of_class);
-                cuts_here.push(self.cut_for(plan, targets.map(|limit| limit.target)));
+                cuts_here.push(self.cut_for_sum(stage, plan, class));
                 let sum = |of: &PlanLatency, at| of.excess_at(stage.limits, class, at);
                 let nearly = score - 0.5 * HALF_LEAST_TOLERANCE * (1.0 + score);
                 self.add_breakpoint(plan, sum, nearly);

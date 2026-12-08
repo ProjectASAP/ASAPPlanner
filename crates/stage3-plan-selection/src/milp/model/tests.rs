@@ -3059,6 +3059,45 @@ fn a_cut_keeps_every_plan_of_a_lower_value() {
                 );
             }
         }
+        // A sum over A's group and B's own latency, each with a limit between
+        // its values: cut off for the targets a plan exceeds, only plans of
+        // at least its sum go, whatever becomes of the target it meets.
+        let readers_of = readers(&selection, &cost_inputs);
+        let values: Vec<[f64; 2]> = plans
+            .iter()
+            .map(|(plan, _)| {
+                let latency = plan_latency(&selection, &bounds, &readers_of, &[], plan);
+                [LatencyTarget::Group(0), LatencyTarget::Query(1)].map(|t| latency.value(t))
+            })
+            .collect();
+        let middle = |target: usize| {
+            let of = values.iter().map(|values| values[target]);
+            0.5 * (of.clone().fold(f64::MAX, f64::min) + of.fold(0.0, f64::max))
+        };
+        let limits = [0, 1].map(|target| asap_cost::LatencyLimit { ms: middle(target) });
+        let excess = |plan: usize, target: usize| limits[target].excess(values[plan][target]);
+        let sum = |plan: usize| excess(plan, 0) + excess(plan, 1);
+        for (plan, (solved, _)) in plans.iter().enumerate() {
+            let exceeded: Vec<usize> = (0..2).filter(|&t| excess(plan, t) > 0.0).collect();
+            if exceeded.is_empty() {
+                continue;
+            }
+            // Target 0 is query 0's group, target 1 query 1.
+            let cut = cut_of(
+                &selection,
+                &bounds,
+                solved,
+                &exceeded,
+                exceeded.contains(&0),
+            );
+            assert!(cut_off(&cut, solved));
+            for (other, (other_solved, _)) in plans.iter().enumerate() {
+                assert!(
+                    !cut_off(&cut, other_solved) || sum(other) >= sum(plan) - 1e-12,
+                    "{edge_cores}: plan {plan} cuts off {other}"
+                );
+            }
+        }
         // No plan meets 1 ms, and the cheapest is not the fastest: one solve
         // a stage does not settle it, and the error says which.
         let limited =

@@ -2374,6 +2374,10 @@ impl ThreeQueries {
 /// 5. With two of three chains 0.96 of the one core is busy, and the
 ///    breakpoint for a plan lay within the solver's tolerance of it. Its
 ///    excess of 64 counted as none, where 7.6 is possible.
+/// 6. The least excess is 2.3e-6, just more than the report accepts, and
+///    hundreds of plans have it: they differ only in how they meet the other
+///    targets. Cut off one at a time, 200 solves did not settle it.
+/// 7. The same at 2.1e-6.
 #[tokio::test]
 async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
     let cases = [
@@ -2459,6 +2463,41 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             cpu_cores: 1,
             max_latency_ms: [Some(168.5), Some(2.17), Some(2.996)],
             groups: vec![(vec![0, 1], 77.0)],
+            dependencies: Vec::new(),
+        },
+        ThreeQueries {
+            scan_ns: 0.024511029499878476,
+            fold_ns: 31.978243342586843,
+            state_and_merge_ns: [
+                (1987711.469201662, 547.1758358143124),
+                (4364531.556329276, 600.3784026830205),
+                (2192728.666987377, 567.549557270271),
+            ],
+            interval_ms: [10_000, 20_000, 10_000],
+            cpu_cores: 4,
+            max_latency_ms: [None, Some(9.900803157079023), Some(9.943335271057784)],
+            groups: vec![
+                (vec![0, 1, 2], 14.97099625539443),
+                (vec![0, 1], 23.98337977551966),
+            ],
+            dependencies: Vec::new(),
+        },
+        ThreeQueries {
+            scan_ns: 0.08421011249638871,
+            fold_ns: 22.910523365311853,
+            state_and_merge_ns: [
+                (5102593.285909393, 459.27506789744706),
+                (6113124.840139168, 457.9472332135577),
+                (5799103.346683455, 387.7208606704625),
+            ],
+            interval_ms: [10_000, 20_000, 10_000],
+            cpu_cores: 3,
+            max_latency_ms: [None, Some(7.198404603566937), None],
+            groups: vec![
+                (vec![0, 1, 2], 12.307552356055645),
+                (vec![0, 1], 22.20598760428602),
+                (vec![2], 18.885981013877224),
+            ],
             dependencies: Vec::new(),
         },
     ];
