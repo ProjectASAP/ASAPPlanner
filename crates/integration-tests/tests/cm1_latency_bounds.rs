@@ -2665,6 +2665,8 @@ impl ThreeQueries {
 /// 15, 16. Limits of microseconds that no plan meets together, beside reads of 43 s
 ///     and more: the least excess is in the millions. The plan was as close to the
 ///     targets but 0.02 and 0.09 % dearer, as rows were relative to the limits.
+/// 17. With a raw store: three plans tie at the least excess. Two were cut off, which
+///     excludes the third, and planning failed as if that one were still to be had.
 #[tokio::test]
 async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
     let cases = [
@@ -3029,6 +3031,40 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             dependencies: vec![(0, 1), (1, 2)],
             store: None,
+        },
+        ThreeQueries {
+            range_minutes: [4, 20, 5],
+            offset_minutes: [10, 0, 0],
+            read_ns: 225.82341678332935,
+            shift_ns: 0.2688061389821594,
+            scan_ns: 0.02801102112857014,
+            fold_ns: 52.99649072546152,
+            state_and_merge_ns: [
+                (3793004.0061730877, 281.0541783360002),
+                (7491216.006033461, 342.3562351647326),
+                (7270599.343063705, 253.69580208935864),
+            ],
+            interval_ms: [20000, 10000, 10000],
+            cpu_cores: 1,
+            max_latency_ms: [None, Some(243.16824634737327), Some(58.2031495642187)],
+            groups: vec![
+                (vec![0, 1, 2], 748.9838880708987),
+                (vec![0, 1], 680.0151338329381),
+                (vec![2], 35.51479607790778),
+                (vec![0], 7.540358334062905),
+            ],
+            dependencies: vec![],
+            store: Some(RawStorePrices {
+                ns_per_arriving_row: 11.538867885902844,
+                ns_per_row: 168.3233951653288,
+                ns_per_read: 146662.29893706084,
+                ns_per_new_row: 10.935674211723656,
+                ns_per_new_label: vec![(1000, 40.26802147069594)],
+                speedup: 3.139195181288504,
+                bytes_per_row: 84.05353561635843,
+                bytes_per_label_column: 2.557035613371945,
+                extra_retention_ms: 10615,
+            }),
         },
     ];
     let mut breaches = Vec::new();
