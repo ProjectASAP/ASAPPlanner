@@ -50,6 +50,7 @@ use asap_types::workload::{
     RepeatedDemand,
 };
 
+use super::independent_blocks::Aggregator;
 use super::{at_ingestion, once_per_request, SelectionInputs, SelectionVariables, SolvedSelection};
 use crate::cost::ExecutionCosts;
 use crate::milp::retention::{store_read_terms, store_use_beyond_least};
@@ -206,10 +207,8 @@ pub(crate) struct LatencyModel<'a> {
     pub(super) most_excess: (Option<f64>, Option<f64>),
     pub(super) cuts: &'a [&'a Cut],
     pub(super) goal: Goal,
-    /// `HighsSettings::integer_tolerance`.
-    pub(super) integer_tolerance: f64,
-    /// Whether a least cost found before is checked.
-    pub(super) checks_cost: bool,
+    /// Whether it repeats a solve whose result contradicts a known plan.
+    pub(super) repeats: bool,
 }
 
 impl LatencyModel<'_> {
@@ -282,19 +281,16 @@ impl LatencyModel<'_> {
         limit.most_accepted_ms().max(LEAST_LIMIT_MS) + least_ms * (excess + 2.0 * MARGIN)
     }
 
-    /// Whether HiGHS presolves without its aggregator. With it, HiGHS 1.15 can
-    /// return the plan it starts from as the optimum although that plan meets
-    /// every row and the rows admit a better one: in 23 of 2,456 solves for a
-    /// target's least value over random workloads, and in none without it.
-    ///
-    /// For the least cost both ways lose the optimum, in about one solve in
-    /// 10,000 and not the same one, so it is solved for with the aggregator and
-    /// then without.
-    pub(super) fn without_aggregator(&self) -> bool {
+    /// With it HiGHS 1.15 can return the plan it starts from as the optimum
+    /// although that plan meets every row and the rows admit a better one: in 23
+    /// of 2,456 solves for a target's least value over random workloads, and in
+    /// none without it. For the least cost either way loses the optimum, in about
+    /// one solve in 10,000.
+    pub(super) fn aggregator(&self) -> Aggregator {
         match self.goal {
-            Goal::LeastValue { .. } | Goal::LeastExcess(_) => true,
-            Goal::Cost => self.checks_cost,
-            Goal::Completion => false,
+            Goal::LeastValue { .. } | Goal::LeastExcess(_) => Aggregator::Off,
+            Goal::Cost => Aggregator::OnAndOff,
+            Goal::Completion => Aggregator::On,
         }
     }
 
