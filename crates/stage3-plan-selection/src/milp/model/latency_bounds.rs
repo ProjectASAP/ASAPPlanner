@@ -206,8 +206,10 @@ pub(crate) struct LatencyModel<'a> {
     pub(super) most_excess: (Option<f64>, Option<f64>),
     pub(super) cuts: &'a [&'a Cut],
     pub(super) goal: Goal,
-    /// Solve at the solver's least feasibility tolerance.
-    pub(super) at_least_tolerance: bool,
+    /// `HighsSettings::integer_tolerance`.
+    pub(super) integer_tolerance: f64,
+    /// Whether a least cost found before is checked.
+    pub(super) checks_cost: bool,
 }
 
 impl LatencyModel<'_> {
@@ -278,6 +280,22 @@ impl LatencyModel<'_> {
     fn most_in_rows_ms(limit: LatencyLimit, excess: f64) -> f64 {
         let least_ms = limit.ms.max(LEAST_LIMIT_MS);
         limit.most_accepted_ms().max(LEAST_LIMIT_MS) + least_ms * (excess + 2.0 * MARGIN)
+    }
+
+    /// Whether HiGHS presolves without its aggregator. With it, HiGHS 1.15 can
+    /// return the plan it starts from as the optimum although that plan meets
+    /// every row and the rows admit a better one: in 23 of 2,456 solves for a
+    /// target's least value over random workloads, and in none without it.
+    ///
+    /// For the least cost both ways lose the optimum, in about one solve in
+    /// 10,000 and not the same one, so it is solved for with the aggregator and
+    /// then without.
+    pub(super) fn without_aggregator(&self) -> bool {
+        match self.goal {
+            Goal::LeastValue { .. } | Goal::LeastExcess(_) => true,
+            Goal::Cost => self.checks_cost,
+            Goal::Completion => false,
+        }
     }
 
     /// How far above the optimum, relative to it, the solve may stop.

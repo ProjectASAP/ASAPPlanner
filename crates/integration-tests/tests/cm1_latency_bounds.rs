@@ -2392,6 +2392,14 @@ impl ThreeQueries {
 ///    hundreds of plans have it: they differ only in how they meet the other
 ///    targets. Cut off one at a time, 200 solves did not settle it.
 /// 7. The same at 2.1e-6.
+/// 8. The solve for the least latency of `max`'s group returned the plan it
+///    started from, 0.7647 ms. One of 0.7637 meets the limit of 0.7641, so the
+///    target counted as one no plan meets.
+/// 9. The same for the least cost: 168.69 cost/s, where 168.17 is as close to
+///    the targets.
+/// 10. The solver failed with an error of its own, and planning with it.
+/// 11. The least excess came out as 9.8e-4 where 1.2e-4 is possible: the solver
+///     left integer columns up to its default tolerance off a whole number.
 #[tokio::test]
 async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
     let cases = [
@@ -2539,6 +2547,95 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0, 1, 2], 12.307552356055645),
                 (vec![0, 1], 22.20598760428602),
                 (vec![2], 18.885981013877224),
+            ],
+            dependencies: Vec::new(),
+        },
+        ThreeQueries {
+            range_minutes: [7, 7, 5],
+            offset_minutes: [0; 3],
+            read_ns: 6.841442776795948,
+            shift_ns: 0.4219329077413274,
+            scan_ns: 0.034436911120185196,
+            fold_ns: 91.38988793136599,
+            state_and_merge_ns: [
+                (412144.2296891761, 14.49188966909659),
+                (276076.34055680304, 17.041747105178516),
+                (259144.15384226342, 14.68376617450341),
+            ],
+            interval_ms: [10_000, 20_000, 10_000],
+            cpu_cores: 4,
+            max_latency_ms: [Some(3.8718363540379506), None, None],
+            groups: vec![
+                (vec![0, 1], 53.543920267990195),
+                (vec![2], 0.5522809552309609),
+                (vec![0], 0.7640775687376513),
+            ],
+            dependencies: Vec::new(),
+        },
+        ThreeQueries {
+            range_minutes: [7, 7, 20],
+            offset_minutes: [0, 60, 60],
+            read_ns: 80.59764595858763,
+            shift_ns: 0.37978913408493303,
+            scan_ns: 2.381571316545494,
+            fold_ns: 26.45417037451554,
+            state_and_merge_ns: [
+                (1296996.3690474986, 0.1178064899375853),
+                (1120663.1579097772, 0.10290468097610497),
+                (1349859.9011772024, 0.11904605420313714),
+            ],
+            interval_ms: [20_000, 10_000, 20_000],
+            cpu_cores: 4,
+            max_latency_ms: [Some(35.27148680410382), Some(346.6336477630109), None],
+            groups: vec![
+                (vec![0, 1, 2], 758.3254116383106),
+                (vec![0, 1], 442.0356340942797),
+                (vec![2], 0.013676990899922794),
+                (vec![0], 0.007343782927501225),
+            ],
+            dependencies: Vec::new(),
+        },
+        ThreeQueries {
+            range_minutes: [7, 4, 5],
+            offset_minutes: [0; 3],
+            read_ns: 68.0158296195842,
+            shift_ns: 0.10178597306008325,
+            scan_ns: 885.5345106250448,
+            fold_ns: 21.506416709733333,
+            state_and_merge_ns: [
+                (5560858.803597994, 0.17062414144513882),
+                (5745528.68454162, 0.2342412534844886),
+                (2738887.8329787436, 0.23605320384996925),
+            ],
+            interval_ms: [10_000; 3],
+            cpu_cores: 3,
+            max_latency_ms: [None, Some(0.8921601184186684), Some(410.843221310043)],
+            groups: vec![
+                (vec![0, 1], 632.3585744006748),
+                (vec![2], 392.3878020442036),
+                (vec![0], 566.2157461540078),
+            ],
+            dependencies: Vec::new(),
+        },
+        ThreeQueries {
+            range_minutes: [7, 20, 5],
+            offset_minutes: [60, 0, 60],
+            read_ns: 129.04114907973118,
+            shift_ns: 0.741044435951986,
+            scan_ns: 0.012294698310304449,
+            fold_ns: 8.6390454776759,
+            state_and_merge_ns: [
+                (290544.7022882886, 1.1256155601741715),
+                (390497.2452039587, 0.95650476859493),
+                (213651.99214249357, 0.9734826399112324),
+            ],
+            interval_ms: [20_000; 3],
+            cpu_cores: 3,
+            max_latency_ms: [None, Some(530.2990173803298), Some(509.10432640148895)],
+            groups: vec![
+                (vec![0, 1, 2], 743.1777240160928),
+                (vec![0, 1], 895.3219147730549),
+                (vec![2], 0.021827048960566114),
             ],
             dependencies: Vec::new(),
         },

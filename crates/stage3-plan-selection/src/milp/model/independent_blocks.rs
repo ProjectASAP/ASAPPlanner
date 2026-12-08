@@ -179,12 +179,23 @@ pub(super) fn independent_blocks(milp: &Milp) -> MilpBlocks {
     }
 }
 
+/// The aggregator's bit in HiGHS's `presolve_rule_off`
+/// (`kPresolveRuleAggregator`).
+const PRESOLVE_AGGREGATOR: i32 = 1 << 12;
+
 /// How HiGHS solves each block.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(super) struct HighsSettings<'a> {
     /// HiGHS's primal and MIP feasibility tolerance; its default when
     /// `None`.
     pub(super) feasibility_tolerance: Option<f64>,
+    /// How far from a whole number an integer column may be
+    /// (`mip_feasibility_tolerance` alone); `feasibility_tolerance`, or
+    /// HiGHS's default of 1e-6, when `None`.
+    pub(super) integer_tolerance: Option<f64>,
+    /// Presolve without the aggregator, a rule that substitutes variables
+    /// through equations.
+    pub(super) without_aggregator: bool,
     /// Solve the LP relaxation instead of the MILP.
     pub(super) relaxation: bool,
     /// How far above the optimum, relative to it, a block's solve may stop;
@@ -376,6 +387,12 @@ fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) -> B
         model.set_option("primal_feasibility_tolerance", tolerance);
         model.set_option("mip_feasibility_tolerance", tolerance);
     }
+    if let Some(tolerance) = settings.integer_tolerance {
+        model.set_option("mip_feasibility_tolerance", tolerance);
+    }
+    if settings.without_aggregator {
+        model.set_option("presolve_rule_off", PRESOLVE_AGGREGATOR);
+    }
     if settings.relaxation {
         model.set_option("solve_relaxation", true);
     }
@@ -385,9 +402,19 @@ fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) -> B
             .try_set_solution(Some(&values), None, None, None)
             .map_err(|status| MilpSolveError::Solver(format!("{status:?}")))?;
     }
-    let solved = model
-        .try_solve()
-        .map_err(|status| MilpSolveError::Solver(format!("{status:?}")))?;
+    let solved = match model.try_solve() {
+        Ok(solved) => solved,
+        // A failure of HiGHS itself, not of the model.
+        Err(_) if !settings.without_aggregator => {
+            let without_aggregator = true;
+            let settings = HighsSettings {
+                without_aggregator,
+                ..settings
+            };
+            return solve_block(milp, block, settings);
+        }
+        Err(status) => return Err(MilpSolveError::Solver(format!("{status:?}"))),
+    };
     if settings.relaxation && solved.status() != HighsModelStatus::Optimal {
         return Err(MilpSolveError::Status(solved.status()));
     }

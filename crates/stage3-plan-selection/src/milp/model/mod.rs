@@ -1054,9 +1054,8 @@ pub(crate) fn solve_selection_for(
     let blocks = independent_blocks(&milp);
     let mut highs_settings = HighsSettings {
         relative_gap: latency.map_or(0.0, |model| model.relative_gap()),
-        feasibility_tolerance: latency
-            .is_some_and(|model| model.at_least_tolerance)
-            .then_some(LEAST_HIGHS_FEASIBILITY_TOLERANCE),
+        integer_tolerance: latency.map(|model| model.integer_tolerance),
+        without_aggregator: latency.is_some_and(|model| model.without_aggregator()),
         ..HighsSettings::default()
     };
     let threads = std::thread::available_parallelism()
@@ -1164,6 +1163,7 @@ pub(crate) fn solve_selection_for(
         }
         missed_at_default_tolerance = Some(query);
         highs_settings.feasibility_tolerance = Some(LEAST_HIGHS_FEASIBILITY_TOLERANCE);
+        highs_settings.integer_tolerance = None;
     };
     Ok(SolvedSelection {
         milp_optimum_per_second: minimizes_cost.then_some(optimum_per_second),
