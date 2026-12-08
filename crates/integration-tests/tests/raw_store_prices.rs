@@ -893,3 +893,27 @@ async fn p15_declared_distinct_series_are_counted() {
         * 1e-6;
     assert_close("filtered", cpu_ms(declared, filtered).await, expected);
 }
+
+/// P16. A store behind a filter: a tenth of the rows are kept, so a reader reads a
+/// tenth of them, and a tenth as many are new since its last run.
+#[tokio::test]
+async fn p16_rows_kept_behind_a_filter_arrive_at_their_own_rate() {
+    let settings = RawStorePrices::measured().added_to(free_queries(None));
+    let filtered = BY_ONE.replace("WHERE", "WHERE c IN ('x', 'y') AND");
+    let planned = ERROR_LOG
+        .plan(&[(&filtered, 10_000)], From::Store, &settings)
+        .await
+        .unwrap();
+    let kept = ERROR_LOG.rows(10 * MINUTE_MS + measured::EXTRA_RETENTION_MS) * 0.1;
+    let bytes = number(store(&planned), "average_memory_bytes") / kept;
+    assert!(
+        (40.0..50.0).contains(&bytes),
+        "instance: {bytes} bytes a row"
+    );
+    let new_rows = ERROR_LOG.rows(10_000) * 0.1;
+    let expected = measured::NS_PER_ROW * ERROR_LOG.rows(10 * MINUTE_MS) * 0.1
+        + measured::NS_PER_READ
+        + measured::NS_PER_NEW_ROW * new_rows
+        + ERROR_LOG_NS * series_in_slice(800e3, new_rows);
+    assert_close("CPU", query_cpu_ms(&planned, 10_000), expected * 1e-6);
+}

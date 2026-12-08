@@ -1784,7 +1784,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         edge(raw_retained_rows.ok_or(retained_without_a_bound(source))?)?
                     }
                     // At query time, of raw rows the last `window_ms`.
-                    false => match (ingestion, window_ms, rows_per_ms, input_raw_rows_span_ms) {
+                    false => match (
+                        ingestion,
+                        window_ms,
+                        input_raw_rows_per_ms.or(rows_per_ms),
+                        input_raw_rows_span_ms,
+                    ) {
                         (false, Some(read_ms), Some(rows_per_ms), Some(_)) => {
                             let read = (rows_per_ms * read_ms as f64).round() as u64;
                             read_raw_rows_span_ms = Some(read_ms);
@@ -2786,7 +2791,8 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         let price = repeated_read_at_scale(table, series)?;
         let read = raw_read::RawRead {
             rows: scan_rows_read.unwrap_or(input.rows),
-            rows_per_ms,
+            // Rows kept behind a filter arrive at its share of the rate.
+            rows_per_ms: input_raw_rows_per_ms.or(rows_per_ms),
             per_second,
             series: sources.first().and_then(|source| series_used(source)),
             label_columns: raw_read::label_columns(schema),
@@ -3075,7 +3081,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             .map(|ms| ms.saturating_add(data_plane_execution.extra_raw_data_retention_ms));
         raw_retained_rows
             .and(raw_rows_back_exact(kept_ms))
-            .map(|rows| rows * bytes_per_row)
+            .map(|rows| rows * share_kept * bytes_per_row)
     };
     if materialized_bytes > 0 {
         let exact_bytes = match raw_rows_materialized_at_ingestion {
@@ -3085,8 +3091,10 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         match medium {
             StorageMedium::Memory => {
                 average_memory_bytes = exact_bytes.unwrap_or(materialized_bytes as f64);
-                peak_memory_bytes =
-                    exact_bytes.map_or(materialized_bytes, |bytes| bytes.ceil() as u64);
+                peak_memory_bytes = match exact_bytes {
+                    Some(bytes) if reading_kept_rows_is_priced => bytes.ceil() as u64,
+                    _ => materialized_bytes,
+                };
             }
             StorageMedium::Disk => {
                 disk_bytes = decoded_to_stored_bytes(materialized_bytes);
