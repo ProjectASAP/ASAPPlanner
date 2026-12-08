@@ -547,6 +547,22 @@ pub(crate) fn execution_quantities(
         .ok()?;
         Some(usage.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema))
     };
+    // What query-time `Scan` `u` outputs when one run reads `read_ms` back.
+    let scan_output_reading = |u: PhysicalCandidateId, read_ms: Option<u64>| {
+        let usage = cost_node(
+            physical,
+            u,
+            &nodes[u.0],
+            baseline[u.0].as_ref()?,
+            1.0,
+            read_ms,
+            None,
+            data,
+            cost_inputs,
+        )
+        .ok()?;
+        Some(usage.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema))
+    };
     // `v`'s baseline inputs, each cover among them as it runs at
     // `evaluation_grid` (the largest of its candidates', as the baseline).
     let inputs_at = |v: PhysicalCandidateId, evaluation_grid: Option<EvaluationGrid>| {
@@ -835,7 +851,16 @@ pub(crate) fn execution_quantities(
             let evaluation_grid = context_grid(selectable.executions()[consumer].context);
             let mut inputs = inputs_at(c, evaluation_grid)?;
             if !reads_one_batch_of(physical, &nodes, c, u) {
+                // A scan that is not materialized outputs what this consumer,
+                // its one reader, reads, not the most any consumer may read.
+                let scan_output = match scan_read_ms {
+                    Some(read_ms) if nodes[u.0].lifetime == Lifetime::None => {
+                        scan_output_reading(u, *read_ms)
+                    }
+                    _ => None,
+                };
                 inputs[e.input_index_of_consumer] = cover_output_at(u, evaluation_grid)
+                    .or(scan_output)
                     .unwrap_or_else(|| {
                         produced.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema)
                     });
