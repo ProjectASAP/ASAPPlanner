@@ -49,9 +49,8 @@ use crate::cost::{execution_costs, execution_quantities, Quantity};
 use crate::milp::model::cluster::{
     solve_cluster_selection, ClusterInputs, ClusterSelectionError, FeasiblePlan,
 };
-use crate::milp::model::latency_bounds::{
-    any_latency_bound, solve_within_latency_targets, LatencyBoundInputs, LatencySelectionError,
-};
+use crate::milp::model::latency_bounds::{any_latency_bound, LatencyBoundInputs};
+use crate::milp::model::latency_search::{solve_within_latency_targets, LatencySelectionError};
 use crate::milp::model::{
     solve_selection, solve_selection_for, SelectionInputs, SelectionMilpError,
 };
@@ -62,8 +61,8 @@ use crate::selectable::{Execution, QueryId, SelectableExecutions};
 pub use milp::model::cluster::{ClusterLimit, ClusterLimitShortfall};
 
 pub use report::{
-    large_peak_memory_warning, AcceptedAccuracy, ErrorSelectingPlan, OptimalityGap, RejectionCause,
-    Selection,
+    large_peak_memory_warning, AcceptedAccuracy, ErrorSelectingPlan, LatencyStageSolves,
+    OptimalityGap, RejectionCause, Selection, MOST_SOLVES_PER_STAGE,
 };
 
 /// Stage 3, plan selection: select one plan among `physical`'s candidates
@@ -264,6 +263,7 @@ pub fn select_plan(
     // below against `plan_cost`.
     #[cfg_attr(not(debug_assertions), allow(unused))]
     let mut values_under_targets = None;
+    let mut latency_search_solves = Vec::new();
     let (
         solved,
         mean_latency_ms,
@@ -317,6 +317,9 @@ pub fn select_plan(
                     data,
                     cost_inputs,
                 ),
+                LatencySelectionError::NotSettled { stage, why } => {
+                    ErrorSelectingPlan::LatencySearchNotSettled { stage, why }
+                }
                 LatencySelectionError::NoFreeCore => no_plan_on_the_cores(
                     RejectionCause::LatencyBoundExceeded,
                     "no plan leaves a core for a group with a latency bound",
@@ -325,6 +328,7 @@ pub fn select_plan(
                 ),
             })?;
             values_under_targets = Some(selected.values);
+            latency_search_solves = selected.solves_per_stage;
             (selected.solved, None, None, selected.pruned, None, None)
         }
         Some(limits) => {
@@ -510,6 +514,7 @@ pub fn select_plan(
         milp_construction_ms: solved.construction_ms,
         milp_solve_ms: solved.solve_ms,
         milp_solve_count: solved.solve_count,
+        latency_search_solves,
         selected_plan_mean_latency_ms: mean_latency_ms,
         selected_plan_latency_ms_per_query: latency_ms_per_query,
         milp_root_lp_mean_latency_ms: root_lp,

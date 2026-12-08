@@ -192,6 +192,9 @@ pub struct Selection {
     /// HiGHS's default feasibility tolerances (1e-7) missed an accuracy
     /// target when checked exactly and was solved again at 1e-10.
     pub milp_solve_count: usize,
+    /// Under cost model 1 with latency targets, the solves of each stage of
+    /// the search; empty otherwise.
+    pub latency_search_solves: Vec<LatencyStageSolves>,
     /// Under cost model 3's `lowest_mean_latency`, the selected plan's
     /// frequency-weighted mean query latency in ms; `None` otherwise.
     pub selected_plan_mean_latency_ms: Option<f64>,
@@ -236,6 +239,21 @@ pub struct OptimalityGap {
     pub relative_gap: f64,
 }
 
+/// The solves one stage of the search under latency targets took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct LatencyStageSolves {
+    /// What the stage finds, such as `least latency of a target`.
+    pub stage: &'static str,
+    /// In all its runs: a target's least latency is one run per target.
+    pub solves: usize,
+    /// The most in one run. Past [`MOST_SOLVES_PER_STAGE`] planning fails.
+    pub most_in_one_run: usize,
+}
+
+/// The most solves of one run of a stage of the search under latency
+/// targets: past it, planning fails with an error that names the stage.
+pub const MOST_SOLVES_PER_STAGE: usize = 200;
+
 /// Why Stage 3 selected no plan.
 #[derive(Debug, Error)]
 pub enum ErrorSelectingPlan {
@@ -262,6 +280,11 @@ pub enum ErrorSelectingPlan {
     /// The memo search's MILP solver failed.
     #[error("MILP solver: {0}")]
     Solver(String),
+    /// A stage of the search under latency targets did not settle: more than
+    /// [`MOST_SOLVES_PER_STAGE`] solves, or the solver contradicts a plan
+    /// known to be accepted. No plan is returned rather than one not checked.
+    #[error("latency targets: the stage \"{stage}\" did not settle: {why}")]
+    LatencySearchNotSettled { stage: &'static str, why: String },
     /// Query `query`'s accuracy target is below the solver's precision:
     /// the MILP's selection misses it when checked exactly, so no plan is
     /// returned rather than one that may not meet the target. Example: a
