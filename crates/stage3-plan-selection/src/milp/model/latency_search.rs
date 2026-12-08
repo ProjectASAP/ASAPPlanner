@@ -16,11 +16,11 @@
 //!   conflict, the least excess is found next, and a kept plan without one
 //!   says they do not.
 //!
-//! The solver can lose the optimum, so the least cost is solved for in two ways
-//! ([`LatencyModel::without_aggregator`]) and the better plan taken.
+//! The solver can lose the optimum or fail, so the least cost is solved for in two
+//! ways, and "no plan" counts only when two solves say so (`Aggregator`).
 //!
 //! A solve that contradicts a kept plan or a cut is repeated once at a tighter
-//! tolerance; a second contradiction, or more than
+//! integer tolerance; a second contradiction, or more than
 //! [`MOST_SOLVES_PER_STAGE`] solves, is an error that names the stage.
 
 use std::collections::BTreeSet;
@@ -39,15 +39,9 @@ use super::{
     solve_selection, solve_selection_for, SelectionInputs, SelectionMilpError, SolvedSelection,
 };
 
-/// How far from a whole number a solve leaves an integer column. At HiGHS's
-/// default of 1e-6 a least excess came out as 9.8e-4 where 1.2e-4 is possible,
-/// and as 0 with columns 4e-8 off; at 1e-7 still as 0 in some solves. From 1e-8
-/// on it is right.
-const INTEGER_TOLERANCE: f64 = 1e-8;
-
-/// [`INTEGER_TOLERANCE`] of the second try, when a solve contradicts a plan
-/// that is known.
-const INTEGER_TOLERANCE_OF_RETRY: f64 = 1e-9;
+/// The largest best known sum of excesses that limits the next solve for a least
+/// one: above, the limit would be as badly scaled as what it leaves out.
+const MOST_LIMITING_EXCESS: f64 = 1e6;
 
 /// Half of how far above its least a target's value, or a sum of excesses,
 /// may be, relative ([`LEAST_LATENCY_TOLERANCE`]). One half is how exactly
@@ -113,10 +107,8 @@ struct Run {
     excluded: Vec<bool>,
     /// The cuts of plans the stage accepts, or whose sums it does not.
     cuts: Vec<Cut>,
-    /// [`LatencyModel::integer_tolerance`].
-    integer_tolerance: f64,
-    /// The least cost is found and solved for once more, the other way.
-    checks_cost: bool,
+    /// [`LatencyModel::repeats`].
+    repeats: bool,
     solves: usize,
 }
 
@@ -125,8 +117,7 @@ impl Run {
         Self {
             excluded,
             cuts: Vec::new(),
-            integer_tolerance: INTEGER_TOLERANCE,
-            checks_cost: false,
+            repeats: false,
             solves: 0,
         }
     }
@@ -371,20 +362,19 @@ impl<'a> Search<'a> {
             let start = best.filter(|best| !cut_off.contains(best));
             let (solved, least) = match self.solve_once(stage, &run, start) {
                 Ok(solved) => solved,
-                Err(SelectionMilpError::Infeasible) if run.checks_cost => return Ok(best),
                 Err(SelectionMilpError::Infeasible) => {
                     // Every plan is cut off or refused. A kept one that is
                     // accepted and not cut off says otherwise.
                     match best.is_some_and(|best| !cut_off.contains(&best)) {
                         false => return Ok(best),
-                        true if run.integer_tolerance < INTEGER_TOLERANCE => {
+                        true if run.repeats => {
                             return Err(LatencySelectionError::NotSettled {
                                 stage: stage.name,
                                 why: "the solver found no plan where one is known".into(),
                             })
                         }
                         true => {
-                            run.integer_tolerance = INTEGER_TOLERANCE_OF_RETRY;
+                            run.repeats = true;
                             continue;
                         }
                     }
@@ -395,24 +385,19 @@ impl<'a> Search<'a> {
             let broken = self.broken(stage, plan);
             if broken.is_empty() && matches!(stage.optimum, Optimum::Cost) {
                 if least.is_some() {
-                    // Without limits it only gives the next stages a plan.
-                    if run.checks_cost || stage.limits.is_empty() {
-                        return Ok(self.best(stage));
-                    }
-                    run.checks_cost = true;
-                    continue;
+                    return Ok(self.best(stage));
                 }
                 // Some plan to start from; its cost is not the least yet.
                 continue;
             }
             if cut_off.contains(&plan) {
-                if run.integer_tolerance < INTEGER_TOLERANCE {
+                if run.repeats {
                     return Err(LatencySelectionError::NotSettled {
                         stage: stage.name,
                         why: "the solver returned a plan that is cut off".into(),
                     });
                 }
-                run.integer_tolerance = INTEGER_TOLERANCE_OF_RETRY;
+                run.repeats = true;
                 continue;
             }
             cut_off.insert(plan);
@@ -600,6 +585,29 @@ impl<'a> Search<'a> {
         Ok((solved, least))
     }
 
+    /// The most each sum of excesses may be in a solve of `stage` towards `goal`:
+    /// the sum minimized no more than the best known plan has. That leaves out
+    /// the reads far over a limit, whose rows, scaled by it, would have
+    /// coefficients in the millions: an integer column a little off a whole
+    /// number then hides a real excess.
+    ///
+    /// Example: a limit of 0.0015 ms beside reads of 45 s.
+    fn most_excess(&self, stage: &Stage<'_>, goal: Goal) -> (Option<f64>, Option<f64>) {
+        let mut most = stage.most_excess;
+        if let Goal::LeastExcess(class) = goal {
+            let known = self.best(stage).map(|best| self.score(stage, best));
+            if let Some(known) = known.filter(|&known| known <= MOST_LIMITING_EXCESS) {
+                let of_class = match class {
+                    Excess::Meetable => &mut most.0,
+                    Excess::Unmeetable => &mut most.1,
+                };
+                let known = known + 3.0 * MARGIN * (1.0 + known);
+                *of_class = Some(of_class.map_or(known, |most| most.min(known)));
+            }
+        }
+        most
+    }
+
     /// One solve towards `goal` with the rows of `held` and of `rounds`, and
     /// every cut that holds under the limits of `stage`.
     fn solve_goal(
@@ -644,11 +652,10 @@ impl<'a> Search<'a> {
                 least_ms: &self.least_ms,
                 limits: held,
                 rounds: &rounds,
-                most_excess: stage.most_excess,
+                most_excess: self.most_excess(stage, goal),
                 cuts: &cuts,
                 goal,
-                integer_tolerance: run.integer_tolerance,
-                checks_cost: run.checks_cost,
+                repeats: run.repeats,
             }),
         )?;
         if matches!(goal, Goal::Completion) {

@@ -2398,8 +2398,13 @@ impl ThreeQueries {
 /// 9. The same for the least cost: 168.69 cost/s, where 168.17 is as close to
 ///    the targets.
 /// 10. The solver failed with an error of its own, and planning with it.
-/// 11. The least excess came out as 9.8e-4 where 1.2e-4 is possible: the solver
-///     left integer columns up to its default tolerance off a whole number.
+/// 11. The least excess came out as 9.8e-4 where 1.2e-4 is possible. Rows are
+///     scaled by their limit, so a tiny limit beside a long read gives
+///     coefficients in the millions, and an integer column 1e-7 off a whole
+///     number hid the excess.
+/// 12. The same with limits of microseconds beside reads of seconds: 7.6e-3 and
+///     3.8e-3.
+/// 13. The solver failed in a solve that already ran without its aggregator.
 #[tokio::test]
 async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
     let cases = [
@@ -2639,6 +2644,50 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             dependencies: Vec::new(),
         },
+        ThreeQueries {
+            range_minutes: [7, 20, 5],
+            offset_minutes: [0, 0, 0],
+            read_ns: 60179.286737464725,
+            shift_ns: 1.117768975670499,
+            scan_ns: 1.2456588409001301,
+            fold_ns: 23.65764362060432,
+            state_and_merge_ns: [
+                (1266350.3668336377, 0.0034077926669294776),
+                (2642964.3527488858, 0.002796183355304561),
+                (2490188.2029031557, 0.0030753658393446884),
+            ],
+            interval_ms: [60000, 120000, 120000],
+            cpu_cores: 2,
+            max_latency_ms: [None, None, Some(72224.10379697503)],
+            groups: vec![
+                (vec![0, 1, 2], 47191.50451330407),
+                (vec![0, 1], 149686.9921886802),
+                (vec![2], 0.0034155358029918574),
+            ],
+            dependencies: vec![(0, 1)],
+        },
+        ThreeQueries {
+            range_minutes: [20, 5, 5],
+            offset_minutes: [10, 10, 60],
+            read_ns: 5668.734461640966,
+            shift_ns: 0.23551028204122132,
+            scan_ns: 0.08189556564240935,
+            fold_ns: 70.77639145128933,
+            state_and_merge_ns: [
+                (15115.883142807226, 0.07880292671177058),
+                (9936.123167820699, 0.08349570393957545),
+                (15608.262589828495, 0.08475682835586217),
+            ],
+            interval_ms: [60000, 60000, 120000],
+            cpu_cores: 2,
+            max_latency_ms: [None, None, None],
+            groups: vec![
+                (vec![0, 1, 2], 17871.20937185602),
+                (vec![0, 1], 0.005208081486379685),
+                (vec![0], 0.00434058417625052),
+            ],
+            dependencies: vec![],
+        },
     ];
     let mut breaches = Vec::new();
     for (case, queries) in cases.iter().enumerate() {
@@ -2691,7 +2740,7 @@ async fn r3_a_limit_missed_by_little_is_seen() {
 }
 
 /// Z. Random [`ThreeQueries`]: two or three ranges of one metric, some an offset
-/// back, random costs (latencies from microseconds to seconds), clocks, cores,
+/// back, random costs (latencies from microseconds to minutes), clocks, cores,
 /// dependencies and targets on queries and groups, each target 3 % to 1e-7 from
 /// some plan's latency. Enumeration of every plan finds no [`breach`]. A longer
 /// run: `CM1_RANDOM_CASES` and `CM1_RANDOM_SEED`.
@@ -2711,7 +2760,13 @@ async fn z_random_workloads_match_the_oracle() {
     let (mut checked, mut breaches) = (0, Vec::new());
     for case in 0..setting("CM1_RANDOM_CASES", 8) {
         let state_ns = 10f64.powf(3.0 + 4.0 * uniform());
-        let merge_ns = 10f64.powf(-1.0 + 4.2 * uniform());
+        // Half of them with reads of seconds to minutes beside merges of
+        // microseconds, so that a tiny limit meets a long read.
+        let wide = uniform() < 0.5;
+        let merge_ns = match wide {
+            true => 10f64.powf(-3.0 + 2.0 * uniform()),
+            false => 10f64.powf(-1.0 + 4.2 * uniform()),
+        };
         // At least two ranges of the metric.
         let range_minutes = loop {
             let ranges = [(); 3].map(|()| [4, 5, 7, 20][(uniform() * 4.0) as usize]);
@@ -2722,7 +2777,10 @@ async fn z_random_workloads_match_the_oracle() {
         let mut queries = ThreeQueries {
             range_minutes,
             offset_minutes: [(); 3].map(|()| [0, 0, 10, 60][(uniform() * 4.0) as usize]),
-            read_ns: 10f64.powf(-1.0 + 4.0 * uniform()),
+            read_ns: match wide {
+                true => 10f64.powf(3.5 + 2.5 * uniform()),
+                false => 10f64.powf(-1.0 + 4.0 * uniform()),
+            },
             shift_ns: 10f64.powf(-1.0 + 3.0 * uniform()),
             scan_ns: 10f64.powf(-2.0 + 6.0 * uniform()),
             fold_ns: 100.0 * uniform(),
@@ -2732,7 +2790,10 @@ async fn z_random_workloads_match_the_oracle() {
                     merge_ns * (0.8 + 0.4 * uniform()),
                 )
             }),
-            interval_ms: [(); 3].map(|()| if uniform() < 0.5 { 10_000 } else { 20_000 }),
+            interval_ms: [(); 3].map(|()| {
+                let shortest = if wide { 60_000 } else { 10_000 };
+                shortest * if uniform() < 0.5 { 1 } else { 2 }
+            }),
             cpu_cores: 1 + (uniform() * 4.0) as u32,
             max_latency_ms: [None; 3],
             groups: Vec::new(),
