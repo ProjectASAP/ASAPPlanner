@@ -75,6 +75,33 @@ pub struct MeasuredOperationCosts {
     /// syncs), not CPU. Default none.
     #[serde(skip_serializing_if = "RefreshIoWait::is_none")]
     pub refresh_io_wait: RefreshIoWait,
+    /// The operators whose query-time work the data plane splits over
+    /// threads, with how much sooner it finishes; each operator at most
+    /// once. Default none: an operator's work takes its CPU time.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub query_time_speedups: Vec<QueryTimeSpeedup>,
+}
+
+impl MeasuredOperationCosts {
+    /// How many times sooner than its CPU time `operator`'s query-time work
+    /// finishes; 1 when not listed.
+    pub fn query_time_speedup(&self, operator: OperatorKind) -> f64 {
+        self.query_time_speedups
+            .iter()
+            .find(|speedup| speedup.operator == operator)
+            .map_or(1.0, |speedup| speedup.speedup)
+    }
+}
+
+/// `operator`'s query-time work finishes `speedup` times sooner than its
+/// CPU time, split over threads: its latency is divided, its CPU and cost
+/// are not. JSON: `{"operator": "Aggregate", "speedup": 4.0}`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryTimeSpeedup {
+    pub operator: OperatorKind,
+    /// At least 1, measured (wall time on one thread over wall time split).
+    pub speedup: f64,
 }
 
 /// Wall time a refresh waits on I/O, beside its CPU
@@ -520,6 +547,17 @@ pub(crate) fn validate(
         return Err(AnalyticalCostError::MeasuredCostsWithoutCpuSpeed(
             ms_per_cpu_op,
         ));
+    }
+    for (position, entry) in table.query_time_speedups.iter().enumerate() {
+        let listed_before = table.query_time_speedups[..position]
+            .iter()
+            .any(|earlier| earlier.operator == entry.operator);
+        if !(entry.speedup.is_finite() && entry.speedup >= 1.0) || listed_before {
+            return Err(AnalyticalCostError::InvalidCalibration(
+                "measured_operation_costs.query_time_speedups",
+                entry.speedup,
+            ));
+        }
     }
     let check = |name, value: f64| match value.is_finite() && value >= 0.0 {
         true => Ok(()),

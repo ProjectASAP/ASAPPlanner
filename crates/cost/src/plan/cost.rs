@@ -103,7 +103,8 @@ pub struct QueryLatency {
     /// when it reads no view.
     pub precompute_execution_ms: f64,
     /// The request's query-time work, each node it reaches once, plus the
-    /// fixed cost per request and per step.
+    /// fixed cost per request and per step; at least the deployment's
+    /// `DataPlaneExecution::request_latency_floor_ms`.
     pub query_execution_ms: f64,
     /// Its evaluations per second (a range request's steps each count),
     /// its weight in the mean latency.
@@ -568,7 +569,14 @@ pub fn plan_cost(
     );
     // A query-time reader's time reading windows from disk, per run: in the
     // work each query's latency counts per run of its steps (not its CPU).
-    let mut latency_work_ms = work_ms.clone();
+    // An operator split over threads takes less time than its CPU.
+    let mut latency_work_ms: HashMap<PhysicalASAPNodeId, f64> = work_ms
+        .iter()
+        .map(|(&id, &ms)| {
+            let table = &settings.measured_operation_costs;
+            (id, ms / table.query_time_speedup(per_node[&id].operator))
+        })
+        .collect();
     for (&reader, &ms) in &reads_from_disk.ms_per_run_by_reader {
         if let Some(work) = latency_work_ms.get_mut(&reader) {
             *work += ms;
@@ -576,8 +584,10 @@ pub fn plan_cost(
     }
     let mut latency = query_latencies(dag, nodes, &latency_work_ms, &groups, entries, settings)
         .map_err(|error| (first, error))?;
+    // Each request takes at least the deployment's least request latency.
+    let floor_ms = settings.data_plane_execution.request_latency_floor_ms;
     for (latency, evaluation_ms) in latency.iter_mut().zip(evaluation_ms_per_query) {
-        latency.query_execution_ms += evaluation_ms;
+        latency.query_execution_ms = (latency.query_execution_ms + evaluation_ms).max(floor_ms);
     }
 
     let execution = &settings.data_plane_execution;
@@ -1088,6 +1098,9 @@ fn steps_per_request(entry: Option<&QueryWorkloadEntry>, answer_cache: Option<An
 /// computes it (1 step without a range or an entry).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RequestFixedCost {
+    /// The request's steps: a query-time node not kept across evaluations
+    /// runs once per step, its CPU each time.
+    pub steps: f64,
     /// Rounds of the request's steps over the query threads
     /// ([`step_rounds`]): a query-time node not kept across evaluations
     /// runs once per round on the request's latency path.
@@ -1108,6 +1121,7 @@ pub fn request_fixed_cost(
     let steps = steps_per_request(entry, settings.data_plane_execution.answer_cache);
     let step_rounds = step_rounds(steps, settings.data_plane_execution.query_threads);
     RequestFixedCost {
+        steps,
         step_rounds,
         latency_ms: (table.ns_per_evaluation + table.ns_per_evaluation_step * step_rounds) * 1e-6,
         cpu_ms: (table.ns_per_evaluation + table.ns_per_evaluation_step * steps) * 1e-6,

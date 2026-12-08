@@ -33,7 +33,6 @@ use asap_cost::{
     refresh_queue, request_fixed_cost, requests_per_second, ClusterLimits, CostInputs,
 };
 use asap_types::ir::operator::Source;
-use asap_types::ir::properties::ExecutionTiming;
 use asap_types::plan::materialized_view::RefreshWindow;
 use asap_types::stages::MemoGroupId;
 use asap_types::workload::{DataWorkload, GroupLatencyBound};
@@ -41,7 +40,7 @@ use asap_types::workload::{DataWorkload, GroupLatencyBound};
 use super::super::accuracy::AccuracyRules;
 use super::super::dominance::{dominated_in_every_quantity, dominated_theta_families};
 use super::super::kept_results::{kept_result_terms, KeptResultVariables};
-use super::super::retention::resident_window_terms;
+use super::super::retention::{bounded_retention_without_cost_ms, resident_window_terms};
 use super::{
     answering_executions, column_of, objective_scale, selected_executions_and_edges,
     selection_cost_per_second, selection_cost_terms, selection_model, solution_columns,
@@ -612,8 +611,15 @@ pub(crate) fn solve_cluster_selection(
         .map(|(shape, latency)| shape.weight * latency)
         .sum::<f64>()
         / weights.max(f64::MIN_POSITIVE);
-    let (_, retention_ms) =
+    let (_, mut retention_ms) =
         selection_cost_per_second(selection, &last.selected, &last.edges, &last.answering);
+    let without_cost = bounded_retention_without_cost_ms(
+        selection,
+        last.edges.iter().copied(),
+        last.answering.iter().copied(),
+    );
+    let retains_less_than_costed = !without_cost.is_empty();
+    retention_ms.extend(without_cost);
     let solved = SolvedSelection {
         executions: last
             .selected
@@ -638,6 +644,10 @@ pub(crate) fn solve_cluster_selection(
             .map(|&(_, execution)| executions[execution])
             .collect(),
         retention_ms,
+        retains_less_than_costed,
+        execution_positions: last.selected.clone(),
+        edge_positions: last.edges.clone(),
+        answering_positions: last.answering.clone(),
         cost_per_second_without_request_overhead: 0.0,
         milp_optimum_per_second: None,
         upper_bound_per_second: None,
@@ -836,11 +846,7 @@ fn memo_group_of(inputs: &ClusterInputs<'_>, index: usize) -> MemoGroupId {
 
 /// Whether execution `index` runs at ingestion time.
 fn at_ingestion(inputs: &ClusterInputs<'_>, index: usize) -> bool {
-    let v = inputs.selection.selectable.executions()[index].candidate;
-    inputs.selection.physical.physical_candidates[v.0]
-        .physical_properties
-        .timing()
-        == ExecutionTiming::IngestionTime
+    super::at_ingestion(&inputs.selection, index)
 }
 
 /// The refresh groups of the ingestion-time executions by refresh window
@@ -908,8 +914,5 @@ fn share_at_largest_retention_or_zero(costs: &ExecutionCosts, index: usize) -> f
 /// Whether execution `index` runs once per request, not per step: kept
 /// across evaluations.
 fn once_per_request(inputs: &ClusterInputs<'_>, index: usize) -> bool {
-    let v = inputs.selection.selectable.executions()[index].candidate;
-    inputs.selection.physical.physical_candidates[v.0]
-        .physical_properties
-        .is_across_evaluations()
+    super::once_per_request(&inputs.selection, index)
 }

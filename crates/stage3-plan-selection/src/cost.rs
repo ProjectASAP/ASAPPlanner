@@ -251,8 +251,13 @@ pub(crate) fn execution_costs(
 pub(crate) enum Quantity {
     /// Cost model 1's cost per second.
     CostPerSecond,
-    /// Query-time work of one run, in ms (0 at ingestion time).
+    /// The time one run's query-time work takes, in ms (0 at ingestion
+    /// time): its CPU time over the operator's
+    /// `MeasuredOperationCosts::query_time_speedup`, plus reading from disk.
     QueryMsPerRun,
+    /// The CPU time of one run's query-time work, in ms (0 at ingestion
+    /// time).
+    QueryCpuMsPerRun,
     /// Refresh wall time per window close, in ms (0 at query time).
     RefreshWallMsPerWindow,
     /// CPU core-seconds per second.
@@ -1275,14 +1280,15 @@ fn quantity_of(
     };
     Ok(match quantity {
         Quantity::CostPerSecond => return cost_per_second(usage, cost_inputs),
-        Quantity::QueryMsPerRun => (
-            if query_time {
-                usage.work_ms_per_execution
-            } else {
-                0.0
-            },
-            0.0,
-        ),
+        Quantity::QueryMsPerRun | Quantity::QueryCpuMsPerRun if !query_time => (0.0, 0.0),
+        Quantity::QueryMsPerRun => {
+            let table = &cost_inputs.measured_operation_costs;
+            (
+                usage.work_ms_per_execution / table.query_time_speedup(usage.cost.operator),
+                0.0,
+            )
+        }
+        Quantity::QueryCpuMsPerRun => (usage.work_ms_per_execution, 0.0),
         // With the merging of the partial copies of its newest window.
         Quantity::RefreshWallMsPerWindow => {
             let refresh = &usage.cost.phase_times;

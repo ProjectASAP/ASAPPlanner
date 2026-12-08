@@ -118,6 +118,11 @@ pub enum WorkloadError {
         /// The workload's query count.
         queries: usize,
     },
+    /// Bad input: a query dependency naming a position past the workload's
+    /// queries or a query depending on itself, or dependencies forming a
+    /// cycle.
+    #[error("query dependencies: {0}")]
+    InvalidQueryDependencies(String),
     /// Bad input: `optional_query_count` is larger than the query count.
     #[error("{optional} optional queries, but the workload has {queries} queries")]
     TooManyOptionalQueries { optional: usize, queries: usize },
@@ -216,6 +221,7 @@ mod tests {
                     range_evaluation: None,
                 }]),
                 group_latency_bounds: Vec::new(),
+                query_dependencies: Vec::new(),
                 optional_query_count: 0,
             },
             data_workload: Some(DataWorkload {
@@ -262,6 +268,7 @@ mod tests {
                     },
                 )]),
                 heaviest_value_placeholders: Vec::new(),
+                expected_binding_sizes: Vec::new(),
             }),
         };
 

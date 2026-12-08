@@ -602,12 +602,19 @@ pub struct QueryWorkload {
     pub query_batch: Option<Vec<BatchEntry>>,
     /// Queries that repeat on a fixed interval.
     pub repeating_queries: Option<Vec<RepeatingEntry>>,
-    /// Bounds on the summed latency of groups of queries evaluated in one
-    /// round (a SIL intent's `GROUP (q1, q2) LATENCY <= 15ms`); empty (the
-    /// default) for none. Only cost model 3's `lowest_mean_latency`
-    /// enforces them, as it does `max_latency_ms`.
+    /// Bounds on the latency of groups of queries evaluated in one round
+    /// (a SIL intent's `GROUP (q1, q2) LATENCY <= 15ms`); empty (the
+    /// default) for none. Cost model 1 bounds a group's elapsed time by
+    /// Graham's bound (its critical path plus its work over the free
+    /// cores); cost model 3's `lowest_mean_latency` bounds the summed
+    /// latency of its queries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_latency_bounds: Vec<GroupLatencyBound>,
+    /// Queries that start only after another returns (a SIL dependent
+    /// query after the query binding its variable); empty (the default)
+    /// for none. Stage 3 reads them for a group's critical path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_dependencies: Vec<QueryDependency>,
     /// How many of the last queries ([`Self::entries`] order) are
     /// optional: planned with the others, so the plan may read the states
     /// their computations share with the others', but not answered, so the
@@ -623,18 +630,33 @@ fn is_zero(count: &usize) -> bool {
     *count == 0
 }
 
-/// `Σ_{q ∈ query_indices} L_q ≤ max_latency_ms`: the queries' latencies
-/// (each its freshness wait plus its query execution) sum to at most the
-/// bound, which bounds their elapsed time when a round runs them one after
-/// another. JSON: `{"query_indices": [0, 1], "max_latency_ms": 15.0}`.
+/// A bound on the elapsed time of a group of queries issued together at a
+/// round's tick. Cost model 1 checks Graham's bound of their schedule,
+/// `CP + W / P_eff <= max_latency_ms` (`CP` the longest chain of their
+/// query-time latencies along [`QueryWorkload::query_dependencies`], `W`
+/// their query-time work, `P_eff` the cores left by ingest and precompute);
+/// cost model 3's `lowest_mean_latency` checks the sum of their latencies
+/// (each its freshness wait plus its query execution). JSON:
+/// `{"query_indices": [0, 1], "max_latency_ms": 15.0}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupLatencyBound {
     /// The queries, as positions in [`QueryWorkload::entries`]; at least
     /// one, each at most once.
     pub query_indices: Vec<usize>,
-    /// The bound on their summed latency, in milliseconds.
+    /// The bound, in milliseconds.
     pub max_latency_ms: f64,
+}
+
+/// Query `dependent` starts only after query `upstream` returns, both as
+/// positions in [`QueryWorkload::entries`]. Example: a SIL query reading
+/// `$Y` after the query that binds `$Y`. JSON:
+/// `{"upstream": 0, "dependent": 1}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryDependency {
+    pub upstream: usize,
+    pub dependent: usize,
 }
 
 impl QueryWorkload {
@@ -708,6 +730,44 @@ impl QueryWorkload {
             if !bound.max_latency_ms.is_finite() || bound.max_latency_ms < 0.0 {
                 return Err(WorkloadError::InvalidLatency(bound.max_latency_ms));
             }
+        }
+        self.validate_query_dependencies(queries)
+    }
+
+    /// Each dependency names two different queries below `queries`, and
+    /// the dependencies form no cycle.
+    fn validate_query_dependencies(&self, queries: usize) -> Result<(), WorkloadError> {
+        let invalid = |reason: String| Err(WorkloadError::InvalidQueryDependencies(reason));
+        for d in &self.query_dependencies {
+            if d.upstream >= queries || d.dependent >= queries {
+                return invalid(format!(
+                    "{} -> {} names a position past the workload's {queries} queries",
+                    d.upstream, d.dependent
+                ));
+            }
+            if d.upstream == d.dependent {
+                return invalid(format!("query {} depends on itself", d.upstream));
+            }
+        }
+        // Kahn's algorithm: every query is removed once nothing it depends
+        // on is left, unless the dependencies hold a cycle.
+        let mut waiting_on = vec![0usize; queries];
+        for d in &self.query_dependencies {
+            waiting_on[d.dependent] += 1;
+        }
+        let mut ready: Vec<usize> = (0..queries).filter(|&q| waiting_on[q] == 0).collect();
+        let mut removed = 0;
+        while let Some(q) = ready.pop() {
+            removed += 1;
+            for d in self.query_dependencies.iter().filter(|d| d.upstream == q) {
+                waiting_on[d.dependent] -= 1;
+                if waiting_on[d.dependent] == 0 {
+                    ready.push(d.dependent);
+                }
+            }
+        }
+        if removed != queries {
+            return invalid("the dependencies form a cycle".into());
         }
         Ok(())
     }
@@ -1006,6 +1066,7 @@ mod tests {
             query_batch: None,
             repeating_queries: None,
             group_latency_bounds: Vec::new(),
+            query_dependencies: Vec::new(),
             optional_query_count: 0,
         }
     }

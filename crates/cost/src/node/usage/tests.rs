@@ -6132,8 +6132,9 @@ fn a_predicate_off_the_series_key_reads_every_row_of_the_window() {
     assert_close(work_ms, 1_116.0, 1e-9, "every series and row");
 }
 
-/// K2. Keyed by `host`, the same predicate selects 100 of the 100,000
-/// series and reads their 6,000 rows: 1.116 ms, as without the input.
+/// K2. Keyed by `host`, the store holds one series per host (10,000, K6),
+/// so the same predicate selects 10 series and reads their 6,000 rows:
+/// 6,000 x 41 + 10 x 8,700 ns = 0.333 ms.
 #[test]
 fn a_predicate_on_the_series_key_selects_series() {
     let (rows, work_ms) = keyed_scan(
@@ -6141,7 +6142,7 @@ fn a_predicate_on_the_series_key_selects_series() {
         &measured_scan_keyed(&["host"]),
     );
     assert_eq!(rows, 6_000);
-    assert_close(work_ms, 1.116, 1e-9, "100 series");
+    assert_close(work_ms, 0.333, 1e-9, "10 host series");
 }
 
 /// K3. Keyed by `user`: `user IN (10 of 100,000)` selects 10 series and
@@ -6156,6 +6157,57 @@ fn only_the_key_conjuncts_select_series() {
     );
     assert_eq!(rows, 1);
     assert_close(work_ms, 0.1116, 1e-9, "10 series");
+}
+
+/// K6. Keyed by `host` (10,000 values), the store holds 10,000 series
+/// whatever the source declares (100,000 series, one per host and user):
+/// `user IN (10 of 100,000)` selects no store series, so the scan reads all
+/// 6,000,000 rows and visits each of the 10,000 host series:
+/// 246 + 87 = 333 ms, not 246 + 870 for the declared 100,000.
+#[test]
+fn a_keyed_store_holds_one_series_per_key_value() {
+    let (rows, work_ms) = keyed_scan(
+        vec![in_list(USER, "u", 10)],
+        &measured_scan_keyed(&["host"]),
+    );
+    assert_eq!(rows, 600);
+    assert_close(work_ms, 333.0, 1e-9, "one series per host");
+}
+
+/// K7. An IN-list of 2,000 placeholder hosts expected to hold 10 costs as
+/// one of 10: 6,000 rows of 100 series, 1.116 ms, not 2,000/10,000 of them
+/// (223.2 ms). One whose placeholder has no expected size is costed at its
+/// length, and an expected size above the length changes nothing.
+#[test]
+fn an_in_list_costs_its_expected_size() {
+    let scan = auth_scan(vec![in_list(HOST, "h", 2_000)], ExecutionTiming::QueryTime);
+    let work = |placeholder: &str, values: u64| {
+        let mut data = auth_data_with_series(100_000);
+        data.expected_binding_sizes = vec![asap_types::workload::ExpectedBindingSize {
+            placeholder: asap_types::ir::scalar::ScalarValue::Utf8(placeholder.into()),
+            values,
+        }];
+        let settings = measured_scan(41.0, 8_700.0);
+        let usage = node_resource_usage_and_cost(
+            &scan,
+            &[],
+            (1, 1.0),
+            Some(600_000),
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap();
+        (
+            usage.output_facts.statistics.rows,
+            usage.work_ms_per_execution,
+        )
+    };
+    let (rows, work_ms) = work("h0", 10);
+    assert_eq!(rows, 6_000);
+    assert_close(work_ms, 1.116, 1e-9, "the expected 10");
+    assert_close(work("other", 10).1, 223.2, 1e-9, "its length");
+    assert_close(work("h0", 5_000).1, 223.2, 1e-9, "at most its length");
 }
 
 /// K4. A table the input does not list keeps today's rule (every label

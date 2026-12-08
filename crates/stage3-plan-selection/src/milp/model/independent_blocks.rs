@@ -181,12 +181,18 @@ pub(super) fn independent_blocks(milp: &Milp) -> MilpBlocks {
 
 /// How HiGHS solves each block.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub(super) struct HighsSettings {
+pub(super) struct HighsSettings<'a> {
     /// HiGHS's primal and MIP feasibility tolerance; its default when
     /// `None`.
     pub(super) feasibility_tolerance: Option<f64>,
     /// Solve the LP relaxation instead of the MILP.
     pub(super) relaxation: bool,
+    /// How far above the optimum, relative to it, a block's solve may stop;
+    /// 0 solves to the optimum.
+    pub(super) relative_gap: f64,
+    /// A solution to start from, by column ([`solution_with`]): it changes
+    /// how soon the optimum is found, not the optimum.
+    pub(super) start: Option<&'a [f64]>,
 }
 
 /// A solved [`Milp`]: every column's value and the objective.
@@ -214,7 +220,7 @@ pub(super) const MOST_BLOCK_SOLVER_THREADS: usize = 4;
 pub(super) fn solve_by_blocks(
     milp: &Milp,
     blocks: &MilpBlocks,
-    settings: HighsSettings,
+    settings: HighsSettings<'_>,
     threads: usize,
 ) -> Result<SolvedMilp, MilpSolveError> {
     // The largest blocks first, so a large block does not start last.
@@ -286,13 +292,30 @@ pub(super) fn solve_by_blocks(
     Ok(SolvedMilp { columns, objective })
 }
 
+/// A solution of `milp` with the columns of `values` at those values, the
+/// other columns the best for them; `None` without one.
+pub(super) fn solution_with(
+    milp: &Milp,
+    values: impl Iterator<Item = (usize, f64)>,
+    threads: usize,
+) -> Option<Vec<f64>> {
+    let mut fixed = milp.clone();
+    for (column, value) in values {
+        fixed.columns[column].lower = value;
+        fixed.columns[column].upper = value;
+    }
+    let blocks = independent_blocks(&fixed);
+    let solved = solve_by_blocks(&fixed, &blocks, HighsSettings::default(), threads);
+    solved.ok().map(|solved| solved.columns)
+}
+
 /// `milp` as one HiGHS problem, every column and row in one block: what
 /// the planner solved before the split, kept for tests that compare the
 /// two.
 #[cfg(test)]
 pub(super) fn solve_whole(
     milp: &Milp,
-    settings: HighsSettings,
+    settings: HighsSettings<'_>,
 ) -> Result<SolvedMilp, MilpSolveError> {
     let block = MilpBlock {
         columns: (0..milp.columns.len()).collect(),
@@ -311,7 +334,7 @@ type BlockResult = Result<(Vec<f64>, f64), MilpSolveError>;
 
 /// Solves `block` of `milp` as its own HiGHS problem: its columns and rows
 /// in their order in `milp`, at gap 0 on one thread.
-fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings) -> BlockResult {
+fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) -> BlockResult {
     let mut problem = highs::RowProblem::default();
     let mut position = std::collections::HashMap::with_capacity(block.columns.len());
     let columns: Vec<highs::Col> = block
@@ -345,7 +368,7 @@ fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings) -> Block
     let mut model = problem
         .try_optimise(highs::Sense::Minimise)
         .map_err(|status| MilpSolveError::Solver(format!("{status:?}")))?;
-    model.set_option("mip_rel_gap", 0.0);
+    model.set_option("mip_rel_gap", settings.relative_gap);
     model.set_option("mip_abs_gap", 0.0);
     model.set_option("output_flag", false);
     model.set_option("threads", 1);
@@ -355,6 +378,12 @@ fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings) -> Block
     }
     if settings.relaxation {
         model.set_option("solve_relaxation", true);
+    }
+    if let Some(start) = settings.start {
+        let values: Vec<f64> = block.columns.iter().map(|&column| start[column]).collect();
+        model
+            .try_set_solution(Some(&values), None, None, None)
+            .map_err(|status| MilpSolveError::Solver(format!("{status:?}")))?;
     }
     let solved = model
         .try_solve()

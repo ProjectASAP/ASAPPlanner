@@ -122,6 +122,26 @@ pub struct DataWorkload {
     /// `zipf_exponent_per_label`. Omitted from JSON when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub heaviest_value_placeholders: Vec<crate::ir::scalar::expr_ir::ScalarValue>,
+    /// How many values an IN-list planned before they are known is expected
+    /// to hold when it runs (default: none, each IN-list holds as many as
+    /// it lists). The IN-list itself lists as many placeholders as it may
+    /// hold at most, which bounds result sizes and accuracy; only the cost
+    /// model reads the expected size. The intent lowering adds one per SIL
+    /// binding whose expected size is below its bound. Omitted from JSON
+    /// when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_binding_sizes: Vec<ExpectedBindingSize>,
+}
+
+/// An IN-list holding `placeholder` is expected to hold `values` values
+/// when it runs. JSON: `{"placeholder": {"Utf8": "__sil_Y_0"}, "values": 4}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedBindingSize {
+    /// The first placeholder of the binding's IN-list.
+    pub placeholder: crate::ir::scalar::expr_ir::ScalarValue,
+    /// At least 1.
+    pub values: u64,
 }
 
 /// What is known about one source (a PromQL metric or a SQL table). Every
@@ -423,6 +443,21 @@ pub enum PrometheusMetricType {
 }
 
 impl DataWorkload {
+    /// How many values an IN-list of `values` is expected to hold when it
+    /// runs: the expected size of the binding one of them stands for
+    /// ([`Self::expected_binding_sizes`]), at most its length; else its
+    /// length.
+    pub fn expected_in_list_size<'v>(
+        &self,
+        values: impl ExactSizeIterator<Item = &'v crate::ir::scalar::expr_ir::ScalarValue> + Clone,
+    ) -> u64 {
+        let length = values.len() as u64;
+        self.expected_binding_sizes
+            .iter()
+            .find(|size| values.clone().any(|value| *value == size.placeholder))
+            .map_or(length, |size| size.values.clamp(1, length.max(1)))
+    }
+
     /// The facts of the source a PromQL selector over `series` reads, and
     /// that series' own type. A declared histogram family `foo` holds the
     /// series `foo_bucket`, `foo_sum` and `foo_count`; a declared summary
@@ -456,6 +491,7 @@ impl DataWorkload {
                 .map(|metric| (metric, sampled.clone()))
                 .collect(),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         }
     }
 
@@ -906,6 +942,7 @@ mod tests {
                 },
             )]),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         };
         assert!(with(10.0, Some(15_000)).validate().is_ok());
         assert!(with(0.0, None).validate().is_ok());
@@ -1000,6 +1037,7 @@ mod tests {
                 ("g_sum".to_string(), facts(Gauge)),
             ]),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         };
         let series_type = |series: &str| data.series_facts(series).map(|(_, t)| t);
         assert_eq!(series_type("h"), Some(Some(Histogram)));

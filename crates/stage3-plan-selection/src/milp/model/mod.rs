@@ -17,7 +17,7 @@
 //! a `OneEvaluation` read at most once by `None`), in
 //! [`super::upper_bound`] and [`super::dominance`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use good_lp::{constraint, variable, Constraint, Expression, ProblemVariables, Variable};
@@ -35,19 +35,22 @@ use super::exact_only::{exact_only_constraints, exact_only_variables};
 use super::graph::Components;
 use super::kept_results::{kept_result_terms, kept_results_quantity, KeptResultVariables};
 use super::retention::{
-    least_retention_ms, resident_window_terms, resident_windows_quantity, retention_constraints,
-    retention_variables, RetentionShare,
+    bounded_retention_without_cost_ms, least_retention_ms, resident_window_terms,
+    resident_windows_quantity, retention_constraints, retention_variables, RetentionShare,
 };
-use super::upper_bound::dearer_than_a_feasible_plan;
+use super::upper_bound::{dearer_than, dearer_than_a_feasible_plan};
 use crate::cost::ExecutionCosts;
 use crate::selectable::{Execution, QueryId, SelectableExecutions};
 use independent_blocks::{
-    independent_blocks, solve_by_blocks, HighsSettings, Milp, MilpSolveError,
+    independent_blocks, solution_with, solve_by_blocks, HighsSettings, Milp, MilpSolveError,
     MOST_BLOCK_SOLVER_THREADS,
 };
 
 pub(crate) mod cluster;
 mod independent_blocks;
+pub(crate) mod latency_bounds;
+
+use latency_bounds::{latency_bound_rows, LatencyModel};
 
 /// What the MILP is built over.
 #[derive(Clone, Copy)]
@@ -98,6 +101,24 @@ pub(crate) struct SelectionVariables {
     /// $a_{q,e}$: query $q$'s selected path reads execution $e$, where
     /// (X) needs it ([`exact_only_variables`]).
     read_by_query: BTreeMap<(QueryId, usize), Variable>,
+}
+
+/// Whether execution `index` runs at ingestion time.
+pub(super) fn at_ingestion(inputs: &SelectionInputs<'_>, index: usize) -> bool {
+    let v = inputs.selectable.executions()[index].candidate;
+    inputs.physical.physical_candidates[v.0]
+        .physical_properties
+        .timing()
+        == asap_types::ir::properties::ExecutionTiming::IngestionTime
+}
+
+/// Whether execution `index` runs once per request, not per step: kept
+/// across evaluations.
+pub(super) fn once_per_request(inputs: &SelectionInputs<'_>, index: usize) -> bool {
+    let v = inputs.selectable.executions()[index].candidate;
+    inputs.physical.physical_candidates[v.0]
+        .physical_properties
+        .is_across_evaluations()
 }
 
 /// $x$, $y$, $z$, $t$, $h$ and $r$ over `inputs`, added to `problem`: $x$
@@ -417,15 +438,18 @@ pub(super) struct SelectionModel {
     pub(super) selection_variable_count: usize,
 }
 
-/// [`SelectionModel`] over the executions `kept`, with (K) under `rules`.
+/// [`SelectionModel`] over the executions `kept`, with (K) under `rules`;
+/// the contexts of the queries `in_latency_rows` share no variables
+/// ([`copies_in_equivalent_contexts`]).
 pub(super) fn selection_model(
     inputs: &SelectionInputs<'_>,
     kept: &[bool],
     rules: Option<&AccuracyRules>,
     problem: &mut ProblemVariables,
+    in_latency_rows: &BTreeSet<usize>,
 ) -> SelectionModel {
     let components = Components::of(inputs);
-    let shared = copies_in_equivalent_contexts(inputs, kept, rules);
+    let shared = copies_in_equivalent_contexts(inputs, kept, rules, in_latency_rows);
     let variables = selection_variables(inputs, kept, &shared, &components, problem);
     let selection_variable_count = problem.len();
     let accuracy_rows = rules
@@ -575,6 +599,16 @@ pub(crate) struct SolvedSelection {
     /// The execution answering each of `SelectableExecutions::answering`,
     /// in its order.
     pub(crate) outputs: Vec<Execution>,
+    /// Whether some candidate is costed retaining everything but keeps only
+    /// what its selected readers read
+    /// ([`bounded_retention_without_cost_ms`]): the plan then costs at most
+    /// the optimum.
+    pub(crate) retains_less_than_costed: bool,
+    /// The same by position: in `SelectableExecutions::executions`, in
+    /// `SelectableExecutions::edges`, and per query output reference.
+    pub(crate) execution_positions: Vec<usize>,
+    pub(crate) edge_positions: Vec<usize>,
+    pub(crate) answering_positions: Vec<(QueryId, usize)>,
     /// $h_v$ in ms of each selected candidate with $h_v$: the least (R)
     /// allows for the selection.
     pub(crate) retention_ms: HashMap<PhysicalCandidateId, u64>,
@@ -707,10 +741,36 @@ pub(crate) fn solve_selection_reporting_lp_bound(
     inputs: &SelectionInputs<'_>,
     report_lp_bound: bool,
 ) -> Result<SolvedSelection, SelectionMilpError> {
+    solve_selection_for(inputs, report_lp_bound, None)
+}
+
+/// [`solve_selection_reporting_lp_bound`] with cost model 1's latency rows
+/// of `latency` ([`latency_bounds`]), when given: its excluded executions
+/// left out, and an execution left out for being dearer than a feasible
+/// plan only when that plan meets the rows (the greedy one may not, so its
+/// cost bounds nothing).
+/// A latency goal other than the cost replaces the objective.
+pub(crate) fn solve_selection_for(
+    inputs: &SelectionInputs<'_>,
+    report_lp_bound: bool,
+    latency: Option<LatencyModel<'_>>,
+) -> Result<SolvedSelection, SelectionMilpError> {
     let started = Instant::now();
     let costs = inputs.costs;
     let rules = AccuracyRules::of(inputs);
-    let (upper_bound_per_second, dearer) = dearer_than_a_feasible_plan(inputs, rules.as_ref());
+    let (upper_bound_per_second, dearer) = match latency {
+        None => dearer_than_a_feasible_plan(inputs, rules.as_ref()),
+        Some(model) => {
+            let mut excluded = model.excluded.to_vec();
+            let bound = model.feasible_cost_per_second();
+            if let Some(bound) = bound {
+                for (excluded, dearer) in excluded.iter_mut().zip(dearer_than(inputs, bound)) {
+                    *excluded |= dearer;
+                }
+            }
+            (bound, excluded)
+        }
+    };
     let kept: Vec<bool> = dearer
         .iter()
         .zip(dominated_by_lifetime_twin(inputs))
@@ -724,7 +784,13 @@ pub(crate) fn solve_selection_reporting_lp_bound(
         components,
         accuracy_rows,
         ..
-    } = selection_model(inputs, &kept, rules.as_ref(), &mut problem);
+    } = selection_model(
+        inputs,
+        &kept,
+        rules.as_ref(),
+        &mut problem,
+        &latency.map_or_else(BTreeSet::new, |model| model.queries_in_rows(inputs)),
+    );
     // The windows cached views keep resident in memory, $r_v$ and (W).
     let mut resident_rows = Vec::new();
     let resident_terms = resident_window_terms(
@@ -780,8 +846,14 @@ pub(crate) fn solve_selection_reporting_lp_bound(
         .chain(raw_data_rows.iter().map(|&(_, coefficient, _)| coefficient))
         .fold(0.0_f64, |largest, cost| largest.max(cost.abs()));
     let scale = objective_scale(largest);
+    let (latency_rows, latency_goal) = match latency {
+        Some(model) => latency_bound_rows(inputs, &model, &variables, &kept, &mut problem),
+        None => Default::default(),
+    };
+    let minimizes_cost = latency.is_none_or(|model| model.minimizes_cost());
     let constraints: Vec<Constraint> = [
         structure_constraints(inputs, &variables, &components),
+        latency_rows,
         // The objective's scale is in the raw-data rows, so $r_s$ is the
         // scaled cost and its objective coefficient is 1.
         raw_data_rows
@@ -805,6 +877,10 @@ pub(crate) fn solve_selection_reporting_lp_bound(
                 .map(|&r| Expression::from(r)),
         )
         .sum();
+    let objective = match minimizes_cost {
+        true => objective,
+        false => latency_goal,
+    };
     let variable_count = problem.len();
     let column_of = column_of(&problem);
     let constraint_count = constraints.len();
@@ -812,10 +888,30 @@ pub(crate) fn solve_selection_reporting_lp_bound(
     // variable and no row, so the optimum is the whole model's.
     let milp = Milp::of(&problem, &objective, &constraints);
     let blocks = independent_blocks(&milp);
-    let mut highs_settings = HighsSettings::default();
+    let mut highs_settings = HighsSettings {
+        relative_gap: latency.map_or(0.0, |model| model.relative_gap()),
+        ..HighsSettings::default()
+    };
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(MOST_BLOCK_SOLVER_THREADS);
+    let start = latency.and_then(|model| model.feasible).and_then(|plan| {
+        let value = |chosen: bool| f64::from(u8::from(chosen));
+        let x = variables.x.iter().enumerate().map(|(index, &x)| {
+            let chosen = plan.execution_positions.contains(&index);
+            (column_of[&x], value(chosen))
+        });
+        let y = variables.y.iter().map(|(position, &y)| {
+            let chosen = plan.edge_positions.contains(position);
+            (column_of[&y], value(chosen))
+        });
+        let z = variables.z.iter().map(|(answer, &z)| {
+            let chosen = plan.answering_positions.contains(answer);
+            (column_of[&z], value(chosen))
+        });
+        solution_with(&milp, x.chain(y).chain(z), threads)
+    });
+    highs_settings.start = start.as_deref();
     let construction_ms = started.elapsed().as_millis() as u64;
     // The LP relaxation's optimum, unscaled, when asked for: solved after
     // the MILP, on the same blocks, so the measurement cannot change the
@@ -847,7 +943,7 @@ pub(crate) fn solve_selection_reporting_lp_bound(
         solve_count += 1;
         use highs::HighsModelStatus;
         // No node or solution limit is set, so a feasible plan is an
-        // optimum.
+        // optimum, to within the relative gap.
         let columns: Vec<f64> = match solved {
             Ok(solved) => {
                 optimum_per_second = solved.objective / scale;
@@ -903,8 +999,15 @@ pub(crate) fn solve_selection_reporting_lp_bound(
         missed_at_default_tolerance = Some(query);
         highs_settings.feasibility_tolerance = Some(LEAST_HIGHS_FEASIBILITY_TOLERANCE);
     };
-    let (cost_per_second_without_request_overhead, retention_ms) =
+    let (cost_per_second_without_request_overhead, mut retention_ms) =
         selection_cost_per_second(inputs, &selected, &selected_edges, &answering);
+    let without_cost = bounded_retention_without_cost_ms(
+        inputs,
+        selected_edges.iter().copied(),
+        answering.iter().copied(),
+    );
+    let retains_less_than_costed = !without_cost.is_empty();
+    retention_ms.extend(without_cost);
     Ok(SolvedSelection {
         executions: selected.iter().map(|&index| executions[index]).collect(),
         edges: selected_edges
@@ -925,7 +1028,11 @@ pub(crate) fn solve_selection_reporting_lp_bound(
             .collect(),
         retention_ms,
         cost_per_second_without_request_overhead,
-        milp_optimum_per_second: Some(optimum_per_second),
+        retains_less_than_costed,
+        execution_positions: selected,
+        edge_positions: selected_edges,
+        answering_positions: answering,
+        milp_optimum_per_second: minimizes_cost.then_some(optimum_per_second),
         upper_bound_per_second,
         lp_bound_per_second,
         variable_count,

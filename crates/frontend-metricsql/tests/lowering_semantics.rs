@@ -29,6 +29,7 @@ fn workload(language: QueryLanguage, query: &str) -> PlanningWorkload {
             }]),
             repeating_queries: None,
             group_latency_bounds: Vec::new(),
+            query_dependencies: Vec::new(),
             optional_query_count: 0,
         },
         data_workload: Some(DataWorkload {
@@ -42,6 +43,7 @@ fn workload(language: QueryLanguage, query: &str) -> PlanningWorkload {
             )]
             .into(),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         }),
     }
 }

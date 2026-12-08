@@ -248,6 +248,20 @@ pub struct DataPlaneExecution {
     /// Threads running window-close refreshes of ingestion-time views;
     /// default 1.
     pub precompute_threads: u32,
+    /// Cores the data plane's ingest, precompute and query work share;
+    /// `None` (default): not stated. Under cost model 1 a plan's queries
+    /// get the cores its ingest and precompute work leaves
+    /// (`P_eff = cpu_cores - background`): with it, each group latency
+    /// bound holds Graham's bound of the group's schedule and each round
+    /// of a clock fits its interval; without it, a group bound holds its
+    /// critical path only and rounds are not checked.
+    pub cpu_cores: Option<u32>,
+    /// The least query-time latency of a request, in ms, whatever its
+    /// work: measured on the deployment as the latency of its cheapest
+    /// requests (dispatch, scheduling beside the other requests of a round,
+    /// returning the answer). A request's predicted query execution is
+    /// the larger of this and its work. Default 0.
+    pub request_latency_floor_ms: f64,
     /// Threads running query requests; default 1. A range request's steps
     /// split over them (`RequestFixedCost::step_rounds`): its per-step work takes
     /// ⌈steps ÷ threads⌉ rounds of latency, its CPU is unchanged. Not a
@@ -371,6 +385,8 @@ impl Default for DataPlaneExecution {
         Self {
             ingest_threads: None,
             precompute_threads: 1,
+            cpu_cores: None,
+            request_latency_floor_ms: 0.0,
             query_threads: 1,
             allowed_lateness_ms: 0,
             max_thread_utilization: 0.7,
@@ -392,8 +408,16 @@ impl DataPlaneExecution {
         *self == Self::default()
     }
 
-    /// Bad input: a thread count of 0, or a utilisation outside (0, 1].
+    /// Bad input: a thread or core count of 0, or a utilisation outside
+    /// (0, 1].
     fn validate(&self) -> Result<(), AnalyticalCostError> {
+        let floor = self.request_latency_floor_ms;
+        if !(floor.is_finite() && floor >= 0.0) {
+            return Err(AnalyticalCostError::InvalidCalibration(
+                "data_plane_execution.request_latency_floor_ms",
+                floor,
+            ));
+        }
         if let Some(bytes) = self.raw_data_bytes_per_row {
             if !(bytes.is_finite() && bytes > 0.0) {
                 return Err(AnalyticalCostError::InvalidCalibration(
@@ -412,6 +436,10 @@ impl DataPlaneExecution {
                 self.precompute_threads,
             ),
             ("data_plane_execution.query_threads", self.query_threads),
+            (
+                "data_plane_execution.cpu_cores",
+                self.cpu_cores.unwrap_or(1),
+            ),
         ] {
             if threads == 0 {
                 return Err(AnalyticalCostError::InvalidCalibration(name, 0.0));

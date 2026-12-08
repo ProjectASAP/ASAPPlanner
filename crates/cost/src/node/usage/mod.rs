@@ -1067,7 +1067,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     columns,
                     &BTreeMap::new(),
                     declared_values,
-                    &data.heaviest_value_placeholders,
+                    data,
                 )
             };
             let kept = share_over(&unchanged_columns);
@@ -1097,7 +1097,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     &producer.output_facts.unchanged_columns,
                     &input_kept_values,
                     declared_values,
-                    &data.heaviest_value_placeholders,
+                    data,
                 ));
             }
         }
@@ -1424,7 +1424,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 .map(|(estimate, terms)| {
                     charged(
                         terms.plus_terms(
-                            &filter_terms_per_row(predicates.iter().map(|p| &p.0))
+                            &filter_terms_per_row(predicates.iter().map(|p| &p.0), data)
                                 .times(read.rows as f64),
                         ),
                         estimate.peak_memory_bytes(),
@@ -1908,7 +1908,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 .map(|(estimate, terms)| {
                     if let NonASAPOp::Filter { pred, .. } = operator {
                         charged(
-                            filter_terms_per_row([&pred.0]).times(input.rows as f64),
+                            filter_terms_per_row([&pred.0], data).times(input.rows as f64),
                             estimate.peak_memory_bytes(),
                             estimate.scan_bytes(),
                         )
@@ -2509,9 +2509,23 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // The series a scan visits in one computation: each series its sources
     // declare, at query time only those its predicates on the series key
     // select (a key column kept to k of its N values keeps k/N of the
-    // series), at most one per row read; none for any other node.
+    // series), at most one per row read; none for any other node. Under a
+    // declared series key the store holds one series per distinct key
+    // value, at most the declared series.
     let series_visited = match &node.payload {
-        Payload::NonASAP(NonASAPOp::Scan { .. }) => {
+        Payload::NonASAP(NonASAPOp::Scan { source, .. }) => {
+            let key = settings
+                .series_key_columns
+                .as_ref()
+                .and_then(|keys| keys.get(source_name(source)));
+            let series = match key.and_then(|key| {
+                data.sources
+                    .get(source_name(source))
+                    .and_then(|facts| distinct_key_values(facts, key))
+            }) {
+                Some(key_values) => Some(series.map_or(key_values, |s| s.min(key_values))),
+                None => series,
+            };
             let selected_share: f64 = match (ingestion, selected_by_predicate.as_ref()) {
                 (false, Some(kept)) => kept
                     .kept_values_per_column
@@ -3470,5 +3484,23 @@ fn split(input: EdgeStatistics, partitions: u64) -> PartitionStatistics {
 }
 
 mod kept_share;
+/// The distinct values of `key`'s columns together in `facts`: a declared
+/// label set equal to `key`, else one column's declared values, else the
+/// product of each column's (at most saturating); `None` when a column
+/// declares none.
+fn distinct_key_values(
+    facts: &asap_types::workload::SourceFacts,
+    key: &std::collections::BTreeSet<String>,
+) -> Option<u64> {
+    if let Some(set) = facts.distinct_values_per_label_set.iter().find(|set| {
+        set.labels.len() == key.len() && set.labels.iter().all(|label| key.contains(label))
+    }) {
+        return Some(set.distinct_values);
+    }
+    key.iter().try_fold(1u64, |product, column| {
+        Some(product.saturating_mul(*facts.distinct_values_per_label.get(column)?))
+    })
+}
+
 #[cfg(test)]
 mod tests;
