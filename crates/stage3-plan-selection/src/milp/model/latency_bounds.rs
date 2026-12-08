@@ -1112,15 +1112,20 @@ impl PlanLatency {
 /// breakpoints and not the report's bound: a group of `targets` (each with
 /// its limit) is over its limit and more than `tolerance` (relative) over
 /// what its rows count, the value at the last breakpoint the plan reaches.
-/// It lies so far below the plan's background that a plan of the same work
-/// between the two is within half the tolerance, so a few breakpoints cover
-/// the range a solve moves in. Example: 9,000 core-ms over 56 cores, 4.4 of
-/// them busy, in a group of 2,863 ms at 0.1 %: 0.4 cores below.
+///
+/// - Limits that must hold (`hard`): the least background at which the
+///   plan's own path and work break a limit, so no plan with the same path
+///   and work that breaks it comes back, whatever its background. Example:
+///   2,500 ms and 9,000 core-ms over 56 cores within 2,670 ms: 3.1 cores.
+/// - A least value or sum: so far below the plan's background that the rows
+///   count it within half the tolerance, so a few breakpoints cover the range
+///   a solve moves in.
 fn missing_breakpoint(
     plan: &PlanLatency,
     targets: &[(LatencyTarget, f64)],
     known: &[f64],
     tolerance: f64,
+    hard: bool,
 ) -> Option<f64> {
     let cores = plan.cores?;
     let reached = known
@@ -1133,33 +1138,36 @@ fn missing_breakpoint(
     {
         return None;
     }
-    let groups = targets
-        .iter()
-        .filter_map(|&(target, limit_ms)| match target {
-            LatencyTarget::Group(group) => Some((group, limit_ms)),
-            LatencyTarget::Query(_) => None,
-        });
-    groups
-        .filter(|&(group, limit_ms)| {
-            let value = plan.value(LatencyTarget::Group(group));
-            value > limit_ms * (1.0 + TOLERANCE)
-                && value > plan.group_value(group, reached) * (1.0 + tolerance)
-        })
-        .flat_map(|(group, _)| {
-            let half = 0.5 * tolerance * plan.value(LatencyTarget::Group(group));
-            plan.group_parts[group].iter().map(move |&(_, work)| {
-                let spread = work / (cores - plan.background) - half;
-                match spread > 0.0 {
-                    true => cores - work / spread,
-                    false => f64::NEG_INFINITY,
-                }
+    // Per group counted too low, the least background at which the plan's
+    // value is `counted_ms`.
+    let backgrounds = targets.iter().filter_map(|&(target, limit_ms)| {
+        let LatencyTarget::Group(group) = target else {
+            return None;
+        };
+        let value = plan.value(target);
+        if value <= limit_ms * (1.0 + TOLERANCE)
+            || value <= plan.group_value(group, reached) * (1.0 + tolerance)
+        {
+            return None;
+        }
+        let counted_ms = match hard {
+            true => limit_ms * (1.0 + 0.5 * TOLERANCE),
+            false => value * (1.0 - 0.5 * tolerance),
+        };
+        plan.group_parts[group]
+            .iter()
+            .map(|&(path, work)| match counted_ms > path {
+                true => cores - work / (counted_ms - path),
+                false => f64::NEG_INFINITY,
             })
-        })
-        .reduce(f64::max)
-        .map(|b| {
-            let step = 0.5 * LEAST_BREAKPOINT_STEP;
-            b.clamp(reached + step, plan.background - step)
-        })
+            .reduce(f64::min)
+    });
+    let background = match hard {
+        true => backgrounds.reduce(f64::min),
+        false => backgrounds.reduce(f64::max),
+    }?;
+    let step = 0.5 * LEAST_BREAKPOINT_STEP;
+    Some(background.clamp(reached + step, plan.background - step))
 }
 
 /// What one query reads at query time: per execution (`false`) or edge
@@ -1371,10 +1379,11 @@ pub(crate) fn solve_within_latency_targets(
         if let Goal::LeastValue { target, .. } = goal {
             targets.push((target, 0.0));
         }
-        let hard = held.iter().all(|limit| limit.excess.is_none());
-        let tolerance = match goal {
-            Goal::Cost | Goal::Completion if hard => 0.5 * TOLERANCE,
-            _ => HALF_LEAST_TOLERANCE,
+        let hard = matches!(goal, Goal::Cost | Goal::Completion)
+            && held.iter().all(|limit| limit.excess.is_none());
+        let tolerance = match hard {
+            true => 0.5 * TOLERANCE,
+            false => HALF_LEAST_TOLERANCE,
         };
         loop {
             let known = breakpoints.borrow().clone();
@@ -1397,7 +1406,8 @@ pub(crate) fn solve_within_latency_targets(
             solve_ms.set(solve_ms.get() + solved.solve_ms);
             solve_count.set(solve_count.get() + solved.solve_count);
             let plan = plan_latency(selection, bounds, &readers, &rounds, &solved);
-            let Some(breakpoint) = missing_breakpoint(&plan, &targets, &known, tolerance) else {
+            let Some(breakpoint) = missing_breakpoint(&plan, &targets, &known, tolerance, hard)
+            else {
                 return Ok::<_, SelectionMilpError>((solved, plan));
             };
             let mut breakpoints = breakpoints.borrow_mut();
@@ -1741,5 +1751,37 @@ mod tests {
                 (20_000, vec![1]),
             ]
         );
+    }
+
+    /// A group of 2,500 ms of path and 9,000 core-ms over 56 cores, 4.4 of
+    /// them busy, takes 2,674.4 ms: over a limit of 2,670 ms. The breakpoint
+    /// is where the same path and work break the limit, 3.06 cores, not just
+    /// below 4.4: a plan of 4.3 busy cores breaks it too, and no further
+    /// breakpoint is needed for it. For a least value it is where the rows
+    /// count half the tolerance less.
+    #[test]
+    fn a_breakpoint_lies_where_the_plan_breaks_its_limit() {
+        let plan = |background: f64| PlanLatency {
+            query_ms: BTreeMap::new(),
+            group_parts: vec![vec![(2_500.0, 9_000.0)]],
+            cores: Some(56.0),
+            background,
+            round_work: Vec::new(),
+        };
+        let limited = [(LatencyTarget::Group(0), 2_670.0)];
+        let hard = 0.5 * TOLERANCE;
+        let b = missing_breakpoint(&plan(4.4), &limited, &[0.2], hard, true).unwrap();
+        assert!((b - (56.0 - 9_000.0 / 170.0)).abs() < 1e-3, "{b}");
+        // The rows at `b` count either plan over the limit.
+        assert!(plan(4.3).group_value(0, b) > 2_670.0);
+        // Within the limit: none.
+        assert_eq!(
+            missing_breakpoint(&plan(3.0), &limited, &[0.2], hard, true),
+            None
+        );
+        let least = [(LatencyTarget::Group(0), 0.0)];
+        let b = missing_breakpoint(&plan(4.4), &least, &[0.2], 1e-3, false).unwrap();
+        let (value, counted) = (plan(4.4).group_value(0, 4.4), plan(4.4).group_value(0, b));
+        assert!((1.0 - counted / value - 0.5e-3).abs() < 1e-6, "{b}");
     }
 }
