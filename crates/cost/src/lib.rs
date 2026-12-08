@@ -55,7 +55,7 @@ pub use plan::cost::{
     RecommendedThreads, RequestFixedCost, RoleThreads,
 };
 pub use plan::latency_targets::{
-    dependency_chains, exceeded_latency_targets, round_scenarios, ExceededLatencyTarget,
-    LatencyTarget, LATENCY_TARGET_TOLERANCE, LEAST_LATENCY_TOLERANCE,
+    dependency_chains, exceeded_latency_targets, group_latency_ms, round_scenarios,
+    ExceededLatencyTarget, LatencyLimit, LatencyTarget, LEAST_LATENCY_TOLERANCE,
 };
 pub use resources::ResourceUsage;
