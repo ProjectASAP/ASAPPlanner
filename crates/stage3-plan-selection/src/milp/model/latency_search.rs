@@ -361,13 +361,17 @@ impl<'a> Search<'a> {
                 });
             }
             run.solves += 1;
-            let start = best.filter(|best| !cut_off.contains(best));
+            // One as good as a plan cut off may be cut off with it.
+            let start = best.filter(|&best| {
+                let plan = &self.kept[best].solved;
+                !cut_off.contains(&best) && !run.cuts.iter().any(|cut| cut.cuts_off(plan))
+            });
             let (solved, least) = match self.solve_once(stage, &run, start) {
                 Ok(solved) => solved,
                 Err(SelectionMilpError::Infeasible) => {
                     // Every plan is cut off or refused. A kept one that is
                     // accepted and not cut off says otherwise.
-                    match best.is_some_and(|best| !cut_off.contains(&best)) {
+                    match start.is_some() {
                         false => return Ok(best),
                         true if run.repeats => {
                             return Err(LatencySelectionError::NotSettled {

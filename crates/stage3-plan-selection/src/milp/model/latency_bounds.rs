@@ -185,6 +185,21 @@ pub(super) struct Cut {
     pub(super) lowering: Vec<usize>,
 }
 
+impl Cut {
+    /// Whether it cuts off `plan`: the one it was made for, or another that has
+    /// all of `chosen` and none of `lowering`.
+    pub(super) fn cuts_off(&self, plan: &SolvedSelection) -> bool {
+        self.chosen.iter().all(|chosen| match chosen {
+            Chosen::Execution(index) => plan.execution_positions.contains(index),
+            Chosen::Edge(position) => plan.edge_positions.contains(position),
+            Chosen::Output(query, index) => plan.answering_positions.contains(&(*query, *index)),
+        }) && !self
+            .lowering
+            .iter()
+            .any(|index| plan.execution_positions.contains(index))
+    }
+}
+
 /// What one solve with latency rows reads: the inputs, each answered
 /// query's reach, the executions left out before the MILP, the targets'
 /// limits, the most each excess sum may be, the cuts and the goal.
