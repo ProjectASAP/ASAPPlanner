@@ -29,7 +29,7 @@
 //! is over the bound of every query that may read it is left out
 //! ([`over_every_readers_bound`]).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use good_lp::{constraint, variable, Constraint, Expression, ProblemVariables, Variable};
@@ -1276,11 +1276,13 @@ pub(crate) fn solve_within_latency_targets(
     // The plan of `target`'s least value (for a group, the next ratio below
     // `ratio`). The goal leaves the other queries' plans open, so a plan
     // breaking a round is first completed at the least cost with the value
-    // kept; only when that breaks one too do the rounds' rows join.
+    // kept; only when that breaks one too do the rounds' rows join, for the
+    // targets after it as well.
+    let rounds_of_least = RefCell::new(BTreeSet::new());
     let least_value = |target: LatencyTarget, ratio: f64| {
         let goal = Goal::LeastValue { target, ratio };
-        let mut held_rounds = BTreeSet::new();
         loop {
+            let held_rounds: BTreeSet<usize> = rounds_of_least.borrow().clone();
             let (_, plan) = solve_under(&[], &held_rounds, unbounded, goal, &none_excluded, None)?;
             let broken = broken_rounds(&plan);
             if broken.is_empty() || broken.iter().all(|round| held_rounds.contains(round)) {
@@ -1307,7 +1309,7 @@ pub(crate) fn solve_within_latency_targets(
                     }
                 }
             }
-            held_rounds.extend(broken);
+            rounds_of_least.borrow_mut().extend(broken);
         }
     };
     // The cheapest plan within `limits`, all hard; `None` without one.
@@ -1321,7 +1323,10 @@ pub(crate) fn solve_within_latency_targets(
         }
         match solve(&excluded) {
             Ok(solved) => {
+                let mut solved: SolvedSelection = solved;
                 let pruned = excluded.iter().filter(|&&excluded| excluded).count();
+                solved.solve_ms = solve_ms.get();
+                solved.solve_count = solve_count.get();
                 Ok(Some(SolvedWithinTargets { solved, pruned }))
             }
             Err(SelectionMilpError::Infeasible) => Ok(None),
@@ -1400,9 +1405,7 @@ pub(crate) fn solve_within_latency_targets(
         let within = cheapest(&relaxed, &mut |excluded| {
             solve(&relaxed, unbounded, Goal::Cost, excluded)
         })?;
-        if let Some(mut within) = within {
-            within.solved.solve_ms = solve_ms.get();
-            within.solved.solve_count = solve_count.get();
+        if let Some(within) = within {
             return Ok(within);
         }
     }

@@ -1905,6 +1905,9 @@ async fn x4_targets_no_plan_meets_keep_the_model_small() {
         (selection.milp_solve_count, selection.milp_variable_count)
     };
     let without = solved(None, None);
+    // Targets that are met take more than one solve, and all are counted.
+    let met = solved(Some(chain), None);
+    assert!((2..=4).contains(&met.0), "solves: {met:?}");
     let bounded = solved(Some(chain), Some(1.0));
     assert!(
         bounded.1 < without.1,
