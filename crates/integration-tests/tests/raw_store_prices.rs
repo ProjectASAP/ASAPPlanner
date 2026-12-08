@@ -85,16 +85,16 @@ fn series_in_slice(series: f64, rows_in_slice: f64) -> f64 {
 /// What reading and keeping raw rows costs, as the cost inputs state it.
 #[derive(Debug, Clone)]
 pub(crate) struct RawStorePrices {
-    ns_per_arriving_row: f64,
-    ns_per_row: f64,
-    ns_per_read: f64,
-    ns_per_new_row: f64,
+    pub(crate) ns_per_arriving_row: f64,
+    pub(crate) ns_per_row: f64,
+    pub(crate) ns_per_read: f64,
+    pub(crate) ns_per_new_row: f64,
     /// (series of the source, ns per distinct series and label column).
-    ns_per_new_label: Vec<(u64, f64)>,
-    speedup: f64,
-    bytes_per_row: f64,
-    bytes_per_label_column: f64,
-    extra_retention_ms: u64,
+    pub(crate) ns_per_new_label: Vec<(u64, f64)>,
+    pub(crate) speedup: f64,
+    pub(crate) bytes_per_row: f64,
+    pub(crate) bytes_per_label_column: f64,
+    pub(crate) extra_retention_ms: u64,
 }
 
 impl RawStorePrices {
