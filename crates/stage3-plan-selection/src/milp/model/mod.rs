@@ -1115,16 +1115,20 @@ pub(crate) fn solve_selection_for(
         let columns: Vec<f64> = match solved {
             Ok(solved) => {
                 optimum_per_second = solved.objective / scale;
-                // The least cost is at most that of a plan known before.
+                // The least cost is at most that of a plan known before. With
+                // latency targets the search keeps that plan, so a second miss
+                // is no error.
                 let known = upper_bound_per_second.filter(|_| minimizes_cost && exact);
                 if known.is_some_and(|known| dearer_than_known(optimum_per_second, known)) {
-                    if highs_settings.integer_tolerance.is_some() {
+                    if highs_settings.integer_tolerance.is_none() {
+                        highs_settings.integer_tolerance = Some(INTEGER_TOLERANCE_OF_REPEAT);
+                        continue;
+                    }
+                    if latency.is_none() {
                         return Err(SelectionMilpError::Solver(
                             "its least cost is above that of a known plan".into(),
                         ));
                     }
-                    highs_settings.integer_tolerance = Some(INTEGER_TOLERANCE_OF_REPEAT);
-                    continue;
                 }
                 solved.columns
             }
