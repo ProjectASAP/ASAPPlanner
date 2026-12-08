@@ -8,7 +8,7 @@
 //!   gives, for every later stage ([`Search::keep`]). A stage ends with the
 //!   best kept plan, so never with a worse one than is known.
 //! - A plan is accepted on those values only ([`LatencyLimit::accepts`],
-//!   [`Search::broken`]). The rows admit a margin more.
+//!   [`Search::broken`]). The rows are a margin off them ([`MARGIN`]).
 //! - A plan that is not accepted, or that a stage could still improve on, is
 //!   cut off ([`cut_of`]): a row of binaries it breaks by 1. A breakpoint
 //!   joins where it helps the rows count such plans better.
@@ -27,9 +27,9 @@ use asap_cost::{
 };
 
 use super::latency_bounds::{
-    answered, coinciding_clocks, cut_of, least_query_ms, over_every_readers_bound, plan_latency,
-    readers, Cut, Excess, Goal, LatencyBoundInputs, LatencyModel, LatencyValues, PlanLatency,
-    Reader, Round, TargetLimit, MARGIN,
+    answered, coinciding_clocks, cut_of, least_query_ms, most_admitted_sum,
+    over_every_readers_bound, plan_latency, readers, Cut, Excess, Goal, LatencyBoundInputs,
+    LatencyModel, LatencyValues, PlanLatency, Reader, Round, TargetLimit, MARGIN,
 };
 use crate::report::{LatencyStageSolves, MOST_SOLVES_PER_STAGE};
 
@@ -416,19 +416,20 @@ impl<'a> Search<'a> {
     ) {
         for broken in broken {
             match *broken {
-                Broken::Limit(TargetLimit { target, limit, .. }) => {
+                Broken::Limit(limit) => {
+                    let target = limit.target;
                     if !self.broken_targets.contains(&target) {
                         self.broken_targets.push(target);
                     }
                     let value = self.kept[plan].latency.value(target);
                     let cut = self.cut_for(plan, std::iter::once(target));
                     self.target_cuts.push((target, value, cut));
-                    let above_rows = limit.most_accepted_ms() + 2.0 * MARGIN * limit.ms;
+                    let above_rows = limit.most_admitted_ms() + MARGIN * limit.limit.ms;
                     self.add_breakpoint(plan, |of, at| of.value_at(target, at), above_rows);
                 }
                 Broken::Sum(class, most) => {
                     cuts_here.push(self.cut_for_sum(stage, plan, class));
-                    let above_rows = most + 2.0 * MARGIN * (1.0 + most);
+                    let above_rows = most_admitted_sum(most) + MARGIN * (1.0 + most);
                     let sum = |of: &PlanLatency, at| of.excess_at(stage.limits, class, at);
                     self.add_breakpoint(plan, sum, above_rows);
                 }
@@ -467,6 +468,7 @@ impl<'a> Search<'a> {
             target,
             limit: LatencyLimit { ms: value },
             excess: None,
+            relaxed: false,
         }];
         let completion = Stage {
             limits: &limits,
@@ -758,6 +760,7 @@ pub(super) fn solve_in_at_most(
             target,
             limit,
             excess: None,
+            relaxed: false,
         })
         .collect();
     let every_target = Stage {
@@ -812,6 +815,7 @@ pub(super) fn solve_in_at_most(
         }
         unmeetable[position] = true;
         relaxed[position].limit.ms = value * (1.0 + HALF_LEAST_TOLERANCE);
+        relaxed[position].relaxed = true;
     }
     // A plan found since may meet every target after all; and the relaxed
     // limits may be met together.

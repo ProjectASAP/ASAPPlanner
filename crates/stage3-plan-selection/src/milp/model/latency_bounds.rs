@@ -62,11 +62,17 @@ const MOST_ENUMERATED_CLOCKS: usize = 12;
 /// The least limit a target's row is scaled by, ms (a target may be 0).
 const LEAST_LIMIT_MS: f64 = 1e-6;
 
-/// How much more than an accepted value (`LatencyLimit::accepts`) the rows
-/// admit, relative to the limit. The rows only guide the search: a plan is
-/// accepted on its own values (`super::latency_search`). The margin is wider
-/// than the solver's tolerance, so an error within it refuses no plan that is
-/// accepted.
+/// How far the rows are from what is accepted (`LatencyLimit::accepts`),
+/// relative to the limit: wider than the solver's tolerance. The rows only
+/// guide the search: a plan is accepted on its own values
+/// (`super::latency_search`).
+///
+/// - A limit the workload states: the rows admit this much more, so an error
+///   within the margin refuses no plan that is accepted.
+/// - A limit the search sets itself, some way above a least value or sum: the
+///   rows admit this much less, so it refuses no plan they admit. Otherwise
+///   each of many plans of one cost that lie in between is cut off alone:
+///   one solver seed took over 20 minutes for that, not one.
 pub(super) const MARGIN: f64 = 1e-5;
 
 /// What a target's rows are scaled to: its limit is this much. The solver
@@ -104,6 +110,27 @@ pub(super) struct TargetLimit {
     /// `None`: a hard row. `Some`: the plan may be over it, the relative
     /// excess counted in this sum.
     pub(super) excess: Option<Excess>,
+    /// Whether the search set the limit, not the workload ([`MARGIN`]).
+    pub(super) relaxed: bool,
+}
+
+impl TargetLimit {
+    /// The most the rows admit for a plan with no excess, ms.
+    pub(super) fn most_admitted_ms(&self) -> f64 {
+        let ms = self.limit.ms.max(LEAST_LIMIT_MS);
+        match (self.excess, self.relaxed) {
+            // What is accepted has no excess.
+            (Some(_), _) => self.limit.most_accepted_ms().max(LEAST_LIMIT_MS),
+            (None, false) => self.limit.most_accepted_ms().max(LEAST_LIMIT_MS) + MARGIN * ms,
+            (None, true) => self.limit.ms - MARGIN * ms,
+        }
+    }
+}
+
+/// The most the rows admit for a sum of excesses of at most `most`, which the
+/// search sets ([`MARGIN`]).
+pub(super) fn most_admitted_sum(most: f64) -> f64 {
+    most - MARGIN * (1.0 + most)
 }
 
 /// Which sum a target's relative excess counts in.
@@ -943,17 +970,16 @@ pub(crate) fn latency_bound_rows(
     let (mut meetable, mut unmeetable) = (Expression::default(), Expression::default());
     for limit in model.limits {
         let limit_ms = limit.limit.ms.max(LEAST_LIMIT_MS);
-        // What is accepted has no excess.
-        let accepted = limit.limit.most_accepted_ms().max(LEAST_LIMIT_MS) / limit_ms;
+        let admitted = limit.most_admitted_ms() / limit_ms;
         let within = match limit.excess {
-            None => Expression::from(accepted + MARGIN),
+            None => Expression::from(admitted),
             Some(sum) => {
                 let excess = problem.add(variable().min(0));
                 match sum {
                     Excess::Meetable => meetable += excess,
                     Excess::Unmeetable => unmeetable += excess,
                 }
-                Expression::from(excess) + accepted
+                Expression::from(excess) + admitted
             }
         };
         let most_ms = model
@@ -968,7 +994,7 @@ pub(crate) fn latency_bound_rows(
     for (sum, most) in [(&meetable, most_meetable), (&unmeetable, most_unmeetable)] {
         if let Some(most) = most {
             rows.push(constraint!(
-                LIMIT_IN_ROWS * sum.clone() <= LIMIT_IN_ROWS * (most + MARGIN * (1.0 + most))
+                LIMIT_IN_ROWS * sum.clone() <= LIMIT_IN_ROWS * most_admitted_sum(most)
             ));
         }
     }
@@ -1600,6 +1626,36 @@ mod tests {
                 (20_000, vec![1]),
             ]
         );
+    }
+
+    /// The rows admit every value a stated limit accepts, with room for the
+    /// solver's tolerance, and no value that is refused for a limit or a sum
+    /// the search sets: a plan between the two would be cut off alone, and so
+    /// would each other plan of its cost.
+    #[test]
+    fn the_rows_lie_outside_a_stated_limit_and_inside_one_the_search_sets() {
+        let solver = 1e-6;
+        for ms in [1e-3, 1.0, 2_000.0, 1e7] {
+            let limit = LatencyLimit { ms };
+            let admitted = |relaxed: bool| {
+                TargetLimit {
+                    target: LatencyTarget::Group(0),
+                    limit,
+                    excess: None,
+                    relaxed,
+                }
+                .most_admitted_ms()
+            };
+            assert!(admitted(false) > limit.most_accepted_ms() + solver * ms);
+            assert!(limit.accepts(admitted(true) + solver * ms));
+            // The least it was set from stays well within.
+            assert!(admitted(true) > ms / (1.0 + 4e-4));
+        }
+        for sum in [0.0, 3e-3, 64.0] {
+            let most = sum + 5e-4 * (1.0 + sum);
+            assert!(most_admitted_sum(most) + solver * (1.0 + most) <= most);
+            assert!(most_admitted_sum(most) > sum);
+        }
     }
 
     /// A group of 2,500 ms of path and 9,000 core-ms over 56 cores, 4.4 of
