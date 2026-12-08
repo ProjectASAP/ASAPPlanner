@@ -2,7 +2,7 @@
 //! costs: which executions and edges its optimum selects, its retention,
 //! and the plan built from it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use asap_types::accuracy::{
     AccuracyMetric, AccuracyScope, AccuracyTarget, FailureProbabilityBound,
@@ -209,7 +209,7 @@ fn selection_inputs(
             physical.physical_candidates[execution.candidate.0].logical_candidate_id,
         )
     });
-    let retention_cost_per_retained_second: HashMap<PhysicalCandidateId, f64> = retention
+    let retention_cost_per_retained_second: BTreeMap<PhysicalCandidateId, f64> = retention
         .iter()
         .map(|&(v, per_retained_second)| (PhysicalCandidateId(v), per_retained_second))
         .collect();
@@ -257,11 +257,11 @@ fn selection_inputs(
             })
             .collect(),
         retention_cost_per_retained_second,
-        newest_output_retention_ms: HashMap::new(),
+        newest_output_retention_ms: BTreeMap::new(),
         least_retention_ms_per_execution: Vec::new(),
-        raw_data_source: HashMap::new(),
-        unbounded_raw_data_on_disk_cost_per_second: HashMap::new(),
-        short_of_source_rows: HashMap::new(),
+        raw_data_source: BTreeMap::new(),
+        unbounded_raw_data_on_disk_cost_per_second: BTreeMap::new(),
+        short_of_source_rows: BTreeMap::new(),
         ..ExecutionCosts::default()
     };
     costs.least_retention_ms_per_execution = least_retention_ms_per_execution(&selectable, &costs);
@@ -774,7 +774,7 @@ fn resident_windows_are_a_share_of_the_most_any_read_keeps() {
         })
         .collect();
     assert_eq!(costs.resident_reads.len(), 2);
-    costs.per_resident_window = HashMap::from([(PhysicalCandidateId(1), 2.0)]);
+    costs.per_resident_window = BTreeMap::from([(PhysicalCandidateId(1), 2.0)]);
     let mut problem = ProblemVariables::new();
     let y: BTreeMap<usize, Variable> = (0..selectable.edges().len())
         .map(|position| (position, problem.add(variable().binary())))
