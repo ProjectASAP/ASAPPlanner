@@ -17,7 +17,7 @@
 //! a `OneEvaluation` read at most once by `None`), in
 //! [`super::upper_bound`] and [`super::dominance`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use good_lp::{constraint, variable, Constraint, Expression, ProblemVariables, Variable};
@@ -438,15 +438,18 @@ pub(super) struct SelectionModel {
     pub(super) selection_variable_count: usize,
 }
 
-/// [`SelectionModel`] over the executions `kept`, with (K) under `rules`.
+/// [`SelectionModel`] over the executions `kept`, with (K) under `rules`;
+/// the contexts of the queries `in_latency_rows` share no variables
+/// ([`copies_in_equivalent_contexts`]).
 pub(super) fn selection_model(
     inputs: &SelectionInputs<'_>,
     kept: &[bool],
     rules: Option<&AccuracyRules>,
     problem: &mut ProblemVariables,
+    in_latency_rows: &BTreeSet<usize>,
 ) -> SelectionModel {
     let components = Components::of(inputs);
-    let shared = copies_in_equivalent_contexts(inputs, kept, rules);
+    let shared = copies_in_equivalent_contexts(inputs, kept, rules, in_latency_rows);
     let variables = selection_variables(inputs, kept, &shared, &components, problem);
     let selection_variable_count = problem.len();
     let accuracy_rows = rules
@@ -781,7 +784,13 @@ pub(crate) fn solve_selection_for(
         components,
         accuracy_rows,
         ..
-    } = selection_model(inputs, &kept, rules.as_ref(), &mut problem);
+    } = selection_model(
+        inputs,
+        &kept,
+        rules.as_ref(),
+        &mut problem,
+        &latency.map_or_else(BTreeSet::new, |model| model.queries_in_rows(inputs)),
+    );
     // The windows cached views keep resident in memory, $r_v$ and (W).
     let mut resident_rows = Vec::new();
     let resident_terms = resident_window_terms(

@@ -524,7 +524,7 @@ fn without_alternatives_no_copy_is_offered_and_equivalent_contexts_stay_shared()
         kept_query_time_results: None,
         answer_cache: None,
     };
-    let shared = copies_in_equivalent_contexts(&inputs, &[true; 8], None);
+    let shared = copies_in_equivalent_contexts(&inputs, &[true; 8], None, &BTreeSet::new());
     let copies = shared
         .original_of_execution
         .iter()
@@ -694,7 +694,7 @@ fn retention_is_a_share_of_the_longest_need() {
     };
     let mut problem = ProblemVariables::new();
     let kept = vec![true; selectable.executions().len()];
-    let model = selection_model(&inputs, &kept, None, &mut problem);
+    let model = selection_model(&inputs, &kept, None, &mut problem, &BTreeSet::new());
     let [(&v, h)] = model.variables.h.iter().collect::<Vec<_>>()[..] else {
         panic!("one h_v");
     };
@@ -1156,8 +1156,12 @@ fn contexts_whose_queries_read_different_groups_are_not_copies() {
         kept_query_time_results: None,
         answer_cache: None,
     };
-    let shared =
-        copies_in_equivalent_contexts(&inputs, &vec![true; selectable.executions().len()], None);
+    let shared = copies_in_equivalent_contexts(
+        &inputs,
+        &vec![true; selectable.executions().len()],
+        None,
+        &BTreeSet::new(),
+    );
     assert!(shared
         .original_of_execution
         .iter()
@@ -1467,7 +1471,7 @@ fn a_context_equivalent_to_another_shares_its_variables() {
             kept_query_time_results: None,
             answer_cache: None,
         };
-        copies_in_equivalent_contexts(&inputs, &kept, None)
+        copies_in_equivalent_contexts(&inputs, &kept, None, &BTreeSet::new())
     };
     let SharedVariables {
         original_of_execution,
@@ -1522,6 +1526,7 @@ fn a_context_equivalent_to_another_shares_its_variables() {
         },
         &kept,
         None,
+        &BTreeSet::new(),
     );
     assert_eq!(shared.original_of_query, vec![QueryId(0), QueryId(1)]);
     assert!(shared
@@ -1596,6 +1601,7 @@ fn contexts_whose_small_edge_costs_differ_by_rounding_are_copies() {
         },
         &vec![true; executions.len()],
         None,
+        &BTreeSet::new(),
     );
     assert_eq!(shared.original_of_query, vec![QueryId(0), QueryId(0)]);
     for (index, &original) in shared.original_of_execution.iter().enumerate() {
@@ -1865,7 +1871,7 @@ fn k_allocates_a_ratio_s_error_among_its_readouts() {
         // its copy), and only for the ratio: a readout's error is fixed.
         let kept = vec![true; selectable.executions().len()];
         let rules = AccuracyRules::of(&inputs).unwrap();
-        let shared = copies_in_equivalent_contexts(&inputs, &kept, Some(&rules));
+        let shared = copies_in_equivalent_contexts(&inputs, &kept, Some(&rules), &BTreeSet::new());
         let mut problem = ProblemVariables::new();
         let variables = selection_variables(
             &inputs,
@@ -2280,7 +2286,7 @@ fn k_counts_an_exact_input_as_never_failing() {
     };
     let kept = vec![true; selectable.executions().len()];
     let rules = AccuracyRules::of(&inputs).unwrap();
-    let shared = copies_in_equivalent_contexts(&inputs, &kept, Some(&rules));
+    let shared = copies_in_equivalent_contexts(&inputs, &kept, Some(&rules), &BTreeSet::new());
     let mut problem = ProblemVariables::new();
     let variables = selection_variables(
         &inputs,
@@ -2628,7 +2634,7 @@ fn contexts_whose_queries_bound_every_estimate_read_at_equal_delta_are_copies() 
     };
     let kept = vec![true; selectable.executions().len()];
     let rules = AccuracyRules::of(&inputs);
-    let shared = copies_in_equivalent_contexts(&inputs, &kept, rules.as_ref());
+    let shared = copies_in_equivalent_contexts(&inputs, &kept, rules.as_ref(), &BTreeSet::new());
     assert_eq!(shared.original_of_query, vec![QueryId(0), QueryId(0)]);
 }
 
@@ -2704,7 +2710,8 @@ fn contexts_whose_queries_differ_only_in_values_not_split_by_k_are_copies() {
         };
         let kept = vec![true; selectable.executions().len()];
         let rules = AccuracyRules::of(&inputs);
-        let shared = copies_in_equivalent_contexts(&inputs, &kept, rules.as_ref());
+        let shared =
+            copies_in_equivalent_contexts(&inputs, &kept, rules.as_ref(), &BTreeSet::new());
         assert_eq!(
             shared.original_of_query,
             vec![QueryId(0), QueryId(0)],

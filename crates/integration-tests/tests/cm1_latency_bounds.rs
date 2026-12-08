@@ -1740,6 +1740,62 @@ async fn x2_bad_dependencies_are_refused() {
     }
 }
 
+/// X8. Equal queries share a plan only where their latency targets allow
+/// it: the same query every 10 s without a bound and every 20 s in a group
+/// within 15 ms. An exact aggregate takes 30 ms; a summary built at query
+/// time costs 1.5 times as much and takes 11.3 ms. Only the second query
+/// needs it: 5.25 cost/s, and 6.75 were both to read it.
+#[tokio::test]
+async fn x8_equal_queries_with_different_bounds_may_differ() {
+    let mut excluded = single_level();
+    excluded.push(json!({"operator": "SummaryTumblingWindowChain"}));
+    excluded.push(json!({"operator": "Scan", "timing": "ingestion_time"}));
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: true,
+        excluded_candidates: serde_json::from_value(Value::Array(excluded)).unwrap(),
+        ..Default::default()
+    };
+    let mut table = table(0.0, 1.0, 0.0);
+    for entry in &mut table {
+        if entry["phase"] == "query_time" && entry["operator"] == "Aggregate" {
+            entry["ns_per_unit"] = json!(100.0);
+        }
+        if entry["phase"] == "query_time" && entry["operator"] == "SummaryAgg" {
+            entry["ns_per_unit"] = json!(150.0);
+        }
+    }
+    let mut settings = cost_model_1(table, json!({}));
+    settings["measured_operation_costs"]["query_time_speedups"] =
+        json!([{"operator": "SummaryAgg", "speedup": 4.0}]);
+    let plan = |q0: Option<f64>, q1: Option<f64>| {
+        let groups: Vec<Value> = [q0, q1]
+            .iter()
+            .enumerate()
+            .filter_map(|(q, &ms)| Some(json!({"query_indices": [q], "max_latency_ms": ms?})))
+            .collect();
+        let workload = workload(
+            vec![every(MAX, 10_000, None), every(MAX, 20_000, None)],
+            Value::Array(groups),
+            &[],
+            0,
+        )
+        .unwrap();
+        let (settings, capabilities) = (settings.clone(), capabilities.clone());
+        async move {
+            let selected = planned_with(&workload, &settings, &capabilities)
+                .await
+                .unwrap();
+            let cost = selected.report["cost_per_second"].as_f64().unwrap();
+            let ms = [0, 1].map(|q| selected.query_ms(q, "query_execution_ms"));
+            (cost, ms)
+        }
+    };
+    let both = plan(Some(15.0), Some(15.0)).await;
+    let one = plan(None, Some(15.0)).await;
+    assert!(one.1[1] <= 15.0 && one.1[0] > 15.0, "{one:?}");
+    assert!(one.0 < both.0, "{one:?} {both:?}");
+}
+
 /// X4. Latency targets keep the selection small: eight queries over ranges
 /// of their own, each within a bound only its chain meets, and a group over
 /// them no plan meets. Executions only one query may read add no variable
