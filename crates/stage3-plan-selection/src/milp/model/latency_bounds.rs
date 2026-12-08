@@ -312,11 +312,13 @@ impl LatencyModel<'_> {
     /// With it HiGHS 1.15 can return the plan it starts from as the optimum
     /// although that plan meets every row and the rows admit a better one: in 23
     /// of 2,456 solves for a target's least value over random workloads, and in
-    /// none without it. For the least cost either way loses the optimum, in about
-    /// one solve in 10,000.
+    /// none without it. For the least excess that also happens without it, so that
+    /// is solved for without the start too. For the least cost either way loses the
+    /// optimum, in about one solve in 10,000.
     pub(super) fn aggregator(&self) -> Aggregator {
         match self.goal {
-            Goal::LeastValue { .. } | Goal::LeastExcess(_) => Aggregator::Off,
+            Goal::LeastValue { .. } => Aggregator::Off,
+            Goal::LeastExcess(_) => Aggregator::OffWithAndWithoutStart,
             Goal::Cost => Aggregator::OnAndOff,
             Goal::Completion => Aggregator::On,
         }

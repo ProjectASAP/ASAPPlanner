@@ -194,6 +194,9 @@ pub(super) enum Aggregator {
     Off,
     /// Both, at the same time: the lower objective counts.
     OnAndOff,
+    /// Off, at the same time with the start and without: the lower objective
+    /// counts. HiGHS can return the start as the optimum either way.
+    OffWithAndWithoutStart,
 }
 
 /// The integer tolerance of a solve that repeats one HiGHS got wrong. At 1e-8
@@ -359,7 +362,8 @@ const HIGHS_PRIMAL_FEASIBILITY_TOLERANCE: f64 = 1e-7;
 /// A solved block's column values (in its column order) and objective.
 type BlockResult = Result<(Vec<f64>, f64), MilpSolveError>;
 
-/// Solves `block` of `milp`, with and without the aggregator as `settings` say.
+/// Solves `block` of `milp`, with and without the aggregator and the start as
+/// `settings` say.
 /// Further ways are tried until one finds a solution: the other way, then
 /// without the start and at [`INTEGER_TOLERANCE_OF_REPEAT`]. That there is none
 /// is the result only when two ways say so, and a failure of HiGHS only when
@@ -379,16 +383,22 @@ fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) -> B
         ..off
     };
     let solve = |settings| solve_one_way(milp, block, settings);
-    let (mut results, others) = match settings.aggregator {
-        Aggregator::On => (vec![solve(on)], vec![off, repeat]),
-        Aggregator::Off => (vec![solve(off)], vec![on, repeat]),
-        Aggregator::OnAndOff => {
-            let both = std::thread::scope(|scope| {
-                let with = scope.spawn(|| solve(on));
-                let without = solve(off);
-                vec![with.join().expect("a block solver thread"), without]
-            });
-            (both, vec![repeat])
+    let both = |first, second| {
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || solve(first));
+            let second = solve(second);
+            vec![first.join().expect("a block solver thread"), second]
+        })
+    };
+    let (mut results, others) = match (settings.aggregator, settings.start) {
+        (Aggregator::On, _) => (vec![solve(on)], vec![off, repeat]),
+        (Aggregator::OnAndOff, _) => (both(on, off), vec![repeat]),
+        (Aggregator::OffWithAndWithoutStart, Some(_)) => {
+            let without_start = HighsSettings { start: None, ..off };
+            (both(off, without_start), vec![on, repeat])
+        }
+        (Aggregator::Off | Aggregator::OffWithAndWithoutStart, _) => {
+            (vec![solve(off)], vec![on, repeat])
         }
     };
     let mut others = others.into_iter();

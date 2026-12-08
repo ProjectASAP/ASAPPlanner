@@ -54,6 +54,16 @@ fn limit_above_least_ms(found_ms: f64) -> f64 {
     found_ms * (1.0 + ALLOWED_ABOVE_LEAST_LATENCY) / (1.0 + LEAST_PRECISION)
 }
 
+/// Where the rows should count a plan of `value` that is refused: `margin` above
+/// the most they admit, or half way to it when it is nearer. With many plans that
+/// near, each would need a cut of its own.
+fn counted_above(admitted: f64, margin: f64, value: f64) -> f64 {
+    match value >= admitted + margin {
+        true => admitted + margin,
+        false => 0.5 * (admitted + value),
+    }
+}
+
 /// Why no plan is selected under latency targets.
 pub(crate) enum LatencySelectionError {
     /// No plan without the latency rows either, or a solver failure.
@@ -439,13 +449,16 @@ impl<'a> Search<'a> {
                     let value = self.kept[plan].latency.value(target);
                     let cut = self.cut_for(plan, std::iter::once(target));
                     self.target_cuts.push((target, value, cut));
-                    let above_rows = limit.most_admitted_ms() + MARGIN * limit.limit.ms;
+                    let above_rows =
+                        counted_above(limit.most_admitted_ms(), MARGIN * limit.limit.ms, value);
                     self.add_breakpoint(plan, |of, at| of.value_at(target, at), above_rows);
                 }
                 Broken::Sum(class, most) => {
                     run.cuts.push(self.cut_for_sum(stage, plan, class));
-                    let above_rows = most_admitted_sum(most) + MARGIN * (1.0 + most);
                     let sum = |of: &PlanLatency, at| of.excess_at(stage.limits, class, at);
+                    let value = sum(&self.kept[plan].latency, self.kept[plan].latency.background);
+                    let above_rows =
+                        counted_above(most_admitted_sum(most), MARGIN * (1.0 + most), value);
                     self.add_breakpoint(plan, sum, above_rows);
                 }
                 Broken::Round(round) => {
