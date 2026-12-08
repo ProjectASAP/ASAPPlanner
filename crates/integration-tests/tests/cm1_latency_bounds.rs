@@ -1869,6 +1869,73 @@ async fn x9_the_same_input_gives_the_same_plan() {
     }
 }
 
+/// R1. A group may hold a query with a scalar root, which no plan reads
+/// anything for: the group's bound holds the other query as alone. (Such a
+/// query is planned and not yet installed, so the plan is read off
+/// `run_planning`.)
+#[tokio::test]
+async fn r1_a_group_may_hold_a_scalar_query() {
+    let chains = |queries: &[&str], bound: f64| {
+        let entries = queries.iter().map(|q| every(q, 10_000, None)).collect();
+        let group: Vec<usize> = (0..queries.len()).collect();
+        let groups = json!([{"query_indices": group, "max_latency_ms": bound}]);
+        let workload = workload(entries, groups, &[], 0).unwrap();
+        let settings = with_cores(table(100.0, 1_000_000.0, 0.0), Some(1));
+        let settings: CostInputs = serde_json::from_value(settings).unwrap();
+        let capabilities = DeploymentCapabilities {
+            raw_data_retained: true,
+            ..Default::default()
+        };
+        let models = PlanningModels::builtin()
+            .with_cost_inputs(&settings)
+            .with_deployment_capabilities(&capabilities);
+        let entries: Vec<_> = workload.query_workload.entries().collect();
+        let data = workload.data_workload.clone().unwrap();
+        let roots = lower_promql_roots(&workload).unwrap();
+        let groups = &workload.query_workload.group_latency_bounds;
+        let search = PlanSearchSettings::default();
+        let run = run_planning(roots, &entries, groups, &data, models, search).unwrap();
+        let (plan, _) = run.selection.expect("a plan is selected");
+        let nodes = serde_json::to_value(&plan.nodes).unwrap();
+        let chains = nodes.as_array().unwrap().iter().filter(|node| {
+            !node["payload"]["ASAP"]["SummaryTumblingWindowChain"].is_null()
+                && node["output_state"]["timing"] == "ingestion_time"
+        });
+        chains.count()
+    };
+    for (bound, expected) in [(1.0, 1), (1_000.0, 0)] {
+        assert_eq!(chains(&[MAX], bound), expected, "alone within {bound} ms");
+        assert_eq!(chains(&[MAX, "42"], bound), expected, "within {bound} ms");
+    }
+}
+
+/// R7. A range request's work is every step's, however many threads run
+/// them: 61 steps of 30.3 ms are 1,848.3 core-ms. On one core the request
+/// takes 30.3 ms with 61 threads and its group 30.3 + 1,848.3 ms, as long as
+/// the work lasts; with one thread 1,848.3 + 1,848.3.
+#[tokio::test]
+async fn r7_a_range_request_s_work_is_every_step_s() {
+    for (threads, path) in [(1, 1_848.3), (4, 484.8), (61, 30.3)] {
+        let mut query = every(MAX, 60_000, None);
+        query["range_evaluation"] = json!({"step_ms": 60_000, "span_ms": 3_600_000});
+        let group = json!([{"query_indices": [0], "max_latency_ms": 1e-3}]);
+        let workload = workload(vec![query], group, &[], 0).unwrap();
+        let settings = cost_model_1(
+            table(100.0, 1_000_000.0, 0.0),
+            json!({"cpu_cores": 1, "query_threads": threads}),
+        );
+        let scan = planned_with(&workload, &settings, &forcing(&["max"], &[false]))
+            .await
+            .unwrap();
+        assert!((scan.query_ms(0, "query_execution_ms") - path).abs() < 1e-6);
+        let marked = exceeded_of(&scan);
+        assert!(
+            (marked[0].2 - path - 1_848.3).abs() < 1e-6,
+            "{threads} threads: {marked:?}"
+        );
+    }
+}
+
 /// X4. Latency targets keep the selection small: eight queries over ranges
 /// of their own, each within a bound only its chain meets, and a group over
 /// them no plan meets. Executions only one query may read add no variable
@@ -1911,6 +1978,9 @@ async fn x4_targets_no_plan_meets_keep_the_model_small() {
         (selection.milp_solve_count, selection.milp_variable_count)
     };
     let without = solved(None, None);
+    // Targets that are met take more than one solve, and all are counted.
+    let met = solved(Some(chain), None);
+    assert!((2..=4).contains(&met.0), "solves: {met:?}");
     let bounded = solved(Some(chain), Some(1.0));
     assert!(
         bounded.1 < without.1,
