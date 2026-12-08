@@ -68,7 +68,7 @@ const LEAST_LIMIT_MS: f64 = 1e-6;
 
 /// The relative tolerance on a target, the report's: a plan within it meets
 /// the target.
-const TOLERANCE: f64 = asap_cost::LATENCY_TARGET_TOLERANCE;
+const TOLERANCE: f64 = asap_cost::LatencyLimit::TOLERANCE;
 
 /// What a target's rows are scaled to: its limit is this much. The solver
 /// holds a row to 1e-6 (HiGHS's `mip_feasibility_tolerance`), so to 1e-8 of
