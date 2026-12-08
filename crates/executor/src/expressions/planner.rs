@@ -842,6 +842,10 @@ pub struct CompiledExpression {
     /// first use after deserialization; clones share them.
     #[serde(skip)]
     pattern_regexes: Arc<std::sync::OnceLock<PatternRegexes>>,
+    /// Its vectorized form ([`Self::lowered`]) at `evaluation_time_ms`,
+    /// built on first use; clones share it.
+    #[serde(skip)]
+    lowered: Arc<std::sync::OnceLock<Option<super::columnar::VectorExpr>>>,
 }
 impl CompiledExpression {
     pub(crate) fn expression(&self) -> &ScalarExpr {
@@ -868,8 +872,21 @@ impl CompiledExpression {
     pub fn at_evaluation_time(&self, context: &crate::runtime::RunContext) -> Self {
         Self {
             evaluation_time_ms: context.evaluation_time_ms(),
+            lowered: Arc::default(),
             ..self.clone()
         }
+    }
+
+    /// The operations that evaluate this expression over whole columns of
+    /// the schema it was compiled for, lowered once for all its batches (a
+    /// long `IN` list's set is built once); `None` when it has no
+    /// vectorized form.
+    pub(super) fn lowered(&self) -> Option<&super::columnar::VectorExpr> {
+        self.lowered
+            .get_or_init(|| {
+                super::columnar::lower(&self.expression, &self.schema, self.evaluation_time_ms)
+            })
+            .as_ref()
     }
 
     /// `expression` compiled over `input`. Bad input when it reads another
@@ -932,6 +949,7 @@ impl CompiledExpression {
             schema,
             output,
             evaluation_time_ms: None,
+            lowered: Arc::default(),
         })
     }
     pub(crate) fn dtype(&self) -> (DataType, bool) {

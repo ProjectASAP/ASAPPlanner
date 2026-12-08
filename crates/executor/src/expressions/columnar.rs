@@ -28,18 +28,20 @@ use crate::values::arrow_columns::{self, ColumnDepth};
 use crate::values::arrow_columns::{float64_array, text_dictionary_array};
 use crate::values::{Batch, Value};
 use crate::Error;
-use ahash::AHashMap as HashMap;
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Datum, DictionaryArray, Float64Array, Int64Array, Scalar,
     UInt32Array,
 };
+use arrow::buffer::BooleanBuffer;
 use arrow::datatypes::UInt32Type;
 use planner_types::ir::scalar::{ArithmeticOpKind, CompareOpKind, ExprSemantics, ScalarValue};
 use planner_types::ir::schema::{DataType, FieldDataType, Schema};
 use std::sync::Arc;
 
 /// An expression lowered to the operations evaluated over whole columns.
-enum VectorExpr {
+#[derive(Debug)]
+pub(super) enum VectorExpr {
     /// A batch column, shared without copying.
     Column(usize),
     /// One value for every row.
@@ -62,6 +64,135 @@ enum VectorExpr {
     IsNotNull(Box<VectorExpr>),
     /// `Int64` to `Float64`, as `i64 as f64`.
     IntToFloat(Box<VectorExpr>),
+    /// `x IN (v1, ..)` over constants of `x`'s type: one lookup per value,
+    /// however long the list. Null where the operand is null.
+    InSet(Box<VectorExpr>, ItemSet),
+}
+
+/// The constants of an `IN` list, by how a column's values compare equal.
+#[derive(Debug)]
+pub(super) enum ItemSet {
+    Text(HashSet<Box<str>>),
+    /// `Int64` values, or `Timestamp` milliseconds.
+    Integer(HashSet<i64>),
+    /// The bits of `Float64` values, `-0` as `0`; a NaN equals no value.
+    Float(HashSet<u64>),
+}
+
+/// The bits `value` is looked up by in an [`ItemSet::Float`].
+fn float_item(value: f64) -> u64 {
+    // -0 + 0 is +0.
+    (value + 0.0).to_bits()
+}
+
+impl ItemSet {
+    /// The set `x IN list` is looked up in, for `x` of type `dtype`; `None`
+    /// keeps one comparison per item: for an item that is no non-null
+    /// constant of type `dtype`, and for a list so short that comparing is
+    /// faster than hashing (measured: one text, five integers).
+    fn of(list: &[ScalarExpr], dtype: &DataType) -> Option<Self> {
+        /// The value `of_item` takes from every item; `None` if one has none.
+        fn items<'a, T, C: FromIterator<T>>(
+            list: &'a [ScalarExpr],
+            of_item: impl Fn(&'a ScalarValue) -> Option<T>,
+        ) -> Option<C> {
+            list.iter()
+                .map(|item| match item {
+                    ScalarExpr::Literal(value) => of_item(value),
+                    _ => None,
+                })
+                .collect()
+        }
+        use ScalarValue as V;
+        let compared = match dtype {
+            DataType::Int64 | DataType::Timestamp => 5,
+            _ => 1,
+        };
+        if list.len() <= compared {
+            return None;
+        }
+        match dtype {
+            DataType::Utf8 => items(list, |item| match item {
+                V::Utf8(text) => Some(text.as_str().into()),
+                _ => None,
+            })
+            .map(Self::Text),
+            DataType::Int64 => items(list, |item| match item {
+                V::Int64(value) => Some(*value),
+                _ => None,
+            })
+            .map(Self::Integer),
+            DataType::Timestamp => items(list, |item| match item {
+                V::Timestamp(ms) => Some(*ms),
+                _ => None,
+            })
+            .map(Self::Integer),
+            DataType::Float64 => items(list, |item| match item {
+                V::Float64(value) => Some(*value),
+                _ => None,
+            })
+            .map(|values: Vec<f64>| {
+                Self::Float(
+                    values
+                        .into_iter()
+                        .filter(|value| !value.is_nan())
+                        .map(float_item)
+                        .collect(),
+                )
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether each value of `column` is an item; null where it is null.
+    fn contains(&self, column: &dyn Array) -> BooleanArray {
+        let rows = column.len();
+        let found = match self {
+            Self::Text(items) => {
+                let dictionary =
+                    text_dictionary_array(column).expect("batch text columns are dictionaries");
+                let texts = dictionary
+                    .values()
+                    .as_any()
+                    .downcast_ref::<arrow::array::StringArray>()
+                    .expect("batch text columns are dictionaries over strings");
+                let keys = dictionary.keys().values();
+                // A null row's key may be any number.
+                let lookup = |key: u32| {
+                    (key as usize) < texts.len() && items.contains(texts.value(key as usize))
+                };
+                if arrow_columns::dense_dictionary(texts.len(), rows) {
+                    // Each entry looked up once, when a row first has it.
+                    let mut known: Vec<Option<bool>> = vec![None; texts.len() + 1];
+                    let out_of_range = texts.len();
+                    BooleanBuffer::collect_bool(rows, |row| {
+                        let key = keys[row];
+                        *known[(key as usize).min(out_of_range)].get_or_insert_with(|| lookup(key))
+                    })
+                } else {
+                    BooleanBuffer::collect_bool(rows, |row| lookup(keys[row]))
+                }
+            }
+            Self::Integer(items) => {
+                let values = match column.as_any().downcast_ref::<Int64Array>() {
+                    Some(array) => array.values(),
+                    None => column
+                        .as_any()
+                        .downcast_ref::<arrow::array::TimestampMillisecondArray>()
+                        .expect("integer items are looked up in Int64 and Timestamp columns")
+                        .values(),
+                };
+                BooleanBuffer::collect_bool(rows, |row| items.contains(&values[row]))
+            }
+            Self::Float(items) => {
+                let values = float64_array(column)
+                    .expect("Float64 operands are Float64 arrays")
+                    .values();
+                BooleanBuffer::collect_bool(rows, |row| items.contains(&float_item(values[row])))
+            }
+        };
+        BooleanArray::new(found, column.logical_nulls())
+    }
 }
 
 /// The result of a vectorized operation: a full column, or one value for
@@ -333,12 +464,24 @@ fn lower_scalar(
             )
         }
         // `x IN (v1, …)` is `x = v1 OR …` under Kleene logic, which is
-        // also its row semantics; `NOT IN` negates it.
+        // also its row semantics; `NOT IN` negates it. Over more than a
+        // few constants of `x`'s type it is one set lookup.
         ScalarExpr::InList {
             expr,
             list,
             negated,
         } => {
+            let (operand, dtype) = lower_scalar(expr, schema, evaluation_time_ms)?;
+            if let Some(items) = ItemSet::of(list, &dtype) {
+                let found = VectorExpr::InSet(Box::new(operand), items);
+                return Some((
+                    match negated {
+                        false => found,
+                        true => VectorExpr::Not(Box::new(found)),
+                    },
+                    DataType::Bool,
+                ));
+            }
             let any = ScalarExpr::BoolOr(
                 list.iter()
                     .map(|item| ScalarExpr::Compare {
@@ -542,6 +685,10 @@ fn evaluate_vector(expression: &VectorExpr, batch: &Batch) -> Result<Evaluated, 
             }
             .map_err(arrow_error)?;
             Evaluated::Column(Arc::new(result))
+        }
+        VectorExpr::InSet(operand, items) => {
+            let operand = evaluate_vector(operand, batch)?.into_array(rows)?;
+            Evaluated::Column(Arc::new(items.contains(operand.as_ref())))
         }
         VectorExpr::IntToFloat(operand) => match evaluate_vector(operand, batch)? {
             Evaluated::Constant(Value::Int64(v), _) => {
@@ -846,6 +993,9 @@ impl Expression {
         batch: &Batch,
         dtype: &DataType,
     ) -> Result<ArrayRef, Error> {
+        if let Expression::Planner(compiled) = self {
+            return compiled.evaluate_batch(batch);
+        }
         if let Some((vector, _)) = lower_expression(self, batch.schema()) {
             return evaluate_vector(&vector, batch)?.into_array(batch.num_rows());
         }
@@ -860,15 +1010,23 @@ impl Expression {
     }
 }
 
+/// `expression` lowered over `schema` ([`lower_scalar`]), for
+/// [`CompiledExpression::lowered`](super::CompiledExpression::lowered).
+pub(super) fn lower(
+    expression: &ScalarExpr,
+    schema: &Schema,
+    evaluation_time_ms: Option<i64>,
+) -> Option<VectorExpr> {
+    lower_scalar(expression, schema, evaluation_time_ms).map(|(vector, _)| vector)
+}
+
 impl super::CompiledExpression {
     /// The column of this expression's value for every row of `batch`,
     /// which must be in the schema it was compiled for. The same values and
     /// errors as [`Self::evaluate`] row by row.
     pub(crate) fn evaluate_batch(&self, batch: &Batch) -> Result<ArrayRef, Error> {
-        if let Some((vector, _)) =
-            lower_scalar(self.expression(), batch.schema(), self.evaluation_time_ms())
-        {
-            return evaluate_vector(&vector, batch)?.into_array(batch.num_rows());
+        if let Some(vector) = self.lowered() {
+            return evaluate_vector(vector, batch)?.into_array(batch.num_rows());
         }
         let columns = distinct(self.expression().columns_referenced());
         evaluate_per_input(batch, &columns, &self.dtype().0, |row| self.evaluate(row))
@@ -1052,6 +1210,220 @@ mod tests {
                 check(&in_list, &batch);
             }
         }
+    }
+
+    fn in_list(expr: ScalarExpr, list: Vec<ScalarExpr>, negated: bool) -> ScalarExpr {
+        ScalarExpr::InList {
+            expr: Box::new(expr),
+            list,
+            negated,
+        }
+    }
+
+    /// `x IN (v1, ..)` written as `x = v1 OR ..`, one comparison per item.
+    fn one_comparison_per_item(
+        expr: &ScalarExpr,
+        list: &[ScalarExpr],
+        negated: bool,
+    ) -> ScalarExpr {
+        let any = ScalarExpr::BoolOr(
+            list.iter()
+                .map(|item| ScalarExpr::Compare {
+                    left: Box::new(expr.clone()),
+                    op: CompareOpKind::Eq,
+                    right: Box::new(item.clone()),
+                    semantics: ExprSemantics::Sql,
+                })
+                .collect(),
+        );
+        if negated {
+            ScalarExpr::Not(Box::new(any))
+        } else {
+            any
+        }
+    }
+
+    fn column_of(expression: &Expression, batch: &Batch) -> Vec<Value> {
+        let (dtype, _) = expression.dtype(batch.schema()).unwrap();
+        arrow_columns::decode(
+            expression.evaluate_batch(batch, &dtype).unwrap().as_ref(),
+            &dtype,
+            ColumnDepth::BatchColumn,
+        )
+    }
+
+    /// `[NOT] IN` gives the row-by-row values and those of one comparison
+    /// per item, for every scalar type, for null operands and items, for
+    /// empty, duplicate and long lists, for items that read a column, and
+    /// inside `AND`, `OR` and `NOT`.
+    #[test]
+    fn an_in_list_equals_one_comparison_per_item() {
+        let batch = batch(400);
+        let lit = |value: ScalarValue| ScalarExpr::Literal(value);
+        let text = |value: &str| lit(ScalarValue::Utf8(value.into()));
+        let int = |value: i64| lit(ScalarValue::Int64(value));
+        let float = |value: f64| lit(ScalarValue::Float64(value));
+        let long = |n: i64| {
+            (0..n)
+                .map(|i| text(&format!("none{i}")))
+                .collect::<Vec<_>>()
+        };
+        let cases: Vec<(usize, Vec<ScalarExpr>)> = vec![
+            // Text, nullable (4) and not (5): one, several, duplicate, the
+            // empty text (how a missing label reads), none that matches.
+            (4, vec![text("api")]),
+            (4, vec![text("api"), text("db"), text("api"), text("api")]),
+            (4, vec![text("")]),
+            (5, vec![text(""), text("web")]),
+            (5, vec![text("API"), text("ap"), text("api ")]),
+            (4, long(300)),
+            (5, [long(300), vec![text("db")]].concat()),
+            // Empty lists: false (true negated), for a null operand too.
+            (4, vec![]),
+            (2, vec![]),
+            // Null items: a miss is null.
+            (4, vec![text("api"), lit(ScalarValue::Null)]),
+            (5, vec![lit(ScalarValue::Null)]),
+            (2, vec![int(1), lit(ScalarValue::Null)]),
+            // Int64, nullable (2) and not (3), with the extremes.
+            (
+                2,
+                vec![int(0), int(7), int(i64::MIN), int(i64::MAX), int(7)],
+            ),
+            (3, (0..500).map(int).collect()),
+            (3, (0..5).map(int).collect()),
+            (3, (0..6).map(int).collect()),
+            (
+                7,
+                (0..6).map(|ms| lit(ScalarValue::Timestamp(ms))).collect(),
+            ),
+            // Float64: -0 equals 0, NaN equals nothing, itself included.
+            (0, vec![float(0.0)]),
+            (1, vec![float(-0.0), float(f64::NAN)]),
+            (0, vec![float(f64::INFINITY), float(1.5), float(1e300)]),
+            // Timestamp and Bool.
+            (
+                7,
+                vec![
+                    lit(ScalarValue::Timestamp(1)),
+                    lit(ScalarValue::Timestamp(3)),
+                ],
+            ),
+            (6, vec![lit(ScalarValue::Boolean(true))]),
+            (
+                6,
+                vec![
+                    lit(ScalarValue::Boolean(true)),
+                    lit(ScalarValue::Boolean(false)),
+                ],
+            ),
+            // Items that are no constants.
+            (4, vec![ScalarExpr::Column(5), text("db")]),
+            (2, vec![ScalarExpr::Column(3), int(1)]),
+            // Int64 against Float64 items compares by value.
+            (2, vec![float(7.0), float(0.5)]),
+        ];
+        for (column, list) in cases {
+            for negated in [false, true] {
+                let operand = ScalarExpr::Column(column);
+                let expression = in_list(operand.clone(), list.clone(), negated);
+                let expanded = one_comparison_per_item(&operand, &list, negated);
+                let other = ScalarExpr::Compare {
+                    left: Box::new(ScalarExpr::Column(3)),
+                    op: CompareOpKind::Gt,
+                    right: Box::new(int(0)),
+                    semantics: ExprSemantics::Sql,
+                };
+                let wrap: [fn(ScalarExpr, ScalarExpr) -> ScalarExpr; 4] = [
+                    |e, _| e,
+                    |e, o| ScalarExpr::BoolAnd(vec![o, e]),
+                    |e, o| ScalarExpr::BoolOr(vec![e, o]),
+                    |e, _| ScalarExpr::Not(Box::new(e)),
+                ];
+                for wrap in wrap {
+                    let a = planner(wrap(expression.clone(), other.clone()), &batch);
+                    let b = planner(wrap(expanded.clone(), other.clone()), &batch);
+                    check(&a, &batch);
+                    for (a, b) in column_of(&a, &batch).iter().zip(column_of(&b, &batch)) {
+                        assert!(same(a, &b), "column {column} {list:?}: {a:?} vs {b:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// An `IN` list of constants lowers to one set lookup however long it
+    /// is, except the shortest, which are faster compared item by item.
+    #[test]
+    fn a_long_in_list_is_one_lookup() {
+        let batch = batch(10);
+        // A column, the longest list compared item by item, an item.
+        type Case = (usize, i64, fn(i64) -> ScalarValue);
+        let cases: [Case; 4] = [
+            (4, 1, |i| ScalarValue::Utf8(format!("v{i}"))),
+            (2, 5, ScalarValue::Int64),
+            (7, 5, ScalarValue::Timestamp),
+            (0, 1, |i| ScalarValue::Float64(i as f64)),
+        ];
+        for (column, compared, of) in cases {
+            for items in [1, compared, compared + 1, 10, 10_000] {
+                let list = (0..items).map(|i| ScalarExpr::Literal(of(i))).collect();
+                let expression = planner(in_list(ScalarExpr::Column(column), list, false), &batch);
+                let (lowered, _) = lower_expression(&expression, batch.schema()).unwrap();
+                assert_eq!(
+                    matches!(lowered, VectorExpr::InSet(..)),
+                    items > compared,
+                    "{items} items of column {column}"
+                );
+            }
+        }
+    }
+
+    /// A compiled expression is lowered once, not once per batch (so a long
+    /// list's set is built once), and again for another evaluation time.
+    #[test]
+    fn a_compiled_expression_is_lowered_once() {
+        use crate::runtime::{Limits, RunContext, Scope};
+        let batch = batch(20);
+        let compiled = CompiledExpression::compile(
+            &in_list(
+                ScalarExpr::Column(4),
+                vec![ScalarExpr::Literal(ScalarValue::Utf8("api".into()))],
+                false,
+            ),
+            batch.schema(),
+        )
+        .unwrap();
+        let first = compiled.lowered().unwrap() as *const VectorExpr;
+        compiled.evaluate_batch(&batch).unwrap();
+        compiled.clone().evaluate_batch(&batch).unwrap();
+        assert_eq!(first, compiled.lowered().unwrap() as *const VectorExpr);
+
+        let since_now = CompiledExpression::compile(
+            &ScalarExpr::Compare {
+                left: Box::new(ScalarExpr::Column(7)),
+                op: CompareOpKind::Ge,
+                right: Box::new(ScalarExpr::CurrentTimestamp),
+                semantics: ExprSemantics::Sql,
+            },
+            batch.schema(),
+        )
+        .unwrap();
+        let kept = |evaluation_time_ms: i64| {
+            let context =
+                RunContext::new(Scope::Query { evaluation_time_ms }, Limits::default()).unwrap();
+            let at = since_now.at_evaluation_time(&context);
+            let array = at.evaluate_batch(&batch).unwrap();
+            let kept = array.as_any().downcast_ref::<BooleanArray>().unwrap();
+            let expected = batch
+                .to_rows()
+                .iter()
+                .filter(|row| matches!(row[7], Value::Timestamp(t) if t >= evaluation_time_ms))
+                .count();
+            assert_eq!(kept.true_count(), expected, "at {evaluation_time_ms}");
+            expected
+        };
+        assert!(kept(1) > kept(3));
     }
 
     // `s [NOT] [I]LIKE 'pattern'` runs Arrow's kernels with the row values:
