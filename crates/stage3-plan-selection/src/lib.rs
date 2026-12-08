@@ -260,6 +260,10 @@ pub fn select_plan(
             failure_probability_bound,
         },
     };
+    // Each query's latency as cost model 1's latency rows count it, checked
+    // below against `plan_cost`.
+    #[cfg_attr(not(debug_assertions), allow(unused))]
+    let mut query_ms_under_targets = std::collections::BTreeMap::new();
     let (
         solved,
         mean_latency_ms,
@@ -318,6 +322,7 @@ pub fn select_plan(
                     }])
                 }
             })?;
+            query_ms_under_targets = selected.query_ms;
             (selected.solved, None, None, selected.pruned, None, None)
         }
         Some(limits) => {
@@ -438,6 +443,17 @@ pub fn select_plan(
                 (optimum - plan_cost).abs() <= 1e-6 * plan_cost.abs().max(1e-9)
                     || (solved.retains_less_than_costed && plan_cost < optimum),
                 "the MILP's optimum {optimum}/s is not plan_cost {plan_cost}/s of the selected plan"
+            );
+        }
+        // With a window cache the rows count the most a query may read from
+        // disk, `plan_cost` the mean.
+        for (&query, &milp_ms) in &query_ms_under_targets {
+            let plan_ms = cost.usage.latency_per_query[query].query_execution_ms;
+            let slack = 1e-6 * plan_ms.max(1.0);
+            let cached = cost_inputs.data_plane_execution.view_window_cache.is_some();
+            assert!(
+                milp_ms >= plan_ms - slack && (cached || milp_ms <= plan_ms + slack),
+                "query {query}: {milp_ms} ms in the latency rows, {plan_ms} ms in plan_cost"
             );
         }
         if let Some(milp_mean_ms) = mean_latency_ms {
