@@ -38,11 +38,11 @@ use super::retention::{
     bounded_retention_without_cost_ms, least_retention_ms, resident_window_terms,
     resident_windows_quantity, retention_constraints, retention_variables, RetentionShare,
 };
-use super::upper_bound::dearer_than_a_feasible_plan;
+use super::upper_bound::{dearer_than, dearer_than_a_feasible_plan};
 use crate::cost::ExecutionCosts;
 use crate::selectable::{Execution, QueryId, SelectableExecutions};
 use independent_blocks::{
-    independent_blocks, solve_by_blocks, HighsSettings, Milp, MilpSolveError,
+    independent_blocks, solution_with, solve_by_blocks, HighsSettings, Milp, MilpSolveError,
     MOST_BLOCK_SOLVER_THREADS,
 };
 
@@ -743,8 +743,9 @@ pub(crate) fn solve_selection_reporting_lp_bound(
 
 /// [`solve_selection_reporting_lp_bound`] with cost model 1's latency rows
 /// of `latency` ([`latency_bounds`]), when given: its excluded executions
-/// left out, and no execution left out for being dearer than a feasible
-/// plan (that plan may break a latency bound, so its cost bounds nothing).
+/// left out, and an execution left out for being dearer than a feasible
+/// plan only when that plan meets the rows (the greedy one may not, so its
+/// cost bounds nothing).
 /// A latency goal other than the cost replaces the objective.
 pub(crate) fn solve_selection_for(
     inputs: &SelectionInputs<'_>,
@@ -756,7 +757,16 @@ pub(crate) fn solve_selection_for(
     let rules = AccuracyRules::of(inputs);
     let (upper_bound_per_second, dearer) = match latency {
         None => dearer_than_a_feasible_plan(inputs, rules.as_ref()),
-        Some(model) => (None, model.excluded.to_vec()),
+        Some(model) => {
+            let mut excluded = model.excluded.to_vec();
+            let bound = model.feasible_cost_per_second();
+            if let Some(bound) = bound {
+                for (excluded, dearer) in excluded.iter_mut().zip(dearer_than(inputs, bound)) {
+                    *excluded |= dearer;
+                }
+            }
+            (bound, excluded)
+        }
     };
     let kept: Vec<bool> = dearer
         .iter()
@@ -869,10 +879,30 @@ pub(crate) fn solve_selection_for(
     // variable and no row, so the optimum is the whole model's.
     let milp = Milp::of(&problem, &objective, &constraints);
     let blocks = independent_blocks(&milp);
-    let mut highs_settings = HighsSettings::default();
+    let mut highs_settings = HighsSettings {
+        relative_gap: latency.map_or(0.0, |model| model.relative_gap()),
+        ..HighsSettings::default()
+    };
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(MOST_BLOCK_SOLVER_THREADS);
+    let start = latency.and_then(|model| model.feasible).and_then(|plan| {
+        let value = |chosen: bool| f64::from(u8::from(chosen));
+        let x = variables.x.iter().enumerate().map(|(index, &x)| {
+            let chosen = plan.execution_positions.contains(&index);
+            (column_of[&x], value(chosen))
+        });
+        let y = variables.y.iter().map(|(position, &y)| {
+            let chosen = plan.edge_positions.contains(position);
+            (column_of[&y], value(chosen))
+        });
+        let z = variables.z.iter().map(|(answer, &z)| {
+            let chosen = plan.answering_positions.contains(answer);
+            (column_of[&z], value(chosen))
+        });
+        solution_with(&milp, x.chain(y).chain(z), threads)
+    });
+    highs_settings.start = start.as_deref();
     let construction_ms = started.elapsed().as_millis() as u64;
     // The LP relaxation's optimum, unscaled, when asked for: solved after
     // the MILP, on the same blocks, so the measurement cannot change the
@@ -904,7 +934,7 @@ pub(crate) fn solve_selection_for(
         solve_count += 1;
         use highs::HighsModelStatus;
         // No node or solution limit is set, so a feasible plan is an
-        // optimum.
+        // optimum, to within the relative gap.
         let columns: Vec<f64> = match solved {
             Ok(solved) => {
                 optimum_per_second = solved.objective / scale;

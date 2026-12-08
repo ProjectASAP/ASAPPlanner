@@ -41,11 +41,20 @@ pub(crate) fn dearer_than_a_feasible_plan(
     inputs: &SelectionInputs<'_>,
     rules: Option<&AccuracyRules>,
 ) -> (Option<f64>, Vec<bool>) {
+    let bound = feasible_plan_cost_per_second(inputs, rules);
+    let dearer = match bound {
+        Some(bound) => dearer_than(inputs, bound),
+        None => vec![false; inputs.selectable.executions().len()],
+    };
+    (bound, dearer)
+}
+
+/// Per execution, whether it alone costs more than `bound`, the cost per
+/// second of some plan the MILP allows
+/// ([`dearer_than_a_feasible_plan`]).
+pub(crate) fn dearer_than(inputs: &SelectionInputs<'_>, bound: f64) -> Vec<bool> {
     let selectable = inputs.selectable;
     let count = selectable.executions().len();
-    let Some(bound) = feasible_plan_cost_per_second(inputs, rules) else {
-        return (None, vec![false; count]);
-    };
     let costs = inputs.costs;
     let executions = selectable.executions();
     // The least retention (R) makes each execution pay; a query-time
@@ -84,7 +93,7 @@ pub(crate) fn dearer_than_a_feasible_plan(
     // is left out only when it is clearly dearer (by 1e-9 of the bound;
     // 1e-21/s when the bound is 0).
     let tolerance = 1e-9 * bound.abs().max(1e-12);
-    let dearer = (0..count)
+    (0..count)
         .map(|index| {
             let Ok(own) = &costs.per_execution[index] else {
                 return false;
@@ -102,8 +111,7 @@ pub(crate) fn dearer_than_a_feasible_plan(
                     .sum::<f64>();
             least > bound + tolerance
         })
-        .collect();
-    (Some(bound), dearer)
+        .collect()
 }
 
 /// The cost per second (less the request overhead every plan pays) of a
