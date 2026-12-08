@@ -295,3 +295,122 @@ fn a_cost_inputs_file_with_provenance_is_refused() {
         .expect_err("a cost-inputs file with `provenance` must not load");
     assert!(error.to_string().contains("provenance"), "{error}");
 }
+
+/// Cost inputs are written by hand: a price for reading raw rows that would be
+/// ignored, or read in part, is refused with what is wrong.
+#[test]
+fn wrong_prices_for_reading_raw_rows_are_refused() {
+    let repeated = |series: Option<u64>| {
+        serde_json::json!({
+            "operator": "Scan", "phase": "query_time", "ns_per_unit": 10.0,
+            "ns_per_invocation": 5.0, "measured_series_count": series,
+            "repeated_read": {
+                "ns_per_new_unit": 40.0, "ns_per_new_label": 400.0,
+                "slice_ms": 10_000, "speedup": 35.0
+            }
+        })
+    };
+    let filtered = serde_json::json!({
+        "operator": "Scan", "phase": "query_time", "ns_per_unit": 0.0,
+        "filtered_read": {
+            "ns_per_series": 360.0, "ns_per_kept_series": 650.0, "ns_per_kept_unit": 50.0,
+            "ns_per_kept_unit_on_one_thread": 17.0, "slice_ms": 10_000, "speedup": 50.0
+        }
+    });
+    let right = [
+        repeated(Some(10_000)),
+        repeated(Some(200_000)),
+        filtered.clone(),
+    ];
+    let check = |entries: &[serde_json::Value], cached_bytes: f64| {
+        let inputs: CostInputs = serde_json::from_value(serde_json::json!({
+            "measured_operation_costs": {"operators": entries},
+            "data_plane_execution": {"bytes_per_cached_label_column": cached_bytes}
+        }))
+        .unwrap();
+        inputs.validate().map_err(|error| error.to_string())
+    };
+    assert_eq!(check(&right, 4.7), Ok(()));
+    let refused = |entries: &[serde_json::Value], cached_bytes: f64, reason: &str| {
+        let error = check(entries, cached_bytes).unwrap_err();
+        assert!(error.contains(reason), "{error}, not {reason}");
+    };
+    refused(&right, -50.0, "bytes_per_cached_label_column");
+    refused(
+        &[filtered.clone(), filtered.clone()],
+        0.0,
+        "two entries for Scan",
+    );
+    refused(
+        &[repeated(None), repeated(None)],
+        0.0,
+        "two entries for Scan",
+    );
+    refused(
+        &[repeated(None), repeated(Some(10_000))],
+        0.0,
+        "two entries for Scan",
+    );
+    // (entry, path, value, what is said)
+    for (entry, path, value, reason) in [
+        (
+            2,
+            "/ns_per_unit",
+            41.0,
+            "another price, which would not be read",
+        ),
+        (
+            2,
+            "/ns_per_invocation",
+            1.0,
+            "another price, which would not be read",
+        ),
+        (
+            2,
+            "/ns_per_series",
+            8_700.0,
+            "another price, which would not be read",
+        ),
+        (
+            2,
+            "/measured_series_count",
+            800_000.0,
+            "measured_series_count",
+        ),
+        (2, "/filtered_read/ns_per_series", -1.0, "filtered_read"),
+        (2, "/filtered_read/speedup", 0.5, "must be at least 1"),
+        (2, "/filtered_read/slice_ms", 60_000.0, "different slice_ms"),
+        (0, "/ns_per_series", 8_700.0, "price other than ns_per_unit"),
+        (
+            0,
+            "/repeated_read/ns_per_new_unit",
+            -1.0,
+            "repeated_read.ns_per_new_unit",
+        ),
+        (
+            0,
+            "/repeated_read/ns_per_new_label",
+            -1.0,
+            "repeated_read.ns_per_new_label",
+        ),
+        (0, "/repeated_read/speedup", 0.0, "must be at least 1"),
+        (0, "/repeated_read/slice_ms", 60_000.0, "different slice_ms"),
+    ] {
+        let mut wrong = right.clone();
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        let counts = ["slice_ms", "measured_series_count"].contains(&field);
+        wrong[entry].pointer_mut(parent).unwrap()[field] = match counts {
+            true => serde_json::json!(value as u64),
+            false => serde_json::json!(value),
+        };
+        refused(&wrong, 0.0, reason);
+    }
+    let mut both = filtered.clone();
+    both["repeated_read"] = repeated(None)["repeated_read"].clone();
+    refused(&[both], 0.0, "both repeated_read and filtered_read");
+    for (field, value) in [("phase", "ingestion_time"), ("operator", "Filter")] {
+        let mut wrong = filtered.clone();
+        wrong[field] = serde_json::json!(value);
+        refused(&[wrong], 0.0, "for a query-time Scan");
+    }
+}

@@ -88,7 +88,14 @@ pub(crate) fn workload(
     dependencies: &[(usize, usize)],
     optional_query_count: usize,
 ) -> Result<asap_planner::PlanningWorkload, String> {
+    let filtered = entries
+        .iter()
+        .any(|entry| entry.to_string().contains("{a="));
     let mut workload = serde_json::to_value(over_m(entries, 1000)).unwrap();
+    if filtered {
+        let source = &mut workload["data_workload"]["sources"]["m"];
+        source["distinct_values_per_label"] = json!({"a": 20});
+    }
     workload["query_workload"]["group_latency_bounds"] = groups;
     if !dependencies.is_empty() {
         workload["query_workload"]["query_dependencies"] = Value::Array(
@@ -2469,6 +2476,8 @@ fn breach(bounds: &Bounds, chosen: &Combination, all: &[Combination]) -> Option<
 /// `max`, `min` and `sum` over ranges of `m`, with their costs and targets.
 #[derive(Debug, Clone)]
 pub(crate) struct ThreeQueries {
+    /// Per query, its label matcher, if one: `{a="x"}` keeps one of 20 values.
+    matchers: [&'static str; 3],
     /// Per query, its range and offset, minutes.
     range_minutes: [u32; 3],
     offset_minutes: [u32; 3],
@@ -2501,8 +2510,8 @@ impl ThreeQueries {
                 0 => String::new(),
                 minutes => format!(" offset {minutes}m"),
             };
-            let range = self.range_minutes[q];
-            format!("{measure}_over_time(m[{range}m]{offset})")
+            let (matcher, range) = (self.matchers[q], self.range_minutes[q]);
+            format!("{measure}_over_time(m{matcher}[{range}m]{offset})")
         };
         [text("max", 0), text("min", 1), text("sum", 2)]
     }
@@ -2671,6 +2680,7 @@ impl ThreeQueries {
 async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
     let cases = [
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2693,6 +2703,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2716,6 +2727,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2739,6 +2751,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2761,6 +2774,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2780,6 +2794,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2802,6 +2817,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2825,6 +2841,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [7, 7, 5],
             offset_minutes: [0; 3],
             read_ns: 6.841442776795948,
@@ -2848,6 +2865,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [7, 7, 20],
             offset_minutes: [0, 60, 60],
             read_ns: 80.59764595858763,
@@ -2872,6 +2890,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [7, 4, 5],
             offset_minutes: [0; 3],
             read_ns: 68.0158296195842,
@@ -2895,6 +2914,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [7, 20, 5],
             offset_minutes: [60, 0, 60],
             read_ns: 129.04114907973118,
@@ -2918,6 +2938,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [7, 20, 5],
             offset_minutes: [0, 0, 0],
             read_ns: 60179.286737464725,
@@ -2941,6 +2962,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [20, 5, 5],
             offset_minutes: [10, 10, 60],
             read_ns: 5668.734461640966,
@@ -2964,6 +2986,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [7, 20, 7],
             offset_minutes: [10, 0, 10],
             read_ns: 105604.5565297403,
@@ -2987,6 +3010,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [20, 4, 4],
             offset_minutes: [60, 0, 0],
             read_ns: 342627.84473076416,
@@ -3010,6 +3034,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5, 4, 5],
             offset_minutes: [0, 0, 60],
             read_ns: 179124.3581015441,
@@ -3033,6 +3058,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [4, 20, 5],
             offset_minutes: [10, 0, 0],
             read_ns: 225.82341678332935,
@@ -3061,6 +3087,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 ns_per_new_row: 10.935674211723656,
                 ns_per_new_label: vec![(1000, 40.26802147069594)],
                 speedup: 3.139195181288504,
+                filtered_factor: 1.0,
                 bytes_per_row: 84.05353561635843,
                 bytes_per_label_column: 2.557035613371945,
                 extra_retention_ms: 10615,
@@ -3118,7 +3145,8 @@ async fn r3_a_limit_missed_by_little_is_seen() {
 }
 
 /// Z. Random [`ThreeQueries`]: two or three ranges of one metric, some an offset
-/// back, random costs (latencies from microseconds to minutes), clocks, cores,
+/// back, label matchers, random costs (latencies from microseconds to minutes),
+/// clocks, cores,
 /// dependencies and targets on queries and groups, each target 3 % to 1e-7 from
 /// some plan's latency. Enumeration of every plan finds no [`breach`]. A longer
 /// run: `CM1_RANDOM_CASES` and `CM1_RANDOM_SEED`.
@@ -3163,7 +3191,16 @@ async fn random_comparison(with_stores: bool) {
                 break ranges;
             }
         };
+        // Half of them with filtered reads, often of the same rows over several
+        // ranges, so that a short range shares a longer filtered read.
+        let filtered = uniform() < 0.5;
+        let matchers = [(); 3].map(|()| match (filtered, uniform()) {
+            (true, u) if u < 0.6 => r#"{a="x"}"#,
+            (true, u) if u < 0.8 => r#"{a="y"}"#,
+            _ => "",
+        });
         let mut queries = ThreeQueries {
+            matchers,
             range_minutes,
             offset_minutes: [(); 3].map(|()| [0, 0, 10, 60][(uniform() * 4.0) as usize]),
             read_ns: match wide {
