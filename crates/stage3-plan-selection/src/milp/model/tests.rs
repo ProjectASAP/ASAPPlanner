@@ -1792,7 +1792,7 @@ fn every_build_of_the_model_orders_its_raw_data_alike() {
     let candidates: Vec<_> = every_candidate(&memo);
     let physical = physical(memo, &candidates);
     let entries = every_10s(names.len());
-    let raw_data_columns = || -> Vec<(Source, usize)> {
+    let raw_data_columns = || -> Vec<(OncePerSource, usize)> {
         let (selectable, _) =
             selection_inputs(&physical, &entries, &vec![1.0; candidates.len()], &[], &[]);
         let cost_inputs = asap_cost::CostInputs::default();
@@ -1810,7 +1810,7 @@ fn every_build_of_the_model_orders_its_raw_data_alike() {
         let mut problem = ProblemVariables::new();
         let model = selection_model(&inputs, &kept, None, &mut problem, &BTreeSet::new());
         let column_of = column_of(&problem);
-        let raw_data = model.variables.raw_data_on_disk.iter();
+        let raw_data = model.variables.once_per_source.iter();
         raw_data
             .map(|(source, variable)| (source.clone(), column_of[variable]))
             .collect()

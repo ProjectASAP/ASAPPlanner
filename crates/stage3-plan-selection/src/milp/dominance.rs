@@ -106,6 +106,7 @@ pub(crate) fn dominated_in_every_quantity(
         .flatten()
         .copied()
         .collect();
+    let building_columns = costs.building_columns(selectable);
     let query_count = inputs.entries.len();
     let logical = |index: usize| {
         physical.physical_candidates[executions[index].candidate.0].logical_candidate_id
@@ -128,6 +129,7 @@ pub(crate) fn dominated_in_every_quantity(
         if costs.retention_cost_per_retained_second.contains_key(&v)
             || costs.raw_data_source.contains_key(&v)
             || variants.contains(&index)
+            || building_columns.contains(&index)
             || kept_results_bounded
             || quantities
                 .iter()
@@ -300,12 +302,14 @@ pub(crate) fn dominated_theta_families(
     let value =
         |costs: &ExecutionCosts, index: usize| costs.per_execution[index].as_ref().ok().copied();
     let answers = answers_per_execution(selectable);
+    let building_columns = inputs.costs.building_columns(selectable);
     let retained = |index: usize| {
         let v = executions[index].candidate;
-        quantities.iter().chain([&inputs.costs]).any(|costs| {
-            costs.retention_cost_per_retained_second.contains_key(&v)
-                || costs.raw_data_source.contains_key(&v)
-        })
+        building_columns.contains(&index)
+            || quantities.iter().chain([&inputs.costs]).any(|costs| {
+                costs.retention_cost_per_retained_second.contains_key(&v)
+                    || costs.raw_data_source.contains_key(&v)
+            })
     };
     // Families by their slots.
     type Family = (BTreeMap<String, usize>, usize);

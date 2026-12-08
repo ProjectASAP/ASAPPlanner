@@ -36,7 +36,9 @@ use asap_types::plan::physical_asap_dag::{
     PhysicalASAPDAG, PhysicalASAPDAGNode, PhysicalASAPNodeId,
     PhysicalASAPOperatorPayload as Payload,
 };
-use asap_types::plan::time_window::{read_back_ms, windows_readers_need};
+use asap_types::plan::time_window::{
+    read_back_ms, windows_readers_need, InputRows, TimeIndexedPlan,
+};
 use asap_types::stages::{anchor_is_evaluation_time, Lifetime, StorageMedium};
 use asap_types::summary_type::SketchParams;
 use asap_types::workload::{
@@ -299,7 +301,7 @@ pub fn plan_cost(
             ExecutionTiming::IngestionTime => {
                 dag.refresh_window(node.id).map(|window| window.width_ms)
             }
-            ExecutionTiming::QueryTime => scan_read_ms(dag, node),
+            ExecutionTiming::QueryTime => raw_read_ms(dag, node),
         };
         let node_costed = node_resource_usage_and_cost(
             node,
@@ -337,6 +339,8 @@ pub fn plan_cost(
     // The raw data query-time scans read, retained where the data plane
     // keeps it: per source, the largest scan's (bytes, node).
     let mut raw_data: HashMap<&Source, (f64, PhysicalASAPNodeId)> = HashMap::new();
+    // Per source, the read that builds the most columns (CPU ms per second, node).
+    let mut columns_built: BTreeMap<&str, (f64, PhysicalASAPNodeId)> = BTreeMap::new();
     // Each in-memory ingestion-time state's bytes per window (what it keeps
     // for one window, its output or an exact aggregate's values).
     let mut maintained: Vec<(PhysicalASAPNodeId, u64)> = Vec::new();
@@ -354,6 +358,14 @@ pub fn plan_cost(
             let largest = raw_data.entry(source).or_insert((bytes, node.id));
             if bytes > largest.0 {
                 *largest = (bytes, node.id);
+            }
+        }
+        if let Some((source, ms_per_second)) = node_costed.columns_built {
+            let most = columns_built
+                .entry(source)
+                .or_insert((ms_per_second, node.id));
+            if ms_per_second > most.0 {
+                *most = (ms_per_second, node.id);
             }
         }
         per_node.insert(node.id, node_costed.cost.clone());
@@ -410,6 +422,16 @@ pub fn plan_cost(
             if !cost.is_finite() {
                 return Err((first_read, AnalyticalCostError::Overflow));
             }
+        }
+    }
+    for (ms_per_second, id) in columns_built.into_values() {
+        let node = per_node.get_mut(&id).expect("every node is measured");
+        let ops_per_second = ms_per_second / settings.resource_speed.ms_per_cpu_op;
+        usage.cpu_ops_per_second += ops_per_second;
+        node.cpu_core_seconds_per_second += ms_per_second / 1_000.0;
+        node.detail += &format!("; builds its source's columns, {ms_per_second:.3} ms/s");
+        if let (Some(cost), Some(unit_cost)) = (&mut node.cost_per_second, unit_costs) {
+            *cost += unit_cost.cost_per_cpu_op * ops_per_second;
         }
     }
     for (bytes, id) in raw_data.into_values() {
@@ -572,10 +594,7 @@ pub fn plan_cost(
     // An operator split over threads takes less time than its CPU.
     let mut latency_work_ms: HashMap<PhysicalASAPNodeId, f64> = work_ms
         .iter()
-        .map(|(&id, &ms)| {
-            let table = &settings.measured_operation_costs;
-            (id, ms / table.query_time_speedup(per_node[&id].operator))
-        })
+        .map(|(&id, &ms)| (id, ms / per_node[&id].query_time_speedup))
         .collect();
     for (&reader, &ms) in &reads_from_disk.ms_per_run_by_reader {
         if let Some(work) = latency_work_ms.get_mut(&reader) {
@@ -963,15 +982,43 @@ pub fn raw_data_cost_per_second(bytes: f64, settings: &CostInputs) -> Option<f64
     })
 }
 
-/// The window a query-time `Scan` `node` of `dag` reads per execution: the
-/// most offset + range its consumers read ([`read_back_ms`], no
-/// range-evaluation span), once however many consumers read it. `None` for
-/// any other node, or when a consumer reads it whole.
-fn scan_read_ms(dag: &PhysicalASAPDAG, node: &PhysicalASAPDAGNode) -> Option<u64> {
-    if !matches!(node.payload, Payload::NonASAP(NonASAPOp::Scan { .. })) {
+/// How many ms of raw rows query-time `node` of `dag` reads per execution:
+///
+/// - a `Scan` with one reader that reader's range, also behind an offset; a
+///   shared one from the evaluation time back to the furthest any reads
+///   ([`read_back_ms`], no range-evaluation span). Example: `m[5m] offset 1h`
+///   reads 5 minutes alone, and 65 from a scan that `m[5m]` reads too;
+/// - a node that reads what its readers read (a `TimeShift` or chain) what they
+///   read, or all that a shared `Scan` below it has for it.
+///
+/// `None` for any other node, or when a consumer reads it whole.
+fn raw_read_ms(dag: &PhysicalASAPDAG, node: &PhysicalASAPDAGNode) -> Option<u64> {
+    let of_id = |id: PhysicalASAPNodeId| dag.nodes.iter().find(|node| node.id == id);
+    let hands_on = |id| dag.input_time_access(id).reads == InputRows::WhatItsReadersRead;
+    if matches!(node.payload, Payload::NonASAP(NonASAPOp::Scan { .. })) {
+        let one_reader = match (node.lifetime, dag.readers_of(node.id).as_slice()) {
+            (Lifetime::None, &[reader]) if hands_on(reader) => of_id(reader),
+            _ => None,
+        };
+        return match one_reader {
+            Some(reader) => raw_read_ms(dag, reader),
+            None => read_back_ms(dag, node.id, |_| 0),
+        };
+    }
+    if !hands_on(node.id) {
         return None;
     }
-    read_back_ms(dag, node.id, |_| 0)
+    let producer = dag.inputs_of(node.id).first().copied().and_then(of_id)?;
+    let at_query_time = producer.output_state.timing == ExecutionTiming::QueryTime;
+    let is_scan = matches!(producer.payload, Payload::NonASAP(NonASAPOp::Scan { .. }));
+    let shared = producer.lifetime != Lifetime::None;
+    // Both count from the evaluation time, so with the node's own shift.
+    let reaches_back_ms = match at_query_time && shared && (is_scan || hands_on(producer.id)) {
+        true => raw_read_ms(dag, producer),
+        false => read_back_ms(dag, node.id, |_| 0),
+    };
+    let shift_ms = u64::try_from(dag.input_time_access(node.id).shifts_back_ms).ok()?;
+    reaches_back_ms?.checked_sub(shift_ms)
 }
 
 /// The CPU cores a candidate needs at its peak: enough for its

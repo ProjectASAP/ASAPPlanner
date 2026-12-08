@@ -166,10 +166,10 @@ pub(super) fn quantity_expression(
     let selectable = inputs.selection.selectable;
     let mut expression = Expression::default();
     // Per source, the most raw data a selected scan keeps.
-    let mut most_of_source: BTreeMap<&Source, Variable> = BTreeMap::new();
-    let (terms, raw_data_rows) = selection_cost_terms(costs, variables, kept, |source| {
-        *most_of_source
-            .entry(source)
+    let mut once_per_source: BTreeMap<OncePerSource, Variable> = BTreeMap::new();
+    let (terms, raw_data_rows) = selection_cost_terms(costs, variables, kept, |charge| {
+        *once_per_source
+            .entry(charge.clone())
             .or_insert_with(|| problem.add(variable().min(0)))
     });
     for (coefficient, variable) in terms {
@@ -178,7 +178,7 @@ pub(super) fn quantity_expression(
     for (r, coefficient, variable) in raw_data_rows {
         rows.push(constraint!(r >= coefficient * variable));
     }
-    for r in most_of_source.into_values() {
+    for r in once_per_source.into_values() {
         expression += r;
     }
     for (per_unit, variable) in kept_result_terms(
