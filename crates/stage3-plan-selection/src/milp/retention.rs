@@ -187,7 +187,7 @@ pub(crate) fn least_retention_ms(
 
 /// The retention, in ms, of each candidate that retains rows without
 /// $\pi_v$ (some reader
-/// could read it without a bound, so it is costed retaining everything)
+/// could read it without a bound, so it is charged per read)
 /// whose reads among `edges` and `outputs` are all bounded: what they
 /// read, all it has to keep.
 pub(crate) fn bounded_retention_without_cost_ms(
@@ -311,4 +311,63 @@ pub(crate) fn resident_windows_quantity(
     most.into_iter()
         .map(|(v, windows)| costs.per_resident_window.get(&v).copied().unwrap_or(0.0) * windows)
         .sum()
+}
+
+/// What each store without $h_v$ uses beyond its least, per store execution
+/// ([`crate::cost::StoreRead`]): a share $s \in [0, 1]$ of the most any of its
+/// reads adds, $M s \ge \operatorname{more}_e\, \mathrm{read}_e$ for each
+/// read $e$ (an edge $y$ or a query output $z$). The variables are added to
+/// `problem` and the rows to `rows`; returns each store's execution and term
+/// ($M$, $s$), unscaled.
+pub(crate) fn store_read_terms(
+    costs: &ExecutionCosts,
+    y: &BTreeMap<usize, Variable>,
+    z: &BTreeMap<(QueryId, usize), Variable>,
+    problem: &mut ProblemVariables,
+    rows: &mut Vec<Constraint>,
+) -> Vec<(usize, f64, Variable)> {
+    let reads: Vec<(usize, f64, Variable)> = costs
+        .reads_of_stores_without_bound
+        .iter()
+        .filter(|read| read.beyond_least > 0.0)
+        .filter_map(|read| {
+            let selected = read.reader.variable(read.execution, y, z)?;
+            Some((read.execution, read.beyond_least, selected))
+        })
+        .collect();
+    let mut most: BTreeMap<usize, f64> = BTreeMap::new();
+    for &(store, more, _) in &reads {
+        let most = most.entry(store).or_default();
+        *most = most.max(more);
+    }
+    let shares: BTreeMap<usize, Variable> = most
+        .keys()
+        .map(|&store| (store, problem.add(variable().min(0).max(1))))
+        .collect();
+    for (store, more, selected) in reads {
+        rows.push(constraint!(
+            shares[&store] >= more / most[&store] * selected
+        ));
+    }
+    most.into_iter()
+        .map(|(store, most)| (store, most, shares[&store]))
+        .collect()
+}
+
+/// Per store without $h_v$, by execution, what the selected `edges` and
+/// `outputs` make it use beyond its least: the terms of [`store_read_terms`]
+/// at the optimum.
+pub(crate) fn store_use_beyond_least(
+    costs: &ExecutionCosts,
+    edges: &HashSet<usize>,
+    outputs: &HashSet<(QueryId, usize)>,
+) -> BTreeMap<usize, f64> {
+    let mut most: BTreeMap<usize, f64> = BTreeMap::new();
+    for read in &costs.reads_of_stores_without_bound {
+        if read.reader.is_selected(read.execution, edges, outputs) {
+            let most = most.entry(read.execution).or_default();
+            *most = most.max(read.beyond_least);
+        }
+    }
+    most
 }

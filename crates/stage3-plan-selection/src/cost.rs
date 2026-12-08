@@ -50,7 +50,7 @@
 //! consumers reads it unbounded (a `Scan` read whole, a `TimeShift`
 //! anchored with `@`) has no $h_v$: it is costed retaining everything.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use asap_cost::node::analytical::AnalyticalCostError;
 use asap_cost::plan::execution_demand::{
@@ -62,6 +62,7 @@ use asap_cost::{
 };
 use asap_types::ir::operator::Source;
 use asap_types::ir::properties::ExecutionTiming;
+use asap_types::ir::{NonASAPOp, Operator};
 use asap_types::plan::materialized_view::RefreshWindow;
 use asap_types::plan::physical_asap_dag::{
     PhysicalASAPDAGNode, PhysicalASAPNodeId, PhysicalASAPOperatorPayload,
@@ -70,6 +71,7 @@ use asap_types::stages::{
     queries_of_context, EvaluationGrid, ExecutionContext, Lifetime, Memo, MemoGroupId,
     PhysicalASAPMemoCandidates, PhysicalCandidateId, PhysicalEdgeId, StorageMedium,
 };
+use asap_types::workload::bounds::source_name;
 use asap_types::workload::{DataWorkload, QueryWorkloadEntry};
 
 use crate::plan::candidate_node;
@@ -77,7 +79,7 @@ use crate::resident_windows::{resident_reads, ResidentRead};
 use crate::retention::{
     edge_retention_need_ms, edge_scan_read_ms, least_retention_ms_per_execution, ms_to_seconds,
 };
-use crate::selectable::{Execution, Reader, SelectableExecutions};
+use crate::selectable::{read_need, Execution, ReadBack, Reader, SelectableExecutions};
 
 /// The objective's coefficients
 /// (`docs/design_docs/concepts/memo-groups-properties-requirements.md`,
@@ -124,17 +126,13 @@ pub(crate) struct ExecutionCosts {
     /// disk, which a plan keeps once per source for the selected scan that
     /// keeps the most, as `plan_cost` charges it ($r_s$).
     pub(crate) raw_data_source: BTreeMap<PhysicalCandidateId, Source>,
-    /// The cost per second of the raw data a query-time `Scan` without
-    /// $h_v$ keeps on disk, retaining everything.
-    pub(crate) unbounded_raw_data_on_disk_cost_per_second: BTreeMap<PhysicalCandidateId, f64>,
-    /// Each read of a query-time `Scan` whose raw data on disk is not
-    /// linear in its retention, with what that read alone keeps: such a
-    /// scan keeps `min(rows per second × retention, rows the source holds)`
-    /// (`asap_cost`), so its $\pi_v$ is 0 and its raw data is charged per
-    /// read, $r_s \ge d_e w_e$ for the read's edge or output $w_e$.
+    /// Each read of a query-time `Scan` without $h_v$, or whose raw data on
+    /// disk is not linear in its retention, with what that read alone keeps.
+    /// The second keeps `min(rows per second × retention, rows the source
+    /// holds)` (`asap_cost`), so its $\pi_v$ is 0. The raw data of both is
+    /// charged per read, $r_s \ge d_e w_e$ for the read's edge or output $w_e$.
     pub(crate) raw_data_reads: Vec<RawDataRead>,
-    /// Each read of a store without $h_v$ ([`StoreRead`]). The latency rows
-    /// read it; the objective charges such a store retaining everything.
+    /// Each read of a store without $h_v$ ([`StoreRead`]).
     pub(crate) reads_of_stores_without_bound: Vec<StoreRead>,
     /// Each query-time computation not offered because it would read
     /// fewer raw rows than arrive over its range
@@ -196,21 +194,22 @@ impl ExecutionCosts {
 }
 
 /// A read of a store kept across evaluations that has no $h_v$, because some
-/// consumer could read it whole: the store is costed retaining everything,
-/// but a plan retains what its selected readers read. Each read alone makes
-/// the store use `used` of the quantity, so the store uses the most of its
-/// selected reads. Example: raw rows of a day that two queries read 5 and 65
-/// minutes back, and an unselected copy could read whole: 65 minutes'.
+/// consumer could read it whole. A plan retains what its selected readers
+/// read, so the store uses the most of what each alone makes it use. Its own
+/// share (`ExecutionCosts::per_execution`) is the least of them, and a read
+/// uses `beyond_least` more. Example: raw rows of a day that two queries read
+/// 5 and 65 minutes back, and a copy could read whole: the share of 5 minutes,
+/// and an hour's more when the second reads it.
 #[derive(Debug, Clone)]
 pub(crate) struct StoreRead {
     /// The store's execution, by position.
     pub(crate) execution: usize,
     pub(crate) reader: Reader,
-    pub(crate) used: f64,
+    pub(crate) beyond_least: f64,
 }
 
-/// A read of a query-time `Scan` whose raw data on disk is not linear in
-/// its retention ([`ExecutionCosts::raw_data_reads`]).
+/// A read of a query-time `Scan` whose raw data on disk is charged per read
+/// ([`ExecutionCosts::raw_data_reads`]).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RawDataRead {
     /// The scan's execution, by position in
@@ -357,21 +356,37 @@ pub(crate) fn execution_quantities(
         .iter()
         .map(|(&v, &newest_ms)| (v, Some(newest_ms)))
         .collect();
-    for (index, _, need_ms) in selectable.reads_back(&retention_need_ms_per_edge) {
+    // A reader that could read raw rows whole cannot be costed when their source
+    // does not say how many it holds: it is left out, not the rows it would read.
+    let cannot_be_read_whole: Vec<bool> = (0..count)
+        .map(|v| {
+            retains_rows[v] && raw_rows_of_unknown_number(physical, PhysicalCandidateId(v), data)
+        })
+        .collect();
+    let left_out = |position: usize| {
+        let (_, u) = producer_of(position);
+        cannot_be_read_whole[u.0] && retention_need_ms_per_edge[position].is_none()
+    };
+    for (index, reader, need_ms) in selectable.reads_back(&retention_need_ms_per_edge) {
+        if matches!(reader, Reader::Edge(position) if left_out(position)) {
+            continue;
+        }
         if let Some(most) = most_read_ms.get_mut(&executions[index].candidate) {
             *most = most.zip(need_ms).map(|(most, need)| most.max(need));
         }
     }
     // How far back a query-time `Scan` reads for the consumer of each edge
-    // out of it, in one run (`None`: read whole), once per memo edge.
+    // out of it, in one run (`None`: read whole): as far as that consumer
+    // needs, for one kept across evaluations as far as any reader above may.
     let mut scan_read_ms_of_edge: HashMap<PhysicalEdgeId, Option<u64>> = HashMap::new();
     let scan_read_ms_per_edge: Vec<Option<Option<u64>>> = (0..selectable.edges().len())
         .map(|position| {
             let (edge, u) = producer_of(position);
-            query_time_scan[u.0].then(|| {
-                *scan_read_ms_of_edge
+            query_time_scan[u.0].then(|| match selectable.read_need(position) {
+                Some(need) => need.ms(),
+                None => *scan_read_ms_of_edge
                     .entry(edge)
-                    .or_insert_with(|| edge_scan_read_ms(physical, edge))
+                    .or_insert_with(|| edge_scan_read_ms(physical, edge)),
             })
         })
         .collect();
@@ -390,7 +405,7 @@ pub(crate) fn execution_quantities(
         .map(|execution| query_time_scan[execution.candidate.0].then_some(0))
         .collect();
     for (position, read_ms) in scan_read_ms_per_edge.iter().enumerate() {
-        let Some(read_ms) = *read_ms else {
+        let Some(read_ms) = read_ms.filter(|_| !left_out(position)) else {
             continue;
         };
         let producer = selectable.edges()[position].producer;
@@ -405,6 +420,12 @@ pub(crate) fn execution_quantities(
         {
             let of_execution = &mut execution_read_ms[producer];
             *of_execution = of_execution.zip(read_ms).map(|(most, read)| most.max(read));
+        }
+    }
+    // A shared one's length.
+    for (execution, read_ms) in executions.iter().zip(&mut execution_read_ms) {
+        if let (Some(read), true) = (execution.read_back, query_time_scan[execution.candidate.0]) {
+            *read_ms = read.ms();
         }
     }
     let baseline_scan_read_of =
@@ -484,7 +505,7 @@ pub(crate) fn execution_quantities(
         (0..count).map(|_| None).collect();
     let mut baseline: Vec<Option<Vec<ProducerOutput<'_>>>> = vec![None; count];
     let mut short_of_source_rows = BTreeMap::new();
-    for group in order {
+    for group in &order {
         for &v in &candidates_of_group[group.0 as usize] {
             baseline[v.0] = baseline_inputs(memo, physical, &group_payloads, &nodes, &usage, v);
             usage[v.0] = Some(match &baseline[v.0] {
@@ -547,6 +568,61 @@ pub(crate) fn execution_quantities(
         .ok()?;
         Some(usage.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema))
     };
+    // What each candidate that outputs what its readers read
+    // (`outputs_what_its_readers_read`) outputs at each length they may
+    // read, producers first: a `Scan` its rows; any other over its inputs at
+    // the length it needs of them, the largest of its candidates', as the
+    // baseline.
+    let mut lengths: BTreeMap<PhysicalCandidateId, BTreeSet<ReadBack>> = BTreeMap::new();
+    for (position, edge) in selectable.edges().iter().enumerate() {
+        if let Some(need) = selectable.read_need(position) {
+            let producer = executions[edge.producer];
+            let of_producer = lengths.entry(producer.candidate).or_default();
+            of_producer.insert(producer.read_back.unwrap_or(need));
+        }
+    }
+    let mut output_by_length: BTreeMap<(PhysicalCandidateId, ReadBack), ProducerOutput<'_>> =
+        BTreeMap::new();
+    let producers_first = order
+        .iter()
+        .flat_map(|group| &candidates_of_group[group.0 as usize]);
+    for &u in producers_first {
+        for &read in lengths.get(&u).into_iter().flatten() {
+            let Some(mut inputs) = baseline[u.0].clone() else {
+                continue;
+            };
+            for (i, input) in inputs.iter_mut().enumerate() {
+                let at_length = physical
+                    .admissible_edges_into(u, i)
+                    .iter()
+                    .filter_map(|&edge| {
+                        let need = read_need(physical, u, Some(read), edge);
+                        let producer = physical.edge(edge).producer_candidate_id;
+                        output_by_length.get(&(producer, need))
+                    })
+                    .max_by_key(|output| output.output_facts.statistics.bytes);
+                if let Some(largest) = at_length {
+                    *input = largest.clone();
+                }
+            }
+            let scan_read_ms = query_time_scan[u.0].then(|| read.ms()).flatten();
+            let costed = cost_node(
+                physical,
+                u,
+                &nodes[u.0],
+                &inputs,
+                1.0,
+                scan_read_ms,
+                None,
+                data,
+                cost_inputs,
+            );
+            if let Ok(usage) = costed {
+                let output = usage.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema);
+                output_by_length.insert((u, read), output);
+            }
+        }
+    }
     // `v`'s baseline inputs, each cover among them as it runs at
     // `evaluation_grid` (the largest of its candidates', as the baseline).
     let inputs_at = |v: PhysicalCandidateId, evaluation_grid: Option<EvaluationGrid>| {
@@ -657,7 +733,8 @@ pub(crate) fn execution_quantities(
     }
     // What each read of a store without $h_v$ alone makes it use
     // ([`StoreRead`]).
-    let mut reads_of_stores_without_bound = Vec::new();
+    let mut reads_of_stores_without_bound: Vec<StoreRead> = Vec::new();
+    let mut least_used_by_store: BTreeMap<usize, f64> = BTreeMap::new();
     for (execution, reader, need_ms) in selectable.reads_back(&retention_need_ms_per_edge) {
         let v = executions[execution].candidate;
         if most_read_ms.get(&v) != Some(&None) || own_execution.get(&v) != Some(&execution) {
@@ -672,16 +749,21 @@ pub(crate) fn execution_quantities(
             cost(v, &node, inputs, whole.per_second).ok()
         });
         let used = retaining.as_ref().unwrap_or(whole);
+        let used = used.own + used.raw_data;
+        let least = least_used_by_store.entry(execution).or_insert(used);
+        *least = least.min(used);
+        // The least taken off below.
         reads_of_stores_without_bound.push(StoreRead {
             execution,
             reader,
-            used: used.own + used.raw_data,
+            beyond_least: used,
         });
     }
-    // Each query-time scan's source and, without $h_v$, the raw data it
-    // keeps on disk retaining everything.
+    for read in &mut reads_of_stores_without_bound {
+        read.beyond_least -= least_used_by_store[&read.execution];
+    }
+    // Each query-time scan's source.
     let mut raw_data_source = BTreeMap::new();
-    let mut unbounded_raw_data_on_disk_cost_per_second = BTreeMap::new();
     for v in (0..count)
         .filter(|&v| query_time_scan[v])
         .map(PhysicalCandidateId)
@@ -689,36 +771,29 @@ pub(crate) fn execution_quantities(
         let Some(Ok(scan)) = &usage[v.0] else {
             continue;
         };
-        let Some((source, _)) = scan.raw_scan else {
-            continue;
-        };
-        raw_data_source.insert(v, source.clone());
-        if !retention_cost_per_retained_second.contains_key(&v) {
-            if let Some(Ok(at_rate)) = baseline[v.0]
-                .as_ref()
-                .map(|inputs| cost(v, &nodes[v.0], inputs, 1.0))
-            {
-                unbounded_raw_data_on_disk_cost_per_second.insert(v, at_rate.raw_data);
-            }
+        if let Some((source, _)) = scan.raw_scan {
+            raw_data_source.insert(v, source.clone());
         }
     }
     // A scan whose raw data is not linear in its retention: the source
     // holds fewer rows than its largest retention keeps by rate, so
     // `π_v h_v` would miss what it keeps. Its `π_v` becomes 0 and each of
     // its reads is charged what that read alone keeps.
-    let raw_data_at = |v: PhysicalCandidateId, retention_ms: u64, scan_read_ms: Option<u64>| {
-        let inputs = baseline[v.0].as_ref()?;
-        cost_reading(
-            v,
-            &node_retaining(v, Some(retention_ms)),
-            inputs,
-            1.0,
-            scan_read_ms,
-            None,
-        )
-        .ok()
-        .map(|at_rate| at_rate.raw_data)
-    };
+    // `retention_ms` `None`: it retains everything.
+    let raw_data_at =
+        |v: PhysicalCandidateId, retention_ms: Option<u64>, scan_read_ms: Option<u64>| {
+            let inputs = baseline[v.0].as_ref()?;
+            cost_reading(
+                v,
+                &node_retaining(v, retention_ms),
+                inputs,
+                1.0,
+                scan_read_ms,
+                None,
+            )
+            .ok()
+            .map(|at_rate| at_rate.raw_data)
+        };
     let mut not_linear: HashSet<PhysicalCandidateId> = HashSet::new();
     // A not-linear scan's raw data at its largest retention: what a read
     // is charged when costing it at its own need fails.
@@ -737,8 +812,8 @@ pub(crate) fn execution_quantities(
         let scan_read_ms = baseline_scan_read_of(v);
         // Left as costed when its raw data cannot be costed here.
         let (Some(at_most), Some(longer)) = (
-            raw_data_at(v, most_read_ms, scan_read_ms),
-            raw_data_at(v, most_read_ms + delta_ms, scan_read_ms),
+            raw_data_at(v, Some(most_read_ms), scan_read_ms),
+            raw_data_at(v, Some(most_read_ms + delta_ms), scan_read_ms),
         ) else {
             continue;
         };
@@ -755,9 +830,11 @@ pub(crate) fn execution_quantities(
     let mut raw_data_reads = Vec::new();
     for (execution, reader, need_ms) in selectable.reads_back(&retention_need_ms_per_edge) {
         let v = executions[execution].candidate;
-        let (true, Some(need_ms)) = (not_linear.contains(&v), need_ms) else {
+        let without_bound = raw_data_source.contains_key(&v)
+            && !retention_cost_per_retained_second.contains_key(&v);
+        if !without_bound && (!not_linear.contains(&v) || need_ms.is_none()) {
             continue;
-        };
+        }
         // What the reader reads in one run: an edge's consumer what it
         // reads back; a query output reads the scan's own rows, nothing
         // back (`read_back_ms` of a root).
@@ -765,7 +842,7 @@ pub(crate) fn execution_quantities(
             Reader::Edge(position) => scan_read_ms_per_edge[position].flatten(),
             Reader::Output(_) => Some(0),
         };
-        let retention_ms = need_ms.max(newest_output_retention_ms[&v]);
+        let retention_ms = need_ms.map(|need_ms| need_ms.max(newest_output_retention_ms[&v]));
         if let Some(raw_data_kept) =
             raw_data_at(v, retention_ms, scan_read_ms).or(raw_data_at_most_read.get(&v).copied())
         {
@@ -793,10 +870,14 @@ pub(crate) fn execution_quantities(
         .collect();
     let per_execution: Vec<Result<f64, String>> = executions
         .iter()
+        .enumerate()
         .zip(&at_rate)
-        .map(|(execution, at_rate)| {
+        .map(|((index, execution), at_rate)| {
             let &QuantityAtRate { own, raw_data, .. } = at_rate.as_ref().map_err(Clone::clone)?;
             let v = execution.candidate;
+            if let Some(&least) = least_used_by_store.get(&index) {
+                return Ok(least);
+            }
             let per_retained_second = retention_cost_per_retained_second.get(&v);
             Ok(if query_time_scan[v.0] {
                 // A query-time scan's raw data is charged per source.
@@ -818,11 +899,15 @@ pub(crate) fn execution_quantities(
     let per_edge: Vec<Option<f64>> = selectable
         .edges()
         .iter()
+        .enumerate()
         .zip(&scan_read_ms_per_edge)
-        .map(|(edge, scan_read_ms)| {
+        .map(|((position, edge), scan_read_ms)| {
             let (consumer, producer) = (edge.consumer, edge.producer);
             let e = physical.edge(edge.edge);
             let (u, c) = (e.producer_candidate_id, e.consumer_candidate_id);
+            if left_out(position) {
+                return None;
+            }
             per_execution[producer].as_ref().ok()?;
             let &QuantityAtRate {
                 own,
@@ -835,7 +920,15 @@ pub(crate) fn execution_quantities(
             let evaluation_grid = context_grid(selectable.executions()[consumer].context);
             let mut inputs = inputs_at(c, evaluation_grid)?;
             if !reads_one_batch_of(physical, &nodes, c, u) {
+                // One that outputs what its readers read: as much as its
+                // execution's readers do, or, a `Scan` that is not
+                // materialized, this consumer, not the most any may.
+                let as_read = selectable.read_need(position).and_then(|need| {
+                    let read = executions[producer].read_back.unwrap_or(need);
+                    output_by_length.get(&(u, read)).cloned()
+                });
                 inputs[e.input_index_of_consumer] = cover_output_at(u, evaluation_grid)
+                    .or(as_read)
                     .unwrap_or_else(|| {
                         produced.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema)
                     });
@@ -885,7 +978,6 @@ pub(crate) fn execution_quantities(
         newest_output_retention_ms,
         least_retention_ms_per_execution: Vec::new(),
         raw_data_source,
-        unbounded_raw_data_on_disk_cost_per_second,
         raw_data_reads,
         reads_of_stores_without_bound,
         short_of_source_rows,
@@ -1286,6 +1378,30 @@ fn cost_node<'a>(
         data,
         cost_inputs,
     )
+}
+
+/// Whether `v` is a `Scan`, or a `TimeShift` over one, of a source that does not
+/// say how many rows it holds (`rows_held`).
+fn raw_rows_of_unknown_number(
+    physical: &PhysicalASAPMemoCandidates,
+    v: PhysicalCandidateId,
+    data: &DataWorkload,
+) -> bool {
+    let scanned = |v: PhysicalCandidateId| match physical.operator(v) {
+        Operator::NonASAP(NonASAPOp::Scan { source, .. }) => Some(source_name(source)),
+        _ => None,
+    };
+    let source = match physical.operator(v) {
+        Operator::NonASAP(NonASAPOp::TimeShift { .. }) => physical
+            .admissible_edges_into(v, 0)
+            .iter()
+            .find_map(|&edge| scanned(physical.edge(edge).producer_candidate_id)),
+        _ => scanned(v),
+    };
+    source.is_some_and(|source| {
+        let facts = data.sources.get(source);
+        facts.and_then(|facts| facts.rows_held).is_none()
+    })
 }
 
 /// The time between two outputs of ingestion-time candidate `v`: the

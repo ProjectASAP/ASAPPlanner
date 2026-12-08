@@ -18,6 +18,10 @@ serde_json = "1"
 good_lp = { version = "=1.15.3", default-features = false, features = ["highs"] }
 highs = "=2.4.0"
 
+[features]
+# Exposes `test_support` to other crates' tests.
+test-support = []
+
 [dev-dependencies]
 # Reads the MPS files of the block-split check (`independent_blocks`).
 highs-sys = "=1.15.0"

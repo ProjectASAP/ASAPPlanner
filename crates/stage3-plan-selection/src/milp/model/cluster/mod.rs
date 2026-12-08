@@ -40,12 +40,11 @@ use asap_types::workload::{DataWorkload, GroupLatencyBound};
 use super::super::accuracy::AccuracyRules;
 use super::super::dominance::{dominated_in_every_quantity, dominated_theta_families};
 use super::super::kept_results::{kept_result_terms, KeptResultVariables};
-use super::super::retention::{bounded_retention_without_cost_ms, resident_window_terms};
+use super::super::retention::{resident_window_terms, store_read_terms};
 use super::{
     answering_executions, column_of, objective_scale, selected_executions_and_edges,
-    selection_cost_per_second, selection_cost_terms, selection_model, solution_columns,
-    structure_constraints, SelectedEdge, SelectionInputs, SelectionMilpError, SelectionModel,
-    SelectionVariables, SolvedSelection,
+    selection_cost_terms, selection_model, solution_columns, structure_constraints,
+    SelectionInputs, SelectionMilpError, SelectionModel, SelectionVariables, SolvedSelection,
 };
 use crate::cost::ExecutionCosts;
 use crate::selectable::QueryId;
@@ -178,8 +177,6 @@ pub(crate) fn solve_cluster_selection(
 ) -> Result<ClusterSolved, ClusterSelectionError> {
     let started = Instant::now();
     let selection = &inputs.selection;
-    let selectable = selection.selectable;
-    let executions = selectable.executions();
     let shapes = query_shapes(inputs).map_err(ClusterSelectionError::Milp)?;
     let groups = refresh_groups(inputs);
     // Left out: executions that cannot be costed, those their lifetime
@@ -611,53 +608,19 @@ pub(crate) fn solve_cluster_selection(
         .map(|(shape, latency)| shape.weight * latency)
         .sum::<f64>()
         / weights.max(f64::MIN_POSITIVE);
-    let (_, mut retention_ms) =
-        selection_cost_per_second(selection, &last.selected, &last.edges, &last.answering);
-    let without_cost = bounded_retention_without_cost_ms(
-        selection,
-        last.edges.iter().copied(),
-        last.answering.iter().copied(),
-    );
-    let retains_less_than_costed = !without_cost.is_empty();
-    retention_ms.extend(without_cost);
     let solved = SolvedSelection {
-        executions: last
-            .selected
-            .iter()
-            .map(|&index| executions[index])
-            .collect(),
-        edges: last
-            .edges
-            .iter()
-            .map(|&position| {
-                let edge = selectable.edges()[position];
-                SelectedEdge {
-                    consumer: executions[edge.consumer],
-                    edge: edge.edge,
-                    producer: executions[edge.producer],
-                }
-            })
-            .collect(),
-        outputs: last
-            .answering
-            .iter()
-            .map(|&(_, execution)| executions[execution])
-            .collect(),
-        retention_ms,
-        retains_less_than_costed,
-        execution_positions: last.selected.clone(),
-        edge_positions: last.edges.clone(),
-        answering_positions: last.answering.clone(),
         cost_per_second_without_request_overhead: 0.0,
-        milp_optimum_per_second: None,
-        upper_bound_per_second: None,
-        lp_bound_per_second: None,
         variable_count: last.variable_count,
         constraint_count: last.constraint_count,
         construction_ms: (started.elapsed().as_millis() as u64).saturating_sub(solve_ms),
         solve_ms,
         solve_count,
-        optimum: 0.0,
+        ..SolvedSelection::of(
+            selection,
+            last.selected.clone(),
+            last.edges.clone(),
+            last.answering.clone(),
+        )
     };
     let mean_latency_lower_bound_ms =
         (weighted_lower_bound / weights.max(f64::MIN_POSITIVE)).min(mean_latency_ms);

@@ -11,7 +11,7 @@ use asap_types::stages::{ExecutionContextId, MemoGroupId, PhysicalCandidateId, P
 use super::accuracy::{AccuracyRules, RootLimits};
 use super::model::SelectionInputs;
 use super::COST_RELATIVE_TOLERANCE;
-use crate::selectable::QueryId;
+use crate::selectable::{QueryId, ReadBack};
 
 /// Per execution, edge (by position) and query, the one whose MILP
 /// variables it takes: itself unless it is in a copy of an equivalent
@@ -42,7 +42,7 @@ enum ExecutionInContext {
 
 /// What two equivalent contexts have alike, up to their costs' common
 /// multiple $\alpha$: per execution (ascending, so by candidate) its
-/// candidate, whether it is kept and costed, its least retention, and
+/// candidate and how far back it reads, whether it is kept and costed, its least retention, and
 /// per input the memo edges into it from each producer, costed or not; and
 /// the sorted signatures of its queries ([`QuerySignature`]).
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -55,6 +55,7 @@ struct ContextKey<'a> {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ExecutionKey {
     candidate: PhysicalCandidateId,
+    read_back: Option<ReadBack>,
     kept: bool,
     costed: bool,
     least_retention_ms: Option<u64>,
@@ -249,6 +250,7 @@ pub(crate) fn copies_in_equivalent_contexts<'a>(
                     .collect::<Option<Vec<_>>>()?;
                 Some(ExecutionKey {
                     candidate: executions[index].candidate,
+                    read_back: executions[index].read_back,
                     kept: kept[index],
                     costed: costs.per_execution[index].is_ok(),
                     least_retention_ms: costs.least_retention_ms_per_execution[index],
