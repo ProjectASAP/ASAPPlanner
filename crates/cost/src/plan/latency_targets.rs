@@ -23,6 +23,12 @@ use crate::{CostInputs, CostModel};
 /// alternative counts together (an over-estimate of the work).
 const MOST_SCENARIOS: usize = 256;
 
+/// How far above its least a latency target's value may be, relative, when
+/// no plan meets the target (or none meets it together with the others) and
+/// cost model 1 selects for the least: the plan is the cheapest one within
+/// it.
+pub const LEAST_LATENCY_TOLERANCE: f64 = 1e-3;
+
 /// What a latency target bounds. JSON: `{"query": 3}` or `{"group": 0}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
