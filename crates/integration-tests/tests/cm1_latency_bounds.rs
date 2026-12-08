@@ -436,44 +436,9 @@ impl Bounds {
         queries.chain(groups).collect()
     }
 
-    /// `v_i(c)`: a query's latency; the least `L` a group's linear row
-    /// allows, `(W + P CP) / (P - B)`, over its scenarios (`CP` alone
-    /// without a core count).
+    /// `v_i(c)`, as the plan report gives it: a query's latency; a group's
+    /// Graham bound, the largest of its scenarios'.
     fn value(&self, target: Target, c: &Combination) -> f64 {
-        let Target::Group(g) = target else {
-            let Target::Query(q) = target else {
-                unreachable!()
-            };
-            return c.latency_ms[q];
-        };
-        self.scenarios(&self.groups[g].0)
-            .iter()
-            .map(|scenario| {
-                let cp = c.critical_path_ms(scenario, &self.dependencies);
-                match self.cpu_cores {
-                    None => cp,
-                    Some(p) => {
-                        let p = f64::from(p);
-                        (c.work_ms(scenario) + p * cp) / (p - c.background_cores)
-                    }
-                }
-            })
-            .fold(0.0, f64::max)
-    }
-
-    /// `e_i(c)`: how far `c` is over `limit`, relative to it; a group's
-    /// as its linear row's violation over `P L`.
-    fn excess(&self, target: Target, limit: f64, c: &Combination) -> f64 {
-        let over = (self.value(target, c) / limit - 1.0).max(0.0);
-        match (target, self.cpu_cores) {
-            (Target::Group(_), Some(p)) => over * (1.0 - c.background_cores / f64::from(p)),
-            _ => over,
-        }
-    }
-
-    /// The predicted latency reported of `target` under `c`: a group's is
-    /// Graham's bound itself, not the linear row's.
-    fn predicted(&self, target: Target, c: &Combination) -> f64 {
         match target {
             Target::Query(q) => c.latency_ms[q],
             Target::Group(g) => self
@@ -484,11 +449,16 @@ impl Bounds {
         }
     }
 
+    /// `e_i(c)`: how far `c` is over `limit`, relative to it.
+    fn excess(&self, target: Target, limit: f64, c: &Combination) -> f64 {
+        (self.value(target, c) / limit - 1.0).max(0.0)
+    }
+
     /// The targets `c` is over, with each target and predicted latency.
     fn exceeded(&self, c: &Combination) -> Vec<(Target, f64, f64)> {
         self.targets()
             .into_iter()
-            .map(|(target, bound)| (target, bound, self.predicted(target, c)))
+            .map(|(target, bound)| (target, bound, self.value(target, c)))
             .filter(|&(_, bound, predicted)| !Self::within(predicted, bound))
             .collect()
     }
@@ -1849,6 +1819,54 @@ async fn x5_a_store_counts_the_cores_of_the_retention_it_needs() {
         store_cores.len() == 1 && (store_cores[0] - 0.3).abs() < 1e-9,
         "{store_cores:?}"
     );
+}
+
+/// X7. Background cores slow a group's work, not its critical path. `max`
+/// within 15 ms needs its chain, 0.1 of the one core; `min` alone in a group
+/// scans in 60.3 ms, so the group takes 60.3 + 60.3 / 0.9 = 127.3 ms. A bound
+/// 2 % above that keeps the scan (106.3 cost/s). Dividing the critical path
+/// by the free cores too would count 134.0 ms and move `min` to its chain
+/// (200.5).
+#[tokio::test]
+async fn x7_background_cores_do_not_slow_the_critical_path() {
+    let (table, all) = max_and_min(1_000_000.0, 100.0).await;
+    let expected = &all[1];
+    let group = expected.graham_ms(&[1], &[], Some(1));
+    assert!((127.0..128.0).contains(&group), "instance: {group} ms");
+    let workload = workload(
+        vec![every(MAX, 10_000, Some(15.0)), every(MIN, 10_000, None)],
+        json!([{"query_indices": [1], "max_latency_ms": group * 1.02}]),
+        &[],
+        0,
+    )
+    .unwrap();
+    let selected = planned(&workload, &with_cores(table, Some(1)))
+        .await
+        .unwrap();
+    assert_eq!(on_chain_of(&selected, 2), [true, false]);
+    assert!(exceeded_of(&selected).is_empty());
+}
+
+/// X9. The same input gives the same plan and report, also where the limits
+/// conflict and the least excess is found to a tolerance, which the report
+/// states.
+#[tokio::test]
+async fn x9_the_same_input_gives_the_same_plan() {
+    let (table, all) = conflict().await;
+    let (scan, chain) = (all[0].latency_ms[0], all[1].latency_ms[0]);
+    let least_group = least(&conflict_bounds(None, 1.0), Target::Group(0), &all);
+    let bounds = conflict_bounds(Some(chain + 0.5 * (scan - chain)), least_group * 1.01);
+    assert!(bounds.cheapest(&all).is_none(), "instance: a conflict");
+    let first = plan_conflict(&table, &bounds).await.unwrap();
+    assert_eq!(first.report["least_latency_tolerance"], json!(1e-3));
+    for _ in 0..3 {
+        let again = plan_conflict(&table, &bounds).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&again.plan).unwrap(),
+            serde_json::to_value(&first.plan).unwrap()
+        );
+        assert_eq!(again.report, first.report);
+    }
 }
 
 /// X4. Latency targets keep the selection small: eight queries over ranges
