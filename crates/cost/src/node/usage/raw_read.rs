@@ -2,6 +2,7 @@
 //! rows kept at ingestion time ([`RepeatedRead`](crate::measured::RepeatedRead)).
 
 use asap_types::ir::schema::{DataType, FieldDataType, Schema};
+use asap_types::workload::DistinctSeriesInWindow;
 
 use crate::measured::{FilteredRead, UnitPrice};
 use crate::node::operations_per_unit::expected_distinct_values;
@@ -13,8 +14,9 @@ pub(super) struct RawRead {
     pub(super) rows_per_ms: Option<f64>,
     /// Reads per second.
     pub(super) per_second: f64,
-    /// The source's series; `None` when unknown: one per row.
-    pub(super) series: Option<u64>,
+    /// The series its rows are spread evenly over; `None` when unknown: one per
+    /// row.
+    pub(super) series: Option<f64>,
     pub(super) label_columns: usize,
 }
 
@@ -46,7 +48,7 @@ impl RawRead {
             _ => rows,
         };
         let distinct_in = |rows: f64| match self.series {
-            Some(series) => expected_distinct_values(rows, series.max(1) as f64),
+            Some(series) => expected_distinct_values(rows, series.max(1.0)),
             None => rows,
         };
         let new_series = match new_rows < rows_in_slice {
@@ -63,6 +65,34 @@ impl RawRead {
             wall_ms: (on_one_thread + on_many / read.speedup) * 1e-6,
         })
     }
+}
+
+/// How many series, all used alike, would show `declared` distinct ones in its
+/// window when `rows_per_ms` rows arrive: what [`expected_distinct_values`] needs
+/// to give the declared number. `None` when the window has no more rows than that.
+///
+/// Example: 99,805 series among the 200,000 rows of 10 s are those of 125,000
+/// series used alike.
+pub(super) fn evenly_used_series(
+    declared: DistinctSeriesInWindow,
+    rows_per_ms: f64,
+) -> Option<f64> {
+    let rows = rows_per_ms * declared.window_ms as f64;
+    let distinct = declared.series as f64;
+    if !(distinct >= 1.0 && distinct < rows) {
+        return None;
+    }
+    // Between the distinct ones and as many as rows^2 / (rows - distinct), for
+    // which fewer than rows - distinct repeat.
+    let (mut low, mut high) = (distinct, rows * rows / (rows - distinct));
+    for _ in 0..100 {
+        let middle = (low + high) / 2.0;
+        match expected_distinct_values(rows, middle) < distinct {
+            true => low = middle,
+            false => high = middle,
+        }
+    }
+    Some(high)
 }
 
 /// The distinct series expected in each slice of `rows` rows of `series` series,

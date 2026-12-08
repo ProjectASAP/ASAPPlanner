@@ -198,6 +198,8 @@ enum From {
 struct Log {
     series: u64,
     sample_ms: u64,
+    /// The distinct series the data facts declare for a window of 10 s.
+    series_in_10s: Option<u64>,
 }
 
 impl Log {
@@ -241,7 +243,7 @@ impl Log {
             .iter()
             .map(|&(query, interval_ms)| every(query, interval_ms as u32, None))
             .collect();
-        let workload: PlanningWorkload = serde_json::from_value(json!({
+        let mut workload = json!({
             "query_workload": {
                 "language": {"sql": "datafusion_sql"},
                 "repeating_queries": entries,
@@ -254,8 +256,12 @@ impl Log {
                     "distinct_values_per_label": {"a": 400_000, "b": 100, "c": 20},
                 }},
             },
-        }))
-        .unwrap();
+        });
+        if let Some(series) = self.series_in_10s {
+            workload["data_workload"]["sources"]["log"]["distinct_series_in_window"] =
+                json!({"window_ms": 10_000, "series": series});
+        }
+        let workload: PlanningWorkload = serde_json::from_value(workload).unwrap();
         let schema = Schema::with_time_index(
             vec![
                 Field::plain("ts", DataType::Timestamp, false),
@@ -300,6 +306,7 @@ impl Log {
 const ERROR_LOG: Log = Log {
     series: 800_000,
     sample_ms: 40_000,
+    series_in_10s: None,
 };
 
 /// Its price per new series.
@@ -396,6 +403,7 @@ async fn p2_new_rows_follow_the_repeat_interval() {
     let dense = Log {
         series: 10_000,
         sample_ms: 1_000,
+        series_in_10s: None,
     };
     let settings = RawStorePrices::measured().added_to(free_queries(None));
     for (log, interval_ms, ns_per_new_series) in [
@@ -433,6 +441,7 @@ async fn p3_the_label_price_follows_the_series_count() {
         let log = Log {
             series,
             sample_ms: 40_000,
+            series_in_10s: None,
         };
         let planned = log
             .plan(&[(BY_THREE, 10_000)], From::Store, &settings)
@@ -717,7 +726,11 @@ async fn p10_an_ingestion_scan_does_not_become_a_store() {
 #[tokio::test]
 async fn p11_a_declared_series_key_gives_the_series() {
     let by_key = |series: u64, sample_ms: u64, key: bool| async move {
-        let log = Log { series, sample_ms };
+        let log = Log {
+            series,
+            sample_ms,
+            series_in_10s: None,
+        };
         let mut settings = RawStorePrices::measured().added_to(free_queries(None));
         if key {
             settings["series_key_columns"] = json!({"log": ["a"]});
@@ -848,4 +861,35 @@ async fn p14_columns_are_built_once_per_source() {
             }
         }
     }
+}
+
+/// P15. With the number of distinct series in 10 s declared, a read counts those,
+/// not what evenly spread rows would reach: 99,805 in each slice, not 177,000. A
+/// list that keeps a tenth of the series keeps about a tenth of them.
+#[tokio::test]
+async fn p15_declared_distinct_series_are_counted() {
+    let settings = RawStorePrices::measured().added_to(free_queries(None));
+    let declared = Log {
+        series_in_10s: Some(99_805),
+        ..ERROR_LOG
+    };
+    let cpu_ms = |log: Log, query: String| {
+        let settings = &settings;
+        async move {
+            let planned = log.plan(&[(&query, 10_000)], From::Scan, settings).await;
+            query_cpu_ms(&planned.unwrap(), 10_000)
+        }
+    };
+    let in_slice = series_in_slice(800e3, ERROR_LOG.rows(10_000));
+    let fewer = in_slice - 99_805.0;
+    let less = cpu_ms(ERROR_LOG, BY_THREE.into()).await - cpu_ms(declared, BY_THREE.into()).await;
+    assert_close("unfiltered", less, ERROR_LOG_NS * fewer * 1e-6);
+    let filtered = BY_THREE.replace("WHERE", "WHERE c IN ('x', 'y') AND");
+    let rows_kept = 0.1 * ERROR_LOG.rows(10 * MINUTE_MS);
+    let expected = (measured::FILTERED_NS_PER_SERIES * 60.0 * 99_805.0
+        + measured::FILTERED_NS_PER_KEPT_SERIES * 60.0 * 9_980.5
+        + (measured::FILTERED_NS_PER_KEPT_ROW + measured::FILTERED_NS_PER_KEPT_ROW_ON_ONE_THREAD)
+            * rows_kept)
+        * 1e-6;
+    assert_close("filtered", cpu_ms(declared, filtered).await, expected);
 }

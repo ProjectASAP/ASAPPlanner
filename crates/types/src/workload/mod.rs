@@ -14,8 +14,8 @@ mod query;
 pub use assumed_data_fact::{AssumedDataFact, DataFactAssumption};
 pub(crate) use data::series_facts;
 pub use data::{
-    DataArrival, DataWorkload, ExpectedBindingSize, LabelSetDistinctValues, PrometheusMetricType,
-    Rate, SourceFacts, StreamNorms, ValueMagnitudeRange, ONE_SECOND_MS,
+    DataArrival, DataWorkload, DistinctSeriesInWindow, ExpectedBindingSize, LabelSetDistinctValues,
+    PrometheusMetricType, Rate, SourceFacts, StreamNorms, ValueMagnitudeRange, ONE_SECOND_MS,
 };
 pub use planning::{PlanningWorkload, WorkloadError};
 pub use query::{
