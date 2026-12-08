@@ -311,16 +311,18 @@ pub fn select_plan(
             )
             .map_err(|error| match error {
                 LatencySelectionError::Milp(error) => milp_error(error),
-                LatencySelectionError::RoundsDoNotFit => {
-                    ErrorSelectingPlan::NoValidCandidate(vec![report::Rejection {
-                        id: "the plan".into(),
-                        cause: RejectionCause::LatencyOverRepeatInterval,
-                        reason: format!(
-                            "no plan fits every round of its clock in its interval on {} cores",
-                            cost_inputs.data_plane_execution.cpu_cores.unwrap_or(0)
-                        ),
-                    }])
-                }
+                LatencySelectionError::RoundsDoNotFit => no_plan_on_the_cores(
+                    RejectionCause::LatencyOverRepeatInterval,
+                    "no plan fits every round of its clock in its interval",
+                    data,
+                    cost_inputs,
+                ),
+                LatencySelectionError::NoFreeCore => no_plan_on_the_cores(
+                    RejectionCause::LatencyBoundExceeded,
+                    "no plan leaves a core for a group with a latency bound",
+                    data,
+                    cost_inputs,
+                ),
             })?;
             values_under_targets = Some(selected.values);
             (selected.solved, None, None, selected.pruned, None, None)
@@ -521,6 +523,27 @@ pub fn select_plan(
         executions_pruned_by_latency_bound: pruned_by_latency_bound,
     };
     Ok((plan, selection))
+}
+
+/// No plan is valid for `cause`, as `what` says, on the deployment's cores:
+/// the error, with the cores that decoding arriving samples alone keeps busy.
+fn no_plan_on_the_cores(
+    cause: RejectionCause,
+    what: &str,
+    data: &DataWorkload,
+    cost_inputs: &CostInputs,
+) -> ErrorSelectingPlan {
+    let cores = cost_inputs.data_plane_execution.cpu_cores.unwrap_or(0);
+    let decode = asap_cost::ingest_decode_cpu_core_seconds_per_second(data, cost_inputs);
+    let decoding = match decode > 0.0 {
+        true => format!("; decoding arriving samples alone keeps {decode:.2} of them busy"),
+        false => String::new(),
+    };
+    ErrorSelectingPlan::NoValidCandidate(vec![report::Rejection {
+        id: "the plan".into(),
+        cause,
+        reason: format!("{what} on {cores} cores{decoding}"),
+    }])
 }
 
 /// Debug check: the latencies and background cores the latency rows count

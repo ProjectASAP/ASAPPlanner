@@ -23,6 +23,10 @@ use crate::{CostInputs, CostModel};
 /// alternative counts together (an over-estimate of the work).
 const MOST_SCENARIOS: usize = 256;
 
+/// How far above a latency target a plan may be and still meet it, relative:
+/// what plan selection holds its rows to.
+pub const LATENCY_TARGET_TOLERANCE: f64 = 2e-6;
+
 /// How far above its least a latency target's value may be, relative, when
 /// no plan meets the target (or none meets it together with the others) and
 /// cost model 1 selects for the least: the plan is the cheapest one within
@@ -141,8 +145,7 @@ pub fn exceeded_latency_targets(
     }
     let latency = &cost.usage.latency_per_query;
     let query_ms = |query: usize| latency.get(query).map_or(0.0, |l| l.query_execution_ms);
-    // Over the target by more than the solver's tolerance.
-    let over = |predicted: f64, target: f64| predicted > target * (1.0 + 2e-6);
+    let over = |predicted: f64, target: f64| predicted > target * (1.0 + LATENCY_TARGET_TOLERANCE);
     let mut exceeded = Vec::new();
     for (query, entry) in entries.iter().enumerate() {
         let Some(target) = entry.requirements.max_latency_ms else {
