@@ -11,7 +11,7 @@ use asap_types::stages::{ExecutionContextId, MemoGroupId, PhysicalCandidateId, P
 use super::accuracy::{AccuracyRules, RootLimits};
 use super::model::SelectionInputs;
 use super::COST_RELATIVE_TOLERANCE;
-use crate::selectable::{QueryId, ScanRead};
+use crate::selectable::{QueryId, ReadBack};
 
 /// Per execution, edge (by position) and query, the one whose MILP
 /// variables it takes: itself unless it is in a copy of an equivalent
@@ -55,7 +55,7 @@ struct ContextKey<'a> {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ExecutionKey {
     candidate: PhysicalCandidateId,
-    scan_read: Option<ScanRead>,
+    read_back: Option<ReadBack>,
     kept: bool,
     costed: bool,
     least_retention_ms: Option<u64>,
@@ -250,7 +250,7 @@ pub(crate) fn copies_in_equivalent_contexts<'a>(
                     .collect::<Option<Vec<_>>>()?;
                 Some(ExecutionKey {
                     candidate: executions[index].candidate,
-                    scan_read: executions[index].scan_read,
+                    read_back: executions[index].read_back,
                     kept: kept[index],
                     costed: costs.per_execution[index].is_ok(),
                     least_retention_ms: costs.least_retention_ms_per_execution[index],

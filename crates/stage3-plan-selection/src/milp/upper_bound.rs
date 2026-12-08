@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::accuracy::AccuracyRules;
 use super::model::{has_one_reader, selection_cost_per_second, SelectionInputs};
 use super::COST_RELATIVE_TOLERANCE;
-use crate::selectable::{QueryId, ScanRead};
+use crate::selectable::{QueryId, ReadBack};
 
 /// How many times the greedy plan is rebuilt without an execution that
 /// made it infeasible before giving up on a bound.
@@ -171,13 +171,18 @@ fn feasible_plan_cost_per_second(
                 .filter(|&index| tree_cost[index].is_finite())
                 .min_by(|&a, &b| tree_cost[a].total_cmp(&tree_cost[b]))?;
             answering.push((*query, best));
+            let before = plan.executions.len();
             if let Err(repair) = plan.add_tree(best, chosen, &one_reader, |e| forbidden(*query, e))
             {
                 excluded.get_mut(query).expect("a query")[repair] = true;
                 continue 'repair;
             }
+            if let Some(repair) = plan.second_variant(inputs, before) {
+                excluded.get_mut(query).expect("a query")[repair] = true;
+                continue 'repair;
+            }
         }
-        plan.read_each_scan_at_one_length(inputs, &mut answering)?;
+        plan.meet_read_back_constraints(inputs, &mut answering)?;
         if rules.is_some_and(|rules| {
             rules
                 .selection_meets_targets(inputs, &plan.edges, &answering)
@@ -262,29 +267,59 @@ struct GreedyPlan {
 }
 
 impl GreedyPlan {
+    /// Of the executions added after the first `before`, one of which another
+    /// variant by read length is in the plan, where (L) allows one and the
+    /// readers cannot move to the longest ([`Self::meet_read_back_constraints`]):
+    /// it has inputs, or a reader that hands on exactly what it reads.
+    fn second_variant(&self, inputs: &SelectionInputs<'_>, before: usize) -> Option<usize> {
+        let selectable = inputs.selectable;
+        let hands_on = |position: &usize| {
+            let consumer = selectable.edges()[*position].consumer;
+            selectable.executions()[consumer].read_back.is_some()
+        };
+        let mut variants = selectable.variants_by_read_back().iter();
+        variants.find_map(|variants| {
+            let is_variant = |index: &&usize| variants.contains(index);
+            let reads = |position: &&usize| {
+                let producer = selectable.edges()[**position].producer;
+                variants.contains(&producer)
+            };
+            let readers_stay = selectable.input_count(variants[0]) > 0
+                || self.edges.iter().filter(reads).any(hands_on);
+            if !readers_stay || self.executions.iter().filter(is_variant).count() < 2 {
+                return None;
+            }
+            let added = self.executions[before..].iter();
+            added.rev().find(is_variant).copied()
+        })
+    }
+
     /// Has the readers of each shared scan (and the query outputs
     /// `answering`) read it at the longest length any of them needs, as (L)
-    /// requires; `None` when that is not costed.
-    fn read_each_scan_at_one_length(
+    /// requires; `None` when that is not costed. Any other variant in the plan
+    /// may go further back than its readers need, which only costs more: the
+    /// bound stays one.
+    fn meet_read_back_constraints(
         &mut self,
         inputs: &SelectionInputs<'_>,
         answering: &mut [(QueryId, usize)],
     ) -> Option<()> {
         let selectable = inputs.selectable;
-        for lengths in selectable.scans_by_length() {
-            if !lengths.iter().any(|index| self.executions.contains(index)) {
+        for lengths in selectable.variants_by_read_back() {
+            let is_scan = selectable.input_count(lengths[0]) == 0;
+            if !is_scan || !lengths.iter().any(|index| self.executions.contains(index)) {
                 continue;
             }
             let reads =
                 |position: &usize| lengths.contains(&selectable.edges()[*position].producer);
             let needs = self.edges.iter().filter(|&position| reads(position));
             let longest_need = needs
-                .filter_map(|&position| selectable.scan_need(position))
+                .filter_map(|&position| selectable.read_need(position))
                 .max()
-                .unwrap_or(ScanRead::LastMs(0));
+                .unwrap_or(ReadBack::LastMs(0));
             let scan = *lengths
                 .iter()
-                .find(|&&index| selectable.executions()[index].scan_read == Some(longest_need))?;
+                .find(|&&index| selectable.executions()[index].read_back == Some(longest_need))?;
             inputs.costs.per_execution[scan].as_ref().ok()?;
             for position in self.edges.iter_mut().filter(|position| reads(position)) {
                 let edge = selectable.edges()[*position];

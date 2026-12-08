@@ -52,6 +52,7 @@ use asap_types::deployment_capabilities::FinalResultsCache;
 use asap_types::ir::operator::AtModifier;
 use asap_types::ir::properties::ExecutionTiming;
 use asap_types::plan::materialized_view::RefreshWindow;
+use asap_types::plan::time_window::{InputRows, TimeIndexedPlan};
 use asap_types::stages::{
     anchor_is_evaluation_time, producer_satisfies_physical_requirements, queries_of_context,
     query_reads, EvaluationGrid, ExecutionContext, ExecutionContextId, Lifetime, MemoGroupId,
@@ -108,26 +109,30 @@ impl Reader {
     }
 }
 
-/// How far back one run of a query-time `Scan` reads, shortest first.
+/// How far back from its evaluation time an execution's output goes, or a
+/// reader of it reads, shortest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum ScanRead {
+pub(crate) enum ReadBack {
     /// The last so many ms.
     LastMs(u64),
-    /// Every row the source retains.
+    /// Every row there is.
     Whole,
+    /// Every row a producer below keeps across evaluations, however far back
+    /// that goes: what a `TimeShift` or chain over such a producer outputs.
+    AsKept,
 }
 
-impl ScanRead {
-    /// Of a read of the last `ms`; `None`: the whole source.
+impl ReadBack {
+    /// Of a read of the last `ms`; `None`: every row.
     pub(crate) fn of_ms(ms: Option<u64>) -> Self {
         ms.map_or(Self::Whole, Self::LastMs)
     }
 
-    /// The last so many ms it reads; `None`: the whole source.
+    /// The last so many ms; `None`: every row.
     pub(crate) fn ms(self) -> Option<u64> {
         match self {
             Self::LastMs(ms) => Some(ms),
-            Self::Whole => None,
+            Self::Whole | Self::AsKept => None,
         }
     }
 }
@@ -139,11 +144,13 @@ impl ScanRead {
 pub(crate) struct Execution {
     pub(crate) context: ExecutionContextId,
     pub(crate) candidate: PhysicalCandidateId,
-    /// How far back it reads, for a query-time `Scan` that consumers of its
-    /// context share and need different lengths of: one execution per length
-    /// ([`SelectableExecutions::scans_by_length`]). `None` for any other
-    /// execution.
-    pub(crate) scan_read: Option<ScanRead>,
+    /// How far back its output goes, for a query-time execution that outputs
+    /// what its readers read ([`outputs_what_its_readers_read`]): one
+    /// execution per length that may be
+    /// ([`SelectableExecutions::variants_by_read_back`]). `None` for any
+    /// other execution, and for a `Scan` that is not materialized: its one
+    /// reader's edge says how far it reads.
+    pub(crate) read_back: Option<ReadBack>,
 }
 
 /// One $y_{\kappa,u,c,i}$ the selection may choose: edge `edge` from the
@@ -220,109 +227,263 @@ pub(crate) struct SelectableExecutions {
     /// Example: a 1 h range evaluation at 15 s steps every 15 s: 3,600,000
     /// ms, or 15,000 ms when the data plane caches final query results.
     retained_span_ms_of_query: Vec<u64>,
-    /// [`Self::scans_by_length`].
-    scans_by_length: Vec<Vec<usize>>,
-    /// [`Self::scan_need`], by position in [`Self::edges`].
-    scan_need_of_edge: BTreeMap<usize, ScanRead>,
+    /// [`Self::variants_by_read_back`].
+    variants_by_read_back: Vec<Vec<usize>>,
+    /// [`Self::read_need`], by position in [`Self::edges`].
+    read_need_of_edge: BTreeMap<usize, ReadBack>,
+}
+
+/// Whether `v` runs at query time, is not kept across evaluations, and outputs
+/// the raw rows, or windows of them, that its readers read: a `Scan`, and over
+/// one a node that reads what its readers read
+/// ([`InputRows::WhatItsReadersRead`]: a `TimeShift` or a chain). What such a
+/// node costs and outputs depends on how far back its selected readers read.
+fn outputs_what_its_readers_read(
+    physical: &PhysicalASAPMemoCandidates,
+    v: PhysicalCandidateId,
+) -> bool {
+    fn of(
+        physical: &PhysicalASAPMemoCandidates,
+        v: PhysicalCandidateId,
+        open: &mut BTreeSet<PhysicalCandidateId>,
+    ) -> bool {
+        let properties = physical.physical_candidates[v.0].physical_properties;
+        if properties.timing() != ExecutionTiming::QueryTime || properties.is_across_evaluations() {
+            return false;
+        }
+        if physical.is_query_time_scan(v) {
+            return true;
+        }
+        physical.input_time_access(v).reads == InputRows::WhatItsReadersRead
+            && open.insert(v)
+            && (0..physical.input_count(v)).any(|input| {
+                let edges = physical.admissible_edges_into(v, input);
+                edges
+                    .iter()
+                    .any(|&edge| of(physical, physical.edge(edge).producer_candidate_id, open))
+            })
+    }
+    of(physical, v, &mut BTreeSet::new())
+}
+
+/// How far back `consumer`, whose own output goes `read_back`, needs the
+/// producer of `edge`, which outputs what its readers read, to go: one that
+/// hands on what it reads as far as that, shifted by its offset; any other as
+/// far as its operator reads (`asap_cost::read_back_ms` over a plan, one step
+/// at a time).
+///
+/// Example: `TimeRange(5m)` needs 5 minutes of the `TimeShift(1h)` below it,
+/// and that one 65 minutes of its scan.
+pub(crate) fn read_need(
+    physical: &PhysicalASAPMemoCandidates,
+    consumer: PhysicalCandidateId,
+    read_back: Option<ReadBack>,
+    edge: PhysicalEdgeId,
+) -> ReadBack {
+    let access = physical.input_time_access(consumer);
+    let shifted = |ms: u64| match u64::try_from(access.shifts_back_ms) {
+        Ok(shift_ms) => ReadBack::LastMs(ms.saturating_add(shift_ms)),
+        Err(_) => ReadBack::Whole,
+    };
+    match (access.reads, read_back) {
+        (InputRows::LastWindow { length_ms }, _) => shifted(length_ms),
+        (InputRows::WhatItsReadersRead, Some(ReadBack::LastMs(ms))) => shifted(ms),
+        (InputRows::WhatItsReadersRead, Some(read)) => read,
+        // Kept across evaluations: for every reader it may have.
+        (InputRows::WhatItsReadersRead, None) => ReadBack::of_ms(edge_scan_read_ms(physical, edge)),
+        (InputRows::CurrentTimeOnly | InputRows::AllRows, _) => ReadBack::Whole,
+    }
 }
 
 /// An edge by its ends: consumer, memo edge and producer.
 type EdgeKey = (Execution, PhysicalEdgeId, Execution);
 
 /// The executions reached, the edges between them and those answering each
-/// query output, with each shared `Scan` split by read length.
-struct SplitScans {
+/// query output, with each that outputs what its readers read split by how far
+/// back they do.
+struct SplitByReadBack {
     reached: BTreeSet<Execution>,
     edges: BTreeSet<EdgeKey>,
     answering: Vec<(QueryId, Vec<Execution>)>,
-    /// Per scan split, its executions, shortest first.
-    by_length: Vec<Vec<Execution>>,
-    /// What the consumer of each edge out of them needs.
-    need_of_edge: BTreeMap<EdgeKey, ScanRead>,
+    /// Per execution split into several, those, shortest first.
+    variants: Vec<Vec<Execution>>,
+    /// What the consumer of each edge out of an execution that outputs what
+    /// its readers read needs.
+    need_of_edge: BTreeMap<EdgeKey, ReadBack>,
 }
 
-impl SplitScans {
-    /// One execution per length instead of each execution of a query-time
-    /// `Scan` materialized for one evaluation whose readers need different
-    /// lengths. A consumer may read one of at least the length it needs, a
-    /// query output (which reads nothing back) any. Such a scan reads the
-    /// longest any selected reader needs and hands all of it to each of them,
-    /// so its cost and theirs depend on the selection; per length they do not.
+impl SplitByReadBack {
+    /// One execution per length instead of each that outputs what its readers
+    /// read ([`outputs_what_its_readers_read`]). Every reader gets all of its
+    /// output, so its cost and theirs depend on how far back it goes, and that
+    /// on the selection; per length they do not.
     ///
-    /// Example: ranges of 4 and 5 minutes and 1 hour over one scan: three
-    /// executions. The 4-minute range may read all three, the hour one.
+    /// - A `Scan` goes as far back as the longest any selected reader needs.
+    ///   One that is not materialized has one reader and is not split: the
+    ///   reader's edge carries its read.
+    /// - A `TimeShift` or chain hands on what it gets: it reads a producer of
+    ///   exactly its own length, shifted. It may go further back than its
+    ///   readers need, as far as a producer it shares with others, or as one
+    ///   kept across evaluations ([`ReadBack::AsKept`]).
+    /// - Any other consumer may read one of at least the length it needs, a
+    ///   query output (which reads nothing back) any.
+    ///
+    /// Example: a 5-minute range an hour ago, over `TimeShift(1h)`, and a plain
+    /// 2-hour range. The shift reads a scan of its own 65 minutes back and
+    /// outputs 5 minutes, or the scan of the second range and outputs an hour.
     fn of(
         physical: &PhysicalASAPMemoCandidates,
-        mut reached: BTreeSet<Execution>,
+        reached: BTreeSet<Execution>,
         edges: BTreeSet<EdgeKey>,
         answering: Vec<(QueryId, Vec<Execution>)>,
     ) -> Self {
-        let is_shared_scan = |u: PhysicalCandidateId| {
-            let properties = physical.physical_candidates[u.0].physical_properties;
-            physical.is_query_time_scan(u)
-                && matches!(properties.lifetime(), Lifetime::OneEvaluation(_))
+        let candidates: BTreeSet<PhysicalCandidateId> = reached
+            .iter()
+            .map(|execution| execution.candidate)
+            .collect();
+        let as_read: BTreeSet<PhysicalCandidateId> = candidates
+            .into_iter()
+            .filter(|&v| outputs_what_its_readers_read(physical, v))
+            .collect();
+        let shared = |v: PhysicalCandidateId| {
+            let properties = physical.physical_candidates[v.0].physical_properties;
+            matches!(properties.lifetime(), Lifetime::OneEvaluation(_))
         };
-        let mut need_of: HashMap<PhysicalEdgeId, ScanRead> = HashMap::new();
-        let mut lengths: BTreeMap<Execution, BTreeSet<ScanRead>> = BTreeMap::new();
-        for &(_, edge, scan) in &edges {
-            if is_shared_scan(scan.candidate) {
-                let need = *need_of
-                    .entry(edge)
-                    .or_insert_with(|| ScanRead::of_ms(edge_scan_read_ms(physical, edge)));
-                lengths.entry(scan).or_default().insert(need);
+        let is_split = |v: PhysicalCandidateId| {
+            as_read.contains(&v) && (shared(v) || !physical.is_query_time_scan(v))
+        };
+        let reading = |execution: Execution, read: ReadBack| Execution {
+            read_back: Some(read),
+            ..execution
+        };
+        let hands_on =
+            |v: PhysicalCandidateId| as_read.contains(&v) && !physical.is_query_time_scan(v);
+        // Each execution's producers to split, each one's consumers that hand
+        // on, and the latter that may read a producer kept across evaluations.
+        let mut split_producers: BTreeMap<Execution, Vec<(PhysicalEdgeId, Execution)>> =
+            BTreeMap::new();
+        let mut handing_on: BTreeMap<Execution, Vec<Execution>> = BTreeMap::new();
+        let mut of_kept_rows: BTreeSet<Execution> = BTreeSet::new();
+        for &(consumer, edge, producer) in &edges {
+            if is_split(producer.candidate) {
+                let producers = split_producers.entry(consumer).or_default();
+                producers.push((edge, producer));
+                if hands_on(consumer.candidate) {
+                    handing_on.entry(producer).or_default().push(consumer);
+                }
+            } else if hands_on(consumer.candidate) && !as_read.contains(&producer.candidate) {
+                of_kept_rows.insert(consumer);
             }
         }
-        for scan in answering.iter().flat_map(|(_, executions)| executions) {
-            if let Some(lengths) = lengths.get_mut(scan) {
-                lengths.insert(ScanRead::LastMs(0));
+        // The lengths of each execution split: what its readers need, and what
+        // one that hands on may get. Each new length may add one below or
+        // above it.
+        let mut lengths: BTreeMap<Execution, BTreeSet<ReadBack>> = BTreeMap::new();
+        let mut open: Vec<Execution> = reached
+            .iter()
+            .copied()
+            .filter(|execution| !is_split(execution.candidate))
+            .collect();
+        let mut add = |execution: Execution, read: ReadBack, open: &mut Vec<Execution>| {
+            if lengths.entry(execution).or_default().insert(read) {
+                open.push(reading(execution, read));
+            }
+        };
+        for &execution in answering.iter().flat_map(|(_, executions)| executions) {
+            if is_split(execution.candidate) {
+                add(execution, ReadBack::LastMs(0), &mut open);
             }
         }
-        lengths.retain(|_, lengths| lengths.len() > 1);
-        let reading = |scan: Execution, read: ScanRead| Execution {
-            scan_read: Some(read),
-            ..scan
+        for &execution in &of_kept_rows {
+            add(execution, ReadBack::AsKept, &mut open);
+        }
+        while let Some(execution) = open.pop() {
+            let unsplit = Execution {
+                read_back: None,
+                ..execution
+            };
+            // Kept rows come from below: no scan is read for them.
+            let producers = match execution.read_back {
+                Some(ReadBack::AsKept) => None,
+                _ => split_producers.get(&unsplit),
+            };
+            for &(edge, producer) in producers.into_iter().flatten() {
+                let need = read_need(physical, execution.candidate, execution.read_back, edge);
+                add(producer, need, &mut open);
+            }
+            for &consumer in handing_on.get(&unsplit).into_iter().flatten() {
+                let shift_ms = physical
+                    .input_time_access(consumer.candidate)
+                    .shifts_back_ms;
+                let handed_on = match execution.read_back {
+                    Some(ReadBack::LastMs(ms)) => u64::try_from(shift_ms)
+                        .ok()
+                        .and_then(|shift_ms| ms.checked_sub(shift_ms))
+                        .map(ReadBack::LastMs),
+                    read => read,
+                };
+                if let Some(read) = handed_on {
+                    add(consumer, read, &mut open);
+                }
+            }
+        }
+        let variants_of = |execution: Execution| match lengths.get(&execution) {
+            Some(lengths) => lengths
+                .iter()
+                .map(|&read| reading(execution, read))
+                .collect(),
+            None if is_split(execution.candidate) => Vec::new(),
+            None => vec![execution],
         };
         let mut need_of_edge = BTreeMap::new();
         let mut split = BTreeSet::new();
         for (consumer, edge, producer) in edges {
-            let Some(lengths) = lengths.get(&producer) else {
-                split.insert((consumer, edge, producer));
-                continue;
-            };
-            let need = need_of[&edge];
-            for &read in lengths.range(need..) {
-                let key = (consumer, edge, reading(producer, read));
-                need_of_edge.insert(key, need);
-                split.insert(key);
+            let consumers: Vec<Execution> = variants_of(consumer);
+            for consumer in consumers {
+                let of_kept_rows = consumer.read_back == Some(ReadBack::AsKept);
+                if !as_read.contains(&producer.candidate) {
+                    if of_kept_rows || !hands_on(consumer.candidate) {
+                        split.insert((consumer, edge, producer));
+                    }
+                    continue;
+                }
+                let need = read_need(physical, consumer.candidate, consumer.read_back, edge);
+                let producers: Vec<Execution> = variants_of(producer);
+                for producer in producers {
+                    let long_enough = match producer.read_back {
+                        None => !of_kept_rows,
+                        Some(read) if hands_on(consumer.candidate) => read == need,
+                        Some(read) => read >= need,
+                    };
+                    if long_enough {
+                        let key = (consumer, edge, producer);
+                        need_of_edge.insert(key, need);
+                        split.insert(key);
+                    }
+                }
             }
         }
-        let by_length: Vec<Vec<Execution>> = lengths
-            .iter()
-            .map(|(&scan, lengths)| lengths.iter().map(|&read| reading(scan, read)).collect())
-            .collect();
         let answering = answering
             .into_iter()
             .map(|(query, executions)| {
-                let of_each =
-                    executions
-                        .into_iter()
-                        .flat_map(|execution| match lengths.get(&execution) {
-                            None => vec![execution],
-                            Some(lengths) => lengths
-                                .iter()
-                                .map(|&read| reading(execution, read))
-                                .collect(),
-                        });
+                let of_each = executions
+                    .into_iter()
+                    .flat_map(|execution| -> Vec<Execution> { variants_of(execution) });
                 (query, of_each.collect())
             })
             .collect();
-        reached.retain(|execution| !lengths.contains_key(execution));
-        reached.extend(by_length.iter().flatten());
         Self {
-            reached,
+            reached: reached
+                .iter()
+                .flat_map(|&execution| variants_of(execution))
+                .collect(),
             edges: split,
             answering,
-            by_length,
+            variants: lengths
+                .keys()
+                .map(|&execution| variants_of(execution))
+                .filter(|variants| variants.len() > 1)
+                .collect(),
             need_of_edge,
         }
     }
@@ -356,8 +517,8 @@ impl SelectableExecutions {
             edges_out_of: Vec::new(),
             answering: Vec::new(),
             outputs: outputs.to_vec(),
-            scans_by_length: Vec::new(),
-            scan_need_of_edge: BTreeMap::new(),
+            variants_by_read_back: Vec::new(),
+            read_need_of_edge: BTreeMap::new(),
             evaluation_context_of_query: vec![None; entries.len()],
             retained_span_ms_of_query: entries
                 .iter()
@@ -434,13 +595,13 @@ impl SelectableExecutions {
                 }
             }
         }
-        let SplitScans {
+        let SplitByReadBack {
             reached,
             edges,
             answering,
-            by_length,
+            variants,
             need_of_edge,
-        } = SplitScans::of(physical, reached, edges, answering);
+        } = SplitByReadBack::of(physical, reached, edges, answering);
         selectable.executions = reached.into_iter().collect();
         let position = |execution: Execution| {
             selectable
@@ -448,11 +609,11 @@ impl SelectableExecutions {
                 .binary_search(&execution)
                 .expect("a reached execution")
         };
-        selectable.scans_by_length = by_length
+        selectable.variants_by_read_back = variants
             .into_iter()
-            .map(|lengths| lengths.into_iter().map(position).collect())
+            .map(|variants| variants.into_iter().map(position).collect())
             .collect();
-        selectable.scan_need_of_edge = edges
+        selectable.read_need_of_edge = edges
             .iter()
             .enumerate()
             .filter_map(|(position, key)| Some((position, *need_of_edge.get(key)?)))
@@ -632,7 +793,7 @@ impl SelectableExecutions {
         Some(Execution {
             context,
             candidate: u,
-            scan_read: None,
+            read_back: None,
         })
     }
 
@@ -765,18 +926,19 @@ impl SelectableExecutions {
             .map(|(at, queries)| (*at, queries.as_slice()))
     }
 
-    /// The executions, by position, of each shared `Scan` and context that is
-    /// split by read length ([`Execution::scan_read`]), shortest first. The
-    /// plan has one node for them, so it selects at most one: the longest any
-    /// selected reader needs.
-    pub(crate) fn scans_by_length(&self) -> &[Vec<usize>] {
-        &self.scans_by_length
+    /// The executions, by position, that one execution is split into by how
+    /// far back its output goes ([`Execution::read_back`]), shortest first,
+    /// where there are several. The plan has one node for them, so it selects
+    /// at most one.
+    pub(crate) fn variants_by_read_back(&self) -> &[Vec<usize>] {
+        &self.variants_by_read_back
     }
 
     /// How far back the consumer of the edge at `position` needs its producer
-    /// to read, one of [`Self::scans_by_length`]; `None` for any other edge.
-    pub(crate) fn scan_need(&self, position: usize) -> Option<ScanRead> {
-        self.scan_need_of_edge.get(&position).copied()
+    /// to go, when that outputs what its readers read
+    /// ([`outputs_what_its_readers_read`]); `None` for any other edge.
+    pub(crate) fn read_need(&self, position: usize) -> Option<ReadBack> {
+        self.read_need_of_edge.get(&position).copied()
     }
 
     /// Every execution reached from a query output, ascending.

@@ -41,7 +41,7 @@ use super::retention::{
 };
 use super::upper_bound::{dearer_than, dearer_than_a_feasible_plan};
 use crate::cost::ExecutionCosts;
-use crate::selectable::{Execution, QueryId, ScanRead, SelectableExecutions};
+use crate::selectable::{Execution, QueryId, ReadBack, SelectableExecutions};
 use independent_blocks::{
     independent_blocks, solution_with, solve_by_blocks, HighsSettings, Milp, MilpSolveError,
     MOST_BLOCK_SOLVER_THREADS,
@@ -96,6 +96,12 @@ pub(crate) struct SelectionVariables {
     /// times a share in $[0, 1]$, for a candidate with a retention cost and
     /// an execution kept ([`retention_variables`]).
     pub(super) h: BTreeMap<PhysicalCandidateId, RetentionShare>,
+    /// $n_v$ of (L), by execution that hands on what it reads: whether its
+    /// output is needed to its full length.
+    needed_to_full_length: BTreeMap<usize, Variable>,
+    /// $n_{v,w}$ of (L), by edge into such an execution $w$: whether $w$
+    /// needs its producer to its full length.
+    needed_by_edge: BTreeMap<usize, Variable>,
     /// Per raw-data source a query-time scan keeps on disk at a cost: the
     /// cost per second of keeping it, at least each selected scan's,
     /// scaled by the objective's scale ([`selection_cost_terms`]).
@@ -200,6 +206,23 @@ fn selection_variables(
         .map(|&size| (size > 1).then(|| problem.add(variable().min(0).max((size - 1) as f64))))
         .collect();
     let h = retention_variables(inputs, kept, problem);
+    // (L), where some length may be chosen.
+    let (mut needed_to_full_length, mut needed_by_edge) = (BTreeMap::new(), BTreeMap::new());
+    if !inputs.selectable.variants_by_read_back().is_empty() {
+        for index in (0..kept.len()).filter(|&index| kept[index]) {
+            if hands_on_what_it_reads(inputs, index) {
+                needed_to_full_length.insert(index, problem.add(variable().min(0).max(1)));
+                for input in 0..inputs.selectable.input_count(index) {
+                    for position in inputs.selectable.edges_into(index, input) {
+                        let of_rows_as_read = inputs.selectable.read_need(*position).is_some();
+                        if y.contains_key(position) && of_rows_as_read {
+                            needed_by_edge.insert(*position, problem.add(variable().min(0).max(1)));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut raw_data_on_disk = BTreeMap::new();
     for source in inputs.costs.raw_data_source.values() {
         raw_data_on_disk
@@ -213,6 +236,8 @@ fn selection_variables(
         z,
         t,
         h,
+        needed_to_full_length,
+        needed_by_edge,
         raw_data_on_disk,
         read_by_query,
     }
@@ -337,40 +362,87 @@ fn use_constraints(
         .collect()
 }
 
-/// (L) Of the executions a shared `Scan` is split into by read length in one
-/// context (`SelectableExecutions::scans_by_length`), at most one is
-/// selected, $\sum_r x_r \le 1$, and only where a selected reader needs
-/// exactly its length, $x_r \le \sum y$ over the edges of that need (and
-/// $\sum z$ for length 0). As a reader may read only what is long enough, the
-/// one selected reads the longest any needs, as the plan's one node does.
-fn scan_length_constraints(
+/// (L) An execution that outputs what its readers read goes as far back as the
+/// plan makes it go, as the plan's one node does:
+///
+/// - at most one of its variants by length
+///   (`SelectableExecutions::variants_by_read_back`) is selected,
+///   $\sum_r x_r \le 1$;
+/// - a shared `Scan` of length $r$ only where a selected reader needs exactly
+///   $r$, as a reader may read only what is long enough. A `TimeShift` or
+///   chain above it is such a reader only if one of its own is, so the need
+///   follows the readers up: $n_v \in [0, 1]$, whether the output of such a
+///   node $v$ is needed to its full length, is at most $\sum y$ over its
+///   readers of exactly that need, plus $n_{v,w} \le \min(y, n_w)$ for each
+///   reader $w$ that hands it on;
+/// - where such a node reads a producer it shares its length with nobody by,
+///   it is needed to its full length.
+///
+/// Example: a 5-minute range over `TimeShift(1h)` and a 2-hour range, both on
+/// one scan of 2 hours. The shift outputs an hour, which its reader does not
+/// need; the scan is justified by the second range.
+fn read_back_constraints(
     inputs: &SelectionInputs<'_>,
     variables: &SelectionVariables,
 ) -> Vec<Constraint> {
     let selectable = inputs.selectable;
     let mut rows = Vec::new();
-    for lengths in selectable.scans_by_length() {
-        let selected: Expression = lengths.iter().map(|&index| variables.x[index]).sum();
-        rows.push(constraint!(selected <= 1));
-        for &index in lengths {
-            let read = selectable.executions()[index].scan_read;
-            let mut needing: Expression = selectable
-                .edges_out_of(index)
-                .iter()
-                .filter(|&&position| selectable.scan_need(position) == read)
-                .filter_map(|position| variables.y.get(position))
-                .sum();
-            if read == Some(ScanRead::LastMs(0)) {
-                let outputs = variables.z.iter();
-                needing += outputs
-                    .filter(|((_, execution), _)| *execution == index)
-                    .map(|(_, &z)| z)
-                    .sum::<Expression>();
+    // Who needs an execution's output to its full length.
+    let needing = |index: usize| -> Expression {
+        let read = selectable.executions()[index].read_back;
+        let mut needing = Expression::default();
+        for position in selectable.edges_out_of(index) {
+            if let Some(&needed) = variables.needed_by_edge.get(position) {
+                needing += needed;
+            } else if selectable.read_need(*position) == read
+                && !hands_on_what_it_reads(inputs, selectable.edges()[*position].consumer)
+            {
+                needing += variables
+                    .y
+                    .get(position)
+                    .map_or_else(Expression::default, |&y| y.into());
             }
-            rows.push(constraint!(variables.x[index] <= needing));
+        }
+        if read == Some(ReadBack::LastMs(0)) {
+            let outputs = variables.z.iter();
+            needing += outputs
+                .filter(|((_, execution), _)| *execution == index)
+                .map(|(_, &z)| z)
+                .sum::<Expression>();
+        }
+        needing
+    };
+    for variants in selectable.variants_by_read_back() {
+        let selected: Expression = variants.iter().map(|&index| variables.x[index]).sum();
+        rows.push(constraint!(selected <= 1));
+        for &index in variants {
+            if !hands_on_what_it_reads(inputs, index) {
+                rows.push(constraint!(variables.x[index] <= needing(index)));
+            }
+        }
+    }
+    for (&index, &needed) in &variables.needed_to_full_length {
+        rows.push(constraint!(needed <= needing(index)));
+    }
+    for (position, &needed) in &variables.needed_by_edge {
+        let edge = selectable.edges()[*position];
+        let y = variables.y[position];
+        rows.push(constraint!(needed <= y));
+        rows.push(constraint!(
+            needed <= variables.needed_to_full_length[&edge.consumer]
+        ));
+        if selectable.executions()[edge.producer].read_back.is_none() {
+            rows.push(constraint!(y <= needed));
         }
     }
     rows
+}
+
+/// Whether execution `index` hands on what it reads, as long as it gets it: a
+/// query-time `TimeShift` or chain over raw rows.
+fn hands_on_what_it_reads(inputs: &SelectionInputs<'_>, index: usize) -> bool {
+    let read_back = inputs.selectable.executions()[index].read_back;
+    read_back.is_some() && inputs.selectable.input_count(index) > 0
 }
 
 /// One row that keeps a source's raw data on disk, unscaled: ($r_s$,
@@ -510,7 +582,7 @@ pub(super) fn structure_constraints(
         query_coverage_constraints(inputs, variables),
         acyclicity_constraints(inputs, variables, components),
         use_constraints(inputs, variables),
-        scan_length_constraints(inputs, variables),
+        read_back_constraints(inputs, variables),
         retention_constraints(
             inputs,
             &variables.h,
@@ -668,6 +740,59 @@ pub(crate) struct SolvedSelection {
     /// The objective's value: the cost per second, less the request
     /// overhead, or what a latency goal minimizes, in its rows' unit.
     pub(crate) optimum: f64,
+}
+
+impl SolvedSelection {
+    /// The selection of `executions`, `edges` and `answering` (by position),
+    /// with the retention its reads need, its cost, and no solver statistics.
+    pub(crate) fn of(
+        inputs: &SelectionInputs<'_>,
+        executions: Vec<usize>,
+        edges: Vec<usize>,
+        answering: Vec<(QueryId, usize)>,
+    ) -> Self {
+        let selectable = inputs.selectable;
+        let (cost_per_second_without_request_overhead, mut retention_ms) =
+            selection_cost_per_second(inputs, &executions, &edges, &answering);
+        let without_cost = bounded_retention_without_cost_ms(
+            inputs,
+            edges.iter().copied(),
+            answering.iter().copied(),
+        );
+        let reads_fewer_rows_than_costed = !without_cost.is_empty();
+        retention_ms.extend(without_cost);
+        let at = |index: usize| selectable.executions()[index];
+        Self {
+            executions: executions.iter().map(|&index| at(index)).collect(),
+            edges: edges
+                .iter()
+                .map(|&position| {
+                    let edge = selectable.edges()[position];
+                    SelectedEdge {
+                        consumer: at(edge.consumer),
+                        edge: edge.edge,
+                        producer: at(edge.producer),
+                    }
+                })
+                .collect(),
+            outputs: answering.iter().map(|&(_, index)| at(index)).collect(),
+            reads_fewer_rows_than_costed,
+            execution_positions: executions,
+            edge_positions: edges,
+            answering_positions: answering,
+            retention_ms,
+            cost_per_second_without_request_overhead,
+            milp_optimum_per_second: None,
+            upper_bound_per_second: None,
+            lp_bound_per_second: None,
+            variable_count: 0,
+            constraint_count: 0,
+            construction_ms: 0,
+            solve_ms: 0,
+            solve_count: 0,
+            optimum: 0.0,
+        }
+    }
 }
 
 /// A selected $y_{\kappa,u,c,i}$: edge `edge` from execution `producer`
@@ -962,7 +1087,6 @@ pub(crate) fn solve_selection_for(
     // optimum from below.
     let mut lp_bound_per_second = None;
     let selectable = inputs.selectable;
-    let executions = selectable.executions();
     let mut solve_ms = 0;
     let mut solve_count = 0;
     // The query the first solve's selection missed, checked exactly: the
@@ -1040,39 +1164,7 @@ pub(crate) fn solve_selection_for(
         missed_at_default_tolerance = Some(query);
         highs_settings.feasibility_tolerance = Some(LEAST_HIGHS_FEASIBILITY_TOLERANCE);
     };
-    let (cost_per_second_without_request_overhead, mut retention_ms) =
-        selection_cost_per_second(inputs, &selected, &selected_edges, &answering);
-    let without_cost = bounded_retention_without_cost_ms(
-        inputs,
-        selected_edges.iter().copied(),
-        answering.iter().copied(),
-    );
-    let reads_fewer_rows_than_costed = !without_cost.is_empty();
-    retention_ms.extend(without_cost);
     Ok(SolvedSelection {
-        executions: selected.iter().map(|&index| executions[index]).collect(),
-        edges: selected_edges
-            .iter()
-            .map(|&position| {
-                let edge = selectable.edges()[position];
-                let (consumer, producer) = (edge.consumer, edge.producer);
-                SelectedEdge {
-                    consumer: executions[consumer],
-                    edge: edge.edge,
-                    producer: executions[producer],
-                }
-            })
-            .collect(),
-        outputs: answering
-            .iter()
-            .map(|&(_, execution)| executions[execution])
-            .collect(),
-        retention_ms,
-        cost_per_second_without_request_overhead,
-        reads_fewer_rows_than_costed,
-        execution_positions: selected,
-        edge_positions: selected_edges,
-        answering_positions: answering,
         milp_optimum_per_second: minimizes_cost.then_some(optimum_per_second),
         upper_bound_per_second,
         lp_bound_per_second,
@@ -1085,6 +1177,7 @@ pub(crate) fn solve_selection_for(
             true => optimum_per_second,
             false => optimum_per_second * scale,
         },
+        ..SolvedSelection::of(inputs, selected, selected_edges, answering)
     })
 }
 

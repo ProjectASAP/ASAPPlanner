@@ -50,7 +50,7 @@
 //! consumers reads it unbounded (a `Scan` read whole, a `TimeShift`
 //! anchored with `@`) has no $h_v$: it is costed retaining everything.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use asap_cost::node::analytical::AnalyticalCostError;
 use asap_cost::plan::execution_demand::{
@@ -77,7 +77,7 @@ use crate::resident_windows::{resident_reads, ResidentRead};
 use crate::retention::{
     edge_retention_need_ms, edge_scan_read_ms, least_retention_ms_per_execution, ms_to_seconds,
 };
-use crate::selectable::{Execution, Reader, SelectableExecutions};
+use crate::selectable::{read_need, Execution, ReadBack, Reader, SelectableExecutions};
 
 /// The objective's coefficients
 /// (`docs/design_docs/concepts/memo-groups-properties-requirements.md`,
@@ -360,15 +360,17 @@ pub(crate) fn execution_quantities(
         }
     }
     // How far back a query-time `Scan` reads for the consumer of each edge
-    // out of it, in one run (`None`: read whole), once per memo edge.
+    // out of it, in one run (`None`: read whole): as far as that consumer
+    // needs, for one kept across evaluations as far as any reader above may.
     let mut scan_read_ms_of_edge: HashMap<PhysicalEdgeId, Option<u64>> = HashMap::new();
     let scan_read_ms_per_edge: Vec<Option<Option<u64>>> = (0..selectable.edges().len())
         .map(|position| {
             let (edge, u) = producer_of(position);
-            query_time_scan[u.0].then(|| {
-                *scan_read_ms_of_edge
+            query_time_scan[u.0].then(|| match selectable.read_need(position) {
+                Some(need) => need.ms(),
+                None => *scan_read_ms_of_edge
                     .entry(edge)
-                    .or_insert_with(|| edge_scan_read_ms(physical, edge))
+                    .or_insert_with(|| edge_scan_read_ms(physical, edge)),
             })
         })
         .collect();
@@ -404,9 +406,9 @@ pub(crate) fn execution_quantities(
             *of_execution = of_execution.zip(read_ms).map(|(most, read)| most.max(read));
         }
     }
-    // One of the lengths a shared scan is split by.
+    // A shared one's length.
     for (execution, read_ms) in executions.iter().zip(&mut execution_read_ms) {
-        if let Some(read) = execution.scan_read {
+        if let (Some(read), true) = (execution.read_back, query_time_scan[execution.candidate.0]) {
             *read_ms = read.ms();
         }
     }
@@ -487,7 +489,7 @@ pub(crate) fn execution_quantities(
         (0..count).map(|_| None).collect();
     let mut baseline: Vec<Option<Vec<ProducerOutput<'_>>>> = vec![None; count];
     let mut short_of_source_rows = BTreeMap::new();
-    for group in order {
+    for group in &order {
         for &v in &candidates_of_group[group.0 as usize] {
             baseline[v.0] = baseline_inputs(memo, physical, &group_payloads, &nodes, &usage, v);
             usage[v.0] = Some(match &baseline[v.0] {
@@ -550,22 +552,61 @@ pub(crate) fn execution_quantities(
         .ok()?;
         Some(usage.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema))
     };
-    // What query-time `Scan` `u` outputs when one run reads `read_ms` back.
-    let scan_output_reading = |u: PhysicalCandidateId, read_ms: Option<u64>| {
-        let usage = cost_node(
-            physical,
-            u,
-            &nodes[u.0],
-            baseline[u.0].as_ref()?,
-            1.0,
-            read_ms,
-            None,
-            data,
-            cost_inputs,
-        )
-        .ok()?;
-        Some(usage.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema))
-    };
+    // What each candidate that outputs what its readers read
+    // (`outputs_what_its_readers_read`) outputs at each length they may
+    // read, producers first: a `Scan` its rows; any other over its inputs at
+    // the length it needs of them, the largest of its candidates', as the
+    // baseline.
+    let mut lengths: BTreeMap<PhysicalCandidateId, BTreeSet<ReadBack>> = BTreeMap::new();
+    for (position, edge) in selectable.edges().iter().enumerate() {
+        if let Some(need) = selectable.read_need(position) {
+            let producer = executions[edge.producer];
+            let of_producer = lengths.entry(producer.candidate).or_default();
+            of_producer.insert(producer.read_back.unwrap_or(need));
+        }
+    }
+    let mut output_by_length: BTreeMap<(PhysicalCandidateId, ReadBack), ProducerOutput<'_>> =
+        BTreeMap::new();
+    let producers_first = order
+        .iter()
+        .flat_map(|group| &candidates_of_group[group.0 as usize]);
+    for &u in producers_first {
+        for &read in lengths.get(&u).into_iter().flatten() {
+            let Some(mut inputs) = baseline[u.0].clone() else {
+                continue;
+            };
+            for (i, input) in inputs.iter_mut().enumerate() {
+                let at_length = physical
+                    .admissible_edges_into(u, i)
+                    .iter()
+                    .filter_map(|&edge| {
+                        let need = read_need(physical, u, Some(read), edge);
+                        let producer = physical.edge(edge).producer_candidate_id;
+                        output_by_length.get(&(producer, need))
+                    })
+                    .max_by_key(|output| output.output_facts.statistics.bytes);
+                if let Some(largest) = at_length {
+                    *input = largest.clone();
+                }
+            }
+            let scan_read_ms = query_time_scan[u.0].then(|| read.ms()).flatten();
+            let costed = cost_node(
+                physical,
+                u,
+                &nodes[u.0],
+                &inputs,
+                1.0,
+                scan_read_ms,
+                None,
+                data,
+                cost_inputs,
+            );
+            if let Ok(usage) = costed {
+                let output = usage.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema);
+                output_by_length.insert((u, read), output);
+            }
+        }
+    }
     // `v`'s baseline inputs, each cover among them as it runs at
     // `evaluation_grid` (the largest of its candidates', as the baseline).
     let inputs_at = |v: PhysicalCandidateId, evaluation_grid: Option<EvaluationGrid>| {
@@ -842,8 +883,9 @@ pub(crate) fn execution_quantities(
     let per_edge: Vec<Option<f64>> = selectable
         .edges()
         .iter()
+        .enumerate()
         .zip(&scan_read_ms_per_edge)
-        .map(|(edge, scan_read_ms)| {
+        .map(|((position, edge), scan_read_ms)| {
             let (consumer, producer) = (edge.consumer, edge.producer);
             let e = physical.edge(edge.edge);
             let (u, c) = (e.producer_candidate_id, e.consumer_candidate_id);
@@ -859,18 +901,15 @@ pub(crate) fn execution_quantities(
             let evaluation_grid = context_grid(selectable.executions()[consumer].context);
             let mut inputs = inputs_at(c, evaluation_grid)?;
             if !reads_one_batch_of(physical, &nodes, c, u) {
-                // A scan outputs what it reads, not the most any consumer may
-                // read: one that is not materialized what this consumer, its
-                // one reader, reads; a shared one what its execution reads.
-                let scan_output = scan_read_ms.and_then(|read_ms| {
-                    let read_ms = match nodes[u.0].lifetime {
-                        Lifetime::None => read_ms,
-                        _ => execution_read_ms[producer],
-                    };
-                    scan_output_reading(u, read_ms)
+                // One that outputs what its readers read: as much as its
+                // execution's readers do, or, a `Scan` that is not
+                // materialized, this consumer, not the most any may.
+                let as_read = selectable.read_need(position).and_then(|need| {
+                    let read = executions[producer].read_back.unwrap_or(need);
+                    output_by_length.get(&(u, read)).cloned()
                 });
                 inputs[e.input_index_of_consumer] = cover_output_at(u, evaluation_grid)
-                    .or(scan_output)
+                    .or(as_read)
                     .unwrap_or_else(|| {
                         produced.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema)
                     });
