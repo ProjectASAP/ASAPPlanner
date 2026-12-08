@@ -611,7 +611,7 @@ pub(crate) struct SolvedSelection {
     pub(crate) answering_positions: Vec<(QueryId, usize)>,
     /// $h_v$ in ms of each selected candidate with $h_v$: the least (R)
     /// allows for the selection.
-    pub(crate) retention_ms: HashMap<PhysicalCandidateId, u64>,
+    pub(crate) retention_ms: BTreeMap<PhysicalCandidateId, u64>,
     /// The optimum, unscaled: the selected plan's cost per second, less
     /// the request overhead every plan pays.
     pub(crate) cost_per_second_without_request_overhead: f64,
@@ -1055,7 +1055,7 @@ pub(crate) fn selection_cost_per_second(
     selected: &[usize],
     edges: &[usize],
     answering: &[(QueryId, usize)],
-) -> (f64, HashMap<PhysicalCandidateId, u64>) {
+) -> (f64, BTreeMap<PhysicalCandidateId, u64>) {
     let costs = inputs.costs;
     let retention_ms = least_retention_ms(inputs, edges.iter().copied(), answering.iter().copied());
     let mut raw_data_on_disk: BTreeMap<&Source, f64> = BTreeMap::new();
