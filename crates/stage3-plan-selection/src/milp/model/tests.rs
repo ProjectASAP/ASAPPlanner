@@ -1371,7 +1371,8 @@ fn a_none_execution_its_one_evaluation_twin_dominates_is_left_out() {
 /// ℓ = None (v0, cost 1) and `OneEvaluation` (v1, cost 2): v1 is left out.
 /// With a second reader of the scan (`m[10m]`), v1 at its length of 10 minutes
 /// may be read twice, which v0 cannot be: it is kept, and the optimum reads it
-/// from both. At 5 minutes only `m[5m]` can read it, so that one is left out.
+/// from both. At 5 minutes only `m[5m]` can read it, but v0 may already be
+/// taken by `m[10m]`: it is kept too.
 #[test]
 fn a_one_evaluation_execution_read_at_most_once_is_left_out_for_its_cheaper_none_twin() {
     let left_out_and_selected = |second_reader: bool| {
@@ -1415,7 +1416,7 @@ fn a_one_evaluation_execution_read_at_most_once_is_left_out_for_its_cheaper_none
         )
     };
     assert_eq!(left_out_and_selected(false), (vec![1], vec![0, 2]));
-    assert_eq!(left_out_and_selected(true), (vec![1], vec![1, 2, 3]));
+    assert_eq!(left_out_and_selected(true), (vec![], vec![1, 2, 3]));
 }
 
 /// The same query `m[5m]` every 10 s and every 20 s: two evaluation

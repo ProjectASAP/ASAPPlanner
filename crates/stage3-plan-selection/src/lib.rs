@@ -31,6 +31,8 @@ mod report;
 mod resident_windows;
 mod retention;
 mod selectable;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 use asap_cost::{
     request_overhead_cost_per_second, ClusterObjective, CostInputs, CostModel, LatencyCalibration,
