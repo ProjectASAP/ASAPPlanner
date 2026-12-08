@@ -208,8 +208,8 @@ pub(super) struct HighsSettings<'a> {
     /// `None`.
     pub(super) feasibility_tolerance: Option<f64>,
     /// How far from a whole number an integer column may be
-    /// (`mip_feasibility_tolerance` alone); `feasibility_tolerance`, or
-    /// HiGHS's default of 1e-6, when `None`.
+    /// (`mip_feasibility_tolerance` alone); `feasibility_tolerance` when that is
+    /// less, or HiGHS's default of 1e-6 without either.
     pub(super) integer_tolerance: Option<f64>,
     pub(super) aggregator: Aggregator,
     /// Solve the LP relaxation instead of the MILP.
@@ -466,7 +466,8 @@ fn solve_one_way(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) ->
         model.set_option("mip_feasibility_tolerance", tolerance);
     }
     if let Some(tolerance) = settings.integer_tolerance {
-        model.set_option("mip_feasibility_tolerance", tolerance);
+        let least = settings.feasibility_tolerance.unwrap_or(tolerance);
+        model.set_option("mip_feasibility_tolerance", tolerance.min(least));
     }
     if settings.aggregator == Aggregator::Off {
         model.set_option("presolve_rule_off", PRESOLVE_AGGREGATOR);

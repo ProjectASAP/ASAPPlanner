@@ -2510,7 +2510,7 @@ impl ThreeQueries {
 /// 9. The same for the least cost: 168.69 cost/s, where 168.17 is as close to
 ///    the targets.
 /// 10. The solver failed with an error of its own, and planning with it.
-/// 11. The least excess came out as 9.8e-4 where 1.2e-4 is possible. Rows are
+/// 11. The least excess came out as 9.8e-4 where 1.2e-4 is possible. Rows were
 ///     scaled by their limit, so a tiny limit beside a long read gives
 ///     coefficients in the millions, and an integer column 1e-7 off a whole
 ///     number hid the excess.
@@ -2519,6 +2519,9 @@ impl ThreeQueries {
 /// 13. The solver failed in a solve that already ran without its aggregator.
 /// 14. The solver failed in every setting: the rows had coefficients of 5e9 for
 ///     targets whose excess the solve neither minimizes nor bounds.
+/// 15, 16. Limits of microseconds that no plan meets together, beside reads of 43 s
+///     and more: the least excess is in the millions. The plan was as close to the
+///     targets but 0.02 and 0.09 % dearer, as rows were relative to the limits.
 #[tokio::test]
 async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
     let cases = [
@@ -2823,6 +2826,50 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.002740425364363459),
             ],
             dependencies: vec![(0, 1)],
+        },
+        ThreeQueries {
+            range_minutes: [20, 4, 4],
+            offset_minutes: [60, 0, 0],
+            read_ns: 342627.84473076416,
+            shift_ns: 31.694246948334847,
+            scan_ns: 0.0474232290340751,
+            fold_ns: 69.59969358010675,
+            state_and_merge_ns: [
+                (2010288.795356994, 0.010626173921183424),
+                (4542490.005433921, 0.008320234565509893),
+                (2611435.8380443407, 0.010512825367341699),
+            ],
+            interval_ms: [60000, 120000, 120000],
+            cpu_cores: 2,
+            max_latency_ms: [None, Some(82247.80502050722), None],
+            groups: vec![
+                (vec![0, 1], 2507633.0458547063),
+                (vec![2], 0.0015925381910823475),
+                (vec![0], 0.049806849106240766),
+            ],
+            dependencies: vec![],
+        },
+        ThreeQueries {
+            range_minutes: [5, 4, 5],
+            offset_minutes: [0, 0, 60],
+            read_ns: 179124.3581015441,
+            shift_ns: 1.856034508482126,
+            scan_ns: 1.1379125859323957,
+            fold_ns: 26.668498444792665,
+            state_and_merge_ns: [
+                (230671.6689475478, 0.006312035838844642),
+                (293124.5994088965, 0.0074179356732010935),
+                (157458.9809914135, 0.007383521242035734),
+            ],
+            interval_ms: [120000, 120000, 120000],
+            cpu_cores: 1,
+            max_latency_ms: [None, Some(0.002152543765066495), None],
+            groups: vec![
+                (vec![0, 1, 2], 2794417.3371428605),
+                (vec![2], 0.008072447955387373),
+                (vec![0], 0.004347359972642117),
+            ],
+            dependencies: vec![(0, 1), (1, 2)],
         },
     ];
     let mut breaches = Vec::new();

@@ -1102,6 +1102,7 @@ pub(crate) fn solve_selection_for(
             .failure_probability_bound(query.0),
     };
     let exact = highs_settings.relative_gap == 0.0;
+    let mut lost_least_cost = false;
     // The MILP's optimum, unscaled, to check against `plan_cost`.
     let mut optimum_per_second;
     let (selected, selected_edges, answering) = loop {
@@ -1115,20 +1116,21 @@ pub(crate) fn solve_selection_for(
         let columns: Vec<f64> = match solved {
             Ok(solved) => {
                 optimum_per_second = solved.objective / scale;
-                // The least cost is at most that of a plan known before. With
-                // latency targets the search keeps that plan, so a second miss
-                // is no error.
+                // The least cost is at most that of a plan known before. One
+                // above it is solved for once more, without the start and at a
+                // tighter integer tolerance. The known plan is no way out: it
+                // may be far dearer than the least.
                 let known = upper_bound_per_second.filter(|_| minimizes_cost && exact);
                 if known.is_some_and(|known| dearer_than_known(optimum_per_second, known)) {
-                    if highs_settings.integer_tolerance.is_none() {
-                        highs_settings.integer_tolerance = Some(INTEGER_TOLERANCE_OF_REPEAT);
-                        continue;
-                    }
-                    if latency.is_none() {
+                    if lost_least_cost {
                         return Err(SelectionMilpError::Solver(
                             "its least cost is above that of a known plan".into(),
                         ));
                     }
+                    lost_least_cost = true;
+                    highs_settings.start = None;
+                    highs_settings.integer_tolerance = Some(INTEGER_TOLERANCE_OF_REPEAT);
+                    continue;
                 }
                 solved.columns
             }
@@ -1182,7 +1184,6 @@ pub(crate) fn solve_selection_for(
         }
         missed_at_default_tolerance = Some(query);
         highs_settings.feasibility_tolerance = Some(LEAST_HIGHS_FEASIBILITY_TOLERANCE);
-        highs_settings.integer_tolerance = None;
     };
     Ok(SolvedSelection {
         milp_optimum_per_second: minimizes_cost.then_some(optimum_per_second),

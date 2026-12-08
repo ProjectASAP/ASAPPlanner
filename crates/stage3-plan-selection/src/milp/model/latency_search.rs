@@ -39,10 +39,6 @@ use super::{
     solve_selection, solve_selection_for, SelectionInputs, SelectionMilpError, SolvedSelection,
 };
 
-/// The largest best known sum of excesses that limits the next solve for a least
-/// one: above, the limit would be as badly scaled as what it leaves out.
-const MOST_LIMITING_EXCESS: f64 = 1e6;
-
 /// Half of how far above its least a target's value, or a sum of excesses,
 /// may be, relative ([`LEAST_LATENCY_TOLERANCE`]). One half is how exactly
 /// the least is found: each further digit costs about as many solves again.
@@ -543,8 +539,8 @@ impl<'a> Search<'a> {
         let minimizes_cost = matches!(stage.optimum, Optimum::Cost | Optimum::Any);
         // A least sum asks for the fewest background cores, so each other
         // query moves towards its own target and needs its row. An excess that
-        // is neither minimized nor bounded holds nothing back, and its row could
-        // only be badly scaled ([`Self::most_excess`]).
+        // is neither minimized nor bounded holds nothing back, and nothing says
+        // how large it gets, which its row would have to be relative to.
         let counts = |class: Excess| {
             let bound = match class {
                 Excess::Meetable => stage.most_excess.0,
@@ -576,7 +572,11 @@ impl<'a> Search<'a> {
                 (Goal::Completion, None)
             }
             Optimum::Cost | Optimum::Any => (Goal::Cost, Some(1.0)),
-            Optimum::Excess(class) => (Goal::LeastExcess(class), Some(1.0)),
+            Optimum::Excess(class) => {
+                let goal = Goal::LeastExcess(class);
+                let most = self.most_excess(stage, goal);
+                (goal, Some(LatencyModel::most_in_limits(most, class)))
+            }
             Optimum::Value(target, limit) => {
                 let most_ms = self.best(stage).map(|best| self.score(stage, best));
                 let unit_ms = LatencyModel::unit_ms(most_ms.unwrap_or(limit.ms));
@@ -594,17 +594,13 @@ impl<'a> Search<'a> {
     }
 
     /// The most each sum of excesses may be in a solve of `stage` towards `goal`:
-    /// the sum minimized no more than the best known plan has. That leaves out
-    /// the reads far over a limit, whose rows, scaled by it, would have
-    /// coefficients in the millions: an integer column a little off a whole
-    /// number then hides a real excess.
-    ///
-    /// Example: a limit of 0.0015 ms beside reads of 45 s.
+    /// the sum minimized no more than the best known plan has. The rows are
+    /// relative to it ([`LatencyModel::most_in_limits`]).
     fn most_excess(&self, stage: &Stage<'_>, goal: Goal) -> (Option<f64>, Option<f64>) {
         let mut most = stage.most_excess;
         if let Goal::LeastExcess(class) = goal {
             let known = self.best(stage).map(|best| self.score(stage, best));
-            if let Some(known) = known.filter(|&known| known <= MOST_LIMITING_EXCESS) {
+            if let Some(known) = known {
                 let of_class = match class {
                     Excess::Meetable => &mut most.0,
                     Excess::Unmeetable => &mut most.1,
