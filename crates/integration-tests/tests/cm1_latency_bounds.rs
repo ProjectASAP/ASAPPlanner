@@ -105,7 +105,7 @@ fn workload(
 fn alternative(query: &str, choice: &str, fraction: f64, max_latency_ms: Option<f64>) -> Value {
     let mut entry = every(query, 10_000, max_latency_ms);
     entry["demand"]["fixed_interval_at"]["requested_fraction"] = json!(fraction);
-    entry["demand"]["fixed_interval_at"]["exclusive_group"] = json!(choice);
+    entry["demand"]["fixed_interval_at"]["exclusive_choice"] = json!(choice);
     entry
 }
 

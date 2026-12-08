@@ -90,7 +90,7 @@ pub fn round_scenarios(members: &[usize], entries: &[QueryWorkloadEntry]) -> Vec
     for &member in members {
         match entries.get(member).map(|entry| &entry.recurrence) {
             Some(QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
-                exclusive_group: Some(choice),
+                exclusive_choice: Some(choice),
                 ..
             })) => choices.entry(choice).or_default().push(member),
             _ => fixed.push(member),
@@ -291,7 +291,7 @@ mod tests {
                 interval: asap_types::workload::RepetitionInterval(10_000),
                 evaluation_phase: asap_types::workload::TimestampMs(0),
                 requested_fraction: None,
-                exclusive_group: choice.map(str::to_string),
+                exclusive_choice: choice.map(str::to_string),
             }),
         };
         let entries = [None, Some("a"), Some("a"), Some("b"), Some("b"), Some("b")].map(entry);
