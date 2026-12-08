@@ -1098,6 +1098,9 @@ fn steps_per_request(entry: Option<&QueryWorkloadEntry>, answer_cache: Option<An
 /// computes it (1 step without a range or an entry).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RequestFixedCost {
+    /// The request's steps: a query-time node not kept across evaluations
+    /// runs once per step, its CPU each time.
+    pub steps: f64,
     /// Rounds of the request's steps over the query threads
     /// ([`step_rounds`]): a query-time node not kept across evaluations
     /// runs once per round on the request's latency path.
@@ -1118,6 +1121,7 @@ pub fn request_fixed_cost(
     let steps = steps_per_request(entry, settings.data_plane_execution.answer_cache);
     let step_rounds = step_rounds(steps, settings.data_plane_execution.query_threads);
     RequestFixedCost {
+        steps,
         step_rounds,
         latency_ms: (table.ns_per_evaluation + table.ns_per_evaluation_step * step_rounds) * 1e-6,
         cpu_ms: (table.ns_per_evaluation + table.ns_per_evaluation_step * steps) * 1e-6,
