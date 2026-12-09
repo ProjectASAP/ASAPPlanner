@@ -609,6 +609,19 @@ pub(crate) fn every_plan_of(
     cost_inputs: &Value,
     excluded: Vec<Value>,
 ) -> Vec<Combination> {
+    let plans = every_costed_plan_of(entries, cost_inputs, excluded);
+    let plans = plans.iter();
+    plans
+        .map(|(dag, cost)| Combination::of(dag, cost))
+        .collect()
+}
+
+/// [`every_plan_of`], each with what `plan_cost` says of it.
+pub(crate) fn every_costed_plan_of(
+    entries: &[Value],
+    cost_inputs: &Value,
+    excluded: Vec<Value>,
+) -> Vec<(PhysicalASAPDAG, PlanCost)> {
     let workload = workload(entries.to_vec(), json!([]), &[], 0).unwrap();
     let cost_inputs: CostInputs = serde_json::from_value(cost_inputs.clone()).unwrap();
     let capabilities = DeploymentCapabilities {
@@ -647,10 +660,10 @@ pub(crate) fn every_plan_of(
         assert_eq!(plans.len(), count, "plans Stage 2's edges allow");
     }
     plans
-        .iter()
+        .into_iter()
         .map(|dag| {
-            let (cost, _) = plan_cost(dag, &entries, data, &cost_inputs).unwrap();
-            Combination::of(dag, &cost)
+            let (cost, _) = plan_cost(&dag, &entries, data, &cost_inputs).unwrap();
+            (dag, cost)
         })
         .collect()
 }

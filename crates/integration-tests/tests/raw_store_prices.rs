@@ -25,15 +25,22 @@
 //! tests fail before the implementation. The others run on today's inputs and
 //! fail on their assertions.
 
+use std::collections::BTreeMap;
+
 use asap_planner::{
     plan_installable, CostInputs, DeploymentCapabilities, FrontendInput, PlanningModels,
     PlanningWorkload, SqlCatalog, UserInput,
 };
+use asap_types::ir::properties::ExecutionTiming;
 use asap_types::ir::schema::{DataType, Field, Schema};
+use asap_types::ir::{NonASAPOp, Operator};
+use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPDAGNode};
+use asap_types::stages::Lifetime;
 use serde_json::{json, Value};
 
 use crate::cm1_latency_bounds::{
-    cost_model_1, every_plan_of, exceeded_of, no_store, single_level, table, with_cores, workload,
+    cost_model_1, every_costed_plan_of, every_plan_of, exceeded_of, no_store, single_level, table,
+    with_cores, workload,
 };
 use crate::lowest_mean_latency_common::{
     assert_close, cost_inputs, entry, every, number, planned_with, usage_over_time, Planned,
@@ -1051,4 +1058,136 @@ async fn p19_raw_rows_kept_for_scans_take_the_memory_of_a_store() {
     }
     let stored = ERROR_LOG.plan(&[(BY_ONE, 10_000)], From::Store, &settings);
     assert_close("store", memory(&stored.await.unwrap()), all_columns);
+}
+
+/// The query-time operators of `dag` above its raw rows, in order, with their
+/// lifetimes; and the one that reads the raw rows directly. `None` when several do,
+/// or could: a scan to be shared reads from the evaluation time on.
+fn above_raw_rows(dag: &PhysicalASAPDAG) -> Option<(Vec<String>, String)> {
+    let name = |node: &PhysicalASAPDAGNode| {
+        let debug = format!("{:?}", node.payload);
+        let operator = debug
+            .split(['(', '{', ' '])
+            .nth(1)
+            .unwrap_or("")
+            .to_string();
+        format!("{operator} {:?} {:?}", node.lifetime, node.parameters)
+    };
+    let is_scan = |node: &&PhysicalASAPDAGNode| {
+        matches!(&node.payload, Operator::NonASAP(NonASAPOp::Scan { .. }))
+    };
+    let scan = dag.nodes.iter().find(is_scan)?;
+    if matches!(scan.lifetime, Lifetime::OneEvaluation(_)) {
+        return None;
+    }
+    let scan = scan.id;
+    let readers: Vec<_> = dag.edges.iter().filter(|e| e.producer == scan).collect();
+    let [reader] = readers[..] else { return None };
+    let reader = dag.nodes.iter().find(|node| node.id == reader.consumer)?;
+    let above = dag.nodes.iter().filter(|node| !is_scan(node));
+    let first = name(reader).split(' ').next().unwrap().to_string();
+    Some((above.map(name).collect(), first))
+}
+
+/// ZR. A query costs the same CPU and latency from a store as by a scan of its own,
+/// whatever it does with the rows: each plan on a store against the plan with the
+/// same operators on a scan, with random prices above 0 for every operator.
+/// Selection and the report share one cost function, so comparing them cannot find a
+/// price that is wrong in both.
+#[tokio::test]
+async fn zr_a_plan_costs_the_same_from_a_store_as_by_a_scan() {
+    let mut state = 2_463_534_242_u64;
+    let mut uniform = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut compared: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for function in [
+        "max_over_time",
+        "sum_over_time",
+        "count_over_time",
+        "avg_over_time",
+        "stddev_over_time",
+        "rate",
+        "last_over_time",
+        "quantile_over_time",
+    ] {
+        for offset in ["", " offset 10m"] {
+            let quantile = if function.starts_with("quantile") {
+                "0.9, "
+            } else {
+                ""
+            };
+            let query = format!("{function}({quantile}m[5m]{offset})");
+            let mut operators = Vec::new();
+            for operator in [
+                "TimeRange",
+                "TimeShift",
+                "Filter",
+                "Project",
+                "BinaryOp",
+                "Aggregate",
+                "SummaryAgg",
+                "SummaryTumblingWindowChain",
+                "SummaryMerge",
+                "SummaryEstimate",
+                "FinalizeExactAccumulator",
+            ] {
+                let ns = 10f64.powf(3.0 * uniform());
+                operators.push(entry(operator, "query_time", json!({"ns_per_unit": ns})));
+            }
+            let settings = cost_inputs(usage_over_time(), operators, json!({}), json!({}));
+            let settings = RawStorePrices::random(&mut uniform).added_to(settings);
+            let plans = |other: Value| {
+                let mut excluded = single_level();
+                excluded.push(
+                    json!({"operator": "SummaryTumblingWindowChain", "timing": "ingestion_time"}),
+                );
+                excluded.push(json!({"operator": "TimeShift", "timing": "ingestion_time"}));
+                excluded.push(other);
+                let entries = [every(&query, 10_000, None)];
+                let mut by_operators = BTreeMap::new();
+                for (dag, cost) in every_costed_plan_of(&entries, &settings, excluded) {
+                    let Some((operators, reader)) = above_raw_rows(&dag) else {
+                        continue;
+                    };
+                    let nodes = cost.per_node.values();
+                    let at_query_time =
+                        nodes.filter(|node| node.timing == ExecutionTiming::QueryTime);
+                    let cpu: f64 = at_query_time.map(|n| n.cpu_core_seconds_per_second).sum();
+                    let latency_ms = cost.usage.latency_per_query[0].query_execution_ms;
+                    by_operators.insert(operators, (reader, cpu, latency_ms));
+                }
+                by_operators
+            };
+            let stored = plans(json!({"operator": "Scan", "timing": "query_time"}));
+            let scanned = plans(no_store());
+            for (operators, (reader, cpu, latency_ms)) in &stored {
+                let Some((_, scan_cpu, scan_latency_ms)) = scanned.get(operators) else {
+                    continue;
+                };
+                let label = format!("{query}: {operators:?}");
+                assert_close(&label, *cpu, *scan_cpu);
+                assert_close(&label, *latency_ms, *scan_latency_ms);
+                *compared
+                    .entry((reader.clone(), function.into()))
+                    .or_default() += 1;
+            }
+            println!(
+                "ZR {query}: {} stored, {} scanned",
+                stored.len(),
+                scanned.len()
+            );
+        }
+    }
+    println!("ZR {compared:?}");
+    for reader in ["TimeRange", "TimeShift", "SummaryTumblingWindowChain"] {
+        let found = compared.keys().any(|(of, _)| of == reader);
+        assert!(
+            found,
+            "no plan where a {reader} reads the rows: {compared:?}"
+        );
+    }
 }
