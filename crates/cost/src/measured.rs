@@ -84,22 +84,48 @@ pub struct MeasuredOperationCosts {
 
 impl MeasuredOperationCosts {
     /// How many times sooner than its CPU time `operator`'s query-time work
-    /// finishes; 1 when not listed.
-    pub fn query_time_speedup(&self, operator: OperatorKind) -> f64 {
-        self.query_time_speedups
-            .iter()
-            .find(|speedup| speedup.operator == operator)
+    /// over `family`'s states finishes: the entry for that family, else the
+    /// one naming no family; 1 when neither is listed.
+    pub fn query_time_speedup(&self, operator: OperatorKind, family: StateFamily<'_>) -> f64 {
+        let of_operator = || {
+            self.query_time_speedups
+                .iter()
+                .filter(move |speedup| speedup.operator == operator)
+        };
+        let named = |speedup: &&QueryTimeSpeedup| match family {
+            StateFamily::Exact(kind) => speedup.exact.as_ref() == Some(kind),
+            StateFamily::Sketch(params) => speedup
+                .sketch
+                .as_ref()
+                .is_some_and(|sketch| discriminant(sketch) == discriminant(params)),
+            StateFamily::None => false,
+        };
+        let unnamed =
+            |speedup: &&QueryTimeSpeedup| speedup.exact.is_none() && speedup.sketch.is_none();
+        of_operator()
+            .find(named)
+            .or_else(|| of_operator().find(unnamed))
             .map_or(1.0, |speedup| speedup.speedup)
     }
 }
 
 /// `operator`'s query-time work finishes `speedup` times sooner than its
 /// CPU time, split over threads: its latency is divided, its CPU and cost
-/// are not. JSON: `{"operator": "Aggregate", "speedup": 4.0}`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// are not. It may hold for one state family only, as the operator entries
+/// do, and one that names none holds for the others. JSON:
+/// `{"operator": "Aggregate", "speedup": 4.0}`, or
+/// `{"operator": "SummaryMerge", "sketch": {"Kmv": {"k": 1024}}, "speedup": 1.0}`:
+/// merges of KMV states, of any `k`, run on one thread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryTimeSpeedup {
     pub operator: OperatorKind,
+    /// Only over this sketch, of any parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<SketchParams>,
+    /// Only over this exact accumulator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<ExactKind>,
     /// At least 1, measured (wall time on one thread over wall time split).
     pub speedup: f64,
 }
