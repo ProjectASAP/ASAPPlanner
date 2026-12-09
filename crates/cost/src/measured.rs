@@ -680,6 +680,28 @@ pub(crate) fn validate(
         ));
     }
     for (position, entry) in table.query_time_speedups.iter().enumerate() {
+        if !(entry.speedup.is_finite() && entry.speedup >= 1.0) {
+            return Err(AnalyticalCostError::InvalidCalibration(
+                "measured_operation_costs.query_time_speedups",
+                entry.speedup,
+            ));
+        }
+        let key = || {
+            let family = match (&entry.sketch, &entry.exact) {
+                (Some(sketch), _) => format!("{sketch:?}"),
+                (_, Some(exact)) => format!("{exact:?}"),
+                _ => "no family".to_string(),
+            };
+            format!("speed-up {:?} on {family}", entry.operator)
+        };
+        if entry.sketch.is_some() && entry.exact.is_some() {
+            return Err(AnalyticalCostError::AmbiguousOperatorCost(key()));
+        }
+        // Only a summary operator works on states of a family.
+        let names_family = entry.sketch.is_some() || entry.exact.is_some();
+        if names_family && !works_on_summary_states(entry.operator) {
+            return Err(AnalyticalCostError::FamilyOnOperatorWithoutStates(key()));
+        }
         // One entry per operator and family.
         let same_family = |earlier: &QueryTimeSpeedup| {
             earlier.exact == entry.exact
@@ -691,11 +713,8 @@ pub(crate) fn validate(
         let listed_before = table.query_time_speedups[..position]
             .iter()
             .any(|earlier| earlier.operator == entry.operator && same_family(earlier));
-        if !(entry.speedup.is_finite() && entry.speedup >= 1.0) || listed_before {
-            return Err(AnalyticalCostError::InvalidCalibration(
-                "measured_operation_costs.query_time_speedups",
-                entry.speedup,
-            ));
+        if listed_before {
+            return Err(AnalyticalCostError::DuplicateOperatorCost(key()));
         }
     }
     let check = |name, value: f64| match value.is_finite() && value >= 0.0 {
@@ -812,6 +831,24 @@ pub(crate) fn validate(
         }
     }
     Ok(())
+}
+
+/// Whether `operator` is a summary operator, which works on states of a family.
+fn works_on_summary_states(operator: OperatorKind) -> bool {
+    matches!(
+        operator,
+        OperatorKind::SummaryAgg
+            | OperatorKind::SummaryEstimate
+            | OperatorKind::FinalizeExactAccumulator
+            | OperatorKind::MaintainPopulation
+            | OperatorKind::EvaluatePopulation
+            | OperatorKind::SummaryMerge
+            | OperatorKind::SummaryTumblingWindowChain
+            | OperatorKind::SummaryMergeWindows
+            | OperatorKind::SummarySubtract
+            | OperatorKind::SummaryDelete
+            | OperatorKind::SummaryJoin
+    )
 }
 
 /// Whether `entry` of `table`, when it prices a read of raw rows, says all it has to
