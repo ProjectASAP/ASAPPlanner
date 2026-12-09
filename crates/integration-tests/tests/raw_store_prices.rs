@@ -1014,3 +1014,41 @@ async fn p18_building_states_from_a_store_costs_the_read_and_the_building() {
     assert_close("CPU", stored.0, scanned.0);
     assert_close("latency", stored.1, scanned.1);
 }
+
+/// P19. The raw rows a scan at query time reads are kept in memory too, by the
+/// deployment, once per source: as many bytes as a store of them keeps, the cached
+/// label columns and the extra retention included. A filtered scan caches none.
+#[tokio::test]
+async fn p19_raw_rows_kept_for_scans_take_the_memory_of_a_store() {
+    let settings = RawStorePrices::measured().added_to(free_queries(None));
+    let memory = |planned: &Planned| {
+        let nodes = planned.report["predicted_usage"]["per_node"].as_array();
+        let scans = nodes
+            .unwrap()
+            .iter()
+            .filter(|node| node["operator"] == "Scan");
+        scans
+            .map(|node| number(node, "average_memory_bytes"))
+            .sum::<f64>()
+    };
+    let filtered = BY_ONE.replace("WHERE", "WHERE c IN ('x', 'y') AND");
+    let five = BY_THREE.replace("10 minutes", "5 minutes");
+    let kept = ERROR_LOG.rows(10 * MINUTE_MS + measured::EXTRA_RETENTION_MS);
+    let cached = measured::LABEL_COLUMNS * measured::BYTES_PER_LABEL_COLUMN;
+    let all_columns = kept * (measured::BYTES_PER_ROW + cached);
+    for (queries, expected) in [
+        (vec![(BY_ONE, 10_000)], all_columns),
+        (vec![(BY_ONE, 10_000), (&five, 20_000)], all_columns),
+        (
+            vec![(filtered.as_str(), 10_000)],
+            kept * measured::BYTES_PER_ROW,
+        ),
+    ] {
+        let planned = ERROR_LOG.plan(&queries, From::Scan, &settings).await;
+        // Beside it, a scan holds a batch while it runs.
+        let share = memory(&planned.unwrap()) / expected;
+        assert!((1.0..1.001).contains(&share), "{queries:?}: {share}");
+    }
+    let stored = ERROR_LOG.plan(&[(BY_ONE, 10_000)], From::Store, &settings);
+    assert_close("store", memory(&stored.await.unwrap()), all_columns);
+}
