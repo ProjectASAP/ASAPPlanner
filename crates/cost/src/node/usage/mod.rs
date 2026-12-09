@@ -3115,21 +3115,25 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // Raw rows kept at ingestion time: for longer than asked, at the
     // deployment's bytes per row and cached label column; as before without a
     // price for reading them.
-    let kept_raw_bytes = || -> Option<f64> {
-        if !reading_kept_rows_is_priced {
-            return retained_raw_bytes(raw_retained_rows);
-        }
+    let raw_bytes_in_memory = |caches_columns: bool| -> Option<f64> {
+        let label_columns = match caches_columns {
+            true => raw_read::label_columns(&node.output_schema) as f64,
+            false => 0.0,
+        };
         let bytes_per_row = data_plane_execution
             .raw_data_bytes_per_row
             .unwrap_or(width as f64)
-            + data_plane_execution.bytes_per_cached_label_column
-                * raw_read::label_columns(&node.output_schema) as f64;
+            + data_plane_execution.bytes_per_cached_label_column * label_columns;
         let kept_ms = node
             .retention_ms
             .map(|ms| ms.saturating_add(data_plane_execution.extra_raw_data_retention_ms));
         raw_retained_rows
             .and(raw_rows_back_exact(kept_ms))
-            .map(|rows| rows * share_kept * bytes_per_row)
+            .map(|rows| rows * bytes_per_row)
+    };
+    let kept_raw_bytes = || match reading_kept_rows_is_priced {
+        true => raw_bytes_in_memory(true).map(|bytes| bytes * share_kept),
+        false => retained_raw_bytes(raw_retained_rows),
     };
     if materialized_bytes > 0 {
         let exact_bytes = match raw_rows_materialized_at_ingestion {
@@ -3159,20 +3163,32 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             }
         );
     }
-    if let Payload::NonASAP(NonASAPOp::Scan { source, .. }) = &node.payload {
+    if let Payload::NonASAP(NonASAPOp::Scan {
+        source, predicates, ..
+    }) = &node.payload
+    {
         if !ingestion {
+            // At the deployment's measured bytes per raw row, when given.
+            let at_measured_row_bytes = |bytes: f64| match data_plane_execution
+                .raw_data_bytes_per_row
+            {
+                Some(bytes_per_row) if width > 0 => bytes / width as f64 * bytes_per_row,
+                Some(_) | None => bytes,
+            };
             // Without a retention, the rows its window holds: the store
             // keeps them whatever its predicates select.
-            let retained = match (retained_raw_bytes(raw_retained_rows), raw_rows_in_window) {
-                (Some(bytes), _) => bytes,
-                (None, Some(rows)) => rows as f64 * width as f64,
-                (None, None) => out.bytes as f64,
+            let window_bytes = raw_rows_in_window.map(|rows| rows as f64 * width as f64);
+            // In memory, reads without predicates also keep the columns
+            // they build.
+            let in_memory = data_plane_execution.raw_data_medium == StorageMedium::Memory;
+            let retained = match in_memory {
+                true => raw_bytes_in_memory(predicates.is_empty())
+                    .or(window_bytes.map(at_measured_row_bytes)),
+                false => retained_raw_bytes(raw_retained_rows)
+                    .or(window_bytes)
+                    .map(at_measured_row_bytes),
             };
-            // At the deployment's measured bytes per raw row, when given.
-            let retained = match data_plane_execution.raw_data_bytes_per_row {
-                Some(bytes_per_row) if width > 0 => retained / width as f64 * bytes_per_row,
-                Some(_) | None => retained,
-            };
+            let retained = retained.unwrap_or(out.bytes as f64);
             raw_scan = Some((source, retained));
         }
     }
