@@ -239,6 +239,8 @@ fn full_table() -> MeasuredOperationCosts {
         refresh_io_wait: Default::default(),
         query_time_speedups: vec![asap_cost::QueryTimeSpeedup {
             operator: OperatorKind::Aggregate,
+            sketch: None,
+            exact: None,
             speedup: 4.0,
         }],
     }

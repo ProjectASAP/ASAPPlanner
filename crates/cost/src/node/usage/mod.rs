@@ -2885,9 +2885,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         + estimate.scan_bytes() as f64 * speed.ms_per_scanned_byte;
     let query_time_speedup = match raw_read {
         Some((_, work)) if work.wall_ms > 0.0 => {
-            node_ms / (own_ms / table.query_time_speedup(operator) + work.wall_ms)
+            node_ms / (own_ms / table.query_time_speedup(operator, family) + work.wall_ms)
         }
-        _ => table.query_time_speedup(operator),
+        _ => table.query_time_speedup(operator, family),
     };
     // A node reading summary states or a chain's windows works on closed
     // windows: refresh work. One reading raw rows works per arriving row.
