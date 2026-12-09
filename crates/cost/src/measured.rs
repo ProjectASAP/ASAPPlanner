@@ -84,22 +84,48 @@ pub struct MeasuredOperationCosts {
 
 impl MeasuredOperationCosts {
     /// How many times sooner than its CPU time `operator`'s query-time work
-    /// finishes; 1 when not listed.
-    pub fn query_time_speedup(&self, operator: OperatorKind) -> f64 {
-        self.query_time_speedups
-            .iter()
-            .find(|speedup| speedup.operator == operator)
+    /// over `family`'s states finishes: the entry for that family, else the
+    /// one naming no family; 1 when neither is listed.
+    pub fn query_time_speedup(&self, operator: OperatorKind, family: StateFamily<'_>) -> f64 {
+        let of_operator = || {
+            self.query_time_speedups
+                .iter()
+                .filter(move |speedup| speedup.operator == operator)
+        };
+        let named = |speedup: &&QueryTimeSpeedup| match family {
+            StateFamily::Exact(kind) => speedup.exact.as_ref() == Some(kind),
+            StateFamily::Sketch(params) => speedup
+                .sketch
+                .as_ref()
+                .is_some_and(|sketch| discriminant(sketch) == discriminant(params)),
+            StateFamily::None => false,
+        };
+        let unnamed =
+            |speedup: &&QueryTimeSpeedup| speedup.exact.is_none() && speedup.sketch.is_none();
+        of_operator()
+            .find(named)
+            .or_else(|| of_operator().find(unnamed))
             .map_or(1.0, |speedup| speedup.speedup)
     }
 }
 
 /// `operator`'s query-time work finishes `speedup` times sooner than its
 /// CPU time, split over threads: its latency is divided, its CPU and cost
-/// are not. JSON: `{"operator": "Aggregate", "speedup": 4.0}`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// are not. It may hold for one state family only, as the operator entries
+/// do, and one that names none holds for the others. JSON:
+/// `{"operator": "Aggregate", "speedup": 4.0}`, or
+/// `{"operator": "SummaryMerge", "sketch": {"Kmv": {"k": 1024}}, "speedup": 1.0}`:
+/// merges of KMV states, of any `k`, run on one thread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryTimeSpeedup {
     pub operator: OperatorKind,
+    /// Only over this sketch, of any parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<SketchParams>,
+    /// Only over this exact accumulator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<ExactKind>,
     /// At least 1, measured (wall time on one thread over wall time split).
     pub speedup: f64,
 }
@@ -654,14 +680,41 @@ pub(crate) fn validate(
         ));
     }
     for (position, entry) in table.query_time_speedups.iter().enumerate() {
-        let listed_before = table.query_time_speedups[..position]
-            .iter()
-            .any(|earlier| earlier.operator == entry.operator);
-        if !(entry.speedup.is_finite() && entry.speedup >= 1.0) || listed_before {
+        if !(entry.speedup.is_finite() && entry.speedup >= 1.0) {
             return Err(AnalyticalCostError::InvalidCalibration(
                 "measured_operation_costs.query_time_speedups",
                 entry.speedup,
             ));
+        }
+        let key = || {
+            let family = match (&entry.sketch, &entry.exact) {
+                (Some(sketch), _) => format!("{sketch:?}"),
+                (_, Some(exact)) => format!("{exact:?}"),
+                _ => "no family".to_string(),
+            };
+            format!("speed-up {:?} on {family}", entry.operator)
+        };
+        if entry.sketch.is_some() && entry.exact.is_some() {
+            return Err(AnalyticalCostError::AmbiguousOperatorCost(key()));
+        }
+        // Only a summary operator works on states of a family.
+        let names_family = entry.sketch.is_some() || entry.exact.is_some();
+        if names_family && !works_on_summary_states(entry.operator) {
+            return Err(AnalyticalCostError::FamilyOnOperatorWithoutStates(key()));
+        }
+        // One entry per operator and family.
+        let same_family = |earlier: &QueryTimeSpeedup| {
+            earlier.exact == entry.exact
+                && match (&earlier.sketch, &entry.sketch) {
+                    (Some(a), Some(b)) => discriminant(a) == discriminant(b),
+                    (a, b) => a.is_none() && b.is_none(),
+                }
+        };
+        let listed_before = table.query_time_speedups[..position]
+            .iter()
+            .any(|earlier| earlier.operator == entry.operator && same_family(earlier));
+        if listed_before {
+            return Err(AnalyticalCostError::DuplicateOperatorCost(key()));
         }
     }
     let check = |name, value: f64| match value.is_finite() && value >= 0.0 {
@@ -778,6 +831,24 @@ pub(crate) fn validate(
         }
     }
     Ok(())
+}
+
+/// Whether `operator` is a summary operator, which works on states of a family.
+fn works_on_summary_states(operator: OperatorKind) -> bool {
+    matches!(
+        operator,
+        OperatorKind::SummaryAgg
+            | OperatorKind::SummaryEstimate
+            | OperatorKind::FinalizeExactAccumulator
+            | OperatorKind::MaintainPopulation
+            | OperatorKind::EvaluatePopulation
+            | OperatorKind::SummaryMerge
+            | OperatorKind::SummaryTumblingWindowChain
+            | OperatorKind::SummaryMergeWindows
+            | OperatorKind::SummarySubtract
+            | OperatorKind::SummaryDelete
+            | OperatorKind::SummaryJoin
+    )
 }
 
 /// Whether `entry` of `table`, when it prices a read of raw rows, says all it has to

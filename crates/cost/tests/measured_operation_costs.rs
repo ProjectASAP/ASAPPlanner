@@ -239,6 +239,8 @@ fn full_table() -> MeasuredOperationCosts {
         refresh_io_wait: Default::default(),
         query_time_speedups: vec![asap_cost::QueryTimeSpeedup {
             operator: OperatorKind::Aggregate,
+            sketch: None,
+            exact: None,
             speedup: 4.0,
         }],
     }
@@ -413,4 +415,116 @@ fn wrong_prices_for_reading_raw_rows_are_refused() {
         wrong[field] = serde_json::json!(value);
         refused(&[wrong], 0.0, "for a query-time Scan");
     }
+}
+
+/// A table with speed-ups for `SummaryMerge`: 4.5 for exact counts, 1 for
+/// KMV (any `k`) and 2 for every other family; 9.6 for `Aggregate`.
+fn speedups_by_family() -> MeasuredOperationCosts {
+    serde_json::from_value(serde_json::json!({
+        "operators": [],
+        "query_time_speedups": [
+            {"operator": "SummaryMerge", "exact": "Count", "speedup": 4.5},
+            {"operator": "SummaryMerge", "sketch": {"Kmv": {"k": 1024}}, "speedup": 1.0},
+            {"operator": "SummaryMerge", "speedup": 2.0},
+            {"operator": "Aggregate", "speedup": 9.6}
+        ]
+    }))
+    .unwrap()
+}
+
+/// A merge of exact counts runs on many threads, one of KMV states on one: a
+/// speed-up may name the state family it holds for. One that names none holds
+/// for the others, and an operator without one has 1.
+#[test]
+fn a_speedup_holds_for_its_state_family() {
+    let table = speedups_by_family();
+    let merge = |family| table.query_time_speedup(OperatorKind::SummaryMerge, family);
+    assert_eq!(merge(StateFamily::Exact(&ExactKind::Count)), 4.5);
+    assert_eq!(
+        merge(StateFamily::Sketch(&SketchParams::Kmv { k: 64 })),
+        1.0
+    );
+    assert_eq!(merge(StateFamily::Exact(&ExactKind::Max)), 2.0);
+    assert_eq!(merge(StateFamily::None), 2.0);
+    let aggregate = table.query_time_speedup(OperatorKind::Aggregate, StateFamily::None);
+    assert_eq!(aggregate, 9.6);
+    let scan = table.query_time_speedup(OperatorKind::Scan, StateFamily::None);
+    assert_eq!(scan, 1.0);
+}
+
+/// A speed-up without a family is written as before, and one with a family
+/// round-trips.
+#[test]
+fn speedups_by_family_round_trip() {
+    let table = speedups_by_family();
+    let written = serde_json::to_value(&table).unwrap();
+    assert_eq!(
+        written["query_time_speedups"][3],
+        serde_json::json!({"operator": "Aggregate", "speedup": 9.6})
+    );
+    let read: MeasuredOperationCosts = serde_json::from_value(written).unwrap();
+    assert_eq!(read, table);
+}
+
+/// Speed-ups for one operator and different families are valid; two for the
+/// same operator and family are not.
+#[test]
+fn speedups_by_family_validate() {
+    let inputs = |table: MeasuredOperationCosts| CostInputs {
+        measured_operation_costs: table,
+        ..CostInputs::default()
+    };
+    inputs(speedups_by_family()).validate().unwrap();
+    let mut twice = speedups_by_family();
+    let mut again = twice.query_time_speedups[0].clone();
+    again.speedup = 3.0;
+    twice.query_time_speedups.push(again);
+    assert!(inputs(twice).validate().is_err());
+}
+
+/// Validates `table` with only `speedups`, as JSON, and gives the error's text.
+fn speedups_error(speedups: serde_json::Value) -> Option<String> {
+    let table: MeasuredOperationCosts = serde_json::from_value(
+        serde_json::json!({"operators": [], "query_time_speedups": speedups}),
+    )
+    .unwrap();
+    let inputs = CostInputs {
+        measured_operation_costs: table,
+        ..CostInputs::default()
+    };
+    inputs.validate().err().map(|error| error.to_string())
+}
+
+/// A speed-up naming both an exact accumulator and a sketch is refused, as a
+/// price entry naming both is.
+#[test]
+fn a_speedup_names_at_most_one_family() {
+    let both = serde_json::json!([
+        {"operator": "SummaryMerge", "exact": "Count", "sketch": {"Kmv": {"k": 64}}, "speedup": 2.0}
+    ]);
+    let error = speedups_error(both).expect("refused");
+    assert!(error.contains("more than one family"), "{error}");
+}
+
+/// A family on an operator that never works on summary states is refused: a
+/// `Scan` reads raw rows.
+#[test]
+fn a_speedup_names_a_family_only_for_a_summary_operator() {
+    let scan = serde_json::json!([{"operator": "Scan", "exact": "Count", "speedup": 2.0}]);
+    let error = speedups_error(scan).expect("refused");
+    assert!(error.contains("Scan"), "{error}");
+}
+
+/// Two speed-ups for one operator and family are refused as a duplicate.
+#[test]
+fn a_duplicate_speedup_is_called_one() {
+    let twice = serde_json::json!([
+        {"operator": "SummaryMerge", "exact": "Count", "speedup": 2.0},
+        {"operator": "SummaryMerge", "exact": "Count", "speedup": 3.0}
+    ]);
+    let error = speedups_error(twice).expect("refused");
+    assert!(
+        error.contains("two entries") || error.contains("duplicate"),
+        "{error}"
+    );
 }
