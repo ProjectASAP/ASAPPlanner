@@ -414,3 +414,52 @@ fn wrong_prices_for_reading_raw_rows_are_refused() {
         refused(&[wrong], 0.0, "for a query-time Scan");
     }
 }
+
+/// A table with speed-ups for `SummaryMerge`: 4.5 for exact counts, 1 for
+/// KMV (any `k`) and 2 for every other family; 9.6 for `Aggregate`.
+fn speedups_by_family() -> MeasuredOperationCosts {
+    serde_json::from_value(serde_json::json!({
+        "operators": [],
+        "query_time_speedups": [
+            {"operator": "SummaryMerge", "exact": "Count", "speedup": 4.5},
+            {"operator": "SummaryMerge", "sketch": {"Kmv": {"k": 1024}}, "speedup": 1.0},
+            {"operator": "SummaryMerge", "speedup": 2.0},
+            {"operator": "Aggregate", "speedup": 9.6}
+        ]
+    }))
+    .unwrap()
+}
+
+/// A merge of exact counts runs on many threads, one of KMV states on one: a
+/// speed-up may name the state family it holds for. One that names none holds
+/// for the others, and an operator without one has 1.
+#[test]
+fn a_speedup_holds_for_its_state_family() {
+    let table = speedups_by_family();
+    let merge = |family| table.query_time_speedup(OperatorKind::SummaryMerge, family);
+    assert_eq!(merge(StateFamily::Exact(&ExactKind::Count)), 4.5);
+    assert_eq!(
+        merge(StateFamily::Sketch(&SketchParams::Kmv { k: 64 })),
+        1.0
+    );
+    assert_eq!(merge(StateFamily::Exact(&ExactKind::Max)), 2.0);
+    assert_eq!(merge(StateFamily::None), 2.0);
+    let aggregate = table.query_time_speedup(OperatorKind::Aggregate, StateFamily::None);
+    assert_eq!(aggregate, 9.6);
+    let scan = table.query_time_speedup(OperatorKind::Scan, StateFamily::None);
+    assert_eq!(scan, 1.0);
+}
+
+/// A speed-up without a family is written as before, and one with a family
+/// round-trips.
+#[test]
+fn speedups_by_family_round_trip() {
+    let table = speedups_by_family();
+    let written = serde_json::to_value(&table).unwrap();
+    assert_eq!(
+        written["query_time_speedups"][3],
+        serde_json::json!({"operator": "Aggregate", "speedup": 9.6})
+    );
+    let read: MeasuredOperationCosts = serde_json::from_value(written).unwrap();
+    assert_eq!(read, table);
+}
