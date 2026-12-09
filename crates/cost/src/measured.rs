@@ -680,9 +680,17 @@ pub(crate) fn validate(
         ));
     }
     for (position, entry) in table.query_time_speedups.iter().enumerate() {
+        // One entry per operator and family.
+        let same_family = |earlier: &QueryTimeSpeedup| {
+            earlier.exact == entry.exact
+                && match (&earlier.sketch, &entry.sketch) {
+                    (Some(a), Some(b)) => discriminant(a) == discriminant(b),
+                    (a, b) => a.is_none() && b.is_none(),
+                }
+        };
         let listed_before = table.query_time_speedups[..position]
             .iter()
-            .any(|earlier| earlier.operator == entry.operator);
+            .any(|earlier| earlier.operator == entry.operator && same_family(earlier));
         if !(entry.speedup.is_finite() && entry.speedup >= 1.0) || listed_before {
             return Err(AnalyticalCostError::InvalidCalibration(
                 "measured_operation_costs.query_time_speedups",

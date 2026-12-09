@@ -465,3 +465,19 @@ fn speedups_by_family_round_trip() {
     let read: MeasuredOperationCosts = serde_json::from_value(written).unwrap();
     assert_eq!(read, table);
 }
+
+/// Speed-ups for one operator and different families are valid; two for the
+/// same operator and family are not.
+#[test]
+fn speedups_by_family_validate() {
+    let inputs = |table: MeasuredOperationCosts| CostInputs {
+        measured_operation_costs: table,
+        ..CostInputs::default()
+    };
+    inputs(speedups_by_family()).validate().unwrap();
+    let mut twice = speedups_by_family();
+    let mut again = twice.query_time_speedups[0].clone();
+    again.speedup = 3.0;
+    twice.query_time_speedups.push(again);
+    assert!(inputs(twice).validate().is_err());
+}
