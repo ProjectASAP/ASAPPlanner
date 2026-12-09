@@ -37,6 +37,8 @@ use asap_types::stages::{MemoGroupId, PhysicalASAPMemoCandidates, PhysicalCandid
 use asap_types::workload::{QueryRecurrence, RepeatedDemand};
 use serde_json::{json, Value};
 
+use crate::raw_store_prices::RawStorePrices;
+
 use crate::lowest_mean_latency_common::{
     cost_inputs, every, max_min_table, over_m, planned_with, usage_over_time, Planned,
 };
@@ -54,19 +56,19 @@ const MIN: &str = "min_over_time(m[5m])";
 /// refreshes 1,000 states per 10 s window at `state_ns` each, so it costs
 /// more per second than the scan but its query-time read is short; a
 /// scanned `min` folds each row `min_ns` slower than `max`.
-fn table(scan_ns: f64, state_ns: f64, min_ns: f64) -> Vec<Value> {
+pub(crate) fn table(scan_ns: f64, state_ns: f64, min_ns: f64) -> Vec<Value> {
     max_min_table(scan_ns, state_ns, min_ns)
 }
 
 /// Cost model 1 with `table` and `data_plane_execution` (JSON, `{}` for
 /// the default).
-fn cost_model_1(table: Vec<Value>, data_plane_execution: Value) -> Value {
+pub(crate) fn cost_model_1(table: Vec<Value>, data_plane_execution: Value) -> Value {
     cost_inputs(usage_over_time(), table, json!({}), data_plane_execution)
 }
 
 /// [`cost_model_1`] with the deployment's `cpu_cores` (the input this work
 /// adds), or without the field.
-fn with_cores(table: Vec<Value>, cpu_cores: Option<u32>) -> Value {
+pub(crate) fn with_cores(table: Vec<Value>, cpu_cores: Option<u32>) -> Value {
     cost_model_1(
         table,
         match cpu_cores {
@@ -80,13 +82,20 @@ fn with_cores(table: Vec<Value>, cpu_cores: Option<u32>) -> Value {
 /// group latency bounds, `dependencies` as `(upstream, dependent)` pairs
 /// (the field this work adds; omitted when empty) and the last
 /// `optional_query_count` entries optional.
-fn workload(
+pub(crate) fn workload(
     entries: Vec<Value>,
     groups: Value,
     dependencies: &[(usize, usize)],
     optional_query_count: usize,
 ) -> Result<asap_planner::PlanningWorkload, String> {
+    let filtered = entries
+        .iter()
+        .any(|entry| entry.to_string().contains("{a="));
     let mut workload = serde_json::to_value(over_m(entries, 1000)).unwrap();
+    if filtered {
+        let source = &mut workload["data_workload"]["sources"]["m"];
+        source["distinct_values_per_label"] = json!({"a": 20});
+    }
     workload["query_workload"]["group_latency_bounds"] = groups;
     if !dependencies.is_empty() {
         workload["query_workload"]["query_dependencies"] = Value::Array(
@@ -113,7 +122,7 @@ fn alternative(query: &str, choice: &str, fraction: f64, max_latency_ms: Option<
 
 /// No wider window levels or covers: each query then has one chain plan,
 /// so the combinations are every plan's latencies, the least included.
-fn single_level() -> Vec<Value> {
+pub(crate) fn single_level() -> Vec<Value> {
     vec![
         json!({"operator": "SummaryMergeWindows"}),
         json!({"operator": "TimeRangeCover"}),
@@ -163,12 +172,12 @@ fn forcing(measures: &[&str], on_chain: &[bool]) -> DeploymentCapabilities {
 
 /// One plan of all queries, with what the oracle reads from its cost.
 #[derive(Debug, Clone)]
-struct Combination {
+pub(crate) struct Combination {
     /// Per query, whether it reads a chain built at ingestion.
     on_chain: Vec<bool>,
     /// Per query, `l_q`: the report's `query_execution_ms`.
-    latency_ms: Vec<f64>,
-    cost_per_second: f64,
+    pub(crate) latency_ms: Vec<f64>,
+    pub(crate) cost_per_second: f64,
     /// CPU cores of the ingestion-time nodes.
     background_cores: f64,
     /// Per query-time node of the plan: its work per step (ms) and the
@@ -285,7 +294,7 @@ impl Combination {
 
 /// A latency target: query `q`'s or group `g`'s.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Target {
+pub(crate) enum Target {
     Query(usize),
     Group(usize),
 }
@@ -595,7 +604,24 @@ impl<'p> PlanCount<'p> {
 
 /// Every plan of the workload `entries` without the candidates `excluded`,
 /// whatever the bounds in `entries`.
-fn every_plan_of(entries: &[Value], cost_inputs: &Value, excluded: Vec<Value>) -> Vec<Combination> {
+pub(crate) fn every_plan_of(
+    entries: &[Value],
+    cost_inputs: &Value,
+    excluded: Vec<Value>,
+) -> Vec<Combination> {
+    let plans = every_costed_plan_of(entries, cost_inputs, excluded);
+    let plans = plans.iter();
+    plans
+        .map(|(dag, cost)| Combination::of(dag, cost))
+        .collect()
+}
+
+/// [`every_plan_of`], each with what `plan_cost` says of it.
+pub(crate) fn every_costed_plan_of(
+    entries: &[Value],
+    cost_inputs: &Value,
+    excluded: Vec<Value>,
+) -> Vec<(PhysicalASAPDAG, PlanCost)> {
     let workload = workload(entries.to_vec(), json!([]), &[], 0).unwrap();
     let cost_inputs: CostInputs = serde_json::from_value(cost_inputs.clone()).unwrap();
     let capabilities = DeploymentCapabilities {
@@ -634,10 +660,10 @@ fn every_plan_of(entries: &[Value], cost_inputs: &Value, excluded: Vec<Value>) -
         assert_eq!(plans.len(), count, "plans Stage 2's edges allow");
     }
     plans
-        .iter()
+        .into_iter()
         .map(|dag| {
-            let (cost, _) = plan_cost(dag, &entries, data, &cost_inputs).unwrap();
-            Combination::of(dag, &cost)
+            let (cost, _) = plan_cost(&dag, &entries, data, &cost_inputs).unwrap();
+            (dag, cost)
         })
         .collect()
 }
@@ -664,7 +690,7 @@ fn sweep(values: &[f64]) -> Vec<f64> {
 }
 
 /// The report's exceeded latency targets.
-fn exceeded_of(planned: &Planned) -> Vec<(Target, f64, f64)> {
+pub(crate) fn exceeded_of(planned: &Planned) -> Vec<(Target, f64, f64)> {
     planned.report["exceeded_latency_targets"]
         .as_array()
         .into_iter()
@@ -2462,7 +2488,9 @@ fn breach(bounds: &Bounds, chosen: &Combination, all: &[Combination]) -> Option<
 
 /// `max`, `min` and `sum` over ranges of `m`, with their costs and targets.
 #[derive(Debug, Clone)]
-struct ThreeQueries {
+pub(crate) struct ThreeQueries {
+    /// Per query, its label matcher, if one: `{a="x"}` keeps one of 20 values.
+    matchers: [&'static str; 3],
     /// Per query, its range and offset, minutes.
     range_minutes: [u32; 3],
     offset_minutes: [u32; 3],
@@ -2483,6 +2511,9 @@ struct ThreeQueries {
     max_latency_ms: [Option<f64>; 3],
     groups: Vec<(Vec<usize>, f64)>,
     dependencies: Vec<(usize, usize)>,
+    /// What keeping raw rows in a store and reading them costs; `None`: no
+    /// store may be used.
+    store: Option<RawStorePrices>,
 }
 
 impl ThreeQueries {
@@ -2492,8 +2523,8 @@ impl ThreeQueries {
                 0 => String::new(),
                 minutes => format!(" offset {minutes}m"),
             };
-            let range = self.range_minutes[q];
-            format!("{measure}_over_time(m[{range}m]{offset})")
+            let (matcher, range) = (self.matchers[q], self.range_minutes[q]);
+            format!("{measure}_over_time(m{matcher}[{range}m]{offset})")
         };
         [text("max", 0), text("min", 1), text("sum", 2)]
     }
@@ -2538,21 +2569,30 @@ impl ThreeQueries {
             .collect()
     }
 
-    /// Without raw rows kept in a store, as they are or shifted: their readers
-    /// are costed over every row one could keep. Nor states built at query
-    /// time without a chain, which read the rows an `Aggregate` reads: a few
-    /// hundred plans are left.
-    fn excluded() -> Vec<Value> {
+    /// Without states built at query time without a chain, which read the rows
+    /// an `Aggregate` reads, and without shifted raw rows kept in a store: a few
+    /// hundred plans are left. Without any store unless it has prices.
+    fn excluded(&self) -> Vec<Value> {
         let mut excluded = single_level();
-        excluded.push(no_store());
         excluded.push(json!({"operator": "TimeShift", "timing": "ingestion_time"}));
         excluded.push(json!({"operator": "SummaryAgg"}));
+        if self.store.is_none() {
+            excluded.push(no_store());
+        }
         excluded
     }
 
+    /// Its cost inputs with `cpu_cores` when given.
+    fn settings(&self, cpu_cores: Option<u32>) -> Value {
+        let settings = with_cores(self.table(), cpu_cores);
+        match &self.store {
+            Some(prices) => prices.added_to(settings),
+            None => settings,
+        }
+    }
+
     fn every_plan(&self) -> Vec<Combination> {
-        let costs = cost_model_1(self.table(), json!({}));
-        every_plan_of(&self.entries(), &costs, Self::excluded())
+        every_plan_of(&self.entries(), &self.settings(None), self.excluded())
     }
 
     fn bounds(&self) -> Bounds {
@@ -2577,10 +2617,10 @@ impl ThreeQueries {
             .collect();
         let groups = Value::Array(groups);
         let workload = workload(self.entries(), groups, &self.dependencies, 0).unwrap();
-        let settings = with_cores(self.table(), Some(self.cpu_cores));
+        let settings = self.settings(Some(self.cpu_cores));
         let capabilities = DeploymentCapabilities {
             raw_data_retained: true,
-            excluded_candidates: serde_json::from_value(Value::Array(Self::excluded())).unwrap(),
+            excluded_candidates: serde_json::from_value(Value::Array(self.excluded())).unwrap(),
             ..Default::default()
         };
         let selected = planned_with(&workload, &settings, &capabilities).await;
@@ -2647,10 +2687,24 @@ impl ThreeQueries {
 /// 15, 16. Limits of microseconds that no plan meets together, beside reads of 43 s
 ///     and more: the least excess is in the millions. The plan was as close to the
 ///     targets but 0.02 and 0.09 % dearer, as rows were relative to the limits.
+/// 17. With a raw store: three plans tie at the least excess. Two were cut off, which
+///     excludes the third, and planning failed as if that one were still to be had.
+/// 18. Limits of 0.4 to 2.4 ms: the least sum of excesses came out as 3.09 where 2.67 is
+///     possible. The solver returned the plan it started from, with and without its
+///     aggregator.
+/// 19. Planning failed after 200 solves: many plans lie 0.002 % above a limit, just
+///     above what the rows admit, and each was cut off alone.
+/// 20, 21. Planning failed where many plans lie within 0.001 % above a limit of 1.7 and
+///     36 ms: the search asked for any plan within it, and got them one by one.
+/// 22. The least sum of excesses came out as 19,743 where 0.24 is possible: the solver
+///     lost the optimum both with the plan it started from and without one.
+/// 23. A group's limit of 8,262.56 ms counted as one no plan meets, where 8,102 ms are
+///     possible: the solver returned the plan it started from as the least latency.
 #[tokio::test]
 async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
     let cases = [
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2670,8 +2724,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 67.65660648158087),
             ],
             dependencies: vec![(0, 1), (1, 2)],
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2692,8 +2748,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 3579.155989966492),
             ],
             dependencies: vec![(0, 1)],
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2714,8 +2772,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 22.15800629627791),
             ],
             dependencies: vec![(0, 1)],
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2735,8 +2795,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 1.1382550103674263),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2753,8 +2815,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             max_latency_ms: [Some(168.5), Some(2.17), Some(2.996)],
             groups: vec![(vec![0, 1], 77.0)],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2774,8 +2838,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0, 1], 23.98337977551966),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5; 3],
             offset_minutes: [0; 3],
             read_ns: 0.0,
@@ -2796,8 +2862,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![2], 18.885981013877224),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [7, 7, 5],
             offset_minutes: [0; 3],
             read_ns: 6.841442776795948,
@@ -2818,8 +2886,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.7640775687376513),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [7, 7, 20],
             offset_minutes: [0, 60, 60],
             read_ns: 80.59764595858763,
@@ -2841,8 +2911,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.007343782927501225),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [7, 4, 5],
             offset_minutes: [0; 3],
             read_ns: 68.0158296195842,
@@ -2863,8 +2935,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 566.2157461540078),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [7, 20, 5],
             offset_minutes: [60, 0, 60],
             read_ns: 129.04114907973118,
@@ -2885,8 +2959,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![2], 0.021827048960566114),
             ],
             dependencies: Vec::new(),
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [7, 20, 5],
             offset_minutes: [0, 0, 0],
             read_ns: 60179.286737464725,
@@ -2907,8 +2983,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![2], 0.0034155358029918574),
             ],
             dependencies: vec![(0, 1)],
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [20, 5, 5],
             offset_minutes: [10, 10, 60],
             read_ns: 5668.734461640966,
@@ -2929,8 +3007,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.00434058417625052),
             ],
             dependencies: vec![],
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [7, 20, 7],
             offset_minutes: [10, 0, 10],
             read_ns: 105604.5565297403,
@@ -2951,8 +3031,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.002740425364363459),
             ],
             dependencies: vec![(0, 1)],
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [20, 4, 4],
             offset_minutes: [60, 0, 0],
             read_ns: 342627.84473076416,
@@ -2973,8 +3055,10 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.049806849106240766),
             ],
             dependencies: vec![],
+            store: None,
         },
         ThreeQueries {
+            matchers: [""; 3],
             range_minutes: [5, 4, 5],
             offset_minutes: [0, 0, 60],
             read_ns: 179124.3581015441,
@@ -2995,6 +3079,239 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.004347359972642117),
             ],
             dependencies: vec![(0, 1), (1, 2)],
+            store: None,
+        },
+        ThreeQueries {
+            matchers: [""; 3],
+            range_minutes: [4, 20, 5],
+            offset_minutes: [10, 0, 0],
+            read_ns: 225.82341678332935,
+            shift_ns: 0.2688061389821594,
+            scan_ns: 0.02801102112857014,
+            fold_ns: 52.99649072546152,
+            state_and_merge_ns: [
+                (3793004.0061730877, 281.0541783360002),
+                (7491216.006033461, 342.3562351647326),
+                (7270599.343063705, 253.69580208935864),
+            ],
+            interval_ms: [20000, 10000, 10000],
+            cpu_cores: 1,
+            max_latency_ms: [None, Some(243.16824634737327), Some(58.2031495642187)],
+            groups: vec![
+                (vec![0, 1, 2], 748.9838880708987),
+                (vec![0, 1], 680.0151338329381),
+                (vec![2], 35.51479607790778),
+                (vec![0], 7.540358334062905),
+            ],
+            dependencies: vec![],
+            store: Some(RawStorePrices {
+                ns_per_arriving_row: 11.538867885902844,
+                ns_per_row: 168.3233951653288,
+                ns_per_read: 146662.29893706084,
+                ns_per_new_row: 10.935674211723656,
+                ns_per_new_label: vec![(1000, 40.26802147069594)],
+                speedup: 3.139195181288504,
+                filtered_factor: 1.0,
+                bytes_per_row: 84.05353561635843,
+                bytes_per_label_column: 2.557035613371945,
+                extra_retention_ms: 10615,
+            }),
+        },
+        ThreeQueries {
+            matchers: [r#"{a="y"}"#, r#"{a="x"}"#, r#"{a="y"}"#],
+            range_minutes: [5, 4, 5],
+            offset_minutes: [0, 60, 10],
+            read_ns: 407.5283053303625,
+            shift_ns: 67.46702544184865,
+            scan_ns: 0.01148869830564892,
+            fold_ns: 35.439446786148046,
+            state_and_merge_ns: [
+                (55371.35106356957, 664.8155231832188),
+                (25807.565461363472, 601.4486926949927),
+                (42556.83053567763, 552.4843915582717),
+            ],
+            interval_ms: [10000, 20000, 20000],
+            cpu_cores: 1,
+            max_latency_ms: [None, Some(0.35628164451099126), Some(2.4244917200315412)],
+            groups: vec![(vec![2], 0.8356312346551036)],
+            dependencies: vec![],
+            store: Some(RawStorePrices {
+                ns_per_arriving_row: 13.117637410089845,
+                ns_per_row: 42.44002846134588,
+                ns_per_read: 1338981.8446859708,
+                ns_per_new_row: 88.44103826732479,
+                ns_per_new_label: vec![(1000, 1078.674789727383)],
+                speedup: 5.592180648543638,
+                filtered_factor: 0.24701072036201308,
+                bytes_per_row: 97.51903454957832,
+                bytes_per_label_column: 2.7274846198612144,
+                extra_retention_ms: 9843,
+            }),
+        },
+        ThreeQueries {
+            matchers: [r#"{a="y"}"#, r#"{a="x"}"#, r#"{a="x"}"#],
+            range_minutes: [20, 5, 7],
+            offset_minutes: [0, 0, 0],
+            read_ns: 4.010178415077627,
+            shift_ns: 0.7733637015912949,
+            scan_ns: 0.2733289610503715,
+            fold_ns: 68.50836224575032,
+            state_and_merge_ns: [
+                (15527.73845469512, 12.136116196894568),
+                (14344.403247986122, 11.510320176046061),
+                (10972.993762847665, 12.771060691600267),
+            ],
+            interval_ms: [20000, 20000, 20000],
+            cpu_cores: 4,
+            max_latency_ms: [Some(0.03647139704242999), Some(1.0700163888990324), None],
+            groups: vec![
+                (vec![2], 0.016841430109670572),
+                (vec![0], 5.121499022046164),
+            ],
+            dependencies: vec![],
+            store: Some(RawStorePrices {
+                ns_per_arriving_row: 138.69515678891412,
+                ns_per_row: 2.570811151648638,
+                ns_per_read: 1595028.58801214,
+                ns_per_new_row: 8.860668361808191,
+                ns_per_new_label: vec![(1000, 6390.381834146916)],
+                speedup: 6.398925261284266,
+                filtered_factor: 0.019575581840997208,
+                bytes_per_row: 67.2478401575238,
+                bytes_per_label_column: 5.463532096682933,
+                extra_retention_ms: 9650,
+            }),
+        },
+        ThreeQueries {
+            matchers: [r#"{a="x"}"#, r#"{a="x"}"#, ""],
+            range_minutes: [7, 4, 20],
+            offset_minutes: [0, 10, 0],
+            read_ns: 501.9969667759059,
+            shift_ns: 26.575452857971644,
+            scan_ns: 2428.092108186079,
+            fold_ns: 11.143652491476663,
+            state_and_merge_ns: [
+                (13297.025409638874, 987.1834589838718),
+                (30837.82546641423, 1253.6590699139108),
+                (27872.71492969114, 1026.9148916729225),
+            ],
+            interval_ms: [20000, 10000, 10000],
+            cpu_cores: 2,
+            max_latency_ms: [Some(52.185559853443074), None, Some(309.8855158960347)],
+            groups: vec![
+                (vec![0, 1, 2], 470.14585498897696),
+                (vec![0, 1], 233.76769811047856),
+                (vec![2], 632.6881279949805),
+                (vec![0], 1.7370029329706218),
+            ],
+            dependencies: vec![(0, 1), (1, 2)],
+            store: Some(RawStorePrices {
+                ns_per_arriving_row: 26.273144870843335,
+                ns_per_row: 245.7504150067511,
+                ns_per_read: 13271.422364557793,
+                ns_per_new_row: 18.979392717252427,
+                ns_per_new_label: vec![(1000, 2664.406114372459)],
+                speedup: 9.370438996218573,
+                filtered_factor: 0.02308813357943721,
+                bytes_per_row: 16.976632261802784,
+                bytes_per_label_column: 6.4793477652054765,
+                extra_retention_ms: 88302,
+            }),
+        },
+        ThreeQueries {
+            matchers: ["", r#"{a="x"}"#, r#"{a="x"}"#],
+            range_minutes: [7, 5, 7],
+            offset_minutes: [0, 0, 0],
+            read_ns: 39.051390004103375,
+            shift_ns: 17.22406651733561,
+            scan_ns: 28.819266179585025,
+            fold_ns: 35.53001057923137,
+            state_and_merge_ns: [
+                (1169.8640822188638, 1185.907219069797),
+                (2853.2717171685226, 1058.1434154598767),
+                (2248.265537194385, 980.7684969130745),
+            ],
+            interval_ms: [10000, 20000, 20000],
+            cpu_cores: 4,
+            max_latency_ms: [None, Some(2.361164726915424), Some(2.1920954381671756)],
+            groups: vec![(vec![2], 1.2891371392403723), (vec![0], 36.1568070285918)],
+            dependencies: vec![],
+            store: None,
+        },
+        ThreeQueries {
+            matchers: ["", "", ""],
+            range_minutes: [4, 20, 4],
+            offset_minutes: [0, 0, 60],
+            read_ns: 7450508.73536596,
+            shift_ns: 536.5840136533018,
+            scan_ns: 84.49011205550715,
+            fold_ns: 10654.795585251308,
+            state_and_merge_ns: [
+                (29248722.501358718, 4.187967490626419),
+                (41606149.36694639, 4.588083876706263),
+                (45005012.6230927, 4.8444444956744865),
+            ],
+            interval_ms: [120000, 60000, 60000],
+            cpu_cores: 4,
+            max_latency_ms: [None, Some(0.1364826779812964), Some(0.6408017612852993)],
+            groups: vec![
+                (vec![0, 1], 0.20636888547231053),
+                (vec![0], 0.12124914889800836),
+            ],
+            dependencies: vec![(0, 1), (1, 2)],
+            store: Some(RawStorePrices {
+                ns_per_arriving_row: 328412.548239839,
+                ns_per_row: 42313.960556734775,
+                ns_per_read: 3582761.836592669,
+                ns_per_new_row: 6139.17190269387,
+                ns_per_new_label: vec![(1000, 13264.164348460858)],
+                speedup: 7.7431503680920875,
+                filtered_factor: 226.83609572958113,
+                bytes_per_row: 79.99688936692674,
+                bytes_per_label_column: 4.346524172627955,
+                extra_retention_ms: 10322,
+            }),
+        },
+        ThreeQueries {
+            matchers: [r#"{a="x"}"#, "", r#"{a="x"}"#],
+            range_minutes: [7, 5, 4],
+            offset_minutes: [0, 10, 0],
+            read_ns: 220757.29235246376,
+            shift_ns: 4448.415424754556,
+            scan_ns: 1429.920021348905,
+            fold_ns: 81215.0648629674,
+            state_and_merge_ns: [
+                (85439737.34205857, 193.02841815066446),
+                (114022012.29227775, 227.4893806917568),
+                (71818130.41646844, 203.03369207199302),
+            ],
+            interval_ms: [20000, 10000, 10000],
+            cpu_cores: 4,
+            max_latency_ms: [
+                Some(80.75670024475022),
+                Some(6419.376985406786),
+                Some(0.3151503937699568),
+            ],
+            groups: vec![
+                (vec![0, 1, 2], 8463.556186868675),
+                (vec![0, 1], 8262.556857201078),
+                (vec![2], 0.40190613873803815),
+                (vec![0], 0.21067031352211557),
+                (vec![1, 2], 8337.927105343755),
+            ],
+            dependencies: vec![(0, 1)],
+            store: Some(RawStorePrices {
+                ns_per_arriving_row: 127865.03553008709,
+                ns_per_row: 5379.153479175338,
+                ns_per_read: 1805972622.3180847,
+                ns_per_new_row: 2206.536596176134,
+                ns_per_new_label: vec![(1000, 48508.833717831076)],
+                speedup: 1.1988193396781532,
+                filtered_factor: 70.14289880996878,
+                bytes_per_row: 66.31879684287713,
+                bytes_per_label_column: 2.9722087109127657,
+                extra_retention_ms: 15842,
+            }),
         },
     ];
     let mut breaches = Vec::new();
@@ -3048,12 +3365,24 @@ async fn r3_a_limit_missed_by_little_is_seen() {
 }
 
 /// Z. Random [`ThreeQueries`]: two or three ranges of one metric, some an offset
-/// back, random costs (latencies from microseconds to minutes), clocks, cores,
+/// back, label matchers, random costs (latencies from microseconds to minutes),
+/// clocks, cores,
 /// dependencies and targets on queries and groups, each target 3 % to 1e-7 from
 /// some plan's latency. Enumeration of every plan finds no [`breach`]. A longer
 /// run: `CM1_RANDOM_CASES` and `CM1_RANDOM_SEED`.
 #[tokio::test]
 async fn z_random_workloads_match_the_oracle() {
+    random_comparison(false).await;
+}
+
+/// ZS. [`z_random_workloads_match_the_oracle`] where raw rows may be kept in a
+/// store, with random prices for keeping and reading them.
+#[tokio::test]
+async fn zs_random_workloads_with_raw_stores_match_the_oracle() {
+    random_comparison(true).await;
+}
+
+async fn random_comparison(with_stores: bool) {
     let setting = |name: &str, default: u64| {
         std::env::var(name).map_or(default, |value| value.parse().unwrap())
     };
@@ -3082,7 +3411,16 @@ async fn z_random_workloads_match_the_oracle() {
                 break ranges;
             }
         };
+        // Half of them with filtered reads, often of the same rows over several
+        // ranges, so that a short range shares a longer filtered read.
+        let filtered = uniform() < 0.5;
+        let matchers = [(); 3].map(|()| match (filtered, uniform()) {
+            (true, u) if u < 0.6 => r#"{a="x"}"#,
+            (true, u) if u < 0.8 => r#"{a="y"}"#,
+            _ => "",
+        });
         let mut queries = ThreeQueries {
+            matchers,
             range_minutes,
             offset_minutes: [(); 3].map(|()| [0, 0, 10, 60][(uniform() * 4.0) as usize]),
             read_ns: match wide {
@@ -3106,7 +3444,11 @@ async fn z_random_workloads_match_the_oracle() {
             max_latency_ms: [None; 3],
             groups: Vec::new(),
             dependencies: Vec::new(),
+            store: None,
         };
+        if with_stores {
+            queries.store = Some(RawStorePrices::random(&mut uniform));
+        }
         let all = queries.every_plan();
         for variant in 0..6 {
             queries.dependencies = match uniform() {
@@ -3278,7 +3620,7 @@ fn scans_ms(planned: &Planned) -> Vec<f64> {
 }
 
 /// The exclusion of raw rows kept in a store.
-fn no_store() -> Value {
+pub(crate) fn no_store() -> Value {
     json!({"operator": "Scan", "timing": "ingestion_time", "kept_across_evaluations": true})
 }
 

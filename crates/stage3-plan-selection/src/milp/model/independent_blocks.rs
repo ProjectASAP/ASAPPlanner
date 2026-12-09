@@ -194,6 +194,10 @@ pub(super) enum Aggregator {
     Off,
     /// Both, at the same time: the lower objective counts.
     OnAndOff,
+    /// Off, in several ways at the same time: with the start, without it, and
+    /// without it at [`INTEGER_TOLERANCE_OF_REPEAT`]. The lowest objective counts.
+    /// HiGHS can return the start as the optimum, and lose the optimum without one.
+    OffInSeveralWays,
 }
 
 /// The integer tolerance of a solve that repeats one HiGHS got wrong. At 1e-8
@@ -212,6 +216,8 @@ pub(super) struct HighsSettings<'a> {
     /// less, or HiGHS's default of 1e-6 without either.
     pub(super) integer_tolerance: Option<f64>,
     pub(super) aggregator: Aggregator,
+    /// Without presolve, the aggregator included.
+    pub(super) without_presolve: bool,
     /// Solve the LP relaxation instead of the MILP.
     pub(super) relaxation: bool,
     /// How far above the optimum, relative to it, a block's solve may stop;
@@ -359,9 +365,11 @@ const HIGHS_PRIMAL_FEASIBILITY_TOLERANCE: f64 = 1e-7;
 /// A solved block's column values (in its column order) and objective.
 type BlockResult = Result<(Vec<f64>, f64), MilpSolveError>;
 
-/// Solves `block` of `milp`, with and without the aggregator as `settings` say.
+/// Solves `block` of `milp`, with and without the aggregator and the start as
+/// `settings` say.
 /// Further ways are tried until one finds a solution: the other way, then
-/// without the start and at [`INTEGER_TOLERANCE_OF_REPEAT`]. That there is none
+/// without the start and at [`INTEGER_TOLERANCE_OF_REPEAT`], and after a failure
+/// without presolve. That there is none
 /// is the result only when two ways say so, and a failure of HiGHS only when
 /// every way ends in one or they do not agree.
 ///
@@ -378,20 +386,22 @@ fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) -> B
         integer_tolerance: Some(INTEGER_TOLERANCE_OF_REPEAT),
         ..off
     };
-    let solve = |settings| solve_one_way(milp, block, settings);
-    let (mut results, others) = match settings.aggregator {
-        Aggregator::On => (vec![solve(on)], vec![off, repeat]),
-        Aggregator::Off => (vec![solve(off)], vec![on, repeat]),
-        Aggregator::OnAndOff => {
-            let both = std::thread::scope(|scope| {
-                let with = scope.spawn(|| solve(on));
-                let without = solve(off);
-                vec![with.join().expect("a block solver thread"), without]
-            });
-            (both, vec![repeat])
-        }
+    let without_start = HighsSettings { start: None, ..off };
+    let without_presolve = HighsSettings {
+        without_presolve: true,
+        ..without_start
     };
+    let solve = |settings| solve_one_way(milp, block, settings);
+    let (first, others) = match (settings.aggregator, settings.start) {
+        (Aggregator::On, _) => (vec![on], vec![off, repeat]),
+        (Aggregator::Off, _) => (vec![off], vec![on, repeat]),
+        (Aggregator::OnAndOff, _) => (vec![on, off], vec![repeat]),
+        (Aggregator::OffInSeveralWays, Some(_)) => (vec![off, without_start, repeat], vec![on]),
+        (Aggregator::OffInSeveralWays, None) => (vec![off, repeat], vec![on]),
+    };
+    let mut results = solve_at_once(milp, block, &first);
     let mut others = others.into_iter();
+    let mut tried_without_presolve = false;
     loop {
         let found = results.iter().filter_map(|result| result.as_ref().ok());
         if let Some(best) = found.min_by(|a, b| a.1.total_cmp(&b.1)) {
@@ -408,8 +418,16 @@ fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) -> B
         if without_solution.count() >= 2 {
             return Err(MilpSolveError::Status(HighsModelStatus::Infeasible));
         }
-        match others.next() {
-            Some(settings) => results.push(solve(settings)),
+        // HiGHS's presolve can fail where there is no solution. Without it a large
+        // block takes long, so only then.
+        let failed = |result: &BlockResult| matches!(result, Err(MilpSolveError::Solver(_)));
+        let after_failure =
+            (!tried_without_presolve && results.iter().any(failed)).then_some(without_presolve);
+        match others.next().or(after_failure) {
+            Some(settings) => {
+                tried_without_presolve |= settings.without_presolve;
+                results.push(solve(settings));
+            }
             None => {
                 let failure = |result: &BlockResult| {
                     matches!(result, Err(MilpSolveError::Solver(_))).then(|| result.clone())
@@ -419,6 +437,24 @@ fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) -> B
             }
         }
     }
+}
+
+/// Solves `block` of `milp` in each of `ways` at the same time, in their order.
+fn solve_at_once(milp: &Milp, block: &MilpBlock, ways: &[HighsSettings<'_>]) -> Vec<BlockResult> {
+    let Some((last, others)) = ways.split_last() else {
+        return Vec::new();
+    };
+    std::thread::scope(|scope| {
+        let solve = |way| scope.spawn(move || solve_one_way(milp, block, way));
+        let others: Vec<_> = others.iter().copied().map(solve).collect();
+        let last = solve_one_way(milp, block, *last);
+        let mut results: Vec<BlockResult> = others
+            .into_iter()
+            .map(|solver| solver.join().expect("a block solver thread"))
+            .collect();
+        results.push(last);
+        results
+    })
 }
 
 /// Solves `block` of `milp` as its own HiGHS problem: its columns and rows
@@ -471,6 +507,9 @@ fn solve_one_way(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) ->
     }
     if settings.aggregator == Aggregator::Off {
         model.set_option("presolve_rule_off", PRESOLVE_AGGREGATOR);
+    }
+    if settings.without_presolve {
+        model.set_option("presolve", "off");
     }
     if settings.relaxation {
         model.set_option("solve_relaxation", true);

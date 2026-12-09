@@ -315,6 +315,20 @@ pub struct DataPlaneExecution {
     /// width.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_data_bytes_per_row: Option<f64>,
+    /// The bytes it keeps beside, per raw row in memory and label column of its
+    /// source, for the columns that reads without predicates built before: of rows
+    /// kept at ingestion time, and of raw data in memory
+    /// (`raw_data_medium`) that scans at query time read. Default 0.
+    #[serde(skip_serializing_if = "is_zero_bytes")]
+    pub bytes_per_cached_label_column: f64,
+    /// How much longer than a plan asks the data plane keeps such raw rows in
+    /// memory, in ms. Default 0.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub extra_raw_data_retention_ms: u64,
+}
+
+fn is_zero_bytes(value: &f64) -> bool {
+    *value == 0.0
 }
 
 /// The default [`DataPlaneExecution::state_offset_bytes_per_row`]: a `u32`.
@@ -398,6 +412,8 @@ impl Default for DataPlaneExecution {
             key_bytes_per_label_column: DEFAULT_KEY_BYTES_PER_LABEL_COLUMN,
             raw_data_medium: StorageMedium::Disk,
             raw_data_bytes_per_row: None,
+            bytes_per_cached_label_column: 0.0,
+            extra_raw_data_retention_ms: 0,
         }
     }
 }
@@ -425,6 +441,13 @@ impl DataPlaneExecution {
                     bytes,
                 ));
             }
+        }
+        let cached = self.bytes_per_cached_label_column;
+        if !(cached.is_finite() && cached >= 0.0) {
+            return Err(AnalyticalCostError::InvalidCalibration(
+                "data_plane_execution.bytes_per_cached_label_column",
+                cached,
+            ));
         }
         for (name, threads) in [
             (

@@ -221,6 +221,69 @@ pub struct OperatorCost {
     /// single-measure entries. Empty: not a combination entry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub measures: Vec<String>,
+    /// For a query-time `Scan`: what its price per sample leaves out, when the
+    /// deployment keeps the columns of the raw rows it has read. Such an entry
+    /// prices each read of raw rows without predicates, by a `Scan` or from raw
+    /// rows kept at ingestion time. A `Scan` with predicates is priced by the entry
+    /// with `filtered_read`, or without one by those that have neither, which
+    /// price every `Scan` when no entry has either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeated_read: Option<RepeatedRead>,
+    /// For a query-time `Scan`: the price of one with predicates, instead of the
+    /// entry's other values, which are 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filtered_read: Option<FilteredRead>,
+}
+
+/// What a scan of raw rows with predicates costs. Nothing is kept between its
+/// runs, so each costs the same: `a K + X` CPU ns, in `a K + X / speedup`, with
+/// `X = g G + h H + n K`. `K` are the rows kept, `G` and `H` the distinct series
+/// and distinct kept series of each slice, added up over the range.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilteredRead {
+    /// `g`: CPU ns per distinct series in a slice.
+    pub ns_per_series: f64,
+    /// `h`: CPU ns per distinct series among the rows kept of a slice.
+    pub ns_per_kept_series: f64,
+    /// `n`: CPU ns per row kept, on many threads.
+    pub ns_per_kept_unit: f64,
+    /// `a`: CPU ns per row kept, on one thread.
+    pub ns_per_kept_unit_on_one_thread: f64,
+    /// The slices the raw rows were kept in when it was measured.
+    pub slice_ms: u64,
+    /// How many times sooner than its CPU time the work on many threads
+    /// finishes; at least 1.
+    pub speedup: f64,
+}
+
+/// What a read of raw rows costs beside `ns_per_unit` per row read, when the
+/// columns of the rows read before are kept: only those of the rows new since
+/// the last read are built. `ns_per_unit` is spent on one thread, the rest, with
+/// `ns_per_invocation`, on many:
+///
+/// - CPU = `ns_per_unit` R + X, latency = `ns_per_unit` R + X / `speedup`;
+/// - X = `ns_per_invocation` + `ns_per_new_unit` N + `ns_per_new_label` L G.
+///
+/// R are the rows read, N those new since the last read (at most R), G the
+/// distinct series among them in each slice of `slice_ms`, summed, and L the
+/// label columns.
+///
+/// Example: 12 million rows of 10 minutes read every 10 s: N is 200,000, in one
+/// slice. Read every 20 minutes, all 12 million are new, in 60 slices.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatedRead {
+    /// CPU ns per row new since the last read.
+    pub ns_per_new_unit: f64,
+    /// CPU ns per distinct series among the new rows of a slice and label
+    /// column.
+    pub ns_per_new_label: f64,
+    /// The slices the raw rows were kept in when it was measured.
+    pub slice_ms: u64,
+    /// How many times sooner than its CPU time the work on many threads
+    /// finishes; at least 1.
+    pub speedup: f64,
 }
 
 /// The state family a summary node works on, which selects its entries.
@@ -233,7 +296,7 @@ pub enum StateFamily<'a> {
 }
 
 /// A node's unit price, from its entry or interpolated between two.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct UnitPrice {
     pub ns_per_unit: f64,
     /// CPU ns per series a scan visits (`OperatorCost::ns_per_series`).
@@ -244,6 +307,8 @@ pub struct UnitPrice {
     pub stored_bytes_per_state: Option<f64>,
     /// CPU ns per window state emitted at a refresh.
     pub ns_per_state_emitted: f64,
+    /// `OperatorCost::repeated_read`.
+    pub repeated_read: Option<RepeatedRead>,
     /// Whether the node's series count is outside the measured series
     /// counts, so the nearest scale's price was taken.
     pub outside_measured_scale: bool,
@@ -282,6 +347,8 @@ pub fn lookup_at_scale(
             .iter()
             .filter(move |entry| {
                 entry.operator == operator
+                    && entry.repeated_read.is_none()
+                    && entry.filtered_read.is_none()
                     && entry.phase == for_phase
                     && entry.measure.is_none()
                     && entry.measures.is_empty()
@@ -365,12 +432,39 @@ pub fn lookup_at_scale(
                     .zip(high.stored_bytes_per_state)
                     .map(|(a, b)| mix(a, b)),
                 ns_per_state_emitted: mix(low.ns_per_state_emitted, high.ns_per_state_emitted),
+                // Its entries have a lookup of their own.
+                repeated_read: None,
                 outside_measured_scale: false,
             })
         }
         (Some(nearest), _) | (None, Some(nearest)) => Some(price_of(nearest)),
         (None, None) => None,
     }
+}
+
+/// The price of a read of raw rows without predicates from a source of `series`
+/// series (`None` when unknown), by the entries with
+/// [`OperatorCost::repeated_read`], interpolated as [`lookup_at_scale`]; `None`
+/// without one.
+pub fn repeated_read_at_scale(
+    table: &MeasuredOperationCosts,
+    series: Option<u64>,
+) -> Option<UnitPrice> {
+    let entries: Vec<&OperatorCost> = table
+        .operators
+        .iter()
+        .filter(|entry| entry.repeated_read.is_some())
+        .collect();
+    match entries.as_slice() {
+        [entry] if entry.measured_series_count.is_none() => Some(price_of(entry)),
+        _ => at_series_count(&entries, series),
+    }
+}
+
+/// The price of a scan of raw rows with predicates; `None` without an entry
+/// with [`OperatorCost::filtered_read`].
+pub fn filtered_read(table: &MeasuredOperationCosts) -> Option<FilteredRead> {
+    table.operators.iter().find_map(|entry| entry.filtered_read)
 }
 
 /// The price of the entries `entries` (one class and parameters, each with
@@ -424,6 +518,15 @@ fn at_series_count(entries: &[&OperatorCost], series: Option<u64>) -> Option<Uni
                     .zip(high.stored_bytes_per_state)
                     .map(|(a, b)| mix(a, b)),
                 ns_per_state_emitted: mix(low.ns_per_state_emitted, high.ns_per_state_emitted),
+                repeated_read: low
+                    .repeated_read
+                    .zip(high.repeated_read)
+                    .map(|(low, high)| RepeatedRead {
+                        ns_per_new_unit: mix(low.ns_per_new_unit, high.ns_per_new_unit),
+                        ns_per_new_label: mix(low.ns_per_new_label, high.ns_per_new_label),
+                        slice_ms: low.slice_ms,
+                        speedup: mix(low.speedup, high.speedup),
+                    }),
                 outside_measured_scale: false,
             })
         }
@@ -489,6 +592,7 @@ pub(crate) fn aggregate_lookup(
         memory_bytes_per_state: None,
         stored_bytes_per_state: None,
         ns_per_state_emitted: 0.0,
+        repeated_read: None,
         outside_measured_scale: false,
     };
     for measure in measures {
@@ -526,6 +630,7 @@ fn price_of(entry: &OperatorCost) -> UnitPrice {
         memory_bytes_per_state: entry.memory_bytes_per_state,
         stored_bytes_per_state: entry.stored_bytes_per_state,
         ns_per_state_emitted: entry.ns_per_state_emitted,
+        repeated_read: entry.repeated_read,
         outside_measured_scale: false,
     }
 }
@@ -607,6 +712,27 @@ pub(crate) fn validate(
         if let Some(bytes) = entry.stored_bytes_per_state {
             check("measured_operation_costs.stored_bytes_per_state", bytes)?;
         }
+        if let Some(read) = &entry.repeated_read {
+            check(
+                "measured_operation_costs.repeated_read.ns_per_new_unit",
+                read.ns_per_new_unit,
+            )?;
+            check(
+                "measured_operation_costs.repeated_read.ns_per_new_label",
+                read.ns_per_new_label,
+            )?;
+        }
+        if let Some(read) = &entry.filtered_read {
+            for ns in [
+                read.ns_per_series,
+                read.ns_per_kept_series,
+                read.ns_per_kept_unit,
+                read.ns_per_kept_unit_on_one_thread,
+            ] {
+                check("measured_operation_costs.filtered_read", ns)?;
+            }
+        }
+        check_raw_read(table, entry)?;
         let families = [
             entry.sketch.is_some(),
             entry.exact.is_some(),
@@ -641,12 +767,72 @@ pub(crate) fn validate(
                 && earlier.exact == entry.exact
                 && earlier.measure == entry.measure
                 && earlier.measures == entry.measures
-                && earlier.measured_series_count == entry.measured_series_count
+                && earlier.repeated_read.is_some() == entry.repeated_read.is_some()
+                && earlier.filtered_read.is_some() == entry.filtered_read.is_some()
+                && (earlier.measured_series_count == entry.measured_series_count
+                    || (entry.repeated_read.is_some()
+                        && earlier.measured_series_count.is_none()
+                            != entry.measured_series_count.is_none()))
         }) {
             return Err(AnalyticalCostError::DuplicateOperatorCost(key()));
         }
     }
     Ok(())
+}
+
+/// Whether `entry` of `table`, when it prices a read of raw rows, says all it has to
+/// and nothing that is not read.
+fn check_raw_read(
+    table: &MeasuredOperationCosts,
+    entry: &OperatorCost,
+) -> Result<(), AnalyticalCostError> {
+    let of_read = |entry: &OperatorCost| match (&entry.repeated_read, &entry.filtered_read) {
+        (Some(read), _) => Some((read.slice_ms, read.speedup)),
+        (None, Some(read)) => Some((read.slice_ms, read.speedup)),
+        (None, None) => None,
+    };
+    let Some((slice_ms, speedup)) = of_read(entry) else {
+        return Ok(());
+    };
+    let filtered = entry.filtered_read.is_some();
+    let names_a_family = entry.sketch.is_some()
+        || entry.exact.is_some()
+        || entry.measure.is_some()
+        || !entry.measures.is_empty();
+    let unread_price = entry.ns_per_series != 0.0
+        || entry.ns_per_state_emitted != 0.0
+        || entry.memory_bytes_per_state.is_some()
+        || entry.stored_bytes_per_state.is_some()
+        || (filtered && (entry.ns_per_unit != 0.0 || entry.ns_per_invocation != 0.0));
+    let wrong = if filtered && entry.repeated_read.is_some() {
+        "an entry has both repeated_read and filtered_read"
+    } else if entry.operator != OperatorKind::Scan
+        || entry.phase != Some(ExecutionTiming::QueryTime)
+        || names_a_family
+    {
+        "repeated_read and filtered_read are for a query-time Scan without a family"
+    } else if !(speedup.is_finite() && speedup >= 1.0) {
+        "the speedup of repeated_read and filtered_read must be at least 1"
+    } else if slice_ms == 0 {
+        "the slice_ms of repeated_read and filtered_read must be greater than zero"
+    } else if table
+        .operators
+        .iter()
+        .filter_map(of_read)
+        .any(|(other_ms, _)| other_ms != slice_ms)
+    {
+        "entries for reading raw rows have different slice_ms"
+    } else if unread_price && filtered {
+        "an entry with filtered_read has another price, which would not be read"
+    } else if unread_price {
+        "an entry with repeated_read has a price other than ns_per_unit and \
+         ns_per_invocation, which would not be read"
+    } else if filtered && entry.measured_series_count.is_some() {
+        "an entry with filtered_read has a measured_series_count, which would not be read"
+    } else {
+        return Ok(());
+    };
+    Err(AnalyticalCostError::InvalidRawReadCost(wrong))
 }
 
 /// Which costs one node's CPU operations came from. A node is one operator

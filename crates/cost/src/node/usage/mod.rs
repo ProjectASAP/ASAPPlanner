@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::measured::{filtered_read, repeated_read_at_scale, UnitPrice};
 use crate::node::analytical::{
     estimate_operator_with_terms, AnalyticalCostError, PhysicalOperator, ResourceEstimate,
 };
@@ -102,6 +103,12 @@ pub struct NodeCost {
     pub assumed_data_facts: Vec<AssumedDataFact>,
     /// Its time by phase ([`PhaseTimes`]).
     pub phase_times: PhaseTimes,
+    /// How many times sooner than its CPU time its query-time work finishes:
+    /// its operator's (`MeasuredOperationCosts::query_time_speedup`), or that of
+    /// its read of raw rows, part of which runs on one thread ([`RepeatedRead`]).
+    ///
+    /// [`RepeatedRead`]: crate::measured::RepeatedRead
+    pub query_time_speedup: f64,
     /// Whether its measured price was taken from the nearest measured
     /// series count, its own being outside them
     /// ([`lookup_at_scale`](crate::lookup_at_scale)).
@@ -415,6 +422,10 @@ pub struct OutputFacts<'a> {
     /// passed on by the operators that keep each state; `None` for any other
     /// node.
     pub window_states: Option<WindowStates>,
+    /// Whether its rows are raw rows kept at ingestion time
+    /// (`PhysicalASAPDAGNode::keeps_raw_rows_at_ingestion`): a query-time
+    /// consumer reads those of its range, not all that are kept.
+    pub raw_rows_kept: bool,
     /// The distinct values left of each source column an IN-list below it
     /// restricts (`kept_share`), for the columns it passes on unchanged; a
     /// column absent is unrestricted. Example: `host IN (10 values)` over
@@ -558,6 +569,17 @@ pub struct NodeResourceUsageAndCost<'a> {
     /// rate (fractional rows; linear in its retention), at the deployment's
     /// `raw_data_bytes_per_row` when given.
     pub raw_scan: Option<(&'a Source, f64)>,
+    /// For a read of raw rows priced as a repeated one ([`RepeatedRead`]): its
+    /// source and the CPU ms per second that build the columns of the new rows.
+    /// They are in its `work_ms_per_execution`, as the reader that comes first
+    /// waits for them, but not in its CPU or cost per second: a plan builds them
+    /// once per source, for the selected read that builds the most.
+    ///
+    /// Example: two queries every 10 s over 5 and 10 minutes of one source each
+    /// read their own rows; the 10 s of new rows are built once.
+    ///
+    /// [`RepeatedRead`]: crate::measured::RepeatedRead
+    pub columns_built: Option<(&'a str, f64)>,
     /// Its calibration fit.
     pub fit: CalibrationFit,
     /// The series its sources declare, when they all do: the scale its
@@ -581,6 +603,27 @@ impl<'a> NodeResourceUsageAndCost<'a> {
             output_facts: self.output_facts.clone(),
         }
     }
+}
+
+/// `producer` as a query-time node reads it that reads `read_ms` back of it
+/// (`None`: all of it): of raw rows kept at ingestion time only those.
+///
+/// Example: 3,900,000 rows of 65 minutes, read by a 5-minute range: 300,000.
+fn read_back_to<'a>(producer: &ProducerOutput<'a>, read_ms: Option<u64>) -> ProducerOutput<'a> {
+    let mut read = producer.clone();
+    let facts = &mut read.output_facts;
+    if let (true, Some(read_ms), Some(kept_ms)) =
+        (facts.raw_rows_kept, read_ms, facts.raw_rows_span_ms)
+    {
+        if read_ms < kept_ms {
+            let share = read_ms as f64 / kept_ms as f64;
+            let of_range = |kept: u64| (kept as f64 * share).round() as u64;
+            facts.statistics.rows = of_range(facts.statistics.rows).max(1);
+            facts.statistics.bytes = of_range(facts.statistics.bytes);
+            facts.raw_rows_span_ms = Some(read_ms);
+        }
+    }
+    read
 }
 
 /// Whether `consumer` reads only one batch of `producer`'s output: it runs
@@ -704,6 +747,30 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             rows_in_range: short.rows_in_range,
         });
     }
+    // Of raw rows kept at ingestion time a query-time node reads those of its
+    // range: a range filter its own, a node that reads what its readers read
+    // theirs (`window_ms`), also behind an offset.
+    let reads_kept_rows = node.output_state.timing == ExecutionTiming::QueryTime
+        && producers
+            .iter()
+            .any(|producer| producer.output_facts.raw_rows_kept);
+    let of_its_range: Vec<ProducerOutput<'a>>;
+    let producers = match reads_kept_rows {
+        true => {
+            let read_ms = match &node.payload {
+                Payload::NonASAP(NonASAPOp::TimeRange { range, .. }) => {
+                    u64::try_from(range.as_millis()).ok()
+                }
+                Payload::NonASAP(_) | Payload::ASAP(_) => window_ms,
+            };
+            of_its_range = producers
+                .iter()
+                .map(|producer| read_back_to(producer, read_ms))
+                .collect();
+            &of_its_range
+        }
+        false => producers,
+    };
     // The formulas' CPU scaled by the deployment's calibration, 1 unset.
     let formula_scale = settings.frozen_calibration_factor.unwrap_or(1.0);
     let table = &settings.measured_operation_costs;
@@ -1716,7 +1783,24 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         let source = sources.first().copied().unwrap_or("(none)");
                         edge(raw_retained_rows.ok_or(retained_without_a_bound(source))?)?
                     }
-                    false => input,
+                    // At query time, of raw rows the last `window_ms`.
+                    false => match (
+                        ingestion,
+                        window_ms,
+                        input_raw_rows_per_ms.or(rows_per_ms),
+                        input_raw_rows_span_ms,
+                    ) {
+                        (false, Some(read_ms), Some(rows_per_ms), Some(_)) => {
+                            let read = (rows_per_ms * read_ms as f64).round() as u64;
+                            read_raw_rows_span_ms = Some(read_ms);
+                            let out = edge(input.rows.min(read.max(1)))?;
+                            EdgeStatistics {
+                                rows: out.rows,
+                                bytes: out.bytes.min(input.bytes),
+                            }
+                        }
+                        _ => input,
+                    },
                 };
                 (
                     out,
@@ -1864,9 +1948,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 // selector the latest sample of each series.
                 // Unknown rate or series: no fewer than its input.
                 let retained = match kind {
-                    TimeRangeKind::Range => rows_per_ms.map_or(input.rows, |rows_per_ms| {
-                        (rows_per_ms * range.as_millis() as f64).round() as u64
-                    }),
+                    // At the rate of the rows a predicate below it keeps.
+                    TimeRangeKind::Range => input_raw_rows_per_ms
+                        .or(rows_per_ms)
+                        .map_or(input.rows, |rows_per_ms| {
+                            (rows_per_ms * range.as_millis() as f64).round() as u64
+                        }),
                     TimeRangeKind::Instant => series.unwrap_or(input.rows),
                 };
                 let out = edge(input.rows.min(retained.max(1)))?;
@@ -2561,15 +2648,22 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         formula_emit_ops_per_second * speed.ms_per_cpu_op * formula_scale;
     let formula_ms = estimate.cpu_ops() * speed.ms_per_cpu_op
         + estimate.scan_bytes() as f64 * speed.ms_per_scanned_byte;
+    // What the prices of keeping and of reading raw rows are measured with.
+    let reading_kept_rows_is_priced = repeated_read_at_scale(table, series).is_some();
     // What one computation processes, the unit its entry is costed per
     // ([`OperatorKind`]): the samples a scan reads, the states a merge
     // reads, otherwise the rows of its (first) input. (At ingestion time
     // a scan's entry counts the rows it passes on.)
     let units = match &node.payload {
-        Payload::NonASAP(NonASAPOp::Scan { .. }) => match ingestion {
-            true => out.rows,
-            false => scan_rows_read.unwrap_or(out.rows),
-        },
+        // Kept rows are the arriving ones, once each, where reading them has its
+        // price; without it, as before, every kept row each second.
+        Payload::NonASAP(NonASAPOp::Scan { .. })
+            if !ingestion
+                || (raw_rows_materialized_at_ingestion && reading_kept_rows_is_priced) =>
+        {
+            scan_rows_read.unwrap_or(out.rows)
+        }
+        Payload::NonASAP(NonASAPOp::Scan { .. }) => out.rows,
         Payload::ASAP(ASAPOp::SummaryMerge { .. }) => merged_states(producers)?,
         // The narrower states it merges in one execution (one second at
         // ingestion time).
@@ -2615,32 +2709,35 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // series), at most one per row read; none for any other node. Under a
     // declared series key the store holds one series per distinct key
     // value, at most the declared series.
+    let series_held = |source: &str| {
+        let key = settings
+            .series_key_columns
+            .as_ref()
+            .and_then(|keys| keys.get(source));
+        match key.and_then(|key| {
+            let facts = data.sources.get(source)?;
+            distinct_key_values(facts, key)
+        }) {
+            Some(key_values) => Some(series.map_or(key_values, |s| s.min(key_values))),
+            None => series,
+        }
+    };
+    // The share of the series it holds that a scan's predicates select.
+    let share_of_series_selected = || -> f64 {
+        selected_by_predicate.as_ref().map_or(1.0, |kept| {
+            let values = kept.kept_values_per_column.iter();
+            values
+                .filter_map(|(&column, &values)| {
+                    declared_distinct_values(Some(column))
+                        .map(|declared| (values as f64 / declared.max(1) as f64).min(1.0))
+                })
+                .product()
+        })
+    };
     let series_visited = match &node.payload {
         Payload::NonASAP(NonASAPOp::Scan { source, .. }) => {
-            let key = settings
-                .series_key_columns
-                .as_ref()
-                .and_then(|keys| keys.get(source_name(source)));
-            let series = match key.and_then(|key| {
-                data.sources
-                    .get(source_name(source))
-                    .and_then(|facts| distinct_key_values(facts, key))
-            }) {
-                Some(key_values) => Some(series.map_or(key_values, |s| s.min(key_values))),
-                None => series,
-            };
-            let selected_share: f64 = match (ingestion, selected_by_predicate.as_ref()) {
-                (false, Some(kept)) => kept
-                    .kept_values_per_column
-                    .iter()
-                    .filter_map(|(&column, &values)| {
-                        declared_distinct_values(Some(column))
-                            .map(|declared| (values as f64 / declared.max(1) as f64).min(1.0))
-                    })
-                    .product(),
-                (false, None) => 1.0,
-                (true, _) => 0.0,
-            };
+            let series = series_held(source_name(source));
+            let selected_share = share_of_series_selected();
             series.filter(|_| !ingestion).map_or(0, |series| {
                 ((series as f64 * selected_share).round() as u64)
                     .max(1)
@@ -2648,6 +2745,75 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             })
         }
         Payload::NonASAP(_) | Payload::ASAP(_) => 0,
+    };
+    // A read of raw rows without predicates, where the table prices it as a
+    // repeated one: by a query-time scan, or of kept rows by the node that reads
+    // them.
+    let raw_read_schema = match &node.payload {
+        Payload::NonASAP(NonASAPOp::Scan { predicates, .. })
+            if !ingestion && predicates.is_empty() =>
+        {
+            Some(&node.output_schema)
+        }
+        Payload::NonASAP(_) | Payload::ASAP(_) if reads_kept_rows => {
+            producers.first().map(|producer| producer.output_schema)
+        }
+        Payload::NonASAP(_) | Payload::ASAP(_) => None,
+    };
+    // The series rows are spread evenly over: those held, or by the declared
+    // number of distinct ones in a window.
+    let series_used = |source: &str| -> Option<f64> {
+        let declared = data.sources.get(source)?.distinct_series_in_window;
+        let held = series_held(source).map(|series| series as f64);
+        declared
+            .zip(rows_per_ms)
+            .and_then(|(declared, rows_per_ms)| raw_read::evenly_used_series(declared, rows_per_ms))
+            .or(held)
+    };
+    let filtered_scan = match &node.payload {
+        Payload::NonASAP(NonASAPOp::Scan { source, .. })
+            if !ingestion && raw_read_schema.is_none() =>
+        {
+            filtered_read(table).map(|price| {
+                let series = series_used(source_name(source));
+                // The rows read are those of the series its predicates select.
+                let rows_selected = scan_rows_read.unwrap_or(out.rows) as f64;
+                let share_selected = selected_by_predicate.as_ref().map_or(1.0, |s| s.share);
+                let scan = raw_read::FilteredScan {
+                    rows: rows_selected / share_selected,
+                    rows_kept: out.rows as f64,
+                    rows_per_ms,
+                    series,
+                    series_kept: series.map(|series| series * share_of_series_selected()),
+                };
+                (UnitPrice::default(), scan.work(&price))
+            })
+        }
+        Payload::NonASAP(_) | Payload::ASAP(_) => None,
+    };
+    let raw_read = raw_read_schema.and_then(|schema| {
+        let series = sources.first().and_then(|source| series_held(source));
+        let price = repeated_read_at_scale(table, series)?;
+        let read = raw_read::RawRead {
+            rows: scan_rows_read.unwrap_or(input.rows),
+            // Rows kept behind a filter arrive at its share of the rate.
+            rows_per_ms: input_raw_rows_per_ms.or(rows_per_ms),
+            per_second,
+            series: sources.first().and_then(|source| series_used(source)),
+            label_columns: raw_read::label_columns(schema),
+        };
+        read.work(&price).map(|work| (price, work))
+    });
+    let raw_read = raw_read.or(filtered_scan);
+    // A scan is the read. Any other node reads kept rows and does its own work.
+    let is_scan = matches!(node.payload, Payload::NonASAP(NonASAPOp::Scan { .. }));
+    let (scan_read, read_of_kept_rows) = match is_scan {
+        true => (raw_read, None),
+        false => (None, raw_read),
+    };
+    let measured_unit_cost = match scan_read {
+        Some((price, _)) => Some(price),
+        None => measured_unit_cost,
     };
     let mut detail = detail;
     // A node with an entry takes its measured time, scanning included;
@@ -2659,17 +2825,25 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             cost_source = NodeCostSource::Measured;
             // At ingestion time, the states emitted at window closes too:
             // the formula's emit term, plus the measured cost per state.
-            let measured_ms = (units as f64 * unit.ns_per_unit
-                + series_visited as f64 * unit.ns_per_series
-                + unit.ns_per_invocation
-                + states_emitted_per_second * unit.ns_per_state_emitted)
-                * 1e-6
-                + formula_emit_ms_per_execution;
+            let measured_ms = match scan_read {
+                Some((_, work)) => work.cpu_ms,
+                None => {
+                    (units as f64 * unit.ns_per_unit
+                        + series_visited as f64 * unit.ns_per_series
+                        + unit.ns_per_invocation
+                        + states_emitted_per_second * unit.ns_per_state_emitted)
+                        * 1e-6
+                        + formula_emit_ms_per_execution
+                }
+            };
             fit.record(measured_ms * per_second, formula_ms * per_second);
-            detail += &format!(
-                "; measured {units} x {:.3} ns + {:.3} ns",
-                unit.ns_per_unit, unit.ns_per_invocation
-            );
+            detail += &match scan_read {
+                Some(_) => format!("; measured read of raw rows, {measured_ms:.3} ms"),
+                None => format!(
+                    "; measured {units} x {:.3} ns + {:.3} ns",
+                    unit.ns_per_unit, unit.ns_per_invocation
+                ),
+            };
             if unit.ns_per_series > 0.0 {
                 detail += &format!(" + {series_visited} series x {:.3} ns", unit.ns_per_series);
             }
@@ -2689,8 +2863,32 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         }
         None => estimate,
     };
+    let own_ms = match scan_read {
+        Some(_) => 0.0,
+        None => {
+            estimate.cpu_ops() * speed.ms_per_cpu_op
+                + estimate.scan_bytes() as f64 * speed.ms_per_scanned_byte
+        }
+    };
+    let estimate = match read_of_kept_rows {
+        Some((_, work)) => {
+            detail += &format!("; reads kept rows, {:.3} ms", work.cpu_ms);
+            ResourceEstimate::new(
+                estimate.cpu_ops() + work.cpu_ms / speed.ms_per_cpu_op,
+                estimate.peak_memory_bytes(),
+                estimate.scan_bytes(),
+            )
+        }
+        None => estimate,
+    };
     let node_ms = estimate.cpu_ops() * speed.ms_per_cpu_op
         + estimate.scan_bytes() as f64 * speed.ms_per_scanned_byte;
+    let query_time_speedup = match raw_read {
+        Some((_, work)) if work.wall_ms > 0.0 => {
+            node_ms / (own_ms / table.query_time_speedup(operator) + work.wall_ms)
+        }
+        _ => table.query_time_speedup(operator),
+    };
     // A node reading summary states or a chain's windows works on closed
     // windows: refresh work. One reading raw rows works per arriving row.
     let reads_closed_windows = producers.iter().any(|producer| {
@@ -2897,15 +3095,41 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         rows.and(raw_rows_back_exact(node.retention_ms))
             .map(|rows| rows * width as f64)
     };
+    // Raw rows kept at ingestion time: for longer than asked, at the
+    // deployment's bytes per row and cached label column; as before without a
+    // price for reading them.
+    let raw_bytes_in_memory = |caches_columns: bool| -> Option<f64> {
+        let label_columns = match caches_columns {
+            true => raw_read::label_columns(&node.output_schema) as f64,
+            false => 0.0,
+        };
+        let bytes_per_row = data_plane_execution
+            .raw_data_bytes_per_row
+            .unwrap_or(width as f64)
+            + data_plane_execution.bytes_per_cached_label_column * label_columns;
+        let kept_ms = node
+            .retention_ms
+            .map(|ms| ms.saturating_add(data_plane_execution.extra_raw_data_retention_ms));
+        raw_retained_rows
+            .and(raw_rows_back_exact(kept_ms))
+            .map(|rows| rows * bytes_per_row)
+    };
+    let kept_raw_bytes = || match reading_kept_rows_is_priced {
+        true => raw_bytes_in_memory(true).map(|bytes| bytes * share_kept),
+        false => retained_raw_bytes(raw_retained_rows),
+    };
     if materialized_bytes > 0 {
         let exact_bytes = match raw_rows_materialized_at_ingestion {
-            true => retained_raw_bytes(raw_retained_rows),
+            true => kept_raw_bytes(),
             false => None,
         };
         match medium {
             StorageMedium::Memory => {
                 average_memory_bytes = exact_bytes.unwrap_or(materialized_bytes as f64);
-                peak_memory_bytes = materialized_bytes;
+                peak_memory_bytes = match exact_bytes {
+                    Some(bytes) if reading_kept_rows_is_priced => bytes.ceil() as u64,
+                    _ => materialized_bytes,
+                };
             }
             StorageMedium::Disk => {
                 disk_bytes = decoded_to_stored_bytes(materialized_bytes);
@@ -2922,17 +3146,24 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             }
         );
     }
-    if let Payload::NonASAP(NonASAPOp::Scan { source, .. }) = &node.payload {
+    if let Payload::NonASAP(NonASAPOp::Scan {
+        source, predicates, ..
+    }) = &node.payload
+    {
         if !ingestion {
-            let retained = match retained_raw_bytes(raw_retained_rows) {
-                Some(bytes) => bytes,
-                None => out.bytes as f64,
+            // At the deployment's measured bytes per raw row, when given. In
+            // memory, reads without predicates also keep the columns they build.
+            let in_memory = data_plane_execution.raw_data_medium == StorageMedium::Memory;
+            let retained = match in_memory {
+                true => raw_bytes_in_memory(predicates.is_empty()),
+                false => retained_raw_bytes(raw_retained_rows).map(|bytes| {
+                    match data_plane_execution.raw_data_bytes_per_row {
+                        Some(bytes_per_row) if width > 0 => bytes / width as f64 * bytes_per_row,
+                        Some(_) | None => bytes,
+                    }
+                }),
             };
-            // At the deployment's measured bytes per raw row, when given.
-            let retained = match data_plane_execution.raw_data_bytes_per_row {
-                Some(bytes_per_row) if width > 0 => retained / width as f64 * bytes_per_row,
-                Some(_) | None => retained,
-            };
+            let retained = retained.unwrap_or(out.bytes as f64);
             raw_scan = Some((source, retained));
         }
     }
@@ -2966,10 +3197,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             results.retention_ms
         );
     }
+    let building_ms = raw_read.map_or(0.0, |(_, work)| work.building_ms);
+    let own_cpu_ops = estimate.cpu_ops() - building_ms / speed.ms_per_cpu_op;
     // One computation's CPU and scan cost times its rate, then the
     // materialized state's.
     let cost = unit_costs.map(|unit_cost| {
-        (estimate.cpu_ops() * unit_cost.cost_per_cpu_op
+        (own_cpu_ops * unit_cost.cost_per_cpu_op
             + estimate.scan_bytes() as f64 * unit_cost.cost_per_scanned_byte)
             * per_second
             + unit_cost.cost_per_memory_byte_second * average_memory_bytes
@@ -3143,6 +3376,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         }
         Payload::NonASAP(_) | Payload::ASAP(_) => false,
     };
+    let columns_built = match building_ms > 0.0 {
+        true => sources
+            .first()
+            .map(|&source| (source, building_ms * per_second)),
+        false => None,
+    };
     let usage = NodeResourceUsageAndCost {
         output_facts: OutputFacts {
             statistics: out,
@@ -3160,29 +3399,34 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             state_data_span_ms,
             raw_rows_shifted_back_ms,
             window_states,
+            raw_rows_kept: raw_rows_materialized_at_ingestion,
             kept_values_per_column,
         },
         work_ms_per_execution: node_ms,
-        cpu_ops_per_second: estimate.cpu_ops() * per_second,
+        cpu_ops_per_second: own_cpu_ops * per_second,
         scanned_bytes_per_second: estimate.scan_bytes() as f64 * per_second,
         maintained,
         cached_windows,
         kept_result_bytes,
         raw_scan,
+        columns_built,
         fit,
         series,
         cost: NodeCost {
             operator,
             timing: node.output_state.timing,
             cost_per_second: cost,
-            cpu_core_seconds_per_second: node_ms * per_second / 1_000.0,
+            cpu_core_seconds_per_second: (node_ms - building_ms) * per_second / 1_000.0,
             multiplier,
             detail,
             cost_source,
             assumed_data_facts,
             phase_times,
-            priced_outside_measured_scale: measured_unit_cost
-                .is_some_and(|unit| unit.outside_measured_scale),
+            query_time_speedup,
+            priced_outside_measured_scale: [measured_unit_cost, raw_read.map(|(price, _)| price)]
+                .iter()
+                .flatten()
+                .any(|unit| unit.outside_measured_scale),
             memory_and_disk: NodeMemoryAndDisk {
                 average_memory_bytes,
                 peak_memory_bytes,
@@ -3594,6 +3838,7 @@ fn split(input: EdgeStatistics, partitions: u64) -> PartitionStatistics {
 }
 
 mod kept_share;
+mod raw_read;
 /// The distinct values of `key`'s columns together in `facts`: a declared
 /// label set equal to `key`, else one column's declared values, else the
 /// product of each column's (at most saturating); `None` when a column

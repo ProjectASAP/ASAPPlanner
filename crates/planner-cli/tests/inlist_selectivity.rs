@@ -477,10 +477,10 @@ fn a_literal_in_list_shrinks_its_ingestion_time_state() {
 
 /// E6 (anchor). Without `host` declared, an IN-list on it keeps every row:
 /// mode 2, full intent and plain literal SQL cost exactly today's
-/// 192.9132, 169.4972 and 141.1861 per second (177.9132, 169.2572 and
-/// 140.9361 before the cost calibration: each scan and filter now
-/// evaluates its 10-value IN-list on every row it reads, +15.0, +0.24 and
-/// +0.25 per second; `auth`'s periodic series each reach every 10 s window,
+/// 182.8332, 169.4972 and 141.0181 per second (177.9132, 169.2572 and
+/// 140.9361 without the predicate on every row read: 8.2 ns for a 10-value
+/// IN-list, +4.92 and +0.082 per second; full intent has an `OR` of 10
+/// equalities instead, 25 ns, +0.24; `auth`'s periodic series each reach every 10 s window,
 /// so its chain keeps every group).
 #[test]
 fn an_undeclared_label_reproduces_todays_costs() {
@@ -489,7 +489,7 @@ fn an_undeclared_label_reproduces_todays_costs() {
         &workload(10, Values::Placeholders, false, false),
         &capabilities(Values::Placeholders, true, &[]),
     );
-    assert_eq!(rounded(mode2.cost_per_second), 192.9132);
+    assert_eq!(rounded(mode2.cost_per_second), 182.8332);
     let lightcone = plan(
         &workload(10, Values::Placeholders, true, false),
         &capabilities(Values::Placeholders, true, &[]),
@@ -499,7 +499,7 @@ fn an_undeclared_label_reproduces_todays_costs() {
         &workload(10, Values::Literals, false, false),
         &capabilities(Values::Literals, false, &[]),
     );
-    assert_eq!(rounded(literal.cost_per_second), 141.1861);
+    assert_eq!(rounded(literal.cost_per_second), 141.0181);
 }
 
 /// `sum(rate(m{job="a"}[5m]))` once, `m` 1,000 series every 15 s holding

@@ -68,6 +68,7 @@ fn a_merge_over_a_chain_s_windows_outputs_one_state_per_group() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -187,6 +188,7 @@ fn an_operator_keeping_its_input_window_over_a_chain_or_its_windows_selects_what
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
                 window_states: None,
+                raw_rows_kept: false,
                 states_last_merged: false,
                 state_input_rows: None,
                 kept_values_per_column: BTreeMap::new(),
@@ -256,6 +258,7 @@ fn a_merge_over_a_chain_s_windows_is_costed_by_the_chain_s_family() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -339,6 +342,7 @@ fn a_project_or_filter_over_states_passes_their_family_on() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: true,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -426,6 +430,7 @@ fn a_merge_over_a_rate_chain_s_windows_is_costed_by_the_rate_accumulator() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -508,6 +513,7 @@ fn raw_rows<'a>(
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -785,6 +791,7 @@ fn a_query_time_chain_pays_the_time_range_over_the_rows_it_reads() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -1049,6 +1056,7 @@ fn a_merge_reading_one_state_per_group_passes_it_through() {
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
                 window_states: None,
+                raw_rows_kept: false,
                 states_last_merged: false,
                 state_input_rows: Some(StateInputRows {
                     folded_rows_per_state: Some((100) as f64),
@@ -1701,6 +1709,7 @@ fn a_kmv_rollup_merge_costs_per_hash_it_inserts() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: Some(rows),
             kept_values_per_column: BTreeMap::new(),
@@ -1783,6 +1792,7 @@ fn a_rollup_merges_its_states_when_its_group_estimate_ties_its_input() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: Some(rows),
             kept_values_per_column: BTreeMap::new(),
@@ -1858,6 +1868,7 @@ fn query_time_memory_is_held_only_while_the_node_computes() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2004,6 +2015,7 @@ fn an_ingestion_time_view_of_raw_rows_keeps_the_rows_its_retention_covers() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2081,6 +2093,7 @@ fn a_view_without_retention_is_not_costed() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2166,6 +2179,7 @@ fn a_view_over_an_ingestion_time_chain_keeps_one_output_per_chain_window() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2244,6 +2258,7 @@ fn ddsketch_build_cost(
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2479,6 +2494,7 @@ fn ddsketch_assumed_facts_over_sources(
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
         },
@@ -2680,6 +2696,7 @@ fn kll_merge_cpu_ops_over(k: u32, window_ms: u64, range_s: u64) -> f64 {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2811,6 +2828,7 @@ fn a_finalize_charges_each_group_its_measured_time() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -2873,6 +2891,7 @@ fn a_per_series_aggregate_charges_the_labels_it_carries() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -3000,6 +3019,7 @@ fn a_merge_over_several_inputs_sizes_its_state_for_all_of_them() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: Some(rows),
             kept_values_per_column: BTreeMap::new(),
@@ -3020,6 +3040,7 @@ fn a_merge_over_several_inputs_sizes_its_state_for_all_of_them() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: Some(StateInputRows {
                 folded_rows_per_state: Some((100) as f64),
@@ -3101,6 +3122,7 @@ fn kll_estimate_us_per_group(producer: Payload, rows_per_state: u64, state_bytes
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             // A merge leaves its states merged.
             states_last_merged: matches!(
                 states.payload,
@@ -3428,7 +3450,7 @@ fn a_scan_charges_its_predicates_per_row_and_compared_value() {
             (CostConstant::FilterOperationsPerRow, 10_000.0),
             (
                 CostConstant::FilterOperationsPerRowPerComparedValue,
-                100_000.0
+                30_000.0
             ),
         ]
         .into()
@@ -3444,10 +3466,8 @@ fn a_scan_charges_its_predicates_per_row_and_compared_value() {
 /// A `Filter` over 100,000 rows of `auth` charges
 /// `FILTER_OPERATIONS_PER_ROW` per row it reads and
 /// `FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE` per value compared: `host
-/// IN (10 values)` 100,000 and 1,000,000 units; `TRUE` (no value
-/// compared) 100,000 and none. The reference executor measures 25.7 ns per
-/// row for a 10-value IN-list and 3.5 for one value (2,000,000 rows in
-/// batches of 10,000), 1 + 2.4 per value.
+/// IN (2 values)` 100,000 and 200,000 units; `host IN (10 values)`, a hash
+/// lookup, 100,000 and 300,000; `TRUE` (no value compared) 100,000 and none.
 #[test]
 fn a_filter_charges_each_row_and_each_value_it_compares() {
     let settings = CostInputs::default();
@@ -3473,12 +3493,23 @@ fn a_filter_charges_each_row_and_each_value_it_compares() {
         .units_per_constant
     };
     assert_eq!(
+        terms_of(in_list(HOST, "h", 2)),
+        [
+            (CostConstant::FilterOperationsPerRow, 100_000.0),
+            (
+                CostConstant::FilterOperationsPerRowPerComparedValue,
+                200_000.0
+            ),
+        ]
+        .into()
+    );
+    assert_eq!(
         terms_of(in_list(HOST, "h", 10)),
         [
             (CostConstant::FilterOperationsPerRow, 100_000.0),
             (
                 CostConstant::FilterOperationsPerRowPerComparedValue,
-                1_000_000.0
+                300_000.0
             ),
         ]
         .into()
@@ -3670,6 +3701,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
                 window_states: None,
+                raw_rows_kept: false,
                 states_last_merged: false,
                 state_input_rows: Some(rows_per_state),
                 kept_values_per_column: BTreeMap::new(),
@@ -3823,6 +3855,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
                 window_states: None,
+                raw_rows_kept: false,
                 states_last_merged: false,
                 state_input_rows: Some(kmv_rows),
                 kept_values_per_column: BTreeMap::new(),
@@ -3903,6 +3936,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                     state_data_span_ms: None,
                     raw_rows_shifted_back_ms: 0,
                     window_states: None,
+                    raw_rows_kept: false,
                     states_last_merged: false,
                     state_input_rows: Some(StateInputRows {
                         folded_rows_per_state: Some((rows_per_state) as f64),
@@ -3947,6 +3981,7 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
                 window_states: None,
+                raw_rows_kept: false,
                 states_last_merged: false,
                 state_input_rows: None,
                 kept_values_per_column: BTreeMap::new(),
@@ -4105,6 +4140,8 @@ fn terms_ignore_the_measured_table_and_the_calibration_factor() {
                 ns_per_state_emitted: 0.0,
                 measured_series_count: None,
                 measures: Vec::new(),
+                repeated_read: None,
+                filtered_read: None,
             }],
             ..MeasuredOperationCosts::default()
         },
@@ -4204,6 +4241,7 @@ fn rows_of<'a>(producer: &'a PhysicalASAPDAGNode, rows: u64) -> ProducerOutput<'
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
         },
@@ -4244,6 +4282,8 @@ fn node_priced_by_hand() {
             ns_per_state_emitted: 0.0,
             measured_series_count: None,
             measures: Vec::new(),
+            repeated_read: None,
+            filtered_read: None,
         });
     let data = DataWorkload::default();
     let range = one_minute_range();
@@ -4302,6 +4342,8 @@ fn aggregate_needs_every_measure() {
             ns_per_state_emitted: 0.0,
             measured_series_count: None,
             measures: Vec::new(),
+            repeated_read: None,
+            filtered_read: None,
         });
     let data = DataWorkload::default();
     let range = one_minute_range();
@@ -4442,6 +4484,7 @@ fn counter_sketch_charges_ms(shape: &CounterSketchShape) -> CounterSketchCharges
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -4737,6 +4780,7 @@ fn a_ddsketch_build_holds_open_states_and_keeps_sealed_ones() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
         },
@@ -4825,6 +4869,7 @@ fn a_measured_ddsketch_state_size_replaces_the_estimate() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
         },
@@ -4866,6 +4911,8 @@ fn a_measured_ddsketch_state_size_replaces_the_estimate() {
                 ns_per_state_emitted: 0.0,
                 measured_series_count: None,
                 measures: Vec::new(),
+                repeated_read: None,
+                filtered_read: None,
             }],
             ns_per_evaluation: 0.0,
             ..MeasuredOperationCosts::default()
@@ -5417,11 +5464,11 @@ fn a_filter_keeps_its_in_list_share_of_rows() {
         auth_schema(),
     );
     let all = filtered(&all, auth_rows(&rows, 100_000), &data, &settings);
-    // Each of the 100,000 rows is compared with the 10 values.
+    // A lookup for each of the 100,000 rows.
     assert_close(
         usage.cpu_ops_per_second - all.cpu_ops_per_second,
         100_000.0
-            * 10.0
+            * 3.0
             * crate::node::operations_per_unit::FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE,
         1e-9,
         "the IN-list's compared values",
@@ -5504,7 +5551,7 @@ fn a_query_time_scan_keeps_its_predicates_share() {
 
 /// U5. An ingestion-time scan under `host IN (10 values)` sees every
 /// arriving row (10,000 a second, the CPU of an unfiltered scan plus its
-/// predicate on each, 1 + 10 x 2.4 operations) and passes on the 10 a
+/// predicate on each, 1 + 3 x 2.4 operations) and passes on the 10 a
 /// second of the selected hosts, at 0.01 rows per ms.
 #[test]
 fn an_ingestion_time_scan_reads_every_arriving_row() {
@@ -5522,7 +5569,7 @@ fn an_ingestion_time_scan_reads_every_arriving_row() {
     assert_eq!(usage.output_facts.raw_rows_per_ms, Some(0.01));
     assert_close(
         usage.cpu_ops_per_second,
-        all.cpu_ops_per_second + 10_000.0 * (1.0 + 10.0 * 2.4),
+        all.cpu_ops_per_second + 10_000.0 * (1.0 + 3.0 * 2.4),
         1e-9,
         "every arriving row and its predicate",
     );
@@ -5676,6 +5723,7 @@ fn a_merge_by_key_over_a_filtered_state_merges_the_kept_states() {
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
             window_states: None,
+            raw_rows_kept: false,
             states_last_merged: true,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -5809,7 +5857,7 @@ fn an_undeclared_column_keeps_every_row() {
     let cost_per_op = crate::ResourceUnitCost::illustrative().cost_per_cpu_op;
     assert_close(
         selected.cost.cost_per_second.unwrap() - every.cost.cost_per_second.unwrap(),
-        100_000.0 * 10.0 * FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE * cost_per_op,
+        100_000.0 * 3.0 * FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE * cost_per_op,
         1e-6,
         "the filter's compared values",
     );
@@ -5837,7 +5885,7 @@ fn an_undeclared_column_keeps_every_row() {
     assert_close(
         selected_cost - every_cost,
         6_000_000.0
-            * (FILTER_OPERATIONS_PER_ROW + 10.0 * FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE)
+            * (FILTER_OPERATIONS_PER_ROW + 3.0 * FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE)
             * cost_per_op,
         1e-6,
         "the scan's predicate",
@@ -5972,6 +6020,8 @@ fn measured_scan(ns_per_row: f64, ns_per_series: f64) -> CostInputs {
                 ns_per_state_emitted: 0.0,
                 measured_series_count: None,
                 measures: vec![],
+                repeated_read: None,
+                filtered_read: None,
             }],
             ..MeasuredOperationCosts::default()
         },
