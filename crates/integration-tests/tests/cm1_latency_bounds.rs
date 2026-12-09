@@ -2696,6 +2696,10 @@ impl ThreeQueries {
 ///     above what the rows admit, and each was cut off alone.
 /// 20, 21. Planning failed where many plans lie within 0.001 % above a limit of 1.7 and
 ///     36 ms: the search asked for any plan within it, and got them one by one.
+/// 22. The least sum of excesses came out as 19,743 where 0.24 is possible: the solver
+///     lost the optimum both with the plan it started from and without one.
+/// 23. A group's limit of 8,262.56 ms counted as one no plan meets, where 8,102 ms are
+///     possible: the solver returned the plan it started from as the least latency.
 #[tokio::test]
 async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
     let cases = [
@@ -3233,6 +3237,81 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             groups: vec![(vec![2], 1.2891371392403723), (vec![0], 36.1568070285918)],
             dependencies: vec![],
             store: None,
+        },
+        ThreeQueries {
+            matchers: ["", "", ""],
+            range_minutes: [4, 20, 4],
+            offset_minutes: [0, 0, 60],
+            read_ns: 7450508.73536596,
+            shift_ns: 536.5840136533018,
+            scan_ns: 84.49011205550715,
+            fold_ns: 10654.795585251308,
+            state_and_merge_ns: [
+                (29248722.501358718, 4.187967490626419),
+                (41606149.36694639, 4.588083876706263),
+                (45005012.6230927, 4.8444444956744865),
+            ],
+            interval_ms: [120000, 60000, 60000],
+            cpu_cores: 4,
+            max_latency_ms: [None, Some(0.1364826779812964), Some(0.6408017612852993)],
+            groups: vec![
+                (vec![0, 1], 0.20636888547231053),
+                (vec![0], 0.12124914889800836),
+            ],
+            dependencies: vec![(0, 1), (1, 2)],
+            store: Some(RawStorePrices {
+                ns_per_arriving_row: 328412.548239839,
+                ns_per_row: 42313.960556734775,
+                ns_per_read: 3582761.836592669,
+                ns_per_new_row: 6139.17190269387,
+                ns_per_new_label: vec![(1000, 13264.164348460858)],
+                speedup: 7.7431503680920875,
+                filtered_factor: 226.83609572958113,
+                bytes_per_row: 79.99688936692674,
+                bytes_per_label_column: 4.346524172627955,
+                extra_retention_ms: 10322,
+            }),
+        },
+        ThreeQueries {
+            matchers: [r#"{a="x"}"#, "", r#"{a="x"}"#],
+            range_minutes: [7, 5, 4],
+            offset_minutes: [0, 10, 0],
+            read_ns: 220757.29235246376,
+            shift_ns: 4448.415424754556,
+            scan_ns: 1429.920021348905,
+            fold_ns: 81215.0648629674,
+            state_and_merge_ns: [
+                (85439737.34205857, 193.02841815066446),
+                (114022012.29227775, 227.4893806917568),
+                (71818130.41646844, 203.03369207199302),
+            ],
+            interval_ms: [20000, 10000, 10000],
+            cpu_cores: 4,
+            max_latency_ms: [
+                Some(80.75670024475022),
+                Some(6419.376985406786),
+                Some(0.3151503937699568),
+            ],
+            groups: vec![
+                (vec![0, 1, 2], 8463.556186868675),
+                (vec![0, 1], 8262.556857201078),
+                (vec![2], 0.40190613873803815),
+                (vec![0], 0.21067031352211557),
+                (vec![1, 2], 8337.927105343755),
+            ],
+            dependencies: vec![(0, 1)],
+            store: Some(RawStorePrices {
+                ns_per_arriving_row: 127865.03553008709,
+                ns_per_row: 5379.153479175338,
+                ns_per_read: 1805972622.3180847,
+                ns_per_new_row: 2206.536596176134,
+                ns_per_new_label: vec![(1000, 48508.833717831076)],
+                speedup: 1.1988193396781532,
+                filtered_factor: 70.14289880996878,
+                bytes_per_row: 66.31879684287713,
+                bytes_per_label_column: 2.9722087109127657,
+                extra_retention_ms: 15842,
+            }),
         },
     ];
     let mut breaches = Vec::new();

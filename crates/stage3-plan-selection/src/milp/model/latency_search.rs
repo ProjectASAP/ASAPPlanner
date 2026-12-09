@@ -16,7 +16,7 @@
 //!   conflict, the least excess is found next, and a kept plan without one
 //!   says they do not.
 //!
-//! The solver can lose the optimum or fail, so the least cost is solved for in two
+//! The solver can lose the optimum or fail, so each optimum is solved for in several
 //! ways, and "no plan" counts only when two solves say so (`Aggregator`).
 //!
 //! A solve that contradicts a kept plan or a cut is repeated once at a tighter
@@ -552,7 +552,7 @@ impl<'a> Search<'a> {
             Optimum::Value(target, limit) => {
                 run.cuts.push(self.cut_for(plan, std::iter::once(target)));
                 // Also above its limit, which it misses.
-                let above_limit = 0.5 * (limit.ms + score);
+                let above_limit = 0.5 * (limit.most_accepted_ms() + score);
                 let nearly = above_limit.max(score * (1.0 - 0.5 * LEAST_PRECISION));
                 self.add_breakpoint(plan, |of, at| of.value_at(target, at), nearly);
             }
