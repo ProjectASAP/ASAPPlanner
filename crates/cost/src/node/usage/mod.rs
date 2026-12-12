@@ -2415,6 +2415,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             let emitted =
                 group_count as f64 * window_group_share * ONE_SECOND_MS as f64 / width_ms as f64;
             narrower_states_merged_per_execution = merged.round() as u64;
+            // Each wider window emits its groups' states when it closes, as a
+            // chain does: a measured `ns_per_state_emitted` counts for them.
+            states_emitted_per_second = emitted;
             let merged_input_rows = narrower.output_facts.state_input_rows.map(|mut rows| {
                 rows.folded_rows_per_state = rows.folded_rows_per_state.map(|per_window| {
                     per_window
