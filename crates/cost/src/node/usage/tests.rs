@@ -6502,3 +6502,97 @@ fn series_key_columns_load_from_a_cost_inputs_file() {
         .unwrap()
         .contains("series_key_columns"));
 }
+
+/// A wider window's merge emits a state per group when it closes, and its
+/// measured price per emitted state counts: 9,000 users, every one in every 5
+/// minute window of 300,000 rows, merged into 15 minute windows with build 7's
+/// exact prices of 2 ns per input state and 2,983 ns per emitted state. Per
+/// second it merges 9,000 / 300 = 30 input states and emits 9,000 / 900 = 10:
+/// 60 + 29,830 ns.
+#[test]
+fn a_merge_of_windows_pays_for_the_states_it_emits() {
+    let mut settings = CostInputs::default();
+    settings.resource_speed.ms_per_cpu_op = 1e-6;
+    let entry = |operator, ns_per_unit, ns_per_state_emitted| crate::OperatorCost {
+        operator,
+        phase: Some(ExecutionTiming::IngestionTime),
+        sketch: None,
+        exact: Some(ExactKind::Count),
+        measure: None,
+        ns_per_unit,
+        ns_per_series: 0.0,
+        ns_per_invocation: 0.0,
+        memory_bytes_per_state: None,
+        stored_bytes_per_state: None,
+        ns_per_state_emitted,
+        measured_series_count: None,
+        measures: Vec::new(),
+        repeated_read: None,
+        filtered_read: None,
+    };
+    let operators = &mut settings.measured_operation_costs.operators;
+    operators.push(entry(
+        OperatorKind::SummaryTumblingWindowChain,
+        69.0,
+        2_983.0,
+    ));
+    operators.push(entry(OperatorKind::SummaryMergeWindows, 2.0, 2_983.0));
+    let data: DataWorkload = serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 1_000.0}},
+        "sources": {"logins": {"distinct_values_per_label": {"user": 9_000}}}
+    }))
+    .unwrap();
+    use asap_types::ir::schema::DataType;
+    let count = FieldDataType::ExactAggregate(ExactKind::Count, ExactParams::Count);
+    let user = Field::new("user", FieldDataType::Plain(DataType::Utf8), false);
+    let states = Schema::new(vec![
+        user.clone(),
+        Field::new("count", count.clone(), false),
+    ]);
+    let window = |payload| PhysicalASAPDAGNode {
+        retention_ms: Some(3_600_000),
+        output_state: ExecutionDataState::INGESTION_SUMMARY,
+        output_schema: states.clone(),
+        ..node(Payload::ASAP(payload))
+    };
+    let scan = PhysicalASAPDAGNode {
+        output_schema: Schema::new(vec![user]),
+        ..node(metric_scan("logins"))
+    };
+    let chain = window(ASAPOp::SummaryTumblingWindowChain {
+        child: 0,
+        summary_type: count,
+        input: SummaryUpdate::column(ColumnRef::SampleValue),
+        reduction: Reduction::by(vec![0]),
+        filter: None,
+        tumbling_window_width_ms: 300_000,
+    });
+    let merge = window(ASAPOp::SummaryMergeWindows {
+        child: 0,
+        tumbling_window_width_ms: 900_000,
+    });
+    let mut rows = raw_rows(&scan, "logins", 1_000, 1_000);
+    rows.output_facts.unchanged_columns = ["user"].into();
+    let window_ms = Some(300_000);
+    let chain_usage =
+        node_resource_usage_and_cost(&chain, &[rows], (1, 1.0), window_ms, None, &data, &settings)
+            .unwrap();
+    let narrower = [produced(&chain, &chain_usage)];
+    let merged = node_resource_usage_and_cost(
+        &merge,
+        &narrower,
+        (1, 1.0),
+        window_ms,
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(merged.cost.cost_source, NodeCostSource::Measured);
+    let expected_ns = 30.0 * 2.0 + 10.0 * 2_983.0;
+    let cpu_ns = merged.cost.cpu_core_seconds_per_second * 1e9;
+    assert!(
+        (cpu_ns - expected_ns).abs() < 1e-3 * expected_ns,
+        "{cpu_ns} ns, not {expected_ns}"
+    );
+}
