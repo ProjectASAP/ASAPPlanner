@@ -152,7 +152,8 @@ mod tests {
     /// A small read with predicates pays a fixed cost per read: 5 nodes'
     /// series of 10,000 over 5 minutes in 10 s slices, 3,000 rows kept of 6
     /// million, measured at 32.3 ms of CPU in 2.4 ms with 28 threads. Build
-    /// 7's price prices it within 20 %; without `f`, half as much.
+    /// 7's price prices it within 20 %; the same price without `f` is half as
+    /// much (the price before `f` was fitted, 27 % low).
     #[test]
     fn a_small_filtered_read_pays_its_fixed_cost() {
         let price = FilteredRead {

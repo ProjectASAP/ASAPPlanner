@@ -380,6 +380,7 @@ fn wrong_prices_for_reading_raw_rows_are_refused() {
             "measured_series_count",
         ),
         (2, "/filtered_read/ns_per_series", -1.0, "filtered_read"),
+        (2, "/filtered_read/ns_per_invocation", -1.0, "filtered_read"),
         (2, "/filtered_read/speedup", 0.5, "must be at least 1"),
         (2, "/filtered_read/slice_ms", 60_000.0, "different slice_ms"),
         (0, "/ns_per_series", 8_700.0, "price other than ns_per_unit"),

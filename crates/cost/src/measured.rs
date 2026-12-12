@@ -781,6 +781,7 @@ pub(crate) fn validate(
         }
         if let Some(read) = &entry.filtered_read {
             for ns in [
+                read.ns_per_invocation,
                 read.ns_per_series,
                 read.ns_per_kept_series,
                 read.ns_per_kept_unit,
