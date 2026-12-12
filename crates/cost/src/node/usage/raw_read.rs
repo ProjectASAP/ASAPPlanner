@@ -122,7 +122,8 @@ impl FilteredScan {
             .map_or(self.rows, |rows_per_ms| rows_per_ms * price.slice_ms as f64);
         let slices = (self.rows / rows_in_slice.max(1.0)).max(1.0);
         let on_one_thread = price.ns_per_kept_unit_on_one_thread * self.rows_kept;
-        let on_many = price.ns_per_series * series_per_slice(self.rows, self.series, slices)
+        let on_many = price.ns_per_invocation
+            + price.ns_per_series * series_per_slice(self.rows, self.series, slices)
             + price.ns_per_kept_series * series_per_slice(self.rows_kept, self.series_kept, slices)
             + price.ns_per_kept_unit * self.rows_kept;
         RawReadWork {
