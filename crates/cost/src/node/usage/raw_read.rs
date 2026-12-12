@@ -143,3 +143,40 @@ pub(super) fn label_columns(schema: &Schema) -> usize {
         .filter(|field| text(&field.dtype))
         .count()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small read with predicates pays a fixed cost per read: 5 nodes'
+    /// series of 10,000 over 5 minutes in 10 s slices, 3,000 rows kept of 6
+    /// million, measured at 32.3 ms of CPU in 2.4 ms with 28 threads. Build
+    /// 7's price prices it within 20 %; without `f`, half as much.
+    #[test]
+    fn a_small_filtered_read_pays_its_fixed_cost() {
+        let price = FilteredRead {
+            ns_per_invocation: 19_227_894.0,
+            ns_per_series: 52.76,
+            ns_per_kept_series: 619.9,
+            ns_per_kept_unit: 131.6,
+            ns_per_kept_unit_on_one_thread: 2.8,
+            slice_ms: 10_000,
+            speedup: 13.25,
+        };
+        let scan = FilteredScan {
+            rows: 6_000_000.0,
+            rows_kept: 3_000.0,
+            rows_per_ms: Some(6_000_000.0 / 300_000.0),
+            series: Some(10_000.0),
+            series_kept: Some(5.0),
+        };
+        let work = scan.work(&price);
+        for (what, priced, measured) in [("CPU", work.cpu_ms, 32.3), ("latency", work.wall_ms, 2.4)]
+        {
+            assert!(
+                (priced / measured - 1.0).abs() <= 0.2,
+                "{what}: {priced:.1} ms, measured {measured} ms"
+            );
+        }
+    }
+}

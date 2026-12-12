@@ -263,11 +263,15 @@ pub struct OperatorCost {
 
 /// What a scan of raw rows with predicates costs. Nothing is kept between its
 /// runs, so each costs the same: `a K + X` CPU ns, in `a K + X / speedup`, with
-/// `X = g G + h H + n K`. `K` are the rows kept, `G` and `H` the distinct series
-/// and distinct kept series of each slice, added up over the range.
+/// `X = f + g G + h H + n K`. `K` are the rows kept, `G` and `H` the distinct
+/// series and distinct kept series of each slice, added up over the range.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilteredRead {
+    /// `f`: CPU ns of each read whatever it keeps, on many threads; 0 when
+    /// not measured.
+    #[serde(default)]
+    pub ns_per_invocation: f64,
     /// `g`: CPU ns per distinct series in a slice.
     pub ns_per_series: f64,
     /// `h`: CPU ns per distinct series among the rows kept of a slice.
