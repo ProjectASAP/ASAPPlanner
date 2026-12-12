@@ -2645,10 +2645,17 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     let (multiplier, per_second) = rate;
     // The formula's ms of emitting states at window closes, per execution,
     // scaled by the calibration: charged whether the node is priced from
-    // the formulas or from a measured entry (whose `ns_per_state_emitted`
-    // adds to it).
+    // the formulas or from a measured entry without its own
+    // `ns_per_state_emitted`.
     let formula_emit_ms_per_execution =
         formula_emit_ops_per_second * speed.ms_per_cpu_op * formula_scale;
+    // A measured price per emitted state is the whole cost of emitting it, so
+    // it replaces the formula's; an entry without one keeps the formula's.
+    let emit_measured = measured_unit_cost.is_some_and(|unit| unit.ns_per_state_emitted > 0.0);
+    let formula_emit_ms_per_execution = match emit_measured {
+        true => 0.0,
+        false => formula_emit_ms_per_execution,
+    };
     let formula_ms = estimate.cpu_ops() * speed.ms_per_cpu_op
         + estimate.scan_bytes() as f64 * speed.ms_per_scanned_byte;
     // What the prices of keeping and of reading raw rows are measured with.
@@ -2826,8 +2833,8 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     let estimate = match measured_unit_cost {
         Some(unit) => {
             cost_source = NodeCostSource::Measured;
-            // At ingestion time, the states emitted at window closes too:
-            // the formula's emit term, plus the measured cost per state.
+            // At ingestion time, the states emitted at window closes too: at
+            // the measured cost per state, else at the formula's.
             let measured_ms = match scan_read {
                 Some((_, work)) => work.cpu_ms,
                 None => {
