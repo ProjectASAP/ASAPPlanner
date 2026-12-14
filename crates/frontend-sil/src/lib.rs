@@ -25,6 +25,17 @@
 //!     WHERE ts > $now - INTERVAL '1 hour' GROUP BY host REQUIRE EXACT;
 //! GROUP (q1, q2) LATENCY <= 150ms;
 //! ```
+//!
+//! A weighted choice `{alternative: p, …}` in a query's text (an
+//! uncertain operator or constant, its distribution mined from history)
+//! makes the query one alternative query per alternative
+//! ([`ExclusiveChoice`]), at most one asked per round:
+//!
+//! ```text
+//! q4: SELECT host, {count: 0.4, approx_distinct: 0.6}(dst) FROM flows GROUP BY host
+//!     REQUIRE ERROR rel <= 0.05 DELTA 0.01;
+//! q5: SELECT approx_percentile_cont(bytes, {0.5: 0.3, 0.99: 0.7}) FROM flows REQUIRE EXACT;
+//! ```
 
 use std::collections::BTreeMap;
 
@@ -78,6 +89,29 @@ pub struct IntentQuery {
     /// `KEYS ~n`: the result rows per round the user declares, used only
     /// when the planner cannot bound them.
     pub declared_result_rows: Option<u64>,
+    /// The choice this query is one alternative of, when its text holds
+    /// a weighted choice (`{count: 0.4, approx_distinct: 0.6}(dst)`);
+    /// `None` for a query without one.
+    pub exclusive_choice: Option<ExclusiveChoice>,
+}
+
+/// Which alternative of a weighted choice a query is. A query written with
+/// choices (`q1: SELECT {count: 0.4, approx_distinct: 0.6}(dst) …`) is
+/// one query per combination of their alternatives (`q1#0`, `q1#1`), the
+/// choices replaced by the alternatives' text: in each round at most one
+/// of them is asked, each with its probability.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExclusiveChoice {
+    /// The id of the query as written (`q1`): the choice's name.
+    pub choice_query_id: String,
+    /// Its position among the choice's alternatives asked with a positive
+    /// probability (its id is `{choice_query_id}#{alternative_index}`).
+    pub alternative_index: usize,
+    /// The chance it is the alternative asked in a round, in (0, 1]: the
+    /// product of its alternatives' probabilities; the choice's add to at
+    /// most 1.
+    pub probability: f64,
 }
 
 /// One hole of a query's text.
@@ -155,6 +189,10 @@ pub enum SilError {
     /// Two queries with one id.
     #[error("query id {query_id} is used twice")]
     DuplicateQueryId { query_id: String },
+    /// A weighted choice whose probabilities are outside [0, 1], add to
+    /// more than 1 or are all 0, or one in a query that binds variables.
+    #[error("query {query_id}: {message}")]
+    InvalidChoice { query_id: String, message: String },
 }
 
 /// Parse and check a SIL program: one or more intents.

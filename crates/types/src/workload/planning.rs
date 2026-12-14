@@ -95,6 +95,14 @@ pub enum WorkloadError {
     /// Bad input: a fixed interval's `requested_fraction` outside (0, 1].
     #[error("requested fraction must be in (0, 1], got {0}")]
     InvalidRequestedFraction(f64),
+    /// Bad input: the alternatives of exclusive choice `exclusive_group`
+    /// are on different intervals or phases, or their requested fractions
+    /// (an omitted one being 1) add to more than 1.
+    #[error("exclusive choice {exclusive_group}: {reason}")]
+    InvalidExclusiveGroup {
+        exclusive_group: String,
+        reason: String,
+    },
     /// Bad input: a query's `max_latency_ms` that is negative or not
     /// finite.
     #[error("response latency must be finite and non-negative, got {0} ms")]
@@ -191,6 +199,7 @@ mod tests {
                         interval: RepetitionInterval(10_000),
                         evaluation_phase: TimestampMs(0),
                         requested_fraction: None,
+                        exclusive_group: None,
                     },
                     requirements: QueryRequirements {
                         accuracy: AccuracyTarget::max_error(0.01).failure_probability(0.001),

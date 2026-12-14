@@ -50,6 +50,7 @@ fn repeating(query: &str, epsilon: f64) -> RepeatingEntry {
             interval: RepetitionInterval(600_000),
             evaluation_phase: TimestampMs(0),
             requested_fraction: None,
+            exclusive_group: None,
         },
         requirements: requirements(query, epsilon),
         predictability: Predictability::Unknown,
