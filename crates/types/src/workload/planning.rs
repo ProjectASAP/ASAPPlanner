@@ -118,6 +118,9 @@ pub enum WorkloadError {
         /// The workload's query count.
         queries: usize,
     },
+    /// Bad input: `optional_query_count` is larger than the query count.
+    #[error("{optional} optional queries, but the workload has {queries} queries")]
+    TooManyOptionalQueries { optional: usize, queries: usize },
     /// Bad input: a source's stream norm bound that is negative or not
     /// finite.
     #[error("a stream norm must be finite and non-negative, got {0}")]
@@ -209,6 +212,7 @@ mod tests {
                     range_evaluation: None,
                 }]),
                 group_latency_bounds: Vec::new(),
+                optional_query_count: 0,
             },
             data_workload: Some(DataWorkload {
                 arrival: DataArrival::Ingesting {

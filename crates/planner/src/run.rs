@@ -172,6 +172,32 @@ pub fn run_planning_until(
     settings: PlanSearchSettings,
     until: RunUntil,
 ) -> Result<PlanningRun, PerComputationCandidateError> {
+    run_stages(
+        roots,
+        entries,
+        group_latency_bounds,
+        0,
+        data,
+        models,
+        settings,
+        until,
+    )
+}
+
+/// [`run_planning_until`] with the last `optional_query_count` queries
+/// optional (`QueryWorkload::optional_query_count`): Stage 3 answers only
+/// the others.
+#[allow(clippy::too_many_arguments)]
+fn run_stages(
+    roots: &[QueryRoot],
+    entries: &[QueryWorkloadEntry],
+    group_latency_bounds: &[GroupLatencyBound],
+    optional_query_count: usize,
+    data: &DataWorkload,
+    models: PlanningModels<'_>,
+    settings: PlanSearchSettings,
+    until: RunUntil,
+) -> Result<PlanningRun, PerComputationCandidateError> {
     let started = Instant::now();
     for root in roots {
         root.validate_structure()?;
@@ -265,6 +291,7 @@ pub fn run_planning_until(
             physical,
             entries,
             group_latency_bounds,
+            optional_query_count,
             data,
             models.cost_inputs,
             models.deployment_capabilities.final_results_cache(),
@@ -322,16 +349,18 @@ impl OptimizationPass for Stage1ToStage3Pass {
                 .map(|(index, expr)| (*index, QueryRoot::Scalar(expr.clone()))),
         );
         roots.sort_by_key(|(index, _)| *index);
-        let roots = roots.into_iter().map(|(_, root)| root).collect();
+        let roots: Vec<QueryRoot> = roots.into_iter().map(|(_, root)| root).collect();
         let entries: Vec<_> = workload.query_workload().entries().collect();
         let data = workload.data_workload().cloned().unwrap_or_default();
-        let run = run_planning(
-            roots,
+        let run = run_stages(
+            &roots,
             &entries,
             &workload.query_workload().group_latency_bounds,
+            workload.query_workload().optional_query_count,
             &data,
             input.models,
             PlanSearchSettings::default(),
+            RunUntil::Stage3,
         )?;
         let (plan, selection) = run.selection?;
         let mut output = PlanOutput::new(plan);

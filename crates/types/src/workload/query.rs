@@ -608,6 +608,19 @@ pub struct QueryWorkload {
     /// enforces them, as it does `max_latency_ms`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_latency_bounds: Vec<GroupLatencyBound>,
+    /// How many of the last queries ([`Self::entries`] order) are
+    /// optional: planned with the others, so the plan may read the states
+    /// their computations share with the others', but not answered, so the
+    /// plan has no root for them and its roots, query texts and cost are
+    /// those of the other queries. 0 (the default) for none. Example: a SIL
+    /// intent's lightcone queries, never issued, whose states the queries
+    /// reading a hole may read for every binding.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub optional_query_count: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// `Σ_{q ∈ query_indices} L_q ≤ max_latency_ms`: the queries' latencies
@@ -676,6 +689,12 @@ impl QueryWorkload {
             }
         }
         let queries = self.entries().count();
+        if self.optional_query_count > queries {
+            return Err(WorkloadError::TooManyOptionalQueries {
+                optional: self.optional_query_count,
+                queries,
+            });
+        }
         for (group, bound) in self.group_latency_bounds.iter().enumerate() {
             let mut indices = bound.query_indices.clone();
             indices.sort_unstable();
@@ -987,6 +1006,7 @@ mod tests {
             query_batch: None,
             repeating_queries: None,
             group_latency_bounds: Vec::new(),
+            optional_query_count: 0,
         }
     }
 

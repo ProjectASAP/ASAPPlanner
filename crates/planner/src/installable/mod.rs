@@ -290,12 +290,20 @@ impl From<InstallableDagError> for InstallablePlanError {
 /// installation compiles the selected plan, and one the executor cannot run
 /// returns `PlanError::Installable` with
 /// [`InstallablePlanError::MaterializedViewNotExecutable`] or
-/// [`InstallablePlanError::QueryRunNotExecutable`].
+/// [`InstallablePlanError::QueryRunNotExecutable`]. The workload's optional
+/// queries (`QueryWorkload::optional_query_count`, the last ones) are not
+/// answered: the plan, its query texts and its report cover the others.
 pub async fn plan_installable(
     input: UserInput<'_>,
 ) -> Result<(InstallablePlan, SelectedPlanReport), PlanError> {
     let capabilities = executor_summaries_when_unrestricted(input.models.deployment_capabilities);
-    let entries: Vec<_> = input.workload.query_workload.entries().collect();
+    // The plan answers the queries but the optional ones, which come last.
+    let query_workload = &input.workload.query_workload;
+    let answered = query_workload
+        .entries()
+        .count()
+        .saturating_sub(query_workload.optional_query_count);
+    let entries: Vec<_> = query_workload.entries().take(answered).collect();
     let models = input.models.with_deployment_capabilities(&capabilities);
     let input = UserInput {
         workload: input.workload,

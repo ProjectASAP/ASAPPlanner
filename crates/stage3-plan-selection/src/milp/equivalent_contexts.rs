@@ -143,11 +143,10 @@ pub(crate) fn copies_in_equivalent_contexts<'a>(
             own.push(index);
         }
     }
-    let memo = &inputs.physical.logical_candidates.memo;
     // Per query, each output's answering executions and its root limits.
     let mut outputs_of: BTreeMap<QueryId, Vec<_>> = BTreeMap::new();
-    for (&(query, group), (query_id, answering)) in
-        memo.output_groups().iter().zip(selectable.answering())
+    for (&(QueryId(query), group), (query_id, answering)) in
+        selectable.outputs().iter().zip(selectable.answering())
     {
         debug_assert_eq!(query, query_id.0, "answering is in output_groups order");
         let limits = rules.and_then(|rules| rules.root_limits(*query_id, group));

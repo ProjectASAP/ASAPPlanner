@@ -147,6 +147,7 @@ mod tests {
                 }]),
                 repeating_queries: None,
                 group_latency_bounds: Vec::new(),
+                optional_query_count: 0,
             },
             data_workload: Some(DataWorkload {
                 arrival: DataArrival::Unknown,

@@ -545,13 +545,12 @@ impl AccuracyRules {
         }
         let mut composed: Vec<Option<ExecutionError>> = vec![None; count];
         let mut on_walk = vec![false; count];
-        let memo = &inputs.physical.logical_candidates.memo;
         // Per query with a δ, in `answering` order: its bound and the
         // failure probability it checks, summed over the outputs so far
         // (`None` once one is unbounded).
         let mut failure_probability_of_query: Vec<(QueryId, FailureProbabilityBound, Option<f64>)> =
             Vec::new();
-        for (&(_, group), &(query, v)) in memo.output_groups().iter().zip(answering) {
+        for (&(_, group), &(query, v)) in selectable.outputs().iter().zip(answering) {
             // Compose `v` and every execution below it, producers first.
             let mut pending: Vec<(usize, bool)> = vec![(v, false)];
             while let Some((c, producers_done)) = pending.pop() {
@@ -818,9 +817,9 @@ impl<'a> ErrorModel<'a> {
         shared: &SharedVariables,
     ) {
         let rules = self.rules;
-        let memo = &inputs.physical.logical_candidates.memo;
-        for (&(query, group), (query_id, executions)) in memo
-            .output_groups()
+        for (&(QueryId(query), group), (query_id, executions)) in inputs
+            .selectable
+            .outputs()
             .iter()
             .zip(inputs.selectable.answering())
         {
@@ -1151,16 +1150,16 @@ pub(super) fn accuracy_constraints(
         }
     }
     let memo = &inputs.physical.logical_candidates.memo;
-    let output_groups = memo.output_groups();
+    let output_groups = inputs.selectable.outputs();
     let mut outputs_per_query = vec![0usize; memo.queries().len()];
-    for &(query, _) in &output_groups {
+    for &(QueryId(query), _) in output_groups {
         outputs_per_query[query] += 1;
     }
     // Per query with a bound and several outputs: the bound and, per
     // output, what its answering execution gives.
     let mut several_roots: BTreeMap<QueryId, (FailureProbabilityBound, Expression)> =
         BTreeMap::new();
-    for (&(query, group), (query_id, executions)) in
+    for (&(QueryId(query), group), (query_id, executions)) in
         output_groups.iter().zip(inputs.selectable.answering())
     {
         debug_assert_eq!(query, query_id.0, "answering is in output_groups order");
