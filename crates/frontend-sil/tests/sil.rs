@@ -703,3 +703,70 @@ fn a_choice_query_and_a_plain_query_may_not_share_an_id() {
         parse_intents(&text)
     );
 }
+
+/// A free GROUP BY: one choice written in the select list and in GROUP BY
+/// (the same text) is one free variable, taking the same alternative in
+/// both places; an alternative in parentheses is substituted without them,
+/// so a key list may hold commas.
+#[test]
+fn a_free_group_by_is_one_choice_written_twice() {
+    let intent = one(&intent(
+        "q1: SELECT {region: 0.5, (region, service): 0.3, (service, endpoint): 0.2}, sum(bytes) AS b
+             FROM flows GROUP BY {region: 0.5, (region, service): 0.3, (service, endpoint): 0.2}
+             REQUIRE EXACT;",
+    ));
+    assert_eq!(
+        alternatives(&intent),
+        [
+            (
+                "q1#0".to_string(),
+                0.5,
+                "SELECT region, sum(bytes) AS b\n             FROM flows GROUP BY region".to_string()
+            ),
+            (
+                "q1#1".to_string(),
+                0.3,
+                "SELECT region, service, sum(bytes) AS b\n             FROM flows GROUP BY region, service"
+                    .to_string()
+            ),
+            (
+                "q1#2".to_string(),
+                0.2,
+                "SELECT service, endpoint, sum(bytes) AS b\n             FROM flows GROUP BY service, endpoint"
+                    .to_string()
+            ),
+        ]
+    );
+}
+
+/// A free window range over a declared set: one alternative per range,
+/// combined with a free aggregate (two different choices) as a product.
+#[test]
+fn a_free_window_combines_with_a_free_aggregate() {
+    let intent = one(&intent(
+        "q1: SELECT host, {count: 0.5, approx_distinct: 0.5}(dst) AS v FROM flows
+             WHERE ts > $now - {INTERVAL '5 minutes': 0.6, INTERVAL '1 hour': 0.3, INTERVAL '6 hours': 0.1}
+             GROUP BY host REQUIRE EXACT;",
+    ));
+    let got = alternatives(&intent);
+    assert_eq!(got.len(), 6);
+    assert!(got[0].2.contains("count(dst)") && got[0].2.contains("INTERVAL '5 minutes'"));
+    assert!(got[5].2.contains("approx_distinct(dst)") && got[5].2.contains("INTERVAL '6 hours'"));
+    assert!((got[0].1 - 0.3).abs() < 1e-12 && (got[5].1 - 0.05).abs() < 1e-12);
+}
+
+/// The same items with different probabilities are two choices only if
+/// their text differs; a free variable written twice with different
+/// probabilities is refused rather than combined.
+#[test]
+fn one_free_variable_written_with_different_probabilities_is_refused() {
+    let text = intent(
+        "q1: SELECT {region: 0.5, service: 0.5}, sum(bytes) FROM flows
+             GROUP BY {region: 0.6, service: 0.4} REQUIRE EXACT;",
+    );
+    assert!(
+        matches!(error(&text), SilError::InvalidChoice { .. }),
+        "{:?}",
+        parse_intents(&text)
+    );
+}

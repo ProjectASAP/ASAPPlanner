@@ -35,7 +35,15 @@
 //! q4: SELECT host, {count: 0.4, approx_distinct: 0.6}(dst) FROM flows GROUP BY host
 //!     REQUIRE ERROR rel <= 0.05 DELTA 0.01;
 //! q5: SELECT approx_percentile_cont(bytes, {0.5: 0.3, 0.99: 0.7}) FROM flows REQUIRE EXACT;
+//! q6: SELECT {region: 0.5, (region, service): 0.5}, sum(bytes) FROM flows
+//!     WHERE ts > $now - {INTERVAL '5 minutes': 0.6, INTERVAL '1 hour': 0.4}
+//!     GROUP BY {region: 0.5, (region, service): 0.5} REQUIRE EXACT;
 //! ```
+//!
+//! Choices are the structural free variables (aggregate, quantile level,
+//! window range, grouping keys over a declared set); one written twice
+//! with the same text (the grouping keys in SELECT and GROUP BY) is one
+//! variable.
 
 use std::collections::BTreeMap;
 
