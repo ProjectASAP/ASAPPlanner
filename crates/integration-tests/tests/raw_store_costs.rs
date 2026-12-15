@@ -35,7 +35,7 @@ use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPDAGNode};
 use asap_types::stages::Lifetime;
 use serde_json::{json, Value};
 
-use crate::cm1_latency_bounds::{
+use crate::cost_model_1_latency_bounds::{
     cost_model_1, every_costed_plan_of, every_plan_of, exceeded_of, no_store, single_level, table,
     with_cores, workload,
 };
@@ -88,7 +88,7 @@ fn series_in_slice(series: f64, rows_in_slice: f64) -> f64 {
 
 /// What reading and keeping raw rows costs, as the cost inputs state it.
 #[derive(Debug, Clone)]
-pub(crate) struct RawStorePrices {
+pub(crate) struct RawStoreCosts {
     pub(crate) ns_per_arriving_row: f64,
     pub(crate) ns_per_row: f64,
     pub(crate) ns_per_read: f64,
@@ -103,7 +103,7 @@ pub(crate) struct RawStorePrices {
     pub(crate) extra_retention_ms: u64,
 }
 
-impl RawStorePrices {
+impl RawStoreCosts {
     fn measured() -> Self {
         let series = measured::NS_PER_NEW_SERIES.iter();
         Self {
@@ -389,7 +389,7 @@ fn store(planned: &Planned) -> &Value {
 /// columns the query reads.
 #[tokio::test]
 async fn p1_a_read_costs_its_rows_and_its_new_labels() {
-    let settings = RawStorePrices::measured().added_to(free_queries(None));
+    let settings = RawStoreCosts::measured().added_to(free_queries(None));
     let (cpu_ms, wall_ms) = ERROR_LOG.read_ms(10 * MINUTE_MS, 10_000, ERROR_LOG_NS);
     for from in [From::Store, From::Scan] {
         for query in [BY_THREE, BY_ONE] {
@@ -414,7 +414,7 @@ async fn p2_new_rows_follow_the_repeat_interval() {
         sample_ms: 1_000,
         series_in_10s: None,
     };
-    let settings = RawStorePrices::measured().added_to(free_queries(None));
+    let settings = RawStoreCosts::measured().added_to(free_queries(None));
     for (log, interval_ms, ns_per_new_series) in [
         (ERROR_LOG, 20 * MINUTE_MS, ERROR_LOG_NS),
         (ERROR_LOG, MINUTE_MS, ERROR_LOG_NS),
@@ -437,10 +437,10 @@ async fn p2_new_rows_follow_the_repeat_interval() {
 /// 200,000 and 800,000, the geometric mean. Below the first count and above the
 /// last the nearest, and the report says so.
 #[tokio::test]
-async fn p3_the_label_price_follows_the_series_count() {
+async fn p3_the_label_cost_follows_the_series_count() {
     let prices = measured::NS_PER_NEW_SERIES;
     let half_way = (prices[1].1 * prices[2].1).sqrt();
-    let settings = RawStorePrices::measured().added_to(free_queries(None));
+    let settings = RawStoreCosts::measured().added_to(free_queries(None));
     for (series, ns_per_new_series, outside) in [
         (200_000, prices[1].1, false),
         (400_000, half_way, false),
@@ -473,7 +473,7 @@ async fn p3_the_label_price_follows_the_series_count() {
 /// source's three label columns.
 #[tokio::test]
 async fn p4_a_store_pays_per_arriving_row_and_for_the_memory_it_holds() {
-    let settings = RawStorePrices::measured().added_to(free_queries(None));
+    let settings = RawStoreCosts::measured().added_to(free_queries(None));
     let arriving = ERROR_LOG.rows(1_000) * measured::NS_PER_ARRIVING_ROW * 1e-9;
     for minutes in [10, 40] {
         let query = BY_ONE.replace("10 minutes", &format!("{minutes} minutes"));
@@ -540,7 +540,7 @@ async fn p5_a_reader_is_costed_at_its_own_range() {
 /// dearer than the store or the scans alone. Selection costed each read over the
 /// whole day and picked dearer scans.
 #[tokio::test]
-async fn p6_a_priced_read_does_not_hide_the_store() {
+async fn p6_a_costed_read_does_not_hide_the_store() {
     for (read_ns, scan_ns) in [
         (1.0, 100.0),
         (10.0, 1_000.0),
@@ -642,7 +642,7 @@ async fn p7_the_cheapest_plan_within_the_bound_may_read_a_store() {
 async fn p8_a_reads_latency_follows_its_speedup_not_the_cores() {
     for cores in [None, Some(8), Some(56)] {
         for interval_ms in [10_000, 20 * MINUTE_MS] {
-            let settings = RawStorePrices::measured().added_to(free_queries(cores));
+            let settings = RawStoreCosts::measured().added_to(free_queries(cores));
             let planned = ERROR_LOG
                 .plan(&[(BY_THREE, interval_ms)], From::Store, &settings)
                 .await
@@ -661,7 +661,7 @@ async fn p8_a_reads_latency_follows_its_speedup_not_the_cores() {
 /// takes 150 ns for every kept row each second, 1.8 cores for 12 million. With
 /// the lower upkeep and a free read, old inputs would make stores nearly free.
 #[tokio::test]
-async fn p9_without_the_new_prices_a_store_costs_as_before() {
+async fn p9_without_the_new_costs_a_store_costs_as_before() {
     let mut settings = free_queries(None);
     // Of raw data on disk or in memory that query-time scans read, not of stores.
     settings["data_plane_execution"]["raw_data_bytes_per_row"] = json!(7.5);
@@ -704,7 +704,7 @@ async fn p10_an_ingestion_scan_does_not_become_a_store() {
         json!({"ns_per_unit": 0.0}),
     ));
     let settings = cost_inputs(usage_over_time(), operators, json!({}), json!({}));
-    let settings = RawStorePrices::measured().added_to(settings);
+    let settings = RawStoreCosts::measured().added_to(settings);
     let capabilities = DeploymentCapabilities {
         raw_data_retained: true,
         excluded_candidates: serde_json::from_value(json!([
@@ -739,7 +739,7 @@ async fn p11_a_declared_series_key_gives_the_series() {
             sample_ms,
             series_in_10s: None,
         };
-        let mut settings = RawStorePrices::measured().added_to(free_queries(None));
+        let mut settings = RawStoreCosts::measured().added_to(free_queries(None));
         if key {
             settings["series_key_columns"] = json!({"log": ["a"]});
         }
@@ -767,7 +767,7 @@ async fn p12_a_filtered_scan_costs_what_it_keeps_and_goes_through() {
     let (rows, kept) = (ERROR_LOG.rows(10 * MINUTE_MS), 0.1);
     let slices = (10 * MINUTE_MS / measured::SLICE_MS) as f64;
     for (key, series, series_kept) in [(false, 800e3, 80e3), (true, 400e3, 400e3)] {
-        let mut settings = RawStorePrices::measured().added_to(free_queries(None));
+        let mut settings = RawStoreCosts::measured().added_to(free_queries(None));
         if key {
             settings["series_key_columns"] = json!({"log": ["a"]});
         }
@@ -801,7 +801,7 @@ async fn p12_a_filtered_scan_costs_what_it_keeps_and_goes_through() {
 async fn p20_a_scan_keeping_less_than_a_row_goes_through_its_windows_rows() {
     let query =
         "SELECT b, count(*) FROM log WHERE a = 'x' AND ts > now() - INTERVAL '1 second' GROUP BY b";
-    let mut settings = RawStorePrices::measured().added_to(free_queries(None));
+    let mut settings = RawStoreCosts::measured().added_to(free_queries(None));
     settings["series_key_columns"] = json!({"log": ["a"]});
     let (rows, series) = (ERROR_LOG.rows(1_000), 400e3);
     let on_one_thread = measured::FILTERED_NS_PER_KEPT_ROW_ON_ONE_THREAD * 1e-6;
@@ -822,7 +822,7 @@ async fn p20_a_scan_keeping_less_than_a_row_goes_through_its_windows_rows() {
 /// Which ones are depends on the selected operators.)
 #[tokio::test]
 async fn p13_a_shared_read_is_paid_for_once_per_run() {
-    let settings = RawStorePrices::measured().added_to(free_queries(None));
+    let settings = RawStoreCosts::measured().added_to(free_queries(None));
     let largest_by = |column: &str| {
         let of_count = BY_ONE.replace("count(*)", "max(value)");
         let select = of_count.replace("SELECT b", &format!("SELECT {column}"));
@@ -858,7 +858,7 @@ async fn p13_a_shared_read_is_paid_for_once_per_run() {
 /// Each keeps its own full latency, as it may come first.
 #[tokio::test]
 async fn p14_columns_are_built_once_per_source() {
-    let settings = RawStorePrices::measured().added_to(free_queries(None));
+    let settings = RawStoreCosts::measured().added_to(free_queries(None));
     let five = |query: &str| query.replace("10 minutes", "5 minutes");
     let by_c = five(BY_ONE).replace("SELECT b", "SELECT c");
     let by_c = by_c.replace("GROUP BY b", "GROUP BY c");
@@ -901,7 +901,7 @@ async fn p14_columns_are_built_once_per_source() {
 /// list that keeps a tenth of the series keeps about a tenth of them.
 #[tokio::test]
 async fn p15_declared_distinct_series_are_counted() {
-    let settings = RawStorePrices::measured().added_to(free_queries(None));
+    let settings = RawStoreCosts::measured().added_to(free_queries(None));
     let declared = Log {
         series_in_10s: Some(99_805),
         ..ERROR_LOG
@@ -931,7 +931,7 @@ async fn p15_declared_distinct_series_are_counted() {
 /// tenth of them, and a tenth as many are new since its last run.
 #[tokio::test]
 async fn p16_rows_kept_behind_a_filter_arrive_at_their_own_rate() {
-    let settings = RawStorePrices::measured().added_to(free_queries(None));
+    let settings = RawStoreCosts::measured().added_to(free_queries(None));
     let filtered = BY_ONE.replace("WHERE", "WHERE c IN ('x', 'y') AND");
     let planned = ERROR_LOG
         .plan(&[(&filtered, 10_000)], From::Store, &settings)
@@ -1007,7 +1007,7 @@ async fn p18_building_states_from_a_store_costs_the_read_and_the_building() {
         }
     }
     let settings = cost_model_1(operators, json!({}));
-    let settings = RawStorePrices::measured().added_to(settings);
+    let settings = RawStoreCosts::measured().added_to(settings);
     let mut cpu = Vec::new();
     for other in [
         json!({"operator": "Scan", "timing": "query_time"}),
@@ -1049,7 +1049,7 @@ async fn p18_building_states_from_a_store_costs_the_read_and_the_building() {
 /// label columns and the extra retention included. A filtered scan caches none.
 #[tokio::test]
 async fn p19_raw_rows_kept_for_scans_take_the_memory_of_a_store() {
-    let settings = RawStorePrices::measured().added_to(free_queries(None));
+    let settings = RawStoreCosts::measured().added_to(free_queries(None));
     let memory = |planned: &Planned| {
         let nodes = planned.report["predicted_usage"]["per_node"].as_array();
         let scans = nodes
@@ -1161,7 +1161,7 @@ async fn zr_a_plan_costs_the_same_from_a_store_as_by_a_scan() {
                 operators.push(entry(operator, "query_time", json!({"ns_per_unit": ns})));
             }
             let settings = cost_inputs(usage_over_time(), operators, json!({}), json!({}));
-            let settings = RawStorePrices::random(&mut uniform).added_to(settings);
+            let settings = RawStoreCosts::random(&mut uniform).added_to(settings);
             let plans = |other: Value| {
                 let mut excluded = single_level();
                 excluded.push(

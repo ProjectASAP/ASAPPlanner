@@ -2681,7 +2681,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     let formula_ms = estimate.cpu_ops() * speed.ms_per_cpu_op
         + estimate.scan_bytes() as f64 * speed.ms_per_scanned_byte;
     // What the prices of keeping and of reading raw rows are measured with.
-    let reading_kept_rows_is_priced = repeated_read_at_scale(table, series).is_some();
+    let reading_kept_rows_is_measured = repeated_read_at_scale(table, series).is_some();
     // What one computation processes, the unit its entry is costed per
     // ([`OperatorKind`]): the samples a scan reads, the states a merge
     // reads, otherwise the rows of its (first) input. (At ingestion time
@@ -2691,7 +2691,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         // price; without it, as before, every kept row each second.
         Payload::NonASAP(NonASAPOp::Scan { .. })
             if !ingestion
-                || (raw_rows_materialized_at_ingestion && reading_kept_rows_is_priced) =>
+                || (raw_rows_materialized_at_ingestion && reading_kept_rows_is_measured) =>
         {
             scan_rows_read.unwrap_or(out.rows)
         }
@@ -3142,7 +3142,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             .and(raw_rows_back_exact(kept_ms))
             .map(|rows| rows * bytes_per_row)
     };
-    let kept_raw_bytes = || match reading_kept_rows_is_priced {
+    let kept_raw_bytes = || match reading_kept_rows_is_measured {
         true => raw_bytes_in_memory(true).map(|bytes| bytes * share_kept),
         false => retained_raw_bytes(raw_retained_rows),
     };
@@ -3155,7 +3155,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             StorageMedium::Memory => {
                 average_memory_bytes = exact_bytes.unwrap_or(materialized_bytes as f64);
                 peak_memory_bytes = match exact_bytes {
-                    Some(bytes) if reading_kept_rows_is_priced => bytes.ceil() as u64,
+                    Some(bytes) if reading_kept_rows_is_measured => bytes.ceil() as u64,
                     _ => materialized_bytes,
                 };
             }

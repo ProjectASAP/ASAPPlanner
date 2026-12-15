@@ -34,7 +34,7 @@ use asap_types::stages::{MemoGroupId, PhysicalASAPMemoCandidates, PhysicalCandid
 use asap_types::workload::{QueryRecurrence, RepeatedDemand};
 use serde_json::{json, Value};
 
-use crate::raw_store_prices::RawStorePrices;
+use crate::raw_store_costs::RawStoreCosts;
 
 use crate::lowest_mean_latency_common::{
     cost_inputs, every, max_min_table, over_m, planned_with, usage_over_time, Planned,
@@ -2510,7 +2510,7 @@ pub(crate) struct ThreeQueries {
     dependencies: Vec<(usize, usize)>,
     /// What keeping raw rows in a store and reading them costs; `None`: no
     /// store may be used.
-    store: Option<RawStorePrices>,
+    store: Option<RawStoreCosts>,
 }
 
 impl ThreeQueries {
@@ -3101,7 +3101,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 7.540358334062905),
             ],
             dependencies: vec![],
-            store: Some(RawStorePrices {
+            store: Some(RawStoreCosts {
                 ns_per_arriving_row: 11.538867885902844,
                 ns_per_row: 168.3233951653288,
                 ns_per_read: 146662.29893706084,
@@ -3132,7 +3132,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             max_latency_ms: [None, Some(0.35628164451099126), Some(2.4244917200315412)],
             groups: vec![(vec![2], 0.8356312346551036)],
             dependencies: vec![],
-            store: Some(RawStorePrices {
+            store: Some(RawStoreCosts {
                 ns_per_arriving_row: 13.117637410089845,
                 ns_per_row: 42.44002846134588,
                 ns_per_read: 1338981.8446859708,
@@ -3166,7 +3166,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 5.121499022046164),
             ],
             dependencies: vec![],
-            store: Some(RawStorePrices {
+            store: Some(RawStoreCosts {
                 ns_per_arriving_row: 138.69515678891412,
                 ns_per_row: 2.570811151648638,
                 ns_per_read: 1595028.58801214,
@@ -3202,7 +3202,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 1.7370029329706218),
             ],
             dependencies: vec![(0, 1), (1, 2)],
-            store: Some(RawStorePrices {
+            store: Some(RawStoreCosts {
                 ns_per_arriving_row: 26.273144870843335,
                 ns_per_row: 245.7504150067511,
                 ns_per_read: 13271.422364557793,
@@ -3256,7 +3256,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![0], 0.12124914889800836),
             ],
             dependencies: vec![(0, 1), (1, 2)],
-            store: Some(RawStorePrices {
+            store: Some(RawStoreCosts {
                 ns_per_arriving_row: 328412.548239839,
                 ns_per_row: 42313.960556734775,
                 ns_per_read: 3582761.836592669,
@@ -3297,7 +3297,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 (vec![1, 2], 8337.927105343755),
             ],
             dependencies: vec![(0, 1)],
-            store: Some(RawStorePrices {
+            store: Some(RawStoreCosts {
                 ns_per_arriving_row: 127865.03553008709,
                 ns_per_row: 5379.153479175338,
                 ns_per_read: 1805972622.3180847,
@@ -3366,7 +3366,7 @@ async fn r3_a_limit_missed_by_little_is_seen() {
 /// clocks, cores,
 /// dependencies and targets on queries and groups, each target 3 % to 1e-7 from
 /// some plan's latency. Enumeration of every plan finds no [`breach`]. A longer
-/// run: `CM1_RANDOM_CASES` and `CM1_RANDOM_SEED`.
+/// run: `LATENCY_BOUNDS_RANDOM_CASES` and `LATENCY_BOUNDS_RANDOM_SEED`.
 #[tokio::test]
 async fn z_random_workloads_match_the_oracle() {
     random_comparison(false).await;
@@ -3383,7 +3383,7 @@ async fn random_comparison(with_stores: bool) {
     let setting = |name: &str, default: u64| {
         std::env::var(name).map_or(default, |value| value.parse().unwrap())
     };
-    let mut state = setting("CM1_RANDOM_SEED", 7);
+    let mut state = setting("LATENCY_BOUNDS_RANDOM_SEED", 7);
     // Xorshift, uniform in [0, 1).
     let mut uniform = move || {
         state ^= state << 13;
@@ -3392,7 +3392,7 @@ async fn random_comparison(with_stores: bool) {
         (state >> 11) as f64 / (1u64 << 53) as f64
     };
     let (mut checked, mut breaches) = (0, Vec::new());
-    for case in 0..setting("CM1_RANDOM_CASES", 8) {
+    for case in 0..setting("LATENCY_BOUNDS_RANDOM_CASES", 8) {
         let state_ns = 10f64.powf(3.0 + 4.0 * uniform());
         // Half of them with reads of seconds to minutes beside merges of
         // microseconds, so that a tiny limit meets a long read.
@@ -3444,7 +3444,7 @@ async fn random_comparison(with_stores: bool) {
             store: None,
         };
         if with_stores {
-            queries.store = Some(RawStorePrices::random(&mut uniform));
+            queries.store = Some(RawStoreCosts::random(&mut uniform));
         }
         let all = queries.every_plan();
         for variant in 0..6 {

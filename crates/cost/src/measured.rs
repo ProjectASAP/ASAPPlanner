@@ -867,7 +867,7 @@ fn check_raw_read(
         || entry.exact.is_some()
         || entry.measure.is_some()
         || !entry.measures.is_empty();
-    let unread_price = entry.ns_per_series != 0.0
+    let has_unread_cost_term = entry.ns_per_series != 0.0
         || entry.ns_per_state_emitted != 0.0
         || entry.memory_bytes_per_state.is_some()
         || entry.stored_bytes_per_state.is_some()
@@ -890,9 +890,9 @@ fn check_raw_read(
         .any(|(other_ms, _)| other_ms != slice_ms)
     {
         "entries for reading raw rows have different slice_ms"
-    } else if unread_price && filtered {
+    } else if has_unread_cost_term && filtered {
         "an entry with filtered_read has another price, which would not be read"
-    } else if unread_price {
+    } else if has_unread_cost_term {
         "an entry with repeated_read has a price other than ns_per_unit and \
          ns_per_invocation, which would not be read"
     } else if filtered && entry.measured_series_count.is_some() {

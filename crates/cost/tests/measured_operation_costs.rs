@@ -301,7 +301,7 @@ fn a_cost_inputs_file_with_provenance_is_refused() {
 /// Cost inputs are written by hand: a price for reading raw rows that would be
 /// ignored, or read in part, is refused with what is wrong.
 #[test]
-fn wrong_prices_for_reading_raw_rows_are_refused() {
+fn wrong_costs_for_reading_raw_rows_are_refused() {
     let repeated = |series: Option<u64>| {
         serde_json::json!({
             "operator": "Scan", "phase": "query_time", "ns_per_unit": 10.0,
