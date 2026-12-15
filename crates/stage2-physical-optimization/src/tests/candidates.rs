@@ -619,3 +619,41 @@ fn a_time_independent_group_without_a_grid_is_materialized_across_evaluations() 
     assert!(offered(&physical, pinned).contains(&properties(IT_NONE)));
     assert_eq!(pruned(&physical, pinned), vec![]);
 }
+
+/// `x offset 30s`: the shift's rows are the scan's raw rows, read through
+/// no window, so it is not materialized across evaluations: a runtime
+/// keeps raw rows only as the scan's raw data, and a view reading a scan
+/// outside a window cannot be refreshed
+/// (`InstallableDagError::ViewReadsUnwindowedSource`). The scan still is.
+#[test]
+fn a_shift_of_raw_rows_is_not_materialized_across_evaluations() {
+    let mut memo = memo();
+    let scan = scan_group(&mut memo, "x", &[], vec![]);
+    let shifted = group(&mut memo, shift(30_000, None, scan));
+    let lookback = group(&mut memo, range(100, shifted));
+    query(&mut memo, lookback, None);
+    let [scan, shifted, lookback] = [scan, shifted, lookback].map(|group| candidate_id(group, 0));
+    let evaluation_grid_of_group = vec![GRID_60S; memo.groups().len()];
+    let logical = logical(
+        memo,
+        vec![
+            edge(scan, shifted, 0, true),
+            edge(shifted, lookback, 0, true),
+        ],
+        evaluation_grid_of_group,
+    );
+    let physical = generate(&logical, &ingesting(None), &retaining_everything());
+    assert_eq!(
+        offered(&physical, shifted),
+        physical_properties_list(&[QT_NONE, QT_ONE])
+    );
+    assert!(!any_across_evaluations(
+        pruned(&physical, shifted)
+            .iter()
+            .map(|(properties, _)| properties)
+    ));
+    assert_eq!(
+        offered(&physical, scan),
+        physical_properties_list(&[QT_NONE, QT_ONE, QT_ACROSS, IT_NONE, IT_ACROSS])
+    );
+}

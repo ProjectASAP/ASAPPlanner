@@ -424,3 +424,72 @@ async fn of_dag_validates_a_plan_the_executor_cannot_compile_without_refusing_it
         Err(InstallablePlanError::QueriesDoNotMatchRoots { roots: 1 })
     ));
 }
+
+/// `a offset 30s` every 15 s over 200 gauge series sampled every 100 ms,
+/// as a workload.
+fn shifted_instant_selector() -> crate::PlanningWorkload {
+    serde_json::from_str(
+        r#"{"query_workload": {"language": "promql", "repeating_queries": [{
+              "query": "a offset 30s",
+              "demand": {"fixed_interval_at": {"interval": 15000, "evaluation_phase": 0}},
+              "requirements": {"accuracy": {"max_error": 0.05, "failure_probability": 0.3}},
+              "predictability": {"predictable": {"known_at": null}}}]},
+            "data_workload": {"arrival": {"ingesting": {"rows_per_second": 2000.0}},
+              "sources": {"a": {"series_count": 200, "metric_type": "gauge",
+                  "sample_interval": 100}}}}"#,
+    )
+    .unwrap()
+}
+
+/// Cost model 3 choosing by the lowest mean latency once favoured keeping
+/// the shifted raw rows of `a offset 30s` as a view (no scan at query
+/// time), which no runtime can refresh, so planning ended without a plan
+/// ("materialized view 1 reads a source outside a raw-data window"). The
+/// plan now keeps the raw data of `a` instead and installs.
+#[tokio::test]
+async fn a_shifted_instant_selector_installs_under_the_lowest_mean_latency() {
+    let workload = shifted_instant_selector();
+    let cost_inputs: asap_cost::CostInputs = serde_json::from_str(
+        r#"{"cost_model": {"cluster_capacity": {"memory_bytes": 68719476736,
+              "disk_bytes": 214748364800, "cpu_cores": null,
+              "objective": "lowest_mean_latency"}},
+            "latency_calibration": "uncalibrated_for_testing"}"#,
+    )
+    .unwrap();
+    let (plan, _) = plan_installable(crate::UserInput::new(
+        &workload,
+        crate::FrontendInput::Promql,
+        crate::PlanningModels::builtin().with_cost_inputs(&cost_inputs),
+    ))
+    .await
+    .expect("an installable plan");
+    plan.validate().unwrap();
+}
+
+/// A deployment that keeps no raw data cannot answer `a offset 30s`, as it
+/// cannot answer `a`: planning says so up front, naming the capability,
+/// instead of selecting a view of the shifted raw rows that installation
+/// then refuses.
+#[tokio::test]
+async fn a_shifted_instant_selector_without_raw_data_is_refused_by_the_capability() {
+    let workload = shifted_instant_selector();
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let refused = plan_installable(crate::UserInput::new(
+        &workload,
+        crate::FrontendInput::Promql,
+        crate::PlanningModels::builtin().with_deployment_capabilities(&capabilities),
+    ))
+    .await
+    .expect_err("no candidate answers the query without raw data");
+    assert!(
+        !matches!(refused, crate::PlanError::Installable(_)),
+        "{refused}"
+    );
+    assert!(
+        refused.to_string().contains("raw_data_not_retained"),
+        "{refused}"
+    );
+}
