@@ -48,7 +48,10 @@ pub(crate) fn parse_program(text: &str) -> Result<Vec<Intent>, SilError> {
             offset: offset + at,
             message: message.to_string(),
         };
-        let first = &toks[0];
+        // A statement of comments only.
+        let Some(first) = toks.first() else {
+            continue;
+        };
         if first.is_word(statement, "INTENT") {
             let fail = || syntax(0, "expected INTENT name [EVERY duration]");
             let Some(name) = toks.get(1).filter(|t| t.kind == TokenKind::Word) else {
@@ -150,14 +153,19 @@ fn parse_group(statement: &str, toks: &[Token]) -> Result<IntentGroupLatencyBoun
         return Err(fail(0));
     }
     i += 1;
+    // `id (, id)*` up to the `)`.
     let mut query_ids = Vec::new();
-    while let Some(token) = toks.get(i) {
+    loop {
+        let Some(token) = toks.get(i) else {
+            return Err(fail(statement.len()));
+        };
         if token.is(statement, ")") {
             break;
         }
-        if token.kind == TokenKind::Word {
+        let separated = query_ids.is_empty() || toks[i - 1].is(statement, ",");
+        if token.kind == TokenKind::Word && separated {
             query_ids.push(token.text(statement).to_string());
-        } else if !token.is(statement, ",") {
+        } else if !(token.is(statement, ",") && toks[i - 1].kind == TokenKind::Word) {
             return Err(fail(token.range.start));
         }
         i += 1;
@@ -297,8 +305,20 @@ fn parse_query(statement: &str, toks: &[Token]) -> Result<Vec<IntentQuery>, Quer
         }));
     }
     let mut queries = Vec::with_capacity(alternatives.len());
+    // The variables the first alternative reads: every alternative of a
+    // choice reads the same, so all run on one clock at one trigger rate.
+    let mut variables_read: Option<BTreeSet<String>> = None;
     for (index, (sql_template, probability)) in alternatives.into_iter().enumerate() {
         let holes = holes_of(&query_id, &sql_template).map_err(QueryError::Sil)?;
+        let variables: BTreeSet<String> = holes.iter().map(|h| h.variable.clone()).collect();
+        if variables_read.get_or_insert_with(|| variables.clone()) != &variables {
+            return Err(QueryError::Sil(SilError::InvalidChoice {
+                query_id,
+                message: "the alternatives of a choice read different variables; \
+                          they must run on one clock at one trigger rate"
+                    .into(),
+            }));
+        }
         if rate_given && holes.is_empty() {
             return Err(QueryError::Sil(SilError::InvalidTrigger {
                 query_id,
@@ -678,6 +698,12 @@ fn check_intent(intent: &mut Intent) -> Result<(), SilError> {
                 message: "a group names no query".into(),
             });
         }
+        let mut named = BTreeSet::new();
+        if let Some(twice) = group.query_ids.iter().find(|id| !named.insert(id.as_str())) {
+            return Err(SilError::InvalidGroup {
+                message: format!("a group names {twice} twice"),
+            });
+        }
         if let Some(unknown) = group
             .query_ids
             .iter()
@@ -872,6 +898,12 @@ pub(crate) fn lightcone(sql: &str, holes: &[Hole]) -> Option<String> {
     }
     let select = select?;
     let tail = tail.unwrap_or(sql.len());
+    // Only a hole of the top-level WHERE has a lightcone (one in HAVING or
+    // past it filters groups, not rows).
+    let where_end = group_by.map_or(tail, |(by, _)| toks[by - 1].range.start);
+    if cut_end > where_end {
+        return None;
+    }
     // Whether `col` is already a group key (a word of the GROUP BY list).
     let already_key = group_by.is_some_and(|(by, _)| {
         toks[by + 1..]

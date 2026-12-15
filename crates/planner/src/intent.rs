@@ -301,7 +301,13 @@ pub async fn lower_intents(
     let mut intent_rounds = Vec::new();
     let mut group_latency_bounds = Vec::new();
     let mut hole_exclusions = Vec::new();
-    for intent in intents {
+    // Per (intent, variable), the index of its first placeholder: each
+    // variable's placeholders are its own, so no plan node (nor memo group
+    // shared by hash-consing) holds two variables' placeholders. The
+    // readers of one variable share its placeholders.
+    let mut first_placeholder: BTreeMap<(usize, String), u64> = BTreeMap::new();
+    let mut placeholder_count = 0u64;
+    for (intent_index, intent) in intents.iter().enumerate() {
         // Each variable's binder, by variable name.
         let mut binders: BTreeMap<String, BinderFacts> = BTreeMap::new();
         let mut queries = Vec::new();
@@ -364,8 +370,15 @@ pub async fn lower_intents(
                     });
                 }
                 let column_type = Some(binder.column_type.clone());
+                let first = *first_placeholder
+                    .entry((intent_index, hole.variable.clone()))
+                    .or_insert_with(|| {
+                        let first = placeholder_count;
+                        placeholder_count += values.max(1);
+                        first
+                    });
                 let (texts, placeholder_values) =
-                    placeholders(&hole.variable, column_type.as_ref(), values)?;
+                    placeholders(&hole.variable, column_type.as_ref(), first, values)?;
                 if !depends_on
                     .iter()
                     .any(|d: &VariableDependency| d.variable == hole.variable)
@@ -692,12 +705,13 @@ async fn lightcone_entry(
 }
 
 /// `values` distinct placeholders of `$variable` for a column of
-/// `column_type`: their SQL literal texts and their values as the plan
-/// holds them. Utf8 `'__sil_Y_0'`, …; Int64 from `i64::MAX` down; Float64
-/// from `1e300` up by `1e290`.
+/// `column_type`, numbered from `first` (placeholder `k` of the program):
+/// their SQL literal texts and their values as the plan holds them. Utf8
+/// `'__sil_Y_<k>'`; Int64 `i64::MAX - k`; Float64 `1e300 + k · 1e290`.
 fn placeholders(
     variable: &str,
     column_type: Option<&FieldDataType>,
+    first: u64,
     values: u64,
 ) -> Result<(Vec<String>, Vec<ScalarValue>), IntentError> {
     let unsupported = || IntentError::UnsupportedVariableType {
@@ -707,7 +721,7 @@ fn placeholders(
     let Some(FieldDataType::Plain(data_type)) = column_type else {
         return Err(unsupported());
     };
-    let pairs: Vec<(String, ScalarValue)> = (0..values.max(1))
+    let pairs: Vec<(String, ScalarValue)> = (first..first + values.max(1))
         .map(|i| match data_type {
             DataType::Utf8 => {
                 let text = format!("__sil_{variable}_{i}");

@@ -191,14 +191,16 @@ pub enum SilError {
     /// one, or a dependent query whose upstreams run on different intervals.
     #[error("query {query_id}: {message}")]
     InvalidInterval { query_id: String, message: String },
-    /// A group naming an unknown query, an empty group, or a bad bound.
+    /// A group naming an unknown query or one query twice, an empty
+    /// group, or a bad bound.
     #[error("GROUP: {message}")]
     InvalidGroup { message: String },
     /// Two queries with one id.
     #[error("query id {query_id} is used twice")]
     DuplicateQueryId { query_id: String },
     /// A weighted choice whose probabilities are outside [0, 1], add to
-    /// more than 1 or are all 0, or one in a query that binds variables.
+    /// more than 1 or are all 0, one in a query that binds variables, or
+    /// one whose alternatives read different variables.
     #[error("query {query_id}: {message}")]
     InvalidChoice { query_id: String, message: String },
 }
