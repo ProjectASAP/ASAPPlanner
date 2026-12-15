@@ -1860,7 +1860,7 @@ fn temporal_aggregate(node: &OperatorNode) -> (&AggIntent, std::time::Duration, 
             let NonASAPOp::TimeRange { range, child, .. } = op(child) else {
                 panic!("temporal Aggregate must directly wrap TimeRange, got {child:?}");
             };
-            (&measures[0].expect_value(), *range.expect_value(), child)
+            (measures[0].expect_value(), *range.expect_value(), child)
         }
         NonASAPOp::Project { child, .. } | NonASAPOp::Filter { child, .. } => {
             temporal_aggregate(child)

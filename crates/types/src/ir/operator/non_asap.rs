@@ -1544,6 +1544,17 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+/// The values of an aggregate's `measures`, or the first hole among them.
+pub(crate) fn measure_values(measures: &[Slot<AggIntent>]) -> Result<Vec<AggIntent>, &HoleId> {
+    measures
+        .iter()
+        .map(|measure| match measure {
+            Slot::Value(measure) => Ok(measure.clone()),
+            Slot::Hole(hole) => Err(hole),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2264,15 +2275,4 @@ mod tests {
         }
         assert_eq!(operators[2].children(), vec![&1, &12, &11, &13]);
     }
-}
-
-/// The values of an aggregate's `measures`, or the first hole among them.
-pub(crate) fn measure_values(measures: &[Slot<AggIntent>]) -> Result<Vec<AggIntent>, &HoleId> {
-    measures
-        .iter()
-        .map(|measure| match measure {
-            Slot::Value(measure) => Ok(measure.clone()),
-            Slot::Hole(hole) => Err(hole),
-        })
-        .collect()
 }

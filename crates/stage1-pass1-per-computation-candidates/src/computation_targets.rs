@@ -234,7 +234,7 @@ fn without_excluded_summaries(
     for target in targets.iter_mut() {
         let read_statistic = match expression(memo, target.aggregate_group) {
             Operator::NonASAP(NonASAPOp::Aggregate { measures, .. }) => {
-                SketchStatistic::for_intent(&measures[target.measure_index].expect_value())
+                SketchStatistic::for_intent(measures[target.measure_index].expect_value())
                     .map(|statistic| statistic.kind())
             }
             _ => None,

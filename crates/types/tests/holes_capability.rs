@@ -680,69 +680,71 @@ fn an_absorbing_readout_must_bound_the_target_metric() {
     let t = [hole("thr.T", Threshold, &["bytes"])];
     let q = [hole("q.c0", QuantileLevel, &[])];
     let y = [hole("triage.Y", KeyValue, &["host"])];
-    let rows: Vec<(&str, &StateAtCut, &[HoleRead], AccuracyMetric, &[&str])> = vec![
-        (
-            "KLL threshold, absolute",
-            &kll,
-            &t,
-            AccuracyMetric::ABSOLUTE,
-            &["thr.T"],
-        ),
-        (
-            "KLL threshold, rank",
-            &kll,
-            &t,
-            AccuracyMetric::Rank,
-            &["thr.T"],
-        ),
-        (
-            "KLL threshold, relative",
-            &kll,
-            &t,
-            AccuracyMetric::Relative,
-            &[],
-        ),
-        (
-            "KLL quantile level, rank",
-            &kll,
-            &q,
-            AccuracyMetric::Rank,
-            &["q.c0"],
-        ),
-        (
-            "KLL quantile level, relative",
-            &kll,
-            &q,
-            AccuracyMetric::Relative,
-            &[],
-        ),
-        (
-            "DDSketch quantile level, relative",
-            &ddsketch,
-            &q,
-            AccuracyMetric::Relative,
-            &["q.c0"],
-        ),
-        (
-            "DDSketch quantile level, rank",
-            &ddsketch,
-            &q,
-            AccuracyMetric::Rank,
-            &[],
-        ),
-        (
-            "hashmap key, relative",
-            &hashmap,
-            &y,
-            AccuracyMetric::Relative,
-            &["triage.Y"],
-        ),
-    ];
-    for (case, state, holes, metric, absorbed) in rows {
+    let check = |case: &str,
+                 state: &StateAtCut,
+                 holes: &[HoleRead],
+                 metric: AccuracyMetric,
+                 absorbed: &[&str]| {
         assert_eq!(
             absorbed_holes(state, holes, Some(&metric)),
             ids(absorbed),
             "{case}"
         );
-    }
+    };
+    check(
+        "KLL threshold, absolute",
+        &kll,
+        &t,
+        AccuracyMetric::ABSOLUTE,
+        &["thr.T"],
+    );
+    check(
+        "KLL threshold, rank",
+        &kll,
+        &t,
+        AccuracyMetric::Rank,
+        &["thr.T"],
+    );
+    check(
+        "KLL threshold, relative",
+        &kll,
+        &t,
+        AccuracyMetric::Relative,
+        &[],
+    );
+    check(
+        "KLL quantile level, rank",
+        &kll,
+        &q,
+        AccuracyMetric::Rank,
+        &["q.c0"],
+    );
+    check(
+        "KLL quantile level, relative",
+        &kll,
+        &q,
+        AccuracyMetric::Relative,
+        &[],
+    );
+    check(
+        "DDSketch quantile level, relative",
+        &ddsketch,
+        &q,
+        AccuracyMetric::Relative,
+        &["q.c0"],
+    );
+    check(
+        "DDSketch quantile level, rank",
+        &ddsketch,
+        &q,
+        AccuracyMetric::Rank,
+        &[],
+    );
+    check(
+        "hashmap key, relative",
+        &hashmap,
+        &y,
+        AccuracyMetric::Relative,
+        &["triage.Y"],
+    );
 }

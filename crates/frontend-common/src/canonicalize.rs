@@ -1012,7 +1012,7 @@ mod tests {
         else {
             panic!("expected a Limit, got {out:?}");
         };
-        assert_eq!(*n, Some(k).map(Slot::Value));
+        assert_eq!(*n, Some(Slot::Value(k)));
         assert_eq!(*partition_by, vec![partition]);
         let Some(NonASAPOp::Sort { partition_by, .. }) = child.non_asap() else {
             panic!("expected a Sort under the Limit, got {child:?}");

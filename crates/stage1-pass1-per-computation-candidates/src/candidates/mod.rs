@@ -274,8 +274,8 @@ fn add_aggregate_candidates(
     let measure = |index: usize, input: MemoGroupId| SingleMeasure {
         input,
         unfiltered_input: child,
-        reduction: &reduction.expect_value(),
-        intent: &measures[index].expect_value(),
+        reduction: reduction.expect_value(),
+        intent: measures[index].expect_value(),
         filter: filters.get(index).and_then(Option::as_ref),
     };
     let target_of = |index: usize| {
@@ -341,7 +341,7 @@ fn add_aggregate_candidates(
         let output = join_measures(
             memo,
             &mut pending,
-            &reduction.expect_value(),
+            reduction.expect_value(),
             ways.result_group,
             &parts,
         )?;
