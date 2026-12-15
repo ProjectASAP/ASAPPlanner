@@ -1,4 +1,4 @@
-//! SIL (Structured Intent Language) front end: parse and check an intent.
+//! SIL (Structured Intent Language) frontend: parse and check an intent.
 //!
 //! An intent is a set of SQL queries planned together; a query's result
 //! columns may bind variables (`q1: ($Y, _) := SELECT host, …`) that later
@@ -117,8 +117,9 @@ pub struct ExclusiveChoice {
     /// probability (its id is `{choice_query_id}#{alternative_index}`).
     pub alternative_index: usize,
     /// The chance it is the alternative asked in a round, in (0, 1]: the
-    /// product of its alternatives' probabilities; the choice's add to at
-    /// most 1.
+    /// product of the probabilities of the alternatives it takes, one per
+    /// choice in the text; the probabilities of one choice's queries add to
+    /// at most 1.
     pub probability: f64,
 }
 
@@ -152,7 +153,8 @@ pub struct IntentGroupLatencyBound {
     pub max_latency_ms: f64,
 }
 
-/// Why a SIL program is rejected. Every variant is bad input.
+/// Why a SIL program is rejected: bad input, except
+/// [`SilError::ClientParameterNotSupported`] (not supported).
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum SilError {
     /// The text does not follow the grammar.

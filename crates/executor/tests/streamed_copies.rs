@@ -29,7 +29,7 @@ fn workload(queries: &[(&str, f64, Option<&str>)]) -> PlanningWorkload {
             let mut demand = serde_json::json!({"interval": 60_000, "evaluation_phase": 0,
                 "requested_fraction": fraction});
             if let Some(group) = group {
-                demand["exclusive_group"] = serde_json::json!(group);
+                demand["exclusive_choice"] = serde_json::json!(group);
             }
             serde_json::json!({
                 "query": query,

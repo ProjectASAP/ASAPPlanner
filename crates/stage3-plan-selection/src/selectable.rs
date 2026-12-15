@@ -33,7 +33,7 @@
 //!   several queries of the context read its group, a consumer read by one
 //!   query $q$ alone (or $q$'s output), when every reader of the group is
 //!   an alternative of one exclusive choice
-//!   (`RepeatedDemand::FixedIntervalAt::exclusive_group`), may instead read
+//!   (`RepeatedDemand::FixedIntervalAt::exclusive_choice`), may instead read
 //!   a copy of it streamed for $q$ alone, in a context of its own, $\kappa_q$ (same
 //!   grid, run as often as $q$ is requested): one streamed copy per reader
 //!   instead of one result held for all. In $\kappa_q$ a `None` input is
@@ -266,7 +266,7 @@ impl SelectableExecutions {
         // a workload without one keeps its executions (and the MILP's
         // symmetry reduction over equivalent contexts) unchanged.
         let any_alternative =
-            (0..entries.len()).any(|query| exclusive_group_of(entries, QueryId(query)).is_some());
+            (0..entries.len()).any(|query| exclusive_choice_of(entries, QueryId(query)).is_some());
         while let Some(consumer) = pending.pop() {
             let c = consumer.candidate;
             let context = selectable.input_context(physical, entries, consumer);
@@ -400,7 +400,7 @@ impl SelectableExecutions {
     /// evaluation context `context`, when `u` is a query-time result that
     /// is not materialized (one reader per context) whose group several
     /// queries read there, all alternatives of `query`'s exclusive choice
-    /// ([`exclusive_group_of`]): `query`'s own streamed copy of `u` runs
+    /// ([`exclusive_choice_of`]): `query`'s own streamed copy of `u` runs
     /// in it.
     fn streamed_copy_context(
         &mut self,
@@ -411,7 +411,7 @@ impl SelectableExecutions {
         u: PhysicalCandidateId,
     ) -> Option<ExecutionContextId> {
         let candidate = &physical.physical_candidates[u.0];
-        let choice = exclusive_group_of(entries, query)?;
+        let choice = exclusive_choice_of(entries, query)?;
         if !candidate.physical_properties.has_one_reader_per_context()
             || !self.is_root_evaluation_context(context)
         {
@@ -424,7 +424,7 @@ impl SelectableExecutions {
         if readers.len() < 2
             || readers
                 .iter()
-                .any(|&reader| exclusive_group_of(entries, QueryId(reader)) != Some(choice))
+                .any(|&reader| exclusive_choice_of(entries, QueryId(reader)) != Some(choice))
         {
             return None;
         }
@@ -631,11 +631,17 @@ impl SelectableExecutions {
         &self.answering
     }
 
-    /// The query output references the plan answers, in
-    /// [`Self::answering`] order: each query and the group its operator
-    /// root, or one operator of its scalar root, reads.
-    pub(crate) fn outputs(&self) -> &[(QueryId, MemoGroupId)] {
-        &self.outputs
+    /// Each query output reference the plan answers, in
+    /// [`Self::answering`] order: the query, the group its operator root
+    /// (or one operator of its scalar root) reads, and the executions, by
+    /// position, that may answer it.
+    pub(crate) fn answered_outputs(
+        &self,
+    ) -> impl Iterator<Item = (QueryId, MemoGroupId, &[usize])> + '_ {
+        self.outputs
+            .iter()
+            .zip(&self.answering)
+            .map(|(&(query, group), (_, executions))| (query, group, executions.as_slice()))
     }
 
     /// Every read of an execution's rows, as (the execution read, by
@@ -719,16 +725,16 @@ fn reads_of_groups(
 }
 
 /// The exclusive choice query `query` is one alternative of
-/// (`RepeatedDemand::FixedIntervalAt::exclusive_group`), if any: asked in
+/// (`RepeatedDemand::FixedIntervalAt::exclusive_choice`), if any: asked in
 /// some rounds only, never with its choice's other alternatives, so a
 /// result only they share is better streamed once per alternative than
 /// held.
-fn exclusive_group_of(entries: &[QueryWorkloadEntry], query: QueryId) -> Option<&str> {
+fn exclusive_choice_of(entries: &[QueryWorkloadEntry], query: QueryId) -> Option<&str> {
     match entries.get(query.0).map(|entry| &entry.recurrence) {
         Some(QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
-            exclusive_group: Some(group),
+            exclusive_choice: Some(choice),
             ..
-        })) => Some(group.as_str()),
+        })) => Some(choice.as_str()),
         _ => None,
     }
 }

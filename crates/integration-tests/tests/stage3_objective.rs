@@ -1216,7 +1216,7 @@ fn alternative(query: &str, fraction: f64, group: Option<&str>) -> serde_json::V
     let mut entry = requested(query, 60_000, None);
     entry["demand"]["fixed_interval_at"]["requested_fraction"] = serde_json::json!(fraction);
     if let Some(group) = group {
-        entry["demand"]["fixed_interval_at"]["exclusive_group"] = serde_json::json!(group);
+        entry["demand"]["fixed_interval_at"]["exclusive_choice"] = serde_json::json!(group);
     }
     entry
 }

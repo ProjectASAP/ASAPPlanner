@@ -162,7 +162,7 @@ pub struct DemandEstimate {
 ///     interval: RepetitionInterval(10_000),
 ///     evaluation_phase: TimestampMs(0),
 ///     requested_fraction: None,
-///     exclusive_group: None,
+///     exclusive_choice: None,
 /// };
 /// let scheduled = RepeatedDemand::Scheduled(vec![
 ///     TimestampMs(100_000),
@@ -181,7 +181,7 @@ pub enum RepeatedDemand {
         interval: RepetitionInterval,
         evaluation_phase: TimestampMs,
         /// The fraction of these evaluation times at which a request comes
-        /// (an estimate in (0, 1], e.g. a SIL dependent query's trigger
+        /// (an estimate in (0, 1], e.g. a dependent query's trigger
         /// rate); `None`: every one. Request work is costed at this
         /// fraction; the evaluation times (the grid) are unchanged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,7 +195,7 @@ pub enum RepeatedDemand {
         /// not the largest. The queries of one choice share their interval
         /// and phase, and their fractions add to at most 1.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        exclusive_group: Option<String>,
+        exclusive_choice: Option<String>,
     },
     Scheduled(Vec<TimestampMs>),
     EstimatedRate(DemandEstimate),
@@ -219,7 +219,7 @@ pub enum RepeatedDemand {
 ///         interval: RepetitionInterval(60_000),
 ///         evaluation_phase: TimestampMs(0),
 ///         requested_fraction: None,
-///         exclusive_group: None,
+///         exclusive_choice: None,
 ///     },
 /// );
 /// ```
@@ -402,7 +402,7 @@ pub struct BatchEntry {
 ///         interval: RepetitionInterval(10_000),
 ///         evaluation_phase: TimestampMs(0),
 ///         requested_fraction: None,
-///         exclusive_group: None,
+///         exclusive_choice: None,
 ///     },
 ///     requirements: QueryRequirements::default(),
 ///     predictability: Predictability::Predictable { known_at: None },
@@ -444,7 +444,7 @@ pub struct RepeatingEntry {
 ///             interval: RepetitionInterval(10_000),
 ///             evaluation_phase: TimestampMs(0),
 ///             requested_fraction: None,
-///             exclusive_group: None,
+///             exclusive_choice: None,
 ///         },
 ///     ),
 ///     range_evaluation: None,
@@ -653,25 +653,33 @@ impl QueryWorkload {
             )
     }
 
+    /// How many queries the plan answers: the [`Self::entries`] but the
+    /// last [`Self::optional_query_count`] (none when there are fewer).
+    pub fn answered_query_count(&self) -> usize {
+        self.entries()
+            .count()
+            .saturating_sub(self.optional_query_count)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), WorkloadError> {
         // Per exclusive choice, its alternatives' (interval, phase) and
         // the sum of their fractions.
-        let mut exclusive_groups: BTreeMap<String, ((u32, u64), f64)> = BTreeMap::new();
+        let mut exclusive_choices: BTreeMap<String, ((u32, u64), f64)> = BTreeMap::new();
         for entry in self.entries() {
             validate_entry(&entry)?;
             if let QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
                 interval,
                 evaluation_phase,
                 requested_fraction,
-                exclusive_group: Some(group),
+                exclusive_choice: Some(choice),
             }) = &entry.recurrence
             {
                 let schedule = (interval.0, evaluation_phase.0 % u64::from(interval.0));
-                let (first_schedule, sum) = exclusive_groups
-                    .entry(group.clone())
+                let (first_schedule, sum) = exclusive_choices
+                    .entry(choice.clone())
                     .or_insert((schedule, 0.0));
-                let invalid = |reason: String| WorkloadError::InvalidExclusiveGroup {
-                    exclusive_group: group.clone(),
+                let invalid = |reason: String| WorkloadError::InvalidExclusiveChoice {
+                    exclusive_choice: choice.clone(),
                     reason,
                 };
                 if *first_schedule != schedule {
@@ -775,7 +783,7 @@ mod tests {
                 interval: RepetitionInterval(10_000),
                 evaluation_phase: TimestampMs(0),
                 requested_fraction: None,
-                exclusive_group: None,
+                exclusive_choice: None,
             })
             .fixed_interval_ms(),
             Some(10_000)
@@ -785,7 +793,7 @@ mod tests {
                 interval: RepetitionInterval(60_000),
                 evaluation_phase: TimestampMs(5_000),
                 requested_fraction: None,
-                exclusive_group: None,
+                exclusive_choice: None,
             })
             .fixed_interval_ms(),
             Some(60_000)
@@ -795,7 +803,7 @@ mod tests {
                 interval: RepetitionInterval(0),
                 evaluation_phase: TimestampMs(0),
                 requested_fraction: None,
-                exclusive_group: None,
+                exclusive_choice: None,
             })
             .fixed_interval_ms(),
             None
@@ -864,7 +872,7 @@ mod tests {
                 interval: RepetitionInterval(0),
                 evaluation_phase: TimestampMs(0),
                 requested_fraction: None,
-                exclusive_group: None,
+                exclusive_choice: None,
             },
             requirements: QueryRequirements::default(),
             predictability: Predictability::Predictable { known_at: None },
@@ -920,7 +928,7 @@ mod tests {
                 interval: RepetitionInterval(interval_ms),
                 evaluation_phase: TimestampMs(phase_ms),
                 requested_fraction: None,
-                exclusive_group: None,
+                exclusive_choice: None,
             })
         };
         // Refreshes every 30 s at phase 0 and steps every 60 s: evaluations
@@ -1027,7 +1035,7 @@ mod tests {
                 interval: RepetitionInterval(10_000),
                 evaluation_phase: TimestampMs(0),
                 requested_fraction: None,
-                exclusive_group: None,
+                exclusive_choice: None,
             },
             requirements: QueryRequirements::default(),
             predictability: Predictability::Predictable { known_at: None },
@@ -1138,7 +1146,7 @@ mod tests {
             interval: RepetitionInterval(10_000),
             evaluation_phase: TimestampMs(0),
             requested_fraction: Some(0.1),
-            exclusive_group: None,
+            exclusive_choice: None,
         });
         assert_eq!(sampled.fixed_interval_ms(), Some(10_000));
         assert_eq!(sampled.evaluation_grid_ms(None), Some(10_000));
@@ -1146,7 +1154,7 @@ mod tests {
             interval: RepetitionInterval(10_000),
             evaluation_phase: TimestampMs(0),
             requested_fraction: None,
-            exclusive_group: None,
+            exclusive_choice: None,
         };
         assert_eq!(
             serde_json::to_value(&every).unwrap(),
@@ -1165,14 +1173,14 @@ mod tests {
     /// An exclusive choice's marker reads and writes in a fixed interval's
     /// JSON, left out when `None`.
     #[test]
-    fn exclusive_group_reads_and_writes_in_the_json() {
+    fn exclusive_choice_reads_and_writes_in_the_json() {
         let json = serde_json::json!({"fixed_interval_at": {
             "interval": 10_000, "evaluation_phase": 0,
-            "requested_fraction": 0.3, "exclusive_group": "q1"}});
+            "requested_fraction": 0.3, "exclusive_choice": "q1"}});
         let read: RepeatedDemand = serde_json::from_value(json.clone()).unwrap();
         assert!(matches!(
             &read,
-            RepeatedDemand::FixedIntervalAt { exclusive_group: Some(group), .. } if group == "q1"
+            RepeatedDemand::FixedIntervalAt { exclusive_choice: Some(choice), .. } if choice == "q1"
         ));
         assert_eq!(serde_json::to_value(&read).unwrap(), json);
     }
@@ -1188,7 +1196,7 @@ mod tests {
                 interval: RepetitionInterval(interval),
                 evaluation_phase: TimestampMs(phase),
                 requested_fraction: fraction,
-                exclusive_group: Some("q1".into()),
+                exclusive_choice: Some("q1".into()),
             },
             requirements: QueryRequirements::default(),
             predictability: Predictability::Unknown,
@@ -1239,7 +1247,7 @@ mod tests {
                     interval: RepetitionInterval(10_000),
                     evaluation_phase: TimestampMs(0),
                     requested_fraction: Some(fraction),
-                    exclusive_group: None,
+                    exclusive_choice: None,
                 },
                 requirements: QueryRequirements::default(),
                 predictability: Predictability::Unknown,
@@ -1277,7 +1285,7 @@ mod tests {
                 interval: RepetitionInterval(interval_ms),
                 evaluation_phase: TimestampMs(0),
                 requested_fraction: None,
-                exclusive_group: None,
+                exclusive_choice: None,
             })
         };
         let dashboard = entry(every(15_000), Some(hour_at_15s));

@@ -38,7 +38,7 @@ fn workload_of(queries: &[(&str, u32)], accuracy: AccuracyTarget) -> PlanningWor
                             interval: RepetitionInterval(interval),
                             evaluation_phase: TimestampMs(0),
                             requested_fraction: None,
-                            exclusive_group: None,
+                            exclusive_choice: None,
                         },
                         requirements: QueryRequirements {
                             accuracy: accuracy.clone(),
@@ -93,7 +93,6 @@ fn run(
     run_planning(
         roots.to_vec(),
         entries,
-        &[],
         data,
         models,
         PlanSearchSettings::default(),
@@ -272,7 +271,7 @@ fn example2() -> (PlanningWorkload, asap_frontend_sql::SqlCatalog) {
                             interval: RepetitionInterval(10_000),
                             evaluation_phase: TimestampMs(0),
                             requested_fraction: None,
-                            exclusive_group: None,
+                            exclusive_choice: None,
                         },
                         requirements: QueryRequirements {
                             accuracy: AccuracyTarget::max_error(epsilon).failure_probability(delta),

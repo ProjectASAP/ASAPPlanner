@@ -391,7 +391,7 @@ fn summed_over_a_chain(labels: &[&str]) -> FuzzWorkload {
         interval: RepetitionInterval(60_000),
         evaluation_phase: TimestampMs(0),
         requested_fraction: None,
-        exclusive_group: None,
+        exclusive_choice: None,
     };
     generated_workload(Language::Promql, vec![query], 1_000, 1_000)
 }

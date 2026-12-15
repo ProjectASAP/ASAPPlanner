@@ -418,11 +418,9 @@ impl Operator {
         };
         if !matches!(
             evaluation.statistic,
-            ExactKind::Sum | ExactKind::Min | ExactKind::Max | ExactKind::Count
+            ExactKind::Sum | ExactKind::Min | ExactKind::Max
         ) {
-            return Err(invalid(
-                "a whole exact value requires a sum, count, min or max",
-            ));
+            return Err(invalid("a whole exact value requires a sum, min or max"));
         }
         let mut fields = self.output.fields.clone();
         let nullable = fields[*state].nullable;

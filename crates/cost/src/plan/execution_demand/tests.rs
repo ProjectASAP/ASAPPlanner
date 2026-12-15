@@ -7,7 +7,7 @@ fn fixed(interval: u32, phase: u64) -> QueryRecurrence {
         interval: RepetitionInterval(interval),
         evaluation_phase: TimestampMs(phase),
         requested_fraction: None,
-        exclusive_group: None,
+        exclusive_choice: None,
     })
 }
 
@@ -569,7 +569,7 @@ fn requested_fraction_scales_the_evaluation_rate() {
         interval: RepetitionInterval(10_000),
         evaluation_phase: TimestampMs(0),
         requested_fraction: Some(0.1),
-        exclusive_group: None,
+        exclusive_choice: None,
     });
     close(
         evaluation_rate([(&sampled, None)], 3600.0).unwrap(),
@@ -589,7 +589,7 @@ fn alternative(fraction: f64, group: Option<&str>) -> QueryRecurrence {
         interval: RepetitionInterval(10_000),
         evaluation_phase: TimestampMs(0),
         requested_fraction: Some(fraction),
-        exclusive_group: group.map(str::to_string),
+        exclusive_choice: group.map(str::to_string),
     })
 }
 

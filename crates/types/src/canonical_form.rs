@@ -4,9 +4,8 @@
 //!
 //! Memo hash-consing compares expressions by typed equality confirmed by
 //! equal canonical forms, and hashes their canonical forms
-//! (`stages::logical::memo::hash_consing`). It used to compare and hash
-//! their JSON text: the canonical form makes the same decisions without
-//! escaping strings or formatting floats.
+//! (`stages::logical::memo::hash_consing`), with no text written: no
+//! string escaping, no float formatting.
 //!
 //! # Equality policy
 //!
@@ -16,12 +15,11 @@
 //! canonical forms iff they serialize to the same event sequence. Floats are
 //! written as bit patterns, under a [`FloatBits`] policy:
 //!
-//! - [`FloatBits::SignedZeros`]: `0.0` and `-0.0` differ, as their JSON
-//!   texts (`0.0`, `-0.0`) did; every NaN is one bit pattern. Used for
-//!   hash-consing, always together with typed `==`, which already rejects
-//!   NaN (`NaN != NaN`), so "typed `==` and equal canonical forms" is
-//!   exactly "typed `==` and equal JSON": JSON wrote ±∞ and NaN as `null`,
-//!   and typed `==` tells ±∞ apart and never accepts a NaN.
+//! - [`FloatBits::SignedZeros`]: `0.0` and `-0.0` differ; every NaN is one
+//!   bit pattern. Used for hash-consing, always together with typed `==`,
+//!   which tells ±∞ apart and rejects every NaN (`NaN != NaN`): "typed `==`
+//!   and equal canonical forms" accepts no NaN and tells signed zeros
+//!   apart.
 //! - [`FloatBits::NumericEquality`]: `0.0` and `-0.0` are one value, every
 //!   NaN one bit pattern: a hash consistent with numeric `==`, for a
 //!   `Hash` impl next to a derived `PartialEq`.
@@ -103,8 +101,7 @@ thread_local! {
 }
 
 /// Whether `left` and `right` have one canonical form, floats under
-/// `floats` (module documentation); false when either fails to serialize,
-/// as unequal JSON was.
+/// `floats` (module documentation); false when either fails to serialize.
 pub fn same_canonical_form<T: Serialize + ?Sized>(left: &T, right: &T, floats: FloatBits) -> bool {
     BUFFERS.with(|buffers| {
         let Ok(mut buffers) = buffers.try_borrow_mut() else {

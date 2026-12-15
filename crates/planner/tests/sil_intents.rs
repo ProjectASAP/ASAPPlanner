@@ -208,7 +208,7 @@ async fn in_list_size_from_group_by() {
 }
 
 /// HAVING has no selectivity in the planner: `$Y` keeps the GROUP BY
-/// bound (decision D4).
+/// bound.
 #[tokio::test]
 async fn in_list_size_after_having_is_the_group_by_bound() {
     let lowered = lowered(&format!(
@@ -470,8 +470,8 @@ fn holds_placeholder(node: &asap_types::plan::physical_asap_dag::PhysicalASAPDAG
 }
 
 /// In every mode, a node holding a placeholder runs at query time within
-/// one evaluation (invariant I6), and the bind slots name exactly such
-/// nodes, together holding every placeholder of the slot (I8).
+/// one evaluation, and the bind slots name exactly such nodes, together
+/// holding every placeholder of the slot.
 #[tokio::test]
 async fn hole_filter_never_runs_at_ingestion_and_bind_slots_name_it() {
     for mode in [
@@ -1024,12 +1024,12 @@ fn round_query_of<'a>(
 }
 
 /// The exclusive choice of `query_id`'s lowered entry.
-fn exclusive_group_of(lowered: &LoweredIntents, query_id: &str) -> Option<String> {
+fn exclusive_choice_of(lowered: &LoweredIntents, query_id: &str) -> Option<String> {
     let entries: Vec<_> = lowered.workload.query_workload.entries().collect();
     match &entries[query_index(lowered, query_id)].recurrence {
         QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
-            exclusive_group, ..
-        }) => exclusive_group.clone(),
+            exclusive_choice, ..
+        }) => exclusive_choice.clone(),
         other => panic!("{other:?}"),
     }
 }
@@ -1046,7 +1046,7 @@ async fn a_choice_lowers_to_exclusive_alternatives() {
          q3: WITH RATE 0.5 SELECT {count: 0.5, sum: 0.5}(bytes) FROM auth WHERE host IN $Y REQUIRE EXACT;",
     )
     .await;
-    assert_eq!(exclusive_group_of(&lowered, "q1"), None);
+    assert_eq!(exclusive_choice_of(&lowered, "q1"), None);
     for (query_id, choice, fraction) in [
         ("q2#0", "q2", 0.25),
         ("q2#1", "q2", 0.75),
@@ -1054,7 +1054,7 @@ async fn a_choice_lowers_to_exclusive_alternatives() {
         ("q3#1", "q3", 0.25),
     ] {
         assert_eq!(
-            exclusive_group_of(&lowered, query_id).as_deref(),
+            exclusive_choice_of(&lowered, query_id).as_deref(),
             Some(choice)
         );
         assert!(
@@ -1084,8 +1084,8 @@ async fn structural_free_variables_are_cheaper_planned_jointly() {
              WHERE ts > $now - {INTERVAL '10 minutes': 0.5, INTERVAL '1 hour': 0.5} GROUP BY host REQUIRE EXACT;",
     ] {
         let lowered = lowered(queries).await;
-        assert_eq!(exclusive_group_of(&lowered, "q1#0").as_deref(), Some("q1"));
-        assert_eq!(exclusive_group_of(&lowered, "q1#1").as_deref(), Some("q1"));
+        assert_eq!(exclusive_choice_of(&lowered, "q1#0").as_deref(), Some("q1"));
+        assert_eq!(exclusive_choice_of(&lowered, "q1#1").as_deref(), Some("q1"));
         let data = data(20, 50, 10_000.0);
         let cost = |mode| {
             let data = data.clone();

@@ -138,27 +138,16 @@ pub struct PlanningRun {
 }
 
 /// Run the planning stages over the frontends' `roots` (query `i` is
-/// `roots[i]`, with workload entry `entries[i]`), Stage 3 under
-/// `group_latency_bounds` (`QueryWorkload::group_latency_bounds`). Only a
-/// Stage 0 or Pass 1 failure is an error; a failed selection is reported
-/// in the run.
+/// `roots[i]`, with workload entry `entries[i]`). Only a Stage 0 or Pass 1
+/// failure is an error; a failed selection is reported in the run.
 pub fn run_planning(
     roots: Vec<QueryRoot>,
     entries: &[QueryWorkloadEntry],
-    group_latency_bounds: &[GroupLatencyBound],
     data: &DataWorkload,
     models: PlanningModels<'_>,
     settings: PlanSearchSettings,
 ) -> Result<PlanningRun, PerComputationCandidateError> {
-    run_planning_until(
-        &roots,
-        entries,
-        group_latency_bounds,
-        data,
-        models,
-        settings,
-        RunUntil::Stage3,
-    )
+    run_planning_until(&roots, entries, data, models, settings, RunUntil::Stage3)
 }
 
 /// [`run_planning`], stopped after the stage `until`: the stages after it
@@ -166,27 +155,19 @@ pub fn run_planning(
 pub fn run_planning_until(
     roots: &[QueryRoot],
     entries: &[QueryWorkloadEntry],
-    group_latency_bounds: &[GroupLatencyBound],
     data: &DataWorkload,
     models: PlanningModels<'_>,
     settings: PlanSearchSettings,
     until: RunUntil,
 ) -> Result<PlanningRun, PerComputationCandidateError> {
-    run_stages(
-        roots,
-        entries,
-        group_latency_bounds,
-        0,
-        data,
-        models,
-        settings,
-        until,
-    )
+    run_stages(roots, entries, &[], 0, data, models, settings, until)
 }
 
-/// [`run_planning_until`] with the last `optional_query_count` queries
-/// optional (`QueryWorkload::optional_query_count`): Stage 3 answers only
-/// the others.
+/// [`run_planning_until`], Stage 3 under `group_latency_bounds`
+/// (`QueryWorkload::group_latency_bounds`) and with the last
+/// `optional_query_count` queries optional
+/// (`QueryWorkload::optional_query_count`): Stage 3 answers only the
+/// others. The workload pass (`e2e_plan`) reads both from the workload.
 #[allow(clippy::too_many_arguments)]
 fn run_stages(
     roots: &[QueryRoot],

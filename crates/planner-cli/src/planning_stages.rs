@@ -159,10 +159,7 @@ fn run_until(
     until: RunUntil,
 ) -> Result<PlanningStagesRun, PlanningStagesError> {
     let run =
-        // The CLI's stage runs plan without group latency bounds (only the
-        // facade's `e2e_plan`, `plan_installable` and intent planning read
-        // them).
-        run_planning_until(&roots, entries, &[], data, models, settings, until).map_err(|error| {
+        run_planning_until(&roots, entries, data, models, settings, until).map_err(|error| {
             match error {
                 PerComputationCandidateError::Structure(error) => {
                     PlanningStagesError::Validation(error.to_string())

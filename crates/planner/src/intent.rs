@@ -37,9 +37,11 @@ use crate::{
 /// refused ([`IntentError::BindingTooLarge`]).
 pub const MAX_PLACEHOLDERS_PER_BINDING: u64 = 10_000;
 
-/// The interval a lightcone query is planned with, in ms (about 46 days,
-/// the largest `u32`): it is never issued, so it adds almost no request
-/// cost, and it keeps a state's need decided by its readers.
+/// The longest interval a lightcone query is planned with, in ms
+/// (`u32::MAX`, about 49.7 days; `lightcone_entry` uses the largest
+/// multiple of the round interval below it): it is never issued, so it
+/// adds almost no request cost, and it keeps a state's need decided by
+/// its readers.
 pub const LIGHTCONE_INTERVAL_MS: u32 = u32::MAX;
 
 /// How much of the intent the planner sees at once (the "value of the
@@ -59,7 +61,8 @@ pub enum IntentPlanningMode {
     /// once with one optional lightcone query per IN-list reader, whose
     /// states the plan may read but which it does not answer (cost model
     /// 1); under cost model 3, planned with the lightcone queries and
-    /// without, the better plan kept.
+    /// without, the better plan kept (lower cost per second, else lower
+    /// mean latency).
     #[default]
     IntentFull,
 }
@@ -92,14 +95,14 @@ pub struct IntentPlan {
 
 /// One clock of an intent: every `round_interval_ms`, its queries on that
 /// interval in order (each query reading no variable with this `EVERY`, and
-/// every query below them). A data plane runs one round loop per clock.
+/// every query that depends on them). A data plane runs one round loop per clock.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IntentRound {
     pub intent_name: String,
     /// Time between rounds, ms.
     pub round_interval_ms: u64,
-    /// Rounds run at multiples of the interval plus this, ms; 0.
+    /// Offset of the rounds from multiples of the interval, in ms; always 0.
     pub round_phase_ms: u64,
     /// In the order a round runs them.
     pub queries: Vec<IntentRoundQuery>,
@@ -135,7 +138,7 @@ pub struct IntentRoundQuery {
     /// issues at most one alternative of a choice (the one the user asks).
     /// The plan was costed with this query requested at that chance (times
     /// its trigger rate and its upstreams' fraction), its choice's
-    /// alternatives exclusive (`RepeatedDemand::FixedIntervalAt::exclusive_group`).
+    /// alternatives exclusive (`RepeatedDemand::FixedIntervalAt::exclusive_choice`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclusive_choice: Option<ExclusiveChoice>,
 }
@@ -325,7 +328,7 @@ pub async fn lower_intents(
                 .copied()
                 .unwrap_or(query.trigger_rate);
             // Dependents of one upstream fire together, so the smallest
-            // upstream fraction bounds a query's (decision D7); an
+            // upstream fraction bounds a query's; an
             // alternative of a choice is asked at its probability of that.
             let choice_probability = query
                 .exclusive_choice
@@ -658,12 +661,12 @@ fn binder_column(
 
 /// A query every `interval_ms` at phase 0, known in advance, requested at
 /// `requested_fraction` of those times (`None`: all), one alternative of
-/// the exclusive choice `exclusive_group` when given.
+/// the exclusive choice `exclusive_choice` when given.
 fn repeating_entry(
     sql: String,
     interval_ms: u32,
     requested_fraction: Option<f64>,
-    exclusive_group: Option<String>,
+    exclusive_choice: Option<String>,
     requirements: QueryRequirements,
 ) -> RepeatingEntry {
     RepeatingEntry {
@@ -672,7 +675,7 @@ fn repeating_entry(
             interval: RepetitionInterval(interval_ms),
             evaluation_phase: TimestampMs(0),
             requested_fraction,
-            exclusive_group,
+            exclusive_choice,
         },
         requirements,
         predictability: Predictability::Predictable { known_at: None },
@@ -782,10 +785,10 @@ pub async fn plan_intents(
         }
         // Under cost model 1, one plan with the lightcone queries optional
         // (`QueryWorkload::optional_query_count`): the plan may read their
-        // states but answers none of them, so it is no dearer than the plan
+        // states but answers none of them, so it costs no more than the plan
         // without them or with all of them answered. Under cost model 3
-        // (no prices), the plans with the lightcone queries and without,
-        // the better kept. A plan with them that fails falls back to the
+        // (which takes no optional queries), the plans with the lightcone
+        // queries and without, the better kept. A plan with them that fails falls back to the
         // plan without them.
         IntentPlanningMode::IntentFull => {
             let without = without_lightcones(&lowered);
@@ -852,7 +855,7 @@ fn without_lightcones(lowered: &LoweredIntents) -> LoweredIntents {
 }
 
 /// Whether `with` (the plan with lightcone queries) is better than
-/// `without`: a lower cost per second, or under cost model 3 (no prices) a
+/// `without`: a lower cost per second, or under cost model 3 (no unit costs) a
 /// lower mean latency of the intent's queries (lightcone queries left out).
 fn better(
     with: &SelectedPlanReport,
@@ -939,8 +942,10 @@ fn concatenated(dags: Vec<PhysicalASAPDAG>) -> PhysicalASAPDAG {
         roots: Vec::new(),
         scalar_roots: Vec::new(),
     };
+    // The first node id past every DAG appended so far.
+    let mut offset = 0;
     for mut dag in dags {
-        let offset = out.nodes.iter().map(|n| n.id + 1).max().unwrap_or(0);
+        let next_offset = offset + dag.nodes.iter().map(|n| n.id + 1).max().unwrap_or(0);
         for node in &mut dag.nodes {
             node.id += offset;
             node.payload = node.payload.map_children(|&child| child + offset);
@@ -952,6 +957,7 @@ fn concatenated(dags: Vec<PhysicalASAPDAG>) -> PhysicalASAPDAG {
         out.nodes.extend(dag.nodes);
         out.edges.extend(dag.edges);
         out.roots.extend(dag.roots.iter().map(|root| root + offset));
+        offset = next_offset;
     }
     out
 }

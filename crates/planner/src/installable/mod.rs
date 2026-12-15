@@ -299,11 +299,10 @@ pub async fn plan_installable(
     let capabilities = executor_summaries_when_unrestricted(input.models.deployment_capabilities);
     // The plan answers the queries but the optional ones, which come last.
     let query_workload = &input.workload.query_workload;
-    let answered = query_workload
+    let entries: Vec<_> = query_workload
         .entries()
-        .count()
-        .saturating_sub(query_workload.optional_query_count);
-    let entries: Vec<_> = query_workload.entries().take(answered).collect();
+        .take(query_workload.answered_query_count())
+        .collect();
     let models = input.models.with_deployment_capabilities(&capabilities);
     let input = UserInput {
         workload: input.workload,

@@ -37,9 +37,8 @@ pub(super) fn same_expression(left: &Operator<MemoGroupId>, right: &Operator<Mem
 /// (`crate::canonical_form`, [`FloatBits::SignedZeros`]): numeric
 /// `PartialEq` alone conflates signed zeros. The canonical form is
 /// additional evidence, never a replacement for typed equality, which
-/// rejects every NaN. Together they decide exactly as typed equality
-/// confirmed by equal JSON texts did (`crate::canonical_form`'s policy),
-/// without writing JSON.
+/// rejects every NaN. Together they tell signed zeros apart and accept no
+/// NaN (`crate::canonical_form`'s policy).
 pub(super) fn same_value<T: PartialEq + serde::Serialize>(left: &T, right: &T) -> bool {
     left == right && same_canonical_form(left, right, FloatBits::SignedZeros)
 }

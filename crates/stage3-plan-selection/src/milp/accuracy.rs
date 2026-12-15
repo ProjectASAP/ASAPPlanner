@@ -550,7 +550,7 @@ impl AccuracyRules {
         // (`None` once one is unbounded).
         let mut failure_probability_of_query: Vec<(QueryId, FailureProbabilityBound, Option<f64>)> =
             Vec::new();
-        for (&(_, group), &(query, v)) in selectable.outputs().iter().zip(answering) {
+        for ((_, group, _), &(query, v)) in selectable.answered_outputs().zip(answering) {
             // Compose `v` and every execution below it, producers first.
             let mut pending: Vec<(usize, bool)> = vec![(v, false)];
             while let Some((c, producers_done)) = pending.pop() {
@@ -817,17 +817,12 @@ impl<'a> ErrorModel<'a> {
         shared: &SharedVariables,
     ) {
         let rules = self.rules;
-        for (&(QueryId(query), group), (query_id, executions)) in inputs
-            .selectable
-            .outputs()
-            .iter()
-            .zip(inputs.selectable.answering())
-        {
-            if shared.original_of_query[query] != *query_id {
+        for (query_id, group, executions) in inputs.selectable.answered_outputs() {
+            if shared.original_of_query[query_id.0] != query_id {
                 continue;
             }
             let Some(bound) = rules
-                .root_limits(*query_id, group)
+                .root_limits(query_id, group)
                 .and_then(|limits| limits.failure_probability_bound)
             else {
                 continue;
@@ -1150,29 +1145,26 @@ pub(super) fn accuracy_constraints(
         }
     }
     let memo = &inputs.physical.logical_candidates.memo;
-    let output_groups = inputs.selectable.outputs();
     let mut outputs_per_query = vec![0usize; memo.queries().len()];
-    for &(QueryId(query), _) in output_groups {
+    for (QueryId(query), _, _) in inputs.selectable.answered_outputs() {
         outputs_per_query[query] += 1;
     }
     // Per query with a bound and several outputs: the bound and, per
     // output, what its answering execution gives.
     let mut several_roots: BTreeMap<QueryId, (FailureProbabilityBound, Expression)> =
         BTreeMap::new();
-    for (&(QueryId(query), group), (query_id, executions)) in
-        output_groups.iter().zip(inputs.selectable.answering())
-    {
-        debug_assert_eq!(query, query_id.0, "answering is in output_groups order");
-        if shared.original_of_query[query] != *query_id {
+    for (query_id, group, executions) in inputs.selectable.answered_outputs() {
+        let query = query_id.0;
+        if shared.original_of_query[query] != query_id {
             continue;
         }
-        let Some(limits) = rules.root_limits(*query_id, group) else {
+        let Some(limits) = rules.root_limits(query_id, group) else {
             continue;
         };
         let outputs_of_query = outputs_per_query[query];
         let mut checked_per_execution: Vec<(Variable, ErrorTerm)> = Vec::new();
         for &v in executions {
-            let z = z[&(*query_id, v)];
+            let z = z[&(query_id, v)];
             for (m, &limit) in limits.tolerated_error_per_metric.iter().enumerate() {
                 constraints.extend(
                     model
@@ -1203,7 +1195,7 @@ pub(super) fn accuracy_constraints(
                 chosen_producers(&checked_per_execution, &mut constraints, problem)
             };
             let (_, total) = several_roots
-                .entry(*query_id)
+                .entry(query_id)
                 .or_insert_with(|| (bound, Expression::default()));
             *total += of_output;
         }
