@@ -1,8 +1,6 @@
 //! Block detection, and the optimum solved block by block against the
-//! same MILP solved whole: on small generated MILPs, and (ignored, run by
-//! hand) on MILPs the planner dumped for paper workloads.
-
-use std::time::Instant;
+//! same MILP solved whole, on small generated MILPs (planner-built MILPs:
+//! `integration-tests`, `stage3_block_solve`).
 
 use good_lp::{constraint, variable, Expression, ProblemVariables};
 
@@ -36,7 +34,8 @@ fn close(a: f64, b: f64, relative: f64) -> bool {
 #[test]
 fn columns_linked_through_rows_are_one_block() {
     // Rows 0 and 1 link columns 0, 2 and 4 (through column 2); row 2 links
-    // 1 and 3; no row reads column 5; row 3 reads no column.
+    // 1 and 3; no row reads column 5 and row 3 reads no column, so they are
+    // the last block.
     let milp = Milp {
         columns: (0..6).map(|j| binary(j as f64)).collect(),
         rows: vec![
@@ -48,20 +47,20 @@ fn columns_linked_through_rows_are_one_block() {
     };
     assert_eq!(
         independent_blocks(&milp),
-        MilpBlocks {
-            blocks: vec![
-                MilpBlock {
-                    columns: vec![0, 2, 4],
-                    rows: vec![0, 1],
-                },
-                MilpBlock {
-                    columns: vec![1, 3],
-                    rows: vec![2],
-                },
-            ],
-            loose_columns: vec![5],
-            rows_without_columns: vec![3],
-        }
+        vec![
+            MilpBlock {
+                columns: vec![0, 2, 4],
+                rows: vec![0, 1],
+            },
+            MilpBlock {
+                columns: vec![1, 3],
+                rows: vec![2],
+            },
+            MilpBlock {
+                columns: vec![5],
+                rows: vec![3],
+            },
+        ]
     );
 }
 
@@ -75,15 +74,13 @@ fn a_row_over_every_column_makes_one_block() {
             at_least(2.0, &[(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0)]),
         ],
     };
-    let blocks = independent_blocks(&milp);
     assert_eq!(
-        blocks.blocks,
+        independent_blocks(&milp),
         vec![MilpBlock {
             columns: vec![0, 1, 2, 3],
             rows: vec![0, 1, 2],
         }]
     );
-    assert!(blocks.loose_columns.is_empty());
 }
 
 #[test]
@@ -202,7 +199,8 @@ fn solving_block_by_block_finds_the_whole_models_optimum() {
     for seed in 1..=5 {
         let milp = covering_milp(seed, 6, false);
         let blocks = independent_blocks(&milp);
-        assert_eq!(blocks.blocks.len(), 6, "seed {seed}");
+        // Six blocks, and the continuous column no row reads.
+        assert_eq!(blocks.len(), 7, "seed {seed}");
         let whole = solve_whole(&milp, HighsSettings::default()).unwrap();
         for threads in [1, MOST_BLOCK_SOLVER_THREADS] {
             let split = solve_by_blocks(&milp, &blocks, HighsSettings::default(), threads).unwrap();
@@ -213,7 +211,7 @@ fn solving_block_by_block_finds_the_whole_models_optimum() {
                 whole.objective
             );
             assert_eq!(
-                split.columns, whole.columns,
+                split.column_values, whole.column_values,
                 "seed {seed}, {threads} threads"
             );
         }
@@ -224,11 +222,12 @@ fn solving_block_by_block_finds_the_whole_models_optimum() {
 fn linked_blocks_are_solved_as_one() {
     let milp = covering_milp(7, 4, true);
     let blocks = independent_blocks(&milp);
-    assert_eq!(blocks.blocks.len(), 1);
+    // One block, and the continuous column no row reads.
+    assert_eq!(blocks.len(), 2);
     let whole = solve_whole(&milp, HighsSettings::default()).unwrap();
     let split = solve_by_blocks(&milp, &blocks, HighsSettings::default(), 2).unwrap();
     assert!(close(split.objective, whole.objective, 1e-9));
-    assert_eq!(split.columns, whole.columns);
+    assert_eq!(split.column_values, whole.column_values);
 }
 
 #[test]
@@ -267,10 +266,31 @@ fn a_loose_column_takes_its_cheapest_bound() {
         rows: vec![at_least(1.0, &[(0, 1.0)])],
     };
     let blocks = independent_blocks(&milp);
-    assert_eq!(blocks.loose_columns, vec![1, 2]);
+    assert_eq!(blocks.last().unwrap().columns, vec![1, 2]);
     let split = solve_by_blocks(&milp, &blocks, HighsSettings::default(), 1).unwrap();
-    assert_eq!(split.columns, vec![1.0, 3.0, 0.0]);
+    assert_eq!(split.column_values[..2], [1.0, 3.0]);
     assert!(close(split.objective, 1.0 - 6.0, 1e-12));
+}
+
+#[test]
+fn a_loose_integer_column_takes_its_cheapest_integer() {
+    // Integer columns no row reads: cost 1 over [0.5, 3] takes 1, cost -1
+    // over [0, 2.5] takes 2.
+    let integer = |cost: f64, lower: f64, upper: f64| MilpColumn {
+        cost,
+        lower,
+        upper,
+        integer: true,
+    };
+    let milp = Milp {
+        columns: vec![integer(1.0, 0.5, 3.0), integer(-1.0, 0.0, 2.5)],
+        rows: vec![],
+    };
+    let blocks = independent_blocks(&milp);
+    let split = solve_by_blocks(&milp, &blocks, HighsSettings::default(), 1).unwrap();
+    assert_eq!(split.column_values, vec![1.0, 2.0]);
+    assert!(close(split.objective, 1.0 - 2.0, 1e-12));
+    assert_eq!(split, solve_whole(&milp, HighsSettings::default()).unwrap());
 }
 
 #[test]
@@ -300,140 +320,40 @@ fn a_row_without_columns_holds_only_when_its_bounds_contain_zero() {
 }
 
 #[test]
+fn rows_without_columns_join_a_block_with_columns() {
+    // Without a loose column, the row that reads no column joins block 0,
+    // so HiGHS checks it.
+    let milp_of = |rows: Vec<MilpRow>| Milp {
+        columns: vec![binary(1.0), binary(2.0)],
+        rows: [vec![at_least(1.0, &[(0, 1.0), (1, 1.0)])], rows].concat(),
+    };
+    let milp = milp_of(vec![at_least(-1.0, &[])]);
+    let blocks = independent_blocks(&milp);
+    assert_eq!(
+        blocks,
+        vec![MilpBlock {
+            columns: vec![0, 1],
+            rows: vec![0, 1],
+        }]
+    );
+    assert!(solve_by_blocks(&milp, &blocks, HighsSettings::default(), 1).is_ok());
+    let milp = milp_of(vec![at_least(1.0, &[])]);
+    let blocks = independent_blocks(&milp);
+    assert_eq!(
+        solve_by_blocks(&milp, &blocks, HighsSettings::default(), 1),
+        Err(MilpSolveError::Status(HighsModelStatus::Infeasible))
+    );
+}
+
+#[test]
 fn an_empty_milp_is_solved_with_objective_zero() {
     let milp = Milp::default();
     let blocks = independent_blocks(&milp);
     assert_eq!(
         solve_by_blocks(&milp, &blocks, HighsSettings::default(), 4),
         Ok(SolvedMilp {
-            columns: vec![],
+            column_values: vec![],
             objective: 0.0,
         })
     );
-}
-
-/// The MILP of an MPS file, read by HiGHS.
-fn milp_of_mps(path: &std::path::Path) -> Milp {
-    use highs_sys::*;
-    use std::ffi::CString;
-    let path = CString::new(path.to_str().unwrap()).unwrap();
-    unsafe {
-        let highs = Highs_create();
-        Highs_setBoolOptionValue(highs, c"output_flag".as_ptr(), 0);
-        assert_eq!(Highs_readModel(highs, path.as_ptr()), 0, "read {path:?}");
-        let (n, m, nz) = (
-            Highs_getNumCol(highs) as usize,
-            Highs_getNumRow(highs) as usize,
-            Highs_getNumNz(highs) as usize,
-        );
-        let (mut num_col, mut num_row, mut num_nz, mut sense) = (0, 0, 0, 0);
-        let mut offset = 0.0;
-        let (mut cost, mut col_lower, mut col_upper) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-        let (mut row_lower, mut row_upper) = (vec![0.0; m], vec![0.0; m]);
-        let (mut start, mut index, mut value) = (vec![0; n + 1], vec![0; nz], vec![0.0; nz]);
-        let mut integrality = vec![0; n];
-        // Column-wise matrix (a_format 1).
-        Highs_getLp(
-            highs,
-            1,
-            &mut num_col,
-            &mut num_row,
-            &mut num_nz,
-            &mut sense,
-            &mut offset,
-            cost.as_mut_ptr(),
-            col_lower.as_mut_ptr(),
-            col_upper.as_mut_ptr(),
-            row_lower.as_mut_ptr(),
-            row_upper.as_mut_ptr(),
-            start.as_mut_ptr(),
-            index.as_mut_ptr(),
-            value.as_mut_ptr(),
-            integrality.as_mut_ptr(),
-        );
-        Highs_destroy(highs);
-        assert_eq!(offset, 0.0);
-        start[n] = nz as HighsInt;
-        let mut rows: Vec<MilpRow> = (0..m)
-            .map(|row| MilpRow {
-                lower: row_lower[row],
-                upper: row_upper[row],
-                entries: Vec::new(),
-            })
-            .collect();
-        for column in 0..n {
-            for k in start[column] as usize..start[column + 1] as usize {
-                rows[index[k] as usize].entries.push((column, value[k]));
-            }
-        }
-        Milp {
-            columns: (0..n)
-                .map(|column| MilpColumn {
-                    cost: cost[column],
-                    lower: col_lower[column],
-                    upper: col_upper[column],
-                    integer: integrality[column] == 1,
-                })
-                .collect(),
-            rows,
-        }
-    }
-}
-
-/// The MILPs the planner built for paper workloads (dumped as MPS by a
-/// diagnostic build, `ASAP_STAGE3_MPS_DIR` holding `n100.mps`, `m8u.mps`,
-/// `b100.mps`): solved block by block, the optimum equals the whole
-/// model's to 1e-9 (relative). Slow (about a minute per model solved
-/// whole); run with
-/// `ASAP_STAGE3_MPS_DIR=<dir> cargo test --release -p asap-stage3-plan-selection --lib dumped -- --ignored --nocapture`.
-#[test]
-#[ignore = "needs ASAP_STAGE3_MPS_DIR and minutes of HiGHS time"]
-fn dumped_planner_milps_have_the_whole_models_optimum() {
-    let directory = std::path::PathBuf::from(
-        std::env::var("ASAP_STAGE3_MPS_DIR").expect("ASAP_STAGE3_MPS_DIR"),
-    );
-    for (name, blocks_with_rows_over_one_column) in
-        [("n100.mps", 3), ("m8u.mps", 3), ("b100.mps", 16)]
-    {
-        let milp = milp_of_mps(&directory.join(name));
-        let started = Instant::now();
-        let blocks = independent_blocks(&milp);
-        let split_ms = started.elapsed().as_millis();
-        assert_eq!(
-            blocks
-                .blocks
-                .iter()
-                .filter(|block| block.columns.len() > 1)
-                .count(),
-            blocks_with_rows_over_one_column,
-            "{name}"
-        );
-        let started = Instant::now();
-        let split = solve_by_blocks(
-            &milp,
-            &blocks,
-            HighsSettings::default(),
-            MOST_BLOCK_SOLVER_THREADS,
-        )
-        .unwrap();
-        let split_solve_ms = started.elapsed().as_millis();
-        let started = Instant::now();
-        let whole = solve_whole(&milp, HighsSettings::default()).unwrap();
-        let whole_solve_ms = started.elapsed().as_millis();
-        eprintln!(
-            "{name}: {} columns, {} rows, {} blocks ({split_ms} ms to find); \
-             whole {} in {whole_solve_ms} ms, by blocks {} in {split_solve_ms} ms",
-            milp.columns.len(),
-            milp.rows.len(),
-            blocks.blocks.len(),
-            whole.objective,
-            split.objective,
-        );
-        assert!(
-            close(split.objective, whole.objective, 1e-9),
-            "{name}: {} vs {}",
-            split.objective,
-            whole.objective
-        );
-    }
 }

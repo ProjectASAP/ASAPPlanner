@@ -46,40 +46,22 @@ pub(crate) fn dead_candidate_set(
 /// Elimination goes in rounds, each judging against the candidates dead
 /// before it. The first round checks every candidate; a later one checks
 /// only the candidates an edge links to one that died in the round before
-/// (a candidate with no such edge is judged against the same dead set as
-/// before, so it stays alive). The rounds, and so the reasons, are those
-/// of rescanning every candidate each round.
+/// (a candidate with no such edge has the same dead producers and
+/// consumers as when it was last judged alive, so it stays alive). The
+/// rounds, and so the reasons, are those of rescanning every candidate
+/// each round.
 fn dead_candidates(
     memo: &Memo,
     graph: &EdgeGraph<'_>,
 ) -> BTreeMap<CandidateForMemoGroupId, Option<usize>> {
     let outputs = memo.root_groups();
-    let mut to_check: BTreeSet<CandidateForMemoGroupId> = memo
-        .groups()
-        .iter()
-        .enumerate()
-        .flat_map(|(group, memo_group)| {
-            (0..memo_group.candidates.len()).map(move |index_in_group| CandidateForMemoGroupId {
-                group: MemoGroupId(group as u32),
-                index_in_group,
-            })
-        })
-        .collect();
+    let mut to_check: BTreeSet<CandidateForMemoGroupId> = every_candidate(memo).collect();
     let mut dead: BTreeMap<CandidateForMemoGroupId, Option<usize>> = BTreeMap::new();
     while !to_check.is_empty() {
         let newly_dead: Vec<(CandidateForMemoGroupId, Option<usize>)> = to_check
             .iter()
-            .copied()
-            .filter_map(|candidate| {
-                if let Some(input) = graph.cut_off_input(memo, candidate, &dead) {
-                    Some((candidate, Some(input)))
-                } else if !outputs.contains(&candidate.group)
-                    && !graph.has_live_consumer(candidate, &dead)
-                {
-                    Some((candidate, None))
-                } else {
-                    None
-                }
+            .filter_map(|&candidate| {
+                why_dead(memo, graph, &outputs, candidate, &dead).map(|why| (candidate, why))
             })
             .collect();
         dead.extend(newly_dead.iter().copied());
@@ -93,9 +75,41 @@ fn dead_candidates(
     assert_eq!(
         dead,
         dead_candidates_by_rescanning(memo, graph),
-        "the rounds of rescanning every candidate"
+        "eliminating by frontier differs from rescanning every candidate"
     );
     dead
+}
+
+/// Every candidate of `memo`, in candidate order.
+fn every_candidate(memo: &Memo) -> impl Iterator<Item = CandidateForMemoGroupId> + '_ {
+    memo.groups()
+        .iter()
+        .enumerate()
+        .flat_map(|(group, memo_group)| {
+            (0..memo_group.candidates.len()).map(move |index_in_group| CandidateForMemoGroupId {
+                group: MemoGroupId(group as u32),
+                index_in_group,
+            })
+        })
+}
+
+/// Why `candidate` is dead against `dead`: cut off from an input
+/// (`Some(Some(input))`), or not in a query output group (`outputs`) and
+/// without a live consumer (`Some(None)`); `None` when it is alive.
+fn why_dead(
+    memo: &Memo,
+    graph: &EdgeGraph<'_>,
+    outputs: &BTreeSet<MemoGroupId>,
+    candidate: CandidateForMemoGroupId,
+    dead: &BTreeMap<CandidateForMemoGroupId, Option<usize>>,
+) -> Option<Option<usize>> {
+    if let Some(input) = graph.cut_off_input(memo, candidate, dead) {
+        Some(Some(input))
+    } else if !outputs.contains(&candidate.group) && !graph.has_live_consumer(candidate, dead) {
+        Some(None)
+    } else {
+        None
+    }
 }
 
 /// [`dead_candidates`] rescanning every candidate each round: the
@@ -107,33 +121,12 @@ fn dead_candidates_by_rescanning(
     graph: &EdgeGraph<'_>,
 ) -> BTreeMap<CandidateForMemoGroupId, Option<usize>> {
     let outputs = memo.root_groups();
-    let all: Vec<CandidateForMemoGroupId> = memo
-        .groups()
-        .iter()
-        .enumerate()
-        .flat_map(|(group, memo_group)| {
-            (0..memo_group.candidates.len()).map(move |index_in_group| CandidateForMemoGroupId {
-                group: MemoGroupId(group as u32),
-                index_in_group,
-            })
-        })
-        .collect();
     let mut dead: BTreeMap<CandidateForMemoGroupId, Option<usize>> = BTreeMap::new();
     loop {
-        let newly_dead: Vec<(CandidateForMemoGroupId, Option<usize>)> = all
-            .iter()
-            .copied()
+        let newly_dead: Vec<(CandidateForMemoGroupId, Option<usize>)> = every_candidate(memo)
             .filter(|candidate| !dead.contains_key(candidate))
             .filter_map(|candidate| {
-                if let Some(input) = graph.cut_off_input(memo, candidate, &dead) {
-                    Some((candidate, Some(input)))
-                } else if !outputs.contains(&candidate.group)
-                    && !graph.has_live_consumer(candidate, &dead)
-                {
-                    Some((candidate, None))
-                } else {
-                    None
-                }
+                why_dead(memo, graph, &outputs, candidate, &dead).map(|why| (candidate, why))
             })
             .collect();
         if newly_dead.is_empty() {

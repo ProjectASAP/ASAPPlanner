@@ -49,7 +49,9 @@ use independent_blocks::{
 pub(crate) mod cluster;
 mod independent_blocks;
 #[cfg(feature = "test-support")]
-pub use independent_blocks::with_selection_milp_solved_whole;
+pub use independent_blocks::{
+    last_selection_milp_blocks_over_one_column, with_selection_milp_solved_whole,
+};
 
 /// What the MILP is built over.
 #[derive(Clone, Copy)]
@@ -490,9 +492,8 @@ pub(super) fn column_of(problem: &ProblemVariables) -> HashMap<Variable, usize> 
         .collect()
 }
 
-/// The column values of a solved MILP of `variable_count` variables: all 0
-/// for an empty model (no constraint: no query reads an operator, as with
-/// literal-only scalar roots, so nothing is selected), and the solution of
+/// The column values of a solved MILP (or block) of `variable_count`
+/// variables: all 0 for an empty model (no column), and the solution of
 /// a feasible plan at an optimum or at a node limit; otherwise HiGHS's
 /// status, for the caller's error.
 pub(super) fn solution_columns(
@@ -605,7 +606,8 @@ pub(crate) struct SolvedSelection {
     /// its independent blocks on parallel threads
     /// ([`independent_blocks::solve_by_blocks`]).
     pub(crate) solve_ms: u64,
-    /// How many times HiGHS solved the MILP: 1, or 2 when the selection at
+    /// How many times the MILP was solved (each solve covers every block):
+    /// 1, or 2 when the selection at
     /// HiGHS's default tolerances missed an accuracy target when checked
     /// exactly and the MILP was solved again at
     /// [`LEAST_HIGHS_FEASIBILITY_TOLERANCE`].
@@ -853,7 +855,7 @@ pub(crate) fn solve_selection_reporting_lp_bound(
         let columns: Vec<f64> = match solved {
             Ok(solved) => {
                 optimum_per_second = solved.objective / scale;
-                solved.columns
+                solved.column_values
             }
             // At LEAST_HIGHS_FEASIBILITY_TOLERANCE no plan meets every
             // target at the tighter tolerance; the first selection missed
