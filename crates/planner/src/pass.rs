@@ -42,26 +42,12 @@ impl<'a> OptimizationInput<'a> {
         self.workload
             .validate()
             .map_err(OptimizationInputError::Workload)?;
-        let operator_roots = self
-            .workload
-            .operator_indices()
-            .iter()
-            .zip(self.workload.exprs())
-            .map(|(&index, root)| (index, root.reads_holes()));
-        let scalar_roots = self.workload.scalar_roots().iter().map(|(index, expr)| {
-            let holes = expr
-                .operator_refs()
-                .into_iter()
-                .flat_map(|node| node.reads_holes())
-                .collect();
-            (*index, holes)
-        });
-        for (query_index, holes) in operator_roots.chain(scalar_roots) {
-            if let Some(hole) = holes.into_iter().next() {
-                return Err(OptimizationInputError::HoleInQuery { query_index, hole });
+        match self.workload.first_hole_read() {
+            Some((query_index, hole)) => {
+                Err(OptimizationInputError::HoleInQuery { query_index, hole })
             }
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 

@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use crate::ir::{OperatorNode, QueryRoot, ScalarExpr};
+use crate::ir::{HoleId, OperatorNode, QueryRoot, ScalarExpr};
 use crate::workload::{DataWorkload, HoleSource, PlanningWorkload, QueryWorkload, WorkloadError};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -79,24 +79,12 @@ impl ParsedWorkload {
         self.workload.data_workload.as_ref()
     }
 
-    pub fn exprs(&self) -> &[Rc<OperatorNode>] {
-        &self.exprs
-    }
-
     pub fn len(&self) -> usize {
         self.exprs.len() + self.scalars.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    pub fn operator_indices(&self) -> &[usize] {
-        &self.operator_indices
-    }
-
-    pub fn scalar_roots(&self) -> &[(usize, ScalarExpr)] {
-        &self.scalars
     }
 
     /// The retained workload's own validation — entry legality and data-workload
@@ -107,11 +95,37 @@ impl ParsedWorkload {
         self.validate_holes()
     }
 
-    /// Checks the holes the queries read against the hole table: each read
-    /// hole is declared, each declared hole is read, and a hole an upstream
-    /// query binds is read only after that query.
-    fn validate_holes(&self) -> Result<(), WorkloadError> {
-        let table = &self.workload.query_workload.holes;
+    /// The roots, in entry order, each operator root replaced by `f` of it.
+    pub fn roots_mapped<E>(
+        &self,
+        mut f: impl FnMut(&Rc<OperatorNode>) -> Result<Rc<OperatorNode>, E>,
+    ) -> Result<Vec<QueryRoot>, E> {
+        let mut roots: Vec<(usize, QueryRoot)> = self
+            .operator_indices
+            .iter()
+            .zip(&self.exprs)
+            .map(|(&index, node)| Ok((index, QueryRoot::Operator(f(node)?))))
+            .collect::<Result<_, E>>()?;
+        roots.extend(
+            self.scalars
+                .iter()
+                .map(|(index, expr)| (*index, QueryRoot::Scalar(expr.clone()))),
+        );
+        roots.sort_by_key(|(index, _)| *index);
+        Ok(roots.into_iter().map(|(_, root)| root).collect())
+    }
+
+    /// The first query that reads a hole (operator roots first, then scalar
+    /// roots), and the hole:
+    /// the planner plans only queries whose values are all known.
+    pub fn first_hole_read(&self) -> Option<(usize, HoleId)> {
+        self.holes_read()
+            .find_map(|(index, holes)| holes.into_iter().next().map(|hole| (index, hole)))
+    }
+
+    /// Each query's entry index and the holes its root reads, operator
+    /// roots first, then scalar roots.
+    fn holes_read(&self) -> impl Iterator<Item = (usize, BTreeSet<HoleId>)> + '_ {
         let operator_roots = self
             .operator_indices
             .iter()
@@ -125,8 +139,16 @@ impl ParsedWorkload {
                 .collect();
             (*index, holes)
         });
+        operator_roots.chain(scalar_roots)
+    }
+
+    /// Checks the holes the queries read against the hole table: each read
+    /// hole is declared, each declared hole is read, and a hole an upstream
+    /// query binds is read only after that query.
+    fn validate_holes(&self) -> Result<(), WorkloadError> {
+        let table = &self.workload.query_workload.holes;
         let mut read = BTreeSet::new();
-        for (query_index, holes) in operator_roots.chain(scalar_roots) {
+        for (query_index, holes) in self.holes_read() {
             for id in holes {
                 let hole = table.iter().find(|hole| hole.id == id).ok_or_else(|| {
                     WorkloadError::UndeclaredHole {

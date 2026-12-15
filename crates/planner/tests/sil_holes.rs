@@ -236,13 +236,18 @@ fn memo(lowered: &IntentsWithHoles) -> Memo {
         .iter()
         .map(|q| QueryRoot::Operator(q.root.clone()))
         .collect();
-    let mut holes: Vec<Hole> = Vec::new();
-    for hole in lowered.queries.iter().flat_map(|q| &q.holes) {
-        if !holes.iter().any(|h| h.id == hole.id) {
-            holes.push(hole.clone());
-        }
-    }
-    memo_of(roots, &holes)
+    memo_of(roots, &lowered.holes)
+}
+
+/// The declarations of the holes `query` reads, in table order.
+fn holes_of(lowered: &IntentsWithHoles, query: &QueryWithHoles) -> Vec<Hole> {
+    let read = query.root.reads_holes();
+    lowered
+        .holes
+        .iter()
+        .filter(|hole| read.contains(&hole.id))
+        .cloned()
+        .collect()
 }
 
 fn memo_of(roots: Vec<QueryRoot>, holes: &[Hole]) -> Memo {
@@ -439,7 +444,7 @@ async fn an_in_list_hole_lowers_to_a_semi_join() {
         "an IN-list is left beside the join"
     );
     assert_eq!(
-        q2.holes,
+        holes_of(&p, q2),
         vec![Hole {
             id: id("triage.Y"),
             domain: HoleDomain::Relation {
@@ -453,7 +458,7 @@ async fn an_in_list_hole_lowers_to_a_semi_join() {
             },
         }]
     );
-    assert!(query(&p, "q1").holes.is_empty());
+    assert!(holes_of(&p, query(&p, "q1")).is_empty());
 }
 
 /// Whether `json` holds a placeholder of M1's `placeholders()`:
@@ -583,7 +588,7 @@ async fn comparison_holes_lower_to_one_row_semi_joins() {
             "{reader}: {pred:?}"
         );
         assert_eq!(
-            q2.holes[0].domain,
+            holes_of(&p, q2)[0].domain,
             HoleDomain::Relation {
                 schema: Schema::new(vec![Field::plain(column_name, data_type, false)]),
                 max_rows: 1,
@@ -642,7 +647,10 @@ async fn one_variable_read_twice_is_one_hole_relation() {
     let q2 = query(&p, "q2");
     assert_eq!(joins_over(&q2.root, "triage.Y").len(), 2);
     assert_eq!(
-        q2.holes.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+        holes_of(&p, q2)
+            .iter()
+            .map(|h| h.id.clone())
+            .collect::<Vec<_>>(),
         vec![id("triage.Y")]
     );
 }
@@ -712,7 +720,7 @@ async fn a_window_choice_lowers_to_a_time_range_hole() {
     assert!(holes[0].0.ends_with("/TimeRange/range"), "{holes:?}");
     assert_eq!(holes[0].1, id("q5.c0"));
     assert_eq!(
-        q5.holes,
+        holes_of(&p, q5),
         vec![choice(
             "q5.c0",
             vec![
@@ -737,7 +745,7 @@ async fn a_quantile_level_choice_lowers_to_a_q_hole() {
     assert_eq!(holes.len(), 1, "{holes:?}");
     assert!(is_measure_field(&holes[0].0, "q"), "{holes:?}");
     assert_eq!(
-        q6.holes,
+        holes_of(&p, q6),
         vec![choice(
             "q6.c0",
             vec![
@@ -761,7 +769,7 @@ async fn a_limit_choice_lowers_to_a_top_k_hole() {
     assert_eq!(holes.len(), 1, "{holes:?}");
     assert!(is_measure_field(&holes[0].0, "k"), "{holes:?}");
     assert_eq!(
-        q7.holes,
+        holes_of(&p, q7),
         vec![choice(
             "q7.c0",
             vec![
@@ -787,7 +795,7 @@ async fn a_choice_written_twice_is_one_hole() {
     assert!(holes
         .iter()
         .all(|(pointer, hole)| is_measure_field(pointer, "q") && *hole == id("q8.c0")));
-    assert_eq!(q8.holes.len(), 1);
+    assert_eq!(holes_of(&p, q8).len(), 1);
 }
 
 /// T22 (A2). An aggregate-function choice and a group-key choice change the
@@ -834,12 +842,7 @@ async fn variables_are_scoped_by_intent() {
         one("b").replace("q1 ", "q3 ").replace("q2:", "q4:")
     );
     let (_, p) = both(&text).await;
-    let declared: BTreeSet<HoleId> = p
-        .queries
-        .iter()
-        .flat_map(|q| &q.holes)
-        .map(|h| h.id.clone())
-        .collect();
+    let declared: BTreeSet<HoleId> = p.holes.iter().map(|h| h.id.clone()).collect();
     assert_eq!(declared, ids(&["a.Y", "b.Y"]));
     assert_eq!(groups_of_kind(&memo(&p), "HoleRelation").len(), 2);
 }
@@ -871,7 +874,7 @@ async fn an_upstream_position_is_the_binder_column() {
             .output_position;
         assert_eq!(dependency, position);
         assert_eq!(
-            query(&p, reader).holes[0].bound_by,
+            holes_of(&p, query(&p, reader))[0].bound_by,
             HoleSource::Upstream {
                 query_index: 0,
                 output_positions: vec![position],
@@ -1449,7 +1452,7 @@ async fn an_unbound_variable_is_a_row_hole_the_asker_binds() {
         "{pred:?}"
     );
     assert_eq!(
-        q2.holes,
+        holes_of(&p, q2),
         vec![Hole {
             id: id("a.H"),
             domain: HoleDomain::Relation {
@@ -1507,9 +1510,8 @@ async fn an_asker_variable_takes_the_type_of_its_own_comparison() {
     )
     .await;
     let q2 = query(&p, "q2");
-    let asker = q2
-        .holes
-        .iter()
+    let asker = holes_of(&p, q2)
+        .into_iter()
         .find(|hole| hole.id == id("a.H"))
         .expect("the asker's hole");
     assert_eq!(

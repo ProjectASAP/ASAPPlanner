@@ -138,7 +138,7 @@ pub struct HoleRead {
 }
 
 /// The holes of `holes` that `state` absorbs for every value of their
-/// domains (rules R2 to R5), so that the cut keeps nothing that depends on
+/// domains (rules R2 to R6), so that the cut keeps nothing that depends on
 /// them: the capability check. A hole is absorbed when
 /// - a row hole (`KeyValue`, `Subpopulation`) is on partition columns of
 ///   `state` (R4: the readout selects the bound partitions; when the hole's
@@ -157,8 +157,12 @@ pub struct HoleRead {
 ///   by an item column (the heap holds the top keys of the whole state, not
 ///   of a subset);
 /// - an existence hole is read by an exact membership readout (a set), not
-///   a Bloom filter, whose false positives are not matched to a target;
+///   a Bloom filter, whose false positives are not matched to a target, or
+///   by a sample, which serves any row hole;
 /// - a window range falls on a state that merges in time (R5).
+///
+/// `group_columns` are the key columns of the group the state serves (its
+/// GROUP BY); one state may serve groups with different keys.
 ///
 /// With `accuracy_metric` set, the absorbing readout must bound that metric
 /// too: KLL's rank serves a threshold under an absolute or rank target, its

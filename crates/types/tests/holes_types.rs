@@ -272,7 +272,8 @@ fn an_upstream_must_precede_its_reader() {
 
 /// T8. Each hole a query reads is declared once in the table, and each
 /// declared hole is read (I6): a second declaration of one id, a hole no
-/// declaration names, and a declaration no query reads are refused.
+/// declaration names (by an operator or a scalar root), and a declaration
+/// no query reads are refused; two readers of one declared hole are valid.
 #[test]
 fn each_hole_is_declared_once_and_read() {
     let twice = workload(&[y(3), y(10)]);
@@ -289,6 +290,38 @@ fn each_hole_is_declared_once_and_read() {
             query_index: 1
         })
     );
+    let scalar_reader = QueryRoot::Scalar(ScalarExpr::ScalarSubquery(
+        match reads("auth", "triage.Y") {
+            QueryRoot::Operator(node) => node,
+            QueryRoot::Scalar(_) => unreachable!(),
+        },
+    ));
+    assert_eq!(
+        parsed(&[], vec![QueryRoot::Operator(scan("flows")), scalar_reader]).validate(),
+        Err(WorkloadError::UndeclaredHole {
+            hole: "triage.Y".into(),
+            query_index: 1
+        })
+    );
+    let two_readers = ParsedWorkload::from_roots(
+        serde_json::from_value(json!({
+            "query_workload": {
+                "language": {"sql": "datafusion_sql"},
+                "query_batch": null,
+                "repeating_queries": [entry_json(BINDER), entry_json(READER), entry_json(READER)],
+                "holes": [y(3)],
+            },
+            "data_workload": null,
+        }))
+        .unwrap(),
+        vec![
+            QueryRoot::Operator(scan("flows")),
+            reads("auth", "triage.Y"),
+            reads("flows", "triage.Y"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(two_readers.validate(), Ok(()));
     let unread = Hole {
         id: HoleId::new("triage.Z"),
         ..y(3)

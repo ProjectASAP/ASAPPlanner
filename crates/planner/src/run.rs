@@ -311,26 +311,10 @@ impl OptimizationPass for Stage1ToStage3Pass {
         // series `{"__name__":"requests_total","instance":"a","job":"j1"}`
         // one identity. Table rows have no such identity.
         let series_identity = workload.query_workload().language.reads_time_series();
-        let mut roots: Vec<(usize, QueryRoot)> = workload
-            .operator_indices()
-            .iter()
-            .zip(workload.exprs())
-            .map(|(&index, node)| {
-                let node = match series_identity {
-                    true => promql_root(node, with_promql_series_identity(node))?,
-                    false => Rc::clone(node),
-                };
-                Ok((index, QueryRoot::Operator(node)))
-            })
-            .collect::<Result<_, OptimizeError>>()?;
-        roots.extend(
-            workload
-                .scalar_roots()
-                .iter()
-                .map(|(index, expr)| (*index, QueryRoot::Scalar(expr.clone()))),
-        );
-        roots.sort_by_key(|(index, _)| *index);
-        let roots: Vec<QueryRoot> = roots.into_iter().map(|(_, root)| root).collect();
+        let roots = workload.roots_mapped(|node| match series_identity {
+            true => promql_root(node, with_promql_series_identity(node)),
+            false => Ok(Rc::clone(node)),
+        })?;
         let entries: Vec<_> = workload.query_workload().entries().collect();
         let data = workload.data_workload().cloned().unwrap_or_default();
         let run = run_stages(

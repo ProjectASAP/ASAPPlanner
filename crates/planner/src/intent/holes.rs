@@ -38,8 +38,13 @@ use crate::SqlCatalog;
 #[derive(Debug, Clone)]
 pub struct IntentsWithHoles {
     /// One per written query that lowers, in round order: a query with a
-    /// weighted choice is one query (`q5`), not one per alternative.
+    /// weighted choice is one query (`q5`), not one per alternative. The
+    /// workload these queries form has its entries in this order, which an
+    /// upstream hole's `query_index` refers to.
     pub queries: Vec<QueryWithHoles>,
+    /// The holes the queries read, each declared once: the workload's hole
+    /// table.
+    pub holes: Vec<Hole>,
     /// The written queries the lowering with holes does not support, with
     /// the reason: `(query_id, reason)`. Example: a hole under `OR`, or a
     /// choice whose alternatives differ outside a slot position.
@@ -51,9 +56,6 @@ pub struct IntentsWithHoles {
 pub struct QueryWithHoles {
     pub query_id: String,
     pub root: Rc<OperatorNode>,
-    /// Every hole `root` reads, each once. An upstream's `query_index` is
-    /// its binder's position in [`IntentsWithHoles::queries`].
-    pub holes: Vec<Hole>,
 }
 
 /// Lower `intents` with their holes in the IR, reading each query's text
@@ -83,6 +85,7 @@ pub async fn lower_intents_with_holes(
     let mut lowering = Lowering {
         result: IntentsWithHoles {
             queries: Vec::new(),
+            holes: Vec::new(),
             unsupported: Vec::new(),
         },
         roots: BTreeMap::new(),
@@ -118,7 +121,24 @@ pub async fn lower_intents_with_holes(
                 roots.push((root, round_query));
             }
             match lowering.query_with_holes(&intent.name, &written_id, &alternatives, &roots) {
-                Ok(query) => lowering.result.queries.push(query),
+                Ok((query, holes)) => {
+                    let table = &mut lowering.result.holes;
+                    if let Some(hole) = holes
+                        .iter()
+                        .find(|hole| table.iter().any(|t| t.id == hole.id && t != *hole))
+                    {
+                        let reason =
+                            format!("hole {} is declared differently by two queries", hole.id.0);
+                        lowering.result.unsupported.push((written_id, reason));
+                        continue;
+                    }
+                    for hole in holes {
+                        if !table.iter().any(|t| t.id == hole.id) {
+                            table.push(hole);
+                        }
+                    }
+                    lowering.result.queries.push(query);
+                }
                 Err(reason) => lowering.result.unsupported.push((written_id, reason)),
             }
         }
@@ -139,14 +159,15 @@ struct Lowering {
 
 impl Lowering {
     /// The written query `written_id` of intent `intent` from its
-    /// alternatives' roots with placeholders, or why it is not supported.
+    /// alternatives' roots with placeholders, and the holes it reads, or why
+    /// it is not supported.
     fn query_with_holes(
         &self,
         intent: &str,
         written_id: &str,
         alternatives: &[&IntentQuery],
         roots: &[(Rc<OperatorNode>, &IntentRoundQuery)],
-    ) -> Result<QueryWithHoles, String> {
+    ) -> Result<(QueryWithHoles, Vec<Hole>), String> {
         let mut holes = Vec::new();
         let mut rewritten = Vec::new();
         for (root, round_query) in roots {
@@ -194,11 +215,11 @@ impl Lowering {
                 root
             }
         };
-        Ok(QueryWithHoles {
+        let query = QueryWithHoles {
             query_id: written_id.to_string(),
             root,
-            holes,
-        })
+        };
+        Ok((query, holes))
     }
 
     /// The row hole of `slot` in `round_query`: bound by the binder its

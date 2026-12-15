@@ -617,10 +617,9 @@ pub struct QueryWorkload {
     /// reading a hole may read for every binding.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub optional_query_count: usize,
-    /// The holes the queries read, each declared once (ids unique,
-    /// `{intent}.{variable}` or `{query}.c0`); empty (the default) for a
-    /// workload without holes. A query reads a hole by its id, as
-    /// `Slot::Hole(id)` or a `HoleRelation { id, .. }` leaf.
+    /// The holes the queries read, each declared once (ids unique); empty
+    /// (the default) for a workload without holes. A query reads a hole by
+    /// its id, as `Slot::Hole(id)` or a `HoleRelation { id, .. }` leaf.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holes: Vec<Hole>,
 }

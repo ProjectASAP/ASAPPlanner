@@ -11,7 +11,7 @@ use crate::ir::operator::AggIntent;
 use crate::ir::schema::Schema;
 use crate::ir::HoleId;
 
-/// One hole a query reads.
+/// One entry of the workload's hole table: a hole several queries may read.
 ///
 /// Example: `host IN $Y` in intent `triage`, `$Y` bound by query 0's
 /// top 3 hosts: `{ id: "triage.Y", domain: Relation { schema: [host Utf8],

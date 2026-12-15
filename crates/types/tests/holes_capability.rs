@@ -557,8 +557,8 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             &[],
         ),
         (
-            // A Bloom filter's false positives are not matched to a target
-            // yet: only an exact set absorbs an existence hole.
+            // A Bloom filter's false positives are not matched to a target:
+            // only an exact set absorbs an existence hole.
             "an existence hole: a Bloom filter does not",
             state(sketch(Alg::Bloom), &[], &["host"], None),
             vec![hole("x.H", Membership, &["host"])],
