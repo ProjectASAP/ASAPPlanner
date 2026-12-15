@@ -114,11 +114,11 @@ fn share_of_rows_of_values(kept: u64, values: u64, zipf_exponent: Option<f64>) -
     }
 }
 
-/// H_n(s) = Σ_{i=1..n} 1/i^s: exact over the first 1,000 terms, the rest by
-/// Euler–Maclaurin (the integral, the end and the first derivative
-/// corrections; relative error below 1e-9).
+/// H_n(s) = Σ_{i=1..n} 1/i^s: exact over the first 32 terms, the rest by
+/// Euler–Maclaurin (the integral, the end, and the first and third
+/// derivative corrections; relative error below 1e-11 for s in [0, 3]).
 pub(super) fn generalized_harmonic(n: u64, exponent: f64) -> f64 {
-    const EXACT_TERMS: u64 = 1_000;
+    const EXACT_TERMS: u64 = 32;
     let exact: f64 = (1..=n.min(EXACT_TERMS))
         .map(|i| (i as f64).powf(-exponent))
         .sum();
@@ -126,14 +126,17 @@ pub(super) fn generalized_harmonic(n: u64, exponent: f64) -> f64 {
         return exact;
     }
     let (m, n) = (EXACT_TERMS as f64, n as f64);
-    let integral = if (exponent - 1.0).abs() < 1e-12 {
+    let s = exponent;
+    let integral = if (s - 1.0).abs() < 1e-12 {
         (n / m).ln()
     } else {
-        (n.powf(1.0 - exponent) - m.powf(1.0 - exponent)) / (1.0 - exponent)
+        (n.powf(1.0 - s) - m.powf(1.0 - s)) / (1.0 - s)
     };
-    let ends = (n.powf(-exponent) - m.powf(-exponent)) / 2.0;
-    let slopes = exponent * (m.powf(-exponent - 1.0) - n.powf(-exponent - 1.0)) / 12.0;
-    exact + integral + ends + slopes
+    let ends = (n.powf(-s) - m.powf(-s)) / 2.0;
+    let first_derivatives = s * (m.powf(-s - 1.0) - n.powf(-s - 1.0)) / 12.0;
+    let third_derivatives =
+        s * (s + 1.0) * (s + 2.0) * (n.powf(-s - 3.0) - m.powf(-s - 3.0)) / 720.0;
+    exact + integral + ends + first_derivatives + third_derivatives
 }
 
 /// The conjuncts of `expr`: the items of nested `AND`s, else `expr`.
@@ -159,7 +162,8 @@ mod tests {
     use super::*;
 
     /// The top 10 of 10,000 values under Zipf(1) hold H_10/H_10000 of the
-    /// rows, 0.2993 (E6 measured 0.293 on its Zipf data); uniform, 0.001.
+    /// rows, 0.2993 (a measured run on Zipf(1) data kept 0.293); uniform,
+    /// 0.001.
     #[test]
     fn the_heaviest_values_keep_their_zipf_mass() {
         let share = share_of_rows_of_values(10, 10_000, Some(1.0));
@@ -168,13 +172,18 @@ mod tests {
         assert_eq!(share_of_rows_of_values(10_000, 10_000, Some(1.0)), 1.0);
     }
 
-    /// The tail approximation matches the exact sum past 1,000 terms.
+    /// The tail approximation matches the exact sum past its exact terms.
     #[test]
     fn the_harmonic_tail_matches_the_exact_sum() {
-        for exponent in [0.5, 1.0, 1.2] {
-            let exact: f64 = (1..=20_000u64).map(|i| (i as f64).powf(-exponent)).sum();
-            let approximate = generalized_harmonic(20_000, exponent);
-            assert!(((approximate - exact) / exact).abs() < 1e-9, "{exponent}");
+        for exponent in [0.0, 0.5, 1.0, 1.2, 2.0] {
+            for n in [33_u64, 1_000, 20_000] {
+                let exact: f64 = (1..=n).map(|i| (i as f64).powf(-exponent)).sum();
+                let approximate = generalized_harmonic(n, exponent);
+                assert!(
+                    ((approximate - exact) / exact).abs() < 1e-11,
+                    "{exponent}, {n}"
+                );
+            }
         }
     }
 }
