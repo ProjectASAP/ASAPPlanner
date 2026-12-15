@@ -222,6 +222,29 @@ pub struct UnitPrice {
     pub outside_measured_scale: bool,
 }
 
+impl UnitPrice {
+    /// The price between `low` and `high`: each number mixed by `mix` (a
+    /// state's bytes only when both give them), inside the measured scale.
+    fn mixed(low: &UnitPrice, high: &UnitPrice, mix: impl Fn(f64, f64) -> f64) -> UnitPrice {
+        let mix_both = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(a, b)| mix(a, b));
+        UnitPrice {
+            ns_per_unit: mix(low.ns_per_unit, high.ns_per_unit),
+            ns_per_series: mix(low.ns_per_series, high.ns_per_series),
+            ns_per_invocation: mix(low.ns_per_invocation, high.ns_per_invocation),
+            memory_bytes_per_state: mix_both(
+                low.memory_bytes_per_state,
+                high.memory_bytes_per_state,
+            ),
+            stored_bytes_per_state: mix_both(
+                low.stored_bytes_per_state,
+                high.stored_bytes_per_state,
+            ),
+            ns_per_state_emitted: mix(low.ns_per_state_emitted, high.ns_per_state_emitted),
+            outside_measured_scale: false,
+        }
+    }
+}
+
 /// The price of `operator` at `phase` on `family`, for a node whose
 /// sources hold `series` series (`None` when unknown), if the table has an
 /// entry for them. Entries for the node's own phase win over entries for
@@ -325,21 +348,7 @@ pub fn lookup_at_scale(
             let at = (target.ln() - size(low).ln()) / (size(high).ln() - size(low).ln());
             let (low, high) = (price_of(low), price_of(high));
             let mix = |a: f64, b: f64| a + (b - a) * at;
-            Some(UnitPrice {
-                ns_per_unit: mix(low.ns_per_unit, high.ns_per_unit),
-                ns_per_series: mix(low.ns_per_series, high.ns_per_series),
-                ns_per_invocation: mix(low.ns_per_invocation, high.ns_per_invocation),
-                memory_bytes_per_state: low
-                    .memory_bytes_per_state
-                    .zip(high.memory_bytes_per_state)
-                    .map(|(a, b)| mix(a, b)),
-                stored_bytes_per_state: low
-                    .stored_bytes_per_state
-                    .zip(high.stored_bytes_per_state)
-                    .map(|(a, b)| mix(a, b)),
-                ns_per_state_emitted: mix(low.ns_per_state_emitted, high.ns_per_state_emitted),
-                outside_measured_scale: false,
-            })
+            Some(UnitPrice::mixed(&low, &high, mix))
         }
         (Some(nearest), _) | (None, Some(nearest)) => Some(price_of(nearest)),
         (None, None) => None,
@@ -384,21 +393,7 @@ fn at_series_count(entries: &[&OperatorCost], series: Option<u64>) -> Option<Uni
                 false => a + (b - a) * at,
             };
             let (low, high) = (price_of(low), price_of(high));
-            Some(UnitPrice {
-                ns_per_unit: mix(low.ns_per_unit, high.ns_per_unit),
-                ns_per_series: mix(low.ns_per_series, high.ns_per_series),
-                ns_per_invocation: mix(low.ns_per_invocation, high.ns_per_invocation),
-                memory_bytes_per_state: low
-                    .memory_bytes_per_state
-                    .zip(high.memory_bytes_per_state)
-                    .map(|(a, b)| mix(a, b)),
-                stored_bytes_per_state: low
-                    .stored_bytes_per_state
-                    .zip(high.stored_bytes_per_state)
-                    .map(|(a, b)| mix(a, b)),
-                ns_per_state_emitted: mix(low.ns_per_state_emitted, high.ns_per_state_emitted),
-                outside_measured_scale: false,
-            })
+            Some(UnitPrice::mixed(&low, &high, mix))
         }
         (Some(nearest), None) | (None, Some(nearest)) => nearest_outside(nearest),
         (None, None) => None,
