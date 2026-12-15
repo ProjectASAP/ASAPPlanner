@@ -24,9 +24,9 @@ use crate::node::analytical::{
 };
 use crate::node::cost_terms::{CostConstant, NodeCostTerms};
 use crate::node::operations_per_unit::{
-    chain_emit_terms_per_state, estimate_terms_per_group, hash_aggregate_terms_per_row,
-    merge_output_terms, merge_terms_per_state, pass_through_merge_terms, state_allocation_terms,
-    update_terms_per_row, StateLastWrittenBy,
+    chain_emit_terms_per_state, estimate_terms_per_group, expected_distinct_values,
+    filter_terms_per_row, hash_aggregate_terms_per_row, merge_output_terms, merge_terms_per_state,
+    pass_through_merge_terms, state_allocation_terms, update_terms_per_row, StateLastWrittenBy,
 };
 use crate::node::operator_statistics::{
     EdgeStatistics, OperatorStatistics, PartitionStatistics, UnaryEdgeStatistics,
@@ -417,6 +417,22 @@ pub struct OutputFacts<'a> {
     pub kept_values_per_column: BTreeMap<&'a str, u64>,
 }
 
+/// How the rows of one window spread over a chain's groups, which sets
+/// how many of them the window holds a state for
+/// ([`groups_reached_share`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GroupReach {
+    /// Every series is sampled at its declared interval
+    /// (`sample_interval`): a window of r rows over G groups reaches
+    /// min(1, r/G) of them.
+    Periodic,
+    /// Rows fall on the groups at random, uniformly: 1 − e^(−r/G).
+    Uniform,
+    /// A key column's `values` values hold the rows by Zipf(`exponent`)
+    /// (`zipf_exponent_per_label`), each value's groups uniformly.
+    Zipf { values: u64, exponent: f64 },
+}
+
 /// Raw rows fewer than arrive over the range they are read for
 /// ([`OutputFacts::raw_rows_short_of_range`]). Example: a source
 /// holding 80 rows, read back 60 s at 8 rows a second: 80 of 480.
@@ -507,7 +523,8 @@ pub struct NodeResourceUsageAndCost<'a> {
     /// average and peak memory and its cost; 0 for any other node.
     pub kept_result_bytes: f64,
     /// A query-time scan's source and the raw bytes it keeps, by their exact
-    /// rate (fractional rows; linear in its retention).
+    /// rate (fractional rows; linear in its retention), at the deployment's
+    /// `raw_data_bytes_per_row` when given.
     pub raw_scan: Option<(&'a Source, f64)>,
     /// Its calibration fit.
     pub fit: CalibrationFit,
@@ -685,6 +702,10 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     let mut open_output_bytes: Option<u64> = None;
     // The narrower states a `SummaryMergeWindows` merges per execution.
     let mut narrower_states_merged_per_execution: u64 = 0;
+    // The share of its groups one window of a chain or window merge holds a
+    // state for: what its memory and emitted states count; 1 for any other
+    // node.
+    let mut window_group_share = 1.0_f64;
     // The time its raw output rows span, when it reads or narrows raw rows
     // (else passed on below).
     let mut read_raw_rows_span_ms: Option<u64> = None;
@@ -1002,6 +1023,27 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             zipf_exponent,
         })
     };
+    // How a window of a chain or window merge spreads its rows over its
+    // groups: under a key column (named in its output) with a declared
+    // Zipf skew the heavy values' groups take most of them; periodic series
+    // are each sampled every interval; otherwise rows fall at random.
+    let window_reach = || -> GroupReach {
+        let skewed_key = node.output_schema.fields.iter().find_map(|field| {
+            let declared = declared_values(field.name.as_str())?;
+            Some((declared.distinct, declared.zipf_exponent?))
+        });
+        let periodic = !sources.is_empty()
+            && sources.iter().all(|source| {
+                data.sources
+                    .get(*source)
+                    .is_some_and(|facts| facts.sample_interval.is_some())
+            });
+        match (skewed_key, periodic) {
+            (Some((values, exponent)), _) => GroupReach::Zipf { values, exponent },
+            (None, true) => GroupReach::Periodic,
+            (None, false) => GroupReach::Uniform,
+        }
+    };
     // The predicate's share of its input, for a `Scan` (over its own
     // schema) or a `Filter` (over its input's); the restricted columns and
     // their values are the input's, IN-lists applied.
@@ -1277,7 +1319,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     };
     let (out, estimate, detail) = match &node.payload {
         Payload::NonASAP(operator) => match operator {
-            NonASAPOp::Scan { source, .. } => {
+            NonASAPOp::Scan {
+                source, predicates, ..
+            } => {
                 // At ingestion time, one second of arriving rows; at
                 // query time, the arriving rows of the window read above
                 // it, at most the rows the source holds (all of them
@@ -1329,6 +1373,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     true => rows.max(1),
                     false => selected_rows,
                 })?;
+                // Its predicates are evaluated on each row it reads.
                 let estimate = estimate_operator_with_terms(
                     PhysicalOperator::Scan,
                     OperatorStatistics::Scan {
@@ -1339,7 +1384,17 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         },
                         source_read_bytes: out.bytes,
                     },
-                );
+                )
+                .map(|(estimate, terms)| {
+                    charged(
+                        terms.plus_terms(
+                            &filter_terms_per_row(predicates.iter().map(|p| &p.0))
+                                .times(out.rows as f64),
+                        ),
+                        estimate.peak_memory_bytes(),
+                        estimate.scan_bytes(),
+                    )
+                });
                 // Raw data materialized at ingestion time: its consumers
                 // read the rows it retains, not one second of them.
                 let out = match raw_rows_materialized_at_ingestion {
@@ -1807,7 +1862,18 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                             promql: None,
                         },
                     },
-                );
+                )
+                .map(|(estimate, terms)| {
+                    if let NonASAPOp::Filter { pred, .. } = operator {
+                        charged(
+                            filter_terms_per_row([&pred.0]).times(input.rows as f64),
+                            estimate.peak_memory_bytes(),
+                            estimate.scan_bytes(),
+                        )
+                    } else {
+                        (estimate, terms)
+                    }
+                });
                 // Over states (one per key and window) it keeps its
                 // values' share of them, however many rows each folds; over
                 // rows, its rows' share.
@@ -1985,6 +2051,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 Some(rows_per_tumbling_window / group_count.max(1) as f64),
             )?;
             built_state_input_rows = Some(input_rows);
+            let reach = window_reach();
+            window_group_share = groups_reached_share(rows_per_tumbling_window, group_count, reach);
+            let window_groups = group_count as f64 * window_group_share;
             open_output_bytes = Some(
                 group_count
                     .checked_mul(
@@ -2002,11 +2071,10 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             // when its window opens: at ingestion time one second's share
             // of each group's window (a 10 s window: a tenth of a state per
             // group); at query time every retained window's.
+            // Each window emits a state for each group its rows reach.
             let emitted_states = match ingestion {
-                true => {
-                    group_count as f64 * ONE_SECOND_MS as f64 / *tumbling_window_width_ms as f64
-                }
-                false => group_count as f64 * retained_output_count as f64,
+                true => window_groups * ONE_SECOND_MS as f64 / *tumbling_window_width_ms as f64,
+                false => window_groups * retained_output_count as f64,
             };
             // At query time each row of the scan's lookback is kept in its
             // window's range, the work a `TimeRange` over the same rows does
@@ -2025,6 +2093,8 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             }
             // Each group's state found once per raw batch.
             let group_visits = visits(group_count);
+            // Its readers read every group's state per window: the measured
+            // merge prices were fitted on those state counts.
             let out = EdgeStatistics {
                 rows: group_count,
                 bytes: group_count
@@ -2080,13 +2150,32 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 .max(1);
             let width_ms = (*tumbling_window_width_ms).max(1);
             let windows_per_window = (width_ms / narrower_width_ms).max(1);
+            // Every group, and the narrower windows' states: the groups one
+            // narrower window reaches.
             let group_count = narrower.output_facts.statistics.rows.max(1);
             // Stage 2 offers it at ingestion time only.
             if !ingestion {
                 return Err(AnalyticalCostError::UnsupportedCandidate);
             }
-            let merged = group_count as f64 * ONE_SECOND_MS as f64 / narrower_width_ms as f64;
-            let emitted = group_count as f64 * ONE_SECOND_MS as f64 / width_ms as f64;
+            // A narrower window reaches the groups its rows reach, a wider
+            // one those of its `windows_per_window` narrower windows' rows.
+            let narrower_rows = narrower
+                .output_facts
+                .state_input_rows
+                .and_then(|rows| rows.folded_rows_per_state)
+                .map(|per_state| per_state * group_count as f64);
+            let reach = window_reach();
+            let narrower_share =
+                narrower_rows.map_or(1.0, |rows| groups_reached_share(rows, group_count, reach));
+            window_group_share = narrower_rows
+                .map_or(1.0, |rows| {
+                    groups_reached_share(rows * windows_per_window as f64, group_count, reach)
+                })
+                .max(narrower_share);
+            let merged = group_count as f64 * narrower_share * ONE_SECOND_MS as f64
+                / narrower_width_ms as f64;
+            let emitted =
+                group_count as f64 * window_group_share * ONE_SECOND_MS as f64 / width_ms as f64;
             narrower_states_merged_per_execution = merged.round() as u64;
             let merged_input_rows = narrower.output_facts.state_input_rows.map(|mut rows| {
                 rows.folded_rows_per_state = rows
@@ -2371,6 +2460,32 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             | ASAPOp::Extension { .. },
         ) => input.rows,
     };
+    // The series a scan visits in one computation: each series its sources
+    // declare, at query time only those its label predicates select (a
+    // label kept to k of its N values keeps k/N of the series), at most one
+    // per row read; none for any other node.
+    let series_visited = match &node.payload {
+        Payload::NonASAP(NonASAPOp::Scan { .. }) => {
+            let selected_share: f64 = match (ingestion, kept_by_predicate.as_ref()) {
+                (false, Some(kept)) => kept
+                    .kept_values_per_column
+                    .iter()
+                    .filter_map(|(&column, &values)| {
+                        declared_distinct_values(Some(column))
+                            .map(|declared| (values as f64 / declared.max(1) as f64).min(1.0))
+                    })
+                    .product(),
+                (false, None) => 1.0,
+                (true, _) => 0.0,
+            };
+            series.filter(|_| !ingestion).map_or(0, |series| {
+                ((series as f64 * selected_share).round() as u64)
+                    .max(1)
+                    .min(out.rows)
+            })
+        }
+        Payload::NonASAP(_) | Payload::ASAP(_) => 0,
+    };
     let mut detail = detail;
     // A node with an entry takes its measured time, scanning included;
     // any other node its formulas' CPU operations times the calibration
@@ -2382,6 +2497,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             // At ingestion time, the states emitted at window closes too:
             // the formula's emit term, plus the measured cost per state.
             let measured_ms = (units as f64 * unit.ns_per_unit
+                + series_visited as f64 * unit.ns_per_series
                 + unit.ns_per_invocation
                 + states_emitted_per_second * unit.ns_per_state_emitted)
                 * 1e-6
@@ -2391,6 +2507,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 "; measured {units} x {:.3} ns + {:.3} ns",
                 unit.ns_per_unit, unit.ns_per_invocation
             );
+            if unit.ns_per_series > 0.0 {
+                detail += &format!(" + {series_visited} series x {:.3} ns", unit.ns_per_series);
+            }
             ResourceEstimate::new(
                 measured_ms / speed.ms_per_cpu_op,
                 estimate.peak_memory_bytes(),
@@ -2446,11 +2565,13 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // what the node holds: its output, or the values an exact aggregate
     // keeps per group when that is more. A computation that keeps nothing holds its
     // working memory while it runs.
-    let state = out.bytes.max(estimate.peak_memory_bytes());
+    // A chain's or window merge's window holds the groups its rows reach.
+    let reached = |bytes: u64| (bytes as f64 * window_group_share).round() as u64;
+    let state = reached(out.bytes.max(estimate.peak_memory_bytes()));
     // The output being built, its states still open: what a query-time
     // build holds while it runs, and the newest window an ingestion-time
     // view keeps besides its sealed ones.
-    let open_state = open_output_bytes.map_or(state, |open| state.max(open));
+    let open_state = open_output_bytes.map_or(state, |open| state.max(reached(open)));
     // One output's bytes in a stored view's files: its rows at the measured
     // file bytes per state's row, else its decoded bytes (`state`). Only an
     // output of states has them; raw rows kept at ingestion do not.
@@ -2643,6 +2764,11 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             let retained = match retained_raw_bytes(raw_retained_rows) {
                 Some(bytes) => bytes,
                 None => out.bytes as f64,
+            };
+            // At the deployment's measured bytes per raw row, when given.
+            let retained = match data_plane_execution.raw_data_bytes_per_row {
+                Some(bytes_per_row) if width > 0 => retained / width as f64 * bytes_per_row,
+                Some(_) | None => retained,
             };
             raw_scan = Some((source, retained));
         }
@@ -3135,6 +3261,43 @@ pub(crate) fn source_rows_in_window(
         },
     };
     rows * input.source_rows_per_row
+}
+
+/// The share of `group_count` groups that a window of `rows` rows reaches,
+/// by how its rows spread over them ([`GroupReach`]). Examples: 6,667 rows
+/// of 10,000 series sampled every 15 s (a 10 s window) reach 66.7% of
+/// them periodically; 100,000 rows falling uniformly over 100,000 groups
+/// reach 63.2%.
+fn groups_reached_share(rows: f64, group_count: u64, reach: GroupReach) -> f64 {
+    let groups = group_count.max(1) as f64;
+    let rows = rows.max(0.0);
+    match reach {
+        GroupReach::Periodic => (rows / groups).min(1.0),
+        GroupReach::Uniform => (expected_distinct_values(rows, groups) / groups).clamp(0.0, 1.0),
+        GroupReach::Zipf { values, exponent } => {
+            groups_reached_share_under_zipf(rows, group_count, values, exponent)
+        }
+    }
+}
+
+fn groups_reached_share_under_zipf(rows: f64, group_count: u64, values: u64, exponent: f64) -> f64 {
+    let values = values.max(1);
+    let groups = group_count.max(1) as f64;
+    let per_value = (groups / values as f64).max(1.0);
+    let norm = kept_share::generalized_harmonic(values, exponent);
+    let mut reached = 0.0;
+    let mut low = 1_u64;
+    while low <= values {
+        let high = ((low as f64 * 1.05).ceil() as u64)
+            .max(low + 1)
+            .min(values + 1);
+        let count = (high - low) as f64;
+        let rank = (low as f64 * (high - 1) as f64).sqrt();
+        let share = rank.powf(-exponent) / norm;
+        reached += count * per_value * -(-(rows.max(0.0) * share / per_value)).exp_m1();
+        low = high;
+    }
+    (reached / groups).clamp(0.0, 1.0)
 }
 
 /// The times a grouping into `group_count` groups visits a group's state
