@@ -31,7 +31,7 @@ impl HoleId {
 /// An operator field that is either a value or a hole. `Value(v)`
 /// serializes, compares and hashes like `v`, so an IR without holes keeps
 /// its JSON and its memo; `Hole(id)` serializes as `{"hole": "<id>"}`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Slot<T> {
     Value(T),
     Hole(HoleId),
@@ -68,6 +68,17 @@ impl<T> Slot<T> {
         match self {
             Slot::Value(value) => Slot::Value(f(value)),
             Slot::Hole(hole) => Slot::Hole(hole.clone()),
+        }
+    }
+}
+
+/// A value prints as the bare value, as it serializes: `300s`, not
+/// `Value(300s)`; a hole as `Hole("q5.c0")`.
+impl<T: std::fmt::Debug> std::fmt::Debug for Slot<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Slot::Value(value) => value.fmt(f),
+            Slot::Hole(hole) => f.debug_tuple("Hole").field(&hole.0).finish(),
         }
     }
 }
