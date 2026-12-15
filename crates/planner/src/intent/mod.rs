@@ -592,6 +592,7 @@ pub async fn lower_intents(
                 repeating_queries: Some(entries),
                 group_latency_bounds,
                 optional_query_count: 0,
+                holes: Vec::new(),
             },
             data_workload: Some(data.clone()),
         },
@@ -711,7 +712,6 @@ fn repeating_entry(
         requirements,
         predictability: Predictability::Predictable { known_at: None },
         range_evaluation: None,
-        holes: Vec::new(),
     }
 }
 
@@ -1006,6 +1006,7 @@ async fn plan_query_at_a_time(
                 repeating_queries: Some(vec![entry.clone()]),
                 group_latency_bounds: Vec::new(),
                 optional_query_count: 0,
+                holes: Vec::new(),
             },
             data_workload: Some(data.clone()),
         };

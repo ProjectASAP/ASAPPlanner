@@ -46,12 +46,12 @@ fn workload_of(queries: &[(&str, u32)], accuracy: AccuracyTarget) -> PlanningWor
                         },
                         predictability: Predictability::Predictable { known_at: None },
                         range_evaluation: None,
-                        holes: Vec::new(),
                     })
                     .collect(),
             ),
             group_latency_bounds: Vec::new(),
             optional_query_count: 0,
+            holes: Vec::new(),
         },
         data_workload: Some(DataWorkload {
             arrival: DataArrival::Ingesting {
@@ -280,12 +280,12 @@ fn example2() -> (PlanningWorkload, asap_frontend_sql::SqlCatalog) {
                         },
                         predictability: Predictability::Predictable { known_at: None },
                         range_evaluation: None,
-                        holes: Vec::new(),
                     })
                     .collect(),
             ),
             group_latency_bounds: Vec::new(),
             optional_query_count: 0,
+            holes: Vec::new(),
         },
         // SQL needs no sample interval; `flows` holds 10,000,000 groups
         // (one per source IP).

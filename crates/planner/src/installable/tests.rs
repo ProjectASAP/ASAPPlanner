@@ -171,7 +171,6 @@ fn entry() -> QueryWorkloadEntry {
         predictability: Default::default(),
         recurrence: Default::default(),
         range_evaluation: None,
-        holes: Vec::new(),
     }
 }
 

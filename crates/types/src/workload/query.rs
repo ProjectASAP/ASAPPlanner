@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use crate::accuracy::AccuracyTarget;
 use crate::deployment_capabilities::FinalResultsCache;
 use crate::ir::operator::AtModifier;
-use crate::ir::HoleId;
 use crate::stages::EvaluationGrid;
 use serde::{Deserialize, Serialize};
 
@@ -372,7 +371,6 @@ pub fn least_common_multiple(a: u64, b: u64) -> u64 {
 ///     invocations: 1,
 ///     execute_at: Some(TimestampMs(10_000)),
 ///     range_evaluation: None,
-///     holes: vec![],
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -387,10 +385,6 @@ pub struct BatchEntry {
     /// default) for one evaluation per invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range_evaluation: Option<RangeEvaluation>,
-    /// The holes the query reads, each declared once; empty (the
-    /// default) for a query without holes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub holes: Vec<Hole>,
 }
 
 /// One query with repeated demand. Its recurrence does not imply that the
@@ -414,7 +408,6 @@ pub struct BatchEntry {
 ///     predictability: Predictability::Predictable { known_at: None },
 ///     // Each refresh evaluates the last hour at 1-minute steps.
 ///     range_evaluation: Some(RangeEvaluation { step_ms: 60_000, span_ms: 3_600_000 }),
-///     holes: vec![],
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -428,10 +421,6 @@ pub struct RepeatingEntry {
     /// default) for one evaluation per request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range_evaluation: Option<RangeEvaluation>,
-    /// The holes the query reads, each declared once; empty (the
-    /// default) for a query without holes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub holes: Vec<Hole>,
 }
 
 /// Planner-facing normalized form of either [`BatchEntry`] or
@@ -459,7 +448,6 @@ pub struct RepeatingEntry {
 ///         },
 ///     ),
 ///     range_evaluation: None,
-///     holes: vec![],
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -481,10 +469,6 @@ pub struct QueryWorkloadEntry {
     /// [`RangeEvaluation::evaluations_per_request`] evaluations per run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range_evaluation: Option<RangeEvaluation>,
-    /// The holes the query reads, each declared once; empty (the
-    /// default) for a query without holes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub holes: Vec<Hole>,
 }
 
 impl QueryWorkloadEntry {
@@ -575,7 +559,6 @@ impl From<&BatchEntry> for QueryWorkloadEntry {
                 execute_at: entry.execute_at,
             },
             range_evaluation: entry.range_evaluation,
-            holes: entry.holes.clone(),
         }
     }
 }
@@ -588,7 +571,6 @@ impl From<&RepeatingEntry> for QueryWorkloadEntry {
             predictability: entry.predictability.clone(),
             recurrence: QueryRecurrence::Repeated(entry.demand.clone()),
             range_evaluation: entry.range_evaluation,
-            holes: entry.holes.clone(),
         }
     }
 }
@@ -635,6 +617,12 @@ pub struct QueryWorkload {
     /// reading a hole may read for every binding.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub optional_query_count: usize,
+    /// The holes the queries read, each declared once (ids unique,
+    /// `{intent}.{variable}` or `{query}.c0`); empty (the default) for a
+    /// workload without holes. A query reads a hole by its id, as
+    /// `Slot::Hole(id)` or a `HoleRelation { id, .. }` leaf.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Hole>,
 }
 
 fn is_zero(count: &usize) -> bool {
@@ -714,7 +702,7 @@ impl QueryWorkload {
                 }
             }
         }
-        validate_holes(self.entries())?;
+        validate_holes(&self.holes)?;
         let query_count = self.entries().count();
         if self.optional_query_count > query_count {
             return Err(WorkloadError::TooManyOptionalQueries {
@@ -789,86 +777,66 @@ fn validate_entry(entry: &QueryWorkloadEntry) -> Result<(), WorkloadError> {
     Ok(())
 }
 
-/// Checks the holes of `entries` (in `QueryWorkload::entries` order): one
-/// id is declared identically by every entry that reads it, an upstream
-/// comes before its reader, and each domain is valid. A choice has at least
-/// one alternative, no value twice, and probabilities in (0, 1] that add to
-/// 1; a relation has a row bound of at least 1 and at least its expected
-/// rows, and an upstream binds one output position per relation column.
-fn validate_holes(entries: impl Iterator<Item = QueryWorkloadEntry>) -> Result<(), WorkloadError> {
-    let mut declared: BTreeMap<HoleId, Hole> = BTreeMap::new();
-    for (query_index, entry) in entries.enumerate() {
-        for hole in entry.holes {
-            let name = || hole.id.0.clone();
-            let invalid = |reason: &str| WorkloadError::InvalidHoleDomain {
-                hole: name(),
-                reason: reason.to_string(),
-            };
-            if let HoleSource::Upstream {
-                query_index: upstream,
-                ..
-            } = hole.bound_by
-            {
-                if upstream >= query_index {
-                    return Err(WorkloadError::HoleUpstreamNotBefore {
-                        hole: name(),
-                        query_index,
-                        upstream_query_index: upstream,
-                    });
+/// Checks the hole table: each id is declared once, and each domain is
+/// valid. A choice has at least one alternative, no value twice, and
+/// probabilities in (0, 1] that add to 1; a relation has a row bound of at
+/// least 1 and at least its expected rows, and an upstream binds one
+/// output position per relation column. Which queries read a hole, and
+/// that its upstream comes before them, is checked with the queries' IR
+/// (`ParsedWorkload::validate`).
+fn validate_holes(holes: &[Hole]) -> Result<(), WorkloadError> {
+    for (index, hole) in holes.iter().enumerate() {
+        let invalid = |reason: &str| WorkloadError::InvalidHoleDomain {
+            hole: hole.id.0.clone(),
+            reason: reason.to_string(),
+        };
+        if holes[..index].iter().any(|other| other.id == hole.id) {
+            return Err(WorkloadError::HoleDeclaredTwice {
+                hole: hole.id.0.clone(),
+            });
+        }
+        match &hole.domain {
+            HoleDomain::Choice { alternatives } => {
+                if alternatives.is_empty() {
+                    return Err(invalid("a choice has no alternative"));
                 }
-            }
-            match &hole.domain {
-                HoleDomain::Choice { alternatives } => {
-                    if alternatives.is_empty() {
-                        return Err(invalid("a choice has no alternative"));
-                    }
-                    if alternatives
+                if alternatives
+                    .iter()
+                    .any(|a| !(a.probability > 0.0 && a.probability <= 1.0))
+                {
+                    return Err(invalid("a probability is outside (0, 1]"));
+                }
+                let total: f64 = alternatives.iter().map(|a| a.probability).sum();
+                if (total - 1.0).abs() > 1e-9 {
+                    return Err(invalid("the probabilities do not add to 1"));
+                }
+                for (index, alternative) in alternatives.iter().enumerate() {
+                    if alternatives[..index]
                         .iter()
-                        .any(|a| !(a.probability > 0.0 && a.probability <= 1.0))
+                        .any(|other| other.value == alternative.value)
                     {
-                        return Err(invalid("a probability is outside (0, 1]"));
-                    }
-                    let total: f64 = alternatives.iter().map(|a| a.probability).sum();
-                    if (total - 1.0).abs() > 1e-9 {
-                        return Err(invalid("the probabilities do not add to 1"));
-                    }
-                    for (index, alternative) in alternatives.iter().enumerate() {
-                        if alternatives[..index]
-                            .iter()
-                            .any(|other| other.value == alternative.value)
-                        {
-                            return Err(invalid("a value is listed twice"));
-                        }
-                    }
-                }
-                HoleDomain::Relation {
-                    schema,
-                    max_rows,
-                    expected_rows,
-                } => {
-                    if *max_rows == 0 {
-                        return Err(invalid("max_rows is 0"));
-                    }
-                    if expected_rows.is_some_and(|expected| expected > *max_rows) {
-                        return Err(invalid("expected_rows is above max_rows"));
-                    }
-                    if let HoleSource::Upstream {
-                        output_positions, ..
-                    } = &hole.bound_by
-                    {
-                        if output_positions.len() != schema.fields.len() {
-                            return Err(invalid("one output position per relation column"));
-                        }
+                        return Err(invalid("a value is listed twice"));
                     }
                 }
             }
-            match declared.get(&hole.id) {
-                Some(first) if *first != hole => {
-                    return Err(WorkloadError::HoleDeclaredDifferently { hole: name() })
+            HoleDomain::Relation {
+                schema,
+                max_rows,
+                expected_rows,
+            } => {
+                if *max_rows == 0 {
+                    return Err(invalid("max_rows is 0"));
                 }
-                Some(_) => {}
-                None => {
-                    declared.insert(hole.id.clone(), hole);
+                if expected_rows.is_some_and(|expected| expected > *max_rows) {
+                    return Err(invalid("expected_rows is above max_rows"));
+                }
+                if let HoleSource::Upstream {
+                    output_positions, ..
+                } = &hole.bound_by
+                {
+                    if output_positions.len() != schema.fields.len() {
+                        return Err(invalid("one output position per relation column"));
+                    }
                 }
             }
         }
@@ -986,7 +954,6 @@ mod tests {
             requirements: QueryRequirements::default(),
             predictability: Predictability::Predictable { known_at: None },
             range_evaluation: None,
-            holes: Vec::new(),
         }]);
         assert_eq!(
             workload.validate(),
@@ -1125,6 +1092,7 @@ mod tests {
             repeating_queries: None,
             group_latency_bounds: Vec::new(),
             optional_query_count: 0,
+            holes: Vec::new(),
         }
     }
 
@@ -1138,7 +1106,6 @@ mod tests {
             invocations: 1,
             execute_at: None,
             range_evaluation: None,
-            holes: Vec::new(),
         }]);
         workload.repeating_queries = Some(vec![RepeatingEntry {
             query: Query("dashboard".into()),
@@ -1151,7 +1118,6 @@ mod tests {
             requirements: QueryRequirements::default(),
             predictability: Predictability::Predictable { known_at: None },
             range_evaluation: None,
-            holes: Vec::new(),
         }]);
 
         let entries: Vec<_> = workload.entries().collect();
@@ -1245,7 +1211,6 @@ mod tests {
             requirements: QueryRequirements::default(),
             predictability: Predictability::Unknown,
             range_evaluation: None,
-            holes: Vec::new(),
         }]);
         assert_eq!(workload.validate(), Err(WorkloadError::InvalidRate(-1.0)));
     }
@@ -1314,7 +1279,6 @@ mod tests {
             requirements: QueryRequirements::default(),
             predictability: Predictability::Unknown,
             range_evaluation: None,
-            holes: Vec::new(),
         };
         let validate = |entries: Vec<RepeatingEntry>| {
             let mut workload = base_workload();
@@ -1366,7 +1330,6 @@ mod tests {
                 requirements: QueryRequirements::default(),
                 predictability: Predictability::Unknown,
                 range_evaluation: None,
-                holes: Vec::new(),
             }]);
             assert!(
                 matches!(
@@ -1394,7 +1357,6 @@ mod tests {
             predictability: Predictability::Predictable { known_at: None },
             recurrence,
             range_evaluation,
-            holes: Vec::new(),
         };
         let every = |interval_ms| {
             QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {

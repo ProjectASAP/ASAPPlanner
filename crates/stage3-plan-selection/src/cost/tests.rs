@@ -170,7 +170,6 @@ fn no_execution_reading_a_producer_costs_less_than_nothing() {
             exclusive_choice: None,
         }),
         range_evaluation: None,
-        holes: Vec::new(),
     };
     let entries = vec![daily.clone(), daily];
     let data: DataWorkload = serde_json::from_value(serde_json::json!({

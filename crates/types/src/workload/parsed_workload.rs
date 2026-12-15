@@ -8,10 +8,11 @@
 //! execution time, accuracy requirement — is read off the retained
 //! [`PlanningWorkload`], which the lowering never consumes.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::ir::{OperatorNode, QueryRoot, ScalarExpr};
-use crate::workload::{DataWorkload, PlanningWorkload, QueryWorkload, WorkloadError};
+use crate::workload::{DataWorkload, HoleSource, PlanningWorkload, QueryWorkload, WorkloadError};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParsedWorkloadError {
@@ -102,6 +103,58 @@ impl ParsedWorkload {
     /// consistency. The PromQL-specific checks it also runs were already a
     /// precondition of the lowering that produced `self`.
     pub fn validate(&self) -> Result<(), WorkloadError> {
-        self.workload.validate()
+        self.workload.validate()?;
+        self.validate_holes()
+    }
+
+    /// Checks the holes the queries read against the hole table: each read
+    /// hole is declared, each declared hole is read, and a hole an upstream
+    /// query binds is read only after that query.
+    fn validate_holes(&self) -> Result<(), WorkloadError> {
+        let table = &self.workload.query_workload.holes;
+        let operator_roots = self
+            .operator_indices
+            .iter()
+            .zip(&self.exprs)
+            .map(|(&index, root)| (index, root.reads_holes()));
+        let scalar_roots = self.scalars.iter().map(|(index, expr)| {
+            let holes = expr
+                .operator_refs()
+                .into_iter()
+                .flat_map(|node| node.reads_holes())
+                .collect();
+            (*index, holes)
+        });
+        let mut read = BTreeSet::new();
+        for (query_index, holes) in operator_roots.chain(scalar_roots) {
+            for id in holes {
+                let hole = table.iter().find(|hole| hole.id == id).ok_or_else(|| {
+                    WorkloadError::UndeclaredHole {
+                        hole: id.0.clone(),
+                        query_index,
+                    }
+                })?;
+                if let HoleSource::Upstream {
+                    query_index: upstream,
+                    ..
+                } = hole.bound_by
+                {
+                    if upstream >= query_index {
+                        return Err(WorkloadError::HoleUpstreamNotBefore {
+                            hole: id.0.clone(),
+                            query_index,
+                            upstream_query_index: upstream,
+                        });
+                    }
+                }
+                read.insert(id);
+            }
+        }
+        match table.iter().find(|hole| !read.contains(&hole.id)) {
+            Some(unread) => Err(WorkloadError::UnreadHole {
+                hole: unread.id.0.clone(),
+            }),
+            None => Ok(()),
+        }
     }
 }

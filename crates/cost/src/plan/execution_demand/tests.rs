@@ -179,7 +179,6 @@ fn entries(
             predictability: Default::default(),
             recurrence: recurrence.clone(),
             range_evaluation,
-            holes: Vec::new(),
         })
         .collect()
 }
@@ -383,7 +382,6 @@ fn at_start_inputs_run_once_per_request_of_each_span() {
             step_ms: 30_000,
             span_ms,
         }),
-        holes: Vec::new(),
     };
     let entries = [with_span(3_600_000), with_span(90_000)];
     let rates = computations(

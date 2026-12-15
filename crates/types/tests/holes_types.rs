@@ -1,5 +1,5 @@
 //! Holes in types and the workload (tests T1, T2, T6 to T10 of the holes
-//! test plan): the serialized form of `Slot`, and the holes a
+//! test plan): the serialized form of `Slot`, and the hole table a
 //! workload declares. Expected values are written from the design and the
 //! test plan, not computed by the code under test.
 
@@ -12,6 +12,15 @@ use asap_types::ir::operator::arguments::Reduction;
 use asap_types::ir::operator::AggIntent;
 use asap_types::ir::schema::{DataType, Field, Schema};
 use asap_types::ir::{HoleId, Slot};
+use std::rc::Rc;
+
+use asap_types::ir::operator::arguments::{JoinKind, Source};
+use asap_types::ir::scalar::expr_ir::CompareOpKind;
+use asap_types::ir::{
+    ExprSemantics, NonASAPOp, Operator, OperatorNode, Predicate, QueryRoot, ScalarExpr,
+};
+use asap_types::test_support::holes::hole_relation;
+use asap_types::workload::parsed_workload::ParsedWorkload;
 use asap_types::workload::{
     Hole, HoleDomain, HoleSource, HoleValue, PlanningWorkload, Predictability, Query,
     QueryRequirements, RepeatedDemand, RepeatingEntry, RepetitionInterval, TimestampMs,
@@ -92,28 +101,26 @@ fn entry_json(sql: &str) -> Value {
         requirements: QueryRequirements::default(),
         predictability: Predictability::Predictable { known_at: None },
         range_evaluation: None,
-        holes: Vec::new(),
     })
     .unwrap()
 }
 
-/// `entry_json(sql)` declaring `holes`.
-fn entry_with(sql: &str, holes: &[Hole]) -> Value {
-    let mut entry = entry_json(sql);
-    entry["holes"] = serde_json::to_value(holes).unwrap();
-    entry
+/// A SQL workload of two repeating entries (the binder of `$Y`, then its
+/// reader) declaring `holes` in its table; no `holes` key when `None`.
+fn workload_json(holes: Option<&[Hole]>) -> Value {
+    let mut query_workload = json!({
+        "language": {"sql": "datafusion_sql"},
+        "query_batch": null,
+        "repeating_queries": [entry_json(BINDER), entry_json(READER)],
+    });
+    if let Some(holes) = holes {
+        query_workload["holes"] = serde_json::to_value(holes).unwrap();
+    }
+    json!({"query_workload": query_workload, "data_workload": null})
 }
 
-/// A SQL workload of `entries` (repeating), with no data workload.
-fn workload(entries: Vec<Value>) -> Result<PlanningWorkload, serde_json::Error> {
-    serde_json::from_value(json!({
-        "query_workload": {
-            "language": {"sql": "datafusion_sql"},
-            "query_batch": null,
-            "repeating_queries": entries,
-        },
-        "data_workload": null,
-    }))
+fn workload(holes: &[Hole]) -> PlanningWorkload {
+    serde_json::from_value(workload_json(Some(holes))).expect("the workload carries a hole table")
 }
 
 fn host_schema() -> Schema {
@@ -154,35 +161,87 @@ fn window_choice(alternatives: &[(u64, f64)]) -> Hole {
 }
 
 const BINDER: &str = "SELECT host, count(*) AS c FROM flows GROUP BY host ORDER BY c DESC LIMIT 3";
-const READER: &str = "SELECT user, count(*) FROM auth WHERE host IN (SELECT 1) GROUP BY user";
+const READER: &str = "SELECT user, count(*) FROM auth WHERE host IN $Y GROUP BY user";
 
-/// T6. An M1 entry without `holes` reads and writes back without the
-/// key; an entry with holes round-trips them (I3, I8).
-#[test]
-fn an_entry_without_holes_reads_and_writes_as_before() {
-    let old = entry_json(BINDER);
-    assert!(old.get("holes").is_none());
-    let read: RepeatingEntry = serde_json::from_value(old.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&read).unwrap(), old);
-
-    let with = entry_with(READER, &[y(3)]);
-    let read: RepeatingEntry =
-        serde_json::from_value(with.clone()).expect("RepeatingEntry carries `holes`");
-    assert_eq!(serde_json::to_value(&read).unwrap(), with);
-    let planning = workload(vec![entry_json(BINDER), with]).unwrap();
-    let entries: Vec<_> = planning.query_workload.entries().collect();
-    assert_eq!(
-        serde_json::to_value(&entries[1]).unwrap()["holes"],
-        json!(serde_json::to_value([y(3)]).unwrap())
-    );
-    assert!(serde_json::to_value(&entries[0])
-        .unwrap()
-        .get("holes")
-        .is_none());
+/// `(ts, host, user)`.
+fn table_schema() -> Schema {
+    Schema::with_time_index(
+        vec![
+            Field::plain("ts", DataType::Timestamp, false),
+            Field::plain("host", DataType::Utf8, false),
+            Field::plain("user", DataType::Utf8, false),
+        ],
+        0,
+        vec![],
+    )
 }
 
-/// T7. An upstream must come before its reader (A8): entry 0 reading a
-/// hole bound by entry 1, or by itself, is refused.
+fn scan(table: &str) -> Rc<OperatorNode> {
+    Rc::new(
+        OperatorNode::new(Operator::NonASAP(NonASAPOp::Scan {
+            source: Source::Table {
+                table_ref: table.into(),
+            },
+            predicates: vec![],
+            schema: table_schema(),
+        }))
+        .unwrap(),
+    )
+}
+
+/// `table ⋉ hole on host`.
+fn reads(table: &str, hole: &str) -> QueryRoot {
+    QueryRoot::Operator(Rc::new(
+        OperatorNode::new(Operator::NonASAP(NonASAPOp::Join {
+            kind: JoinKind::Semi,
+            pred: Predicate(ScalarExpr::Compare {
+                left: Box::new(ScalarExpr::Column(1)),
+                op: CompareOpKind::Eq,
+                right: Box::new(ScalarExpr::Column(3)),
+                semantics: ExprSemantics::Sql,
+            }),
+            left: scan(table),
+            right: hole_relation(hole, &host_schema()),
+        }))
+        .unwrap(),
+    ))
+}
+
+/// The two-query workload over `roots` (binder, reader), declaring `holes`.
+fn parsed(holes: &[Hole], roots: Vec<QueryRoot>) -> ParsedWorkload {
+    ParsedWorkload::from_roots(workload(holes), roots).unwrap()
+}
+
+/// The binder of `$Y` (query 0) and its reader (query 1).
+fn triage_roots() -> Vec<QueryRoot> {
+    vec![
+        QueryRoot::Operator(scan("flows")),
+        reads("auth", "triage.Y"),
+    ]
+}
+
+/// T6. A workload without a hole table reads and writes back without the
+/// key (I3, I8); a hole table round-trips; an entry declares no hole of
+/// its own (a declaration is the workload's, once).
+#[test]
+fn a_workload_without_holes_reads_and_writes_as_before() {
+    let old = workload_json(None);
+    let read: PlanningWorkload = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), old);
+
+    let with = workload_json(Some(&[y(3)]));
+    let read: PlanningWorkload =
+        serde_json::from_value(with.clone()).expect("the workload carries a hole table");
+    assert_eq!(serde_json::to_value(&read).unwrap(), with);
+    assert_eq!(read.query_workload.holes, vec![y(3)]);
+
+    let mut entry = entry_json(READER);
+    entry["holes"] = serde_json::to_value([y(3)]).unwrap();
+    assert!(serde_json::from_value::<RepeatingEntry>(entry).is_err());
+}
+
+/// T7. An upstream must come before its reader (A8): query 0 reading a hole
+/// bound by query 1, or by itself, is refused.
 #[test]
 fn an_upstream_must_precede_its_reader() {
     for upstream in [1, 0] {
@@ -191,57 +250,60 @@ fn an_upstream_must_precede_its_reader() {
             query_index: upstream,
             output_positions: vec![1],
         };
-        let planning = workload(vec![entry_with(READER, &[hole]), entry_json(BINDER)])
-            .expect("entries carry `holes`");
+        let roots = vec![
+            reads("auth", "triage.Y"),
+            QueryRoot::Operator(scan("flows")),
+        ];
+        let result = parsed(&[hole], roots).validate();
         assert!(
             matches!(
-                planning.validate(),
+                result,
                 Err(WorkloadError::HoleUpstreamNotBefore {
                     query_index: 0,
                     upstream_query_index,
                     ..
                 }) if upstream_query_index == upstream
             ),
-            "upstream {upstream}: {:?}",
-            planning.validate()
+            "upstream {upstream}: {result:?}"
         );
     }
-    let planning = workload(vec![entry_json(BINDER), entry_with(READER, &[y(3)])]).unwrap();
-    assert_eq!(planning.validate(), Ok(()));
+    assert_eq!(parsed(&[y(3)], triage_roots()).validate(), Ok(()));
 }
 
-/// T8. Two entries declaring one id must declare it identically (I6): `Y`
-/// with at most 3 and at most 10 rows is refused, not deduplicated.
+/// T8. Each hole a query reads is declared once in the table, and each
+/// declared hole is read (I6): a second declaration of one id, a hole no
+/// declaration names, and a declaration no query reads are refused.
 #[test]
-fn two_declarations_of_one_hole_must_be_equal() {
-    let planning = workload(vec![
-        entry_json(BINDER),
-        entry_with(READER, &[y(3)]),
-        entry_with(READER, &[y(10)]),
-    ])
-    .expect("entries carry `holes`");
-    assert!(
-        matches!(
-            planning.validate(),
-            Err(WorkloadError::HoleDeclaredDifferently { ref hole }) if hole == "triage.Y"
-        ),
-        "{:?}",
-        planning.validate()
+fn each_hole_is_declared_once_and_read() {
+    let twice = workload(&[y(3), y(10)]);
+    assert_eq!(
+        twice.validate(),
+        Err(WorkloadError::HoleDeclaredTwice {
+            hole: "triage.Y".into()
+        })
     );
-    let planning = workload(vec![
-        entry_json(BINDER),
-        entry_with(READER, &[y(3)]),
-        entry_with(READER, &[y(3)]),
-    ])
-    .unwrap();
-    assert_eq!(planning.validate(), Ok(()));
+    assert_eq!(
+        parsed(&[], triage_roots()).validate(),
+        Err(WorkloadError::UndeclaredHole {
+            hole: "triage.Y".into(),
+            query_index: 1
+        })
+    );
+    let unread = Hole {
+        id: HoleId::new("triage.Z"),
+        ..y(3)
+    };
+    assert_eq!(
+        parsed(&[y(3), unread], triage_roots()).validate(),
+        Err(WorkloadError::UnreadHole {
+            hole: "triage.Z".into()
+        })
+    );
 }
 
 fn invalid_domain(hole: Hole) -> bool {
-    let planning = workload(vec![entry_json(BINDER), entry_with(READER, &[hole])])
-        .expect("entries carry `holes`");
     matches!(
-        planning.validate(),
+        workload(&[hole]).validate(),
         Err(WorkloadError::InvalidHoleDomain { .. })
     )
 }

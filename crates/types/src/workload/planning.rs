@@ -126,9 +126,16 @@ pub enum WorkloadError {
         query_index: usize,
         upstream_query_index: usize,
     },
-    /// Bad input: two entries declare hole `hole` differently.
-    #[error("hole {hole} is declared differently by two queries")]
-    HoleDeclaredDifferently { hole: String },
+    /// Bad input: the hole table declares hole `hole` twice.
+    #[error("hole {hole} is declared twice")]
+    HoleDeclaredTwice { hole: String },
+    /// Bad input: query `query_index` reads hole `hole`, which the hole
+    /// table does not declare.
+    #[error("query {query_index} reads hole {hole}, which is not declared")]
+    UndeclaredHole { hole: String, query_index: usize },
+    /// Bad input: the hole table declares hole `hole`, which no query reads.
+    #[error("hole {hole} is declared but no query reads it")]
+    UnreadHole { hole: String },
     /// Bad input: hole `hole`'s domain or source is invalid (a
     /// choice's probabilities, an empty choice, a zero row bound, an
     /// expected size above the bound, output positions not matching the
@@ -230,10 +237,10 @@ mod tests {
                     },
                     predictability: Predictability::Predictable { known_at: None },
                     range_evaluation: None,
-                    holes: Vec::new(),
                 }]),
                 group_latency_bounds: Vec::new(),
                 optional_query_count: 0,
+                holes: Vec::new(),
             },
             data_workload: Some(DataWorkload {
                 arrival: DataArrival::Ingesting {

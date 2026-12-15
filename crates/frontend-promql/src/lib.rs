@@ -145,11 +145,11 @@ mod tests {
                     invocations: 1,
                     execute_at: None,
                     range_evaluation: None,
-                    holes: Vec::new(),
                 }]),
                 repeating_queries: None,
                 group_latency_bounds: Vec::new(),
                 optional_query_count: 0,
+                holes: Vec::new(),
             },
             data_workload: Some(DataWorkload {
                 arrival: DataArrival::Unknown,
