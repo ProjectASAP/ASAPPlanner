@@ -179,7 +179,8 @@ pub fn round_scenarios(members: &[usize], entries: &[QueryWorkloadEntry]) -> Vec
 
 /// The latency targets of `entries` and `group_latency_bounds` that `dag`,
 /// costed as `cost`, is predicted to exceed: the queries' in order, then
-/// the groups'. Empty under cost model 3, which refuses such a plan.
+/// the groups'. Empty under any cost model but cost model 1 (cost model 3
+/// refuses such a plan).
 pub fn exceeded_latency_targets(
     dag: &PhysicalASAPDAG,
     cost: &PlanCost,

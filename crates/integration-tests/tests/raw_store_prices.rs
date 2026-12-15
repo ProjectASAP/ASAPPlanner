@@ -1,5 +1,4 @@
-//! What reading and keeping raw rows costs (test plan `cm1-latency-bounds.md`,
-//! section 19). Raw rows are read by range at query time, from a raw store (a
+//! What reading and keeping raw rows costs. Raw rows are read by range at query time, from a raw store (a
 //! `Scan` at ingestion time whose rows are kept in memory) or by a `Scan` at
 //! query time without predicates. Both cost the same:
 //!
@@ -21,9 +20,7 @@
 //! Which node carries a part of the read is left open: the tests add up a query's
 //! nodes, and every other operator is free.
 //!
-//! Every input is JSON: a field this work adds is refused when loaded, so those
-//! tests fail before the implementation. The others run on today's inputs and
-//! fail on their assertions.
+//! Every input is JSON.
 
 use std::collections::BTreeMap;
 

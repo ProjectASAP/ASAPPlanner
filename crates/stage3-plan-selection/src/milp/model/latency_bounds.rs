@@ -1241,7 +1241,7 @@ pub(super) fn coinciding_clocks(readers: &[Reader]) -> Vec<Round> {
 /// A selection's latencies and background cores as the rows count them,
 /// checked against the report's.
 #[derive(Debug, Default)]
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
+#[cfg(debug_assertions)]
 pub(crate) struct LatencyValues {
     /// Each answered query's latency, ms, by query.
     pub(crate) query_ms: BTreeMap<usize, f64>,
@@ -1365,6 +1365,7 @@ impl PlanLatency {
         self.cores.is_some()
     }
 
+    #[cfg(debug_assertions)]
     pub(super) fn into_values(self) -> LatencyValues {
         LatencyValues {
             group_ms: (0..self.group_parts.len())

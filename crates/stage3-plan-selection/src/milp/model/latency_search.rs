@@ -30,10 +30,12 @@ use asap_cost::{
     ALLOWED_ABOVE_LEAST_LATENCY,
 };
 
+#[cfg(debug_assertions)]
+use super::latency_bounds::LatencyValues;
 use super::latency_bounds::{
     answered, coinciding_clocks, cut_of, least_query_ms, most_admitted_sum,
     over_every_readers_bound, plan_latency, readers, Cut, Excess, Goal, LatencyBoundInputs,
-    LatencyModel, LatencyValues, PlanLatency, Reader, Round, TargetLimit, MARGIN,
+    LatencyModel, PlanLatency, Reader, Round, TargetLimit, MARGIN,
 };
 
 use super::{
@@ -88,7 +90,8 @@ const MOST_SOLVES_PER_STAGE: usize = 200;
 /// left out before its solve for being over every reader's limit.
 pub(crate) struct SolvedWithinTargets {
     pub(crate) solved: SolvedSelection,
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    /// Read only by the debug check against the report.
+    #[cfg(debug_assertions)]
     pub(crate) values: LatencyValues,
     pub(crate) pruned: usize,
 }
@@ -722,8 +725,11 @@ impl<'a> Search<'a> {
         } = self.kept.swap_remove(plan);
         solved.solve_ms = self.solve_ms;
         solved.solve_count = self.solve_count;
+        #[cfg(not(debug_assertions))]
+        drop(latency);
         SolvedWithinTargets {
             solved,
+            #[cfg(debug_assertions)]
             values: latency.into_values(),
             pruned: pruned.iter().filter(|&&pruned| pruned).count(),
         }

@@ -1,5 +1,6 @@
-//! One read of raw rows without predicates, by a query-time `Scan` or from raw
-//! rows kept at ingestion time ([`RepeatedRead`](crate::measured::RepeatedRead)).
+//! One read of raw rows: without predicates, by a query-time `Scan` or from raw
+//! rows kept at ingestion time ([`RepeatedRead`](crate::measured::RepeatedRead));
+//! with predicates, by a query-time `Scan` ([`FilteredRead`](crate::measured::FilteredRead)).
 
 use asap_types::ir::schema::{DataType, FieldDataType, Schema};
 use asap_types::workload::DistinctSeriesInWindow;
@@ -149,10 +150,11 @@ pub(super) fn label_columns(schema: &Schema) -> usize {
 mod tests {
     use super::*;
 
-    /// A small read with predicates pays a fixed cost per read: 5 nodes'
-    /// series of 10,000 over 5 minutes in 10 s slices, 3,000 rows kept of 6
-    /// million, measured at 32.3 ms of CPU in 2.4 ms with 28 threads. Build
-    /// 7's price prices it within 20 %; without `f`, half as much.
+    /// A small read with predicates pays a fixed cost per read: the series of
+    /// 5 values of `node`, of 10,000 series, over 5 minutes in 10 s slices,
+    /// 3,000 rows kept of 6 million, measured at 32.3 ms of CPU in 2.4 ms with
+    /// 28 threads. The measured entry below costs it within 20 %; without its
+    /// cost per read, half as much.
     #[test]
     fn a_small_filtered_read_pays_its_fixed_cost() {
         let price = FilteredRead {

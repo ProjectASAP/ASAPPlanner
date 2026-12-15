@@ -858,8 +858,8 @@ pub(super) fn objective_scale(largest: f64) -> f64 {
 /// y_{\kappa,u,c,i} + \sum_v \pi_v h_v + \sum_s r_s$ ($\pi_v h_v$ of a
 /// query-time scan is in $r_s$; $h_v$ in seconds, held as a share of its
 /// longest need, [`RetentionShare`]) under (A)–(F), [`use_constraints`],
-/// the raw-data rows of [`selection_cost_terms`], (R), (X) and (K), with HiGHS at gap 0 on one
-/// thread per independent block ([`independent_blocks`]: blocks share no
+/// the raw-data rows of [`selection_cost_terms`], (R), (X) and (K), with HiGHS at gap 0 (or the
+/// latency model's gap) on one thread per independent block ([`independent_blocks`]: blocks share no
 /// variable and no row, so solving them apart finds the same optimum),
 /// up to [`MOST_BLOCK_SOLVER_THREADS`] blocks at once. The executions dearer than a feasible plan
 /// ([`dearer_than_a_feasible_plan`]) or dominated by their lifetime twin

@@ -311,7 +311,7 @@ pub(super) enum MilpSolveError {
 pub(super) const MOST_BLOCK_SOLVER_THREADS: usize = 4;
 
 /// Solves `milp` block by block (`blocks` partitions its columns and rows:
-/// [`blocks_to_solve`]), at gap 0, on up to `threads` threads; the result
+/// [`blocks_to_solve`]), at `settings`' gap, on up to `threads` threads; the result
 /// is assembled in block order, so it does not depend on which thread
 /// solved which block.
 pub(super) fn solve_by_blocks(
@@ -487,7 +487,7 @@ fn solve_at_once(milp: &Milp, block: &MilpBlock, ways: &[HighsSettings<'_>]) -> 
 }
 
 /// Solves `block` of `milp` as its own HiGHS problem: its columns and rows
-/// in their order in `milp`, at gap 0 on one thread.
+/// in their order in `milp`, at `settings`' gap on one thread.
 fn solve_one_way(milp: &Milp, block: &MilpBlock, settings: HighsSettings<'_>) -> BlockResult {
     let mut problem = highs::RowProblem::default();
     let columns: Vec<highs::Col> = block

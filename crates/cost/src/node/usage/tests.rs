@@ -6505,7 +6505,7 @@ fn series_key_columns_load_from_a_cost_inputs_file() {
 
 /// A wider window's merge emits a state per group when it closes, and its
 /// measured price per emitted state counts: 9,000 users, every one in every 5
-/// minute window of 300,000 rows, merged into 15 minute windows with build 7's
+/// minute window of 300,000 rows, merged into 15 minute windows with measured
 /// exact prices of 2 ns per input state and 2,983 ns per emitted state. Per
 /// second it merges 9,000 / 300 = 30 input states and emits 9,000 / 900 = 10:
 /// 60 + 29,830 ns.

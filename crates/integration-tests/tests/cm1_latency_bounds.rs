@@ -1,8 +1,7 @@
 //! Latency bounds under cost model 1 (`UsageOverTime`): the plan respects
 //! each query's `max_latency_ms`, each group's `GROUP LATENCY` bound and
 //! each round's interval, by the deterministic schedule of a round whose
-//! queries are all issued at its tick (test plan
-//! `cm1-latency-bounds.md`):
+//! queries are all issued at its tick:
 //!
 //! - per query: its predicted query-time latency `l_q` (the report's
 //!   `query_execution_ms`, the freshness wait excluded) is within
@@ -16,11 +15,9 @@
 //!
 //! Expected plans come from a brute-force oracle, not the selection MILP:
 //! every plan the planner may return (`every_plan`) is costed by `plan_cost`,
-//! and the oracle keeps the cheapest within every
-//! bound. Every input is JSON: a field this work adds (`cpu_cores`,
-//! `query_dependencies`) is refused when loaded, so those tests fail before
-//! the implementation; the per-query tests compile and run today and fail
-//! on their assertions, as cost model 1 enforces no bound.
+//! and the oracle keeps the cheapest within every bound. A target no plan
+//! meets is best effort: it is relaxed to its least achievable latency and
+//! reported. Every input is JSON.
 
 use std::collections::{BTreeMap, BTreeSet};
 
