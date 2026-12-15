@@ -11,7 +11,9 @@ use asap_cost::CostInputs;
 use asap_devtools::planner_fuzz::{FuzzSettings, FuzzWorkload, Planner};
 use asap_planner::{PlanSearchSettings, PlanningModels};
 use asap_planner_cli::planning_stages::run_search_over;
-use asap_stage3_plan_selection::{with_selection_milp_solved_whole, Selection};
+use asap_stage3_plan_selection::{
+    last_selection_milp_blocks_over_one_column, with_selection_milp_solved_whole, Selection,
+};
 use asap_types::accuracy::AccuracyTarget;
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAG;
 
@@ -36,14 +38,24 @@ fn plan(w: &FuzzWorkload) -> (PhysicalASAPDAG, Selection) {
     stages.run.selection.unwrap()
 }
 
-/// Solved block by block and solved whole, `w` has the same optimum and
-/// the same plan.
-fn assert_split_is_exact(name: &str, w: &FuzzWorkload) {
+/// Solved block by block (into `blocks_over_one_column` blocks of more
+/// than one column) and solved whole, `w` has the same optimum and the
+/// same plan.
+fn assert_block_solve_matches_whole_solve(
+    name: &str,
+    w: &FuzzWorkload,
+    blocks_over_one_column: usize,
+) {
     let (split_plan, split) = plan(w);
+    assert_eq!(
+        last_selection_milp_blocks_over_one_column(),
+        blocks_over_one_column,
+        "{name}: blocks of more than one column"
+    );
     let (whole_plan, whole) = with_selection_milp_solved_whole(|| plan(w));
     assert_eq!(
         split.milp_variable_count, whole.milp_variable_count,
-        "{name}: one model"
+        "{name}: the same MILP"
     );
     let (split_cost, whole_cost) = (
         split.selected_plan_cost_per_second.unwrap(),
@@ -63,10 +75,10 @@ fn with_target(mut w: FuzzWorkload, index: usize, target: AccuracyTarget) -> Fuz
 }
 
 /// Two sums over `m_gauge` that may share one state, beside a rate and an
-/// increase over `m_counter` that may share another: two blocks, each
-/// with shared candidates.
+/// increase over `m_counter` that may share another: two blocks of more
+/// than one column, each with shared candidates.
 #[test]
-fn sharing_queries_over_two_metrics() {
+fn block_solve_matches_whole_solve_for_sharing_queries_over_two_metrics() {
     let w = with_queries(
         fuzz_workload("avg_sum_by_instance_region_and_instance", false),
         &[
@@ -76,13 +88,13 @@ fn sharing_queries_over_two_metrics() {
             "increase(m_counter[1h])".into(),
         ],
     );
-    assert_split_is_exact("sharing_queries_over_two_metrics", &w);
+    assert_block_solve_matches_whole_solve("sharing_queries_over_two_metrics", &w, 2);
 }
 
 /// Nested sums over `m_gauge` reading one tumbling-window chain (no raw
 /// data kept), and a sum over `m_counter`.
 #[test]
-fn shared_chain_beside_another_metric() {
+fn block_solve_matches_whole_solve_for_a_shared_chain_beside_another_metric() {
     let mut w = with_queries(
         fuzz_workload("nested_exact_sum", false),
         &[
@@ -92,13 +104,13 @@ fn shared_chain_beside_another_metric() {
         ],
     );
     w.raw_data_retained = false;
-    assert_split_is_exact("shared_chain_beside_another_metric", &w);
+    assert_block_solve_matches_whole_solve("shared_chain_beside_another_metric", &w, 2);
 }
 
 /// Approximate quantiles over `m_gauge` (accuracy rows (K)) beside exact
 /// queries over `m_counter`.
 #[test]
-fn approximate_quantiles_beside_exact_rates() {
+fn block_solve_matches_whole_solve_for_approximate_quantiles_beside_exact_rates() {
     let w = with_queries(
         fuzz_workload("avg_sum_by_instance_region_and_instance", false),
         &[
@@ -110,20 +122,21 @@ fn approximate_quantiles_beside_exact_rates() {
     );
     let target = AccuracyTarget::max_error(0.01).failure_probability(0.01);
     let w = with_target(with_target(w, 0, target.clone()), 1, target);
-    assert_split_is_exact("approximate_quantiles_beside_exact_rates", &w);
+    assert_block_solve_matches_whole_solve("approximate_quantiles_beside_exact_rates", &w, 2);
 }
 
-/// SQL percentiles over one table that may share one state: one block.
+/// SQL percentiles over one table that may share one state: one block of
+/// more than one column.
 #[test]
-fn sql_percentiles_sharing_one_table() {
+fn block_solve_matches_whole_solve_for_sql_percentiles_sharing_one_table() {
     let w = fuzz_workload("percentile_filtered_and_by_city", false);
-    assert_split_is_exact("sql_percentiles_sharing_one_table", &w);
+    assert_block_solve_matches_whole_solve("sql_percentiles_sharing_one_table", &w, 1);
 }
 
 /// Per-series states over `queue_depth` beside a rate over
 /// `requests_total`.
 #[test]
-fn per_series_states_beside_a_rate() {
+fn block_solve_matches_whole_solve_for_per_series_states_beside_a_rate() {
     let w = with_queries(
         fuzz_workload("per_series_states_over_different_labels", false),
         &[
@@ -132,5 +145,5 @@ fn per_series_states_beside_a_rate() {
             "sum (rate(requests_total[5m]))".into(),
         ],
     );
-    assert_split_is_exact("per_series_states_beside_a_rate", &w);
+    assert_block_solve_matches_whole_solve("per_series_states_beside_a_rate", &w, 2);
 }
