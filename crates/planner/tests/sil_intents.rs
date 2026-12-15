@@ -1277,3 +1277,75 @@ async fn intent_full_once_is_no_dearer_on_intent_configs() {
         assert!(once.lightcone_query_indices.is_empty(), "{}", dir.display());
     }
 }
+
+// ---- Placeholders are distinct across variables and intents ----
+
+/// Every bind slot's placeholders are its own: two Int64 variables read by
+/// one query, and one variable name (`$Y`) bound in two intents, get
+/// disjoint placeholder values, so no plan node (and no memo group shared
+/// by hash-consing) holds the placeholders of two variables.
+#[tokio::test]
+async fn placeholders_are_distinct_across_variables_and_intents() {
+    let text = "INTENT a EVERY 10s;
+        q1: ($P, $B) := SELECT src_ip / 256 AS p24, sum(bytes) AS b FROM packets
+            GROUP BY p24 ORDER BY b DESC LIMIT 5 REQUIRE EXACT;
+        q2: SELECT count(*) AS n FROM packets WHERE src_ip / 256 IN $P AND bytes IN $B REQUIRE EXACT;
+        q3: ($Y) := SELECT host FROM flows GROUP BY host ORDER BY host LIMIT 5 REQUIRE EXACT;
+        q4: SELECT count(*) AS n FROM auth WHERE host IN $Y REQUIRE EXACT;
+        INTENT b EVERY 10s;
+        r1: ($Y) := SELECT host FROM flows GROUP BY host ORDER BY host LIMIT 5 REQUIRE EXACT;
+        r2: SELECT count(*) AS n FROM auth WHERE host IN $Y REQUIRE EXACT;";
+    let intents = parse_intents(text).expect("a well-formed program");
+    let lowered = lower_intents(
+        &intents,
+        &packets_catalog(),
+        &data(300, 1000, 1000.0),
+        &IntentPlanningOptions::default(),
+    )
+    .await
+    .unwrap();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for round in &lowered.intent_rounds {
+        for query in &round.queries {
+            for slot in &query.bind_slots {
+                for value in &slot.placeholder_values {
+                    let owner = format!(
+                        "{}.{}.${}",
+                        round.intent_name, query.query_id, slot.variable
+                    );
+                    let value = format!("{value:?}");
+                    if let Some((other, _)) = seen.iter().find(|(_, v)| *v == value) {
+                        panic!("{value} is a placeholder of both {other} and {owner}");
+                    }
+                    seen.push((owner, value));
+                }
+            }
+        }
+    }
+    assert!(seen.len() >= 4 * 5, "{seen:?}");
+}
+
+/// A top-k binder over an aggregate with two measures binds the measure
+/// it names, never the ranked one: a top-k result is `[topk_5, host]`
+/// (the ranked sum at column 0), so `$C` (the count) is either refused or
+/// bound to a column other than 0.
+#[tokio::test]
+async fn binder_of_an_unranked_measure_in_a_top_k_is_not_the_ranked_column() {
+    let result = lowered_packets(
+        "q1: (_, $C, _) := SELECT host, count(*) AS c, sum(bytes) AS s FROM packets
+             GROUP BY host ORDER BY s DESC LIMIT 5 REQUIRE EXACT;
+         q2: SELECT count(*) AS n FROM packets WHERE bytes IN $C REQUIRE EXACT;",
+    )
+    .await;
+    match result {
+        Ok(lowered) => assert_ne!(
+            bound_position(&lowered, "q2", "C"),
+            0,
+            "$C bound to the ranked sum"
+        ),
+        Err(error) => assert!(
+            matches!(error, IntentError::BindingColumnNotFound { ref variable, .. } if variable == "C"),
+            "{error:?}"
+        ),
+    }
+}

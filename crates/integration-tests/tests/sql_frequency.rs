@@ -75,7 +75,10 @@ fn packets() -> SqlCatalog {
 /// a: ports 80 ×3, 443 ×1; b: port 22 ×2 and one NULL; c: one NULL.
 fn packet_rows() -> Vec<Vec<Value>> {
     let row = |src: &str, dst: Option<i64>| {
-        vec![Value::Utf8(src.into()), dst.map_or(Value::Null, Value::Int64)]
+        vec![
+            Value::Utf8(src.into()),
+            dst.map_or(Value::Null, Value::Int64),
+        ]
     };
     vec![
         row("a", Some(80)),
@@ -106,10 +109,9 @@ async fn entropy_per_source(sql: &str) -> Vec<(String, f64)> {
 #[tokio::test]
 async fn entropy_function_executes_in_bits_per_group() {
     let a = -0.75f64 * 0.75f64.log2() - 0.25 * 0.25f64.log2();
-    let got = entropy_per_source(
-        "SELECT src, entropy(dst) AS h FROM packets GROUP BY src ORDER BY src",
-    )
-    .await;
+    let got =
+        entropy_per_source("SELECT src, entropy(dst) AS h FROM packets GROUP BY src ORDER BY src")
+            .await;
     let names: Vec<_> = got.iter().map(|(s, _)| s.as_str()).collect();
     assert_eq!(names, ["a", "b", "c"]);
     assert!((got[0].1 - a).abs() < 1e-12, "{got:?}");

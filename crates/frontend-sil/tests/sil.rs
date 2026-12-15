@@ -770,3 +770,73 @@ fn one_free_variable_written_with_different_probabilities_is_refused() {
         parse_intents(&text)
     );
 }
+
+/// Malformed or comment-only input is a `SilError`, never a panic: a
+/// comment after the last statement, a group without its `)`, and a
+/// group whose ids are not separated by commas.
+#[test]
+fn malformed_statements_are_errors_not_panics() {
+    let binder = "q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;\n";
+    let trailing_comment = intent(&format!("{binder}-- the end\n"));
+    assert_eq!(one(&trailing_comment).queries.len(), 1);
+    let comment_only_statement = intent(&format!("-- nothing here;\n{binder}"));
+    assert_eq!(one(&comment_only_statement).queries.len(), 1);
+    for group in [
+        "GROUP (q1, q2 LATENCY <= 15ms;",
+        "GROUP (q1 q2) LATENCY <= 15ms;",
+    ] {
+        let text = intent(&format!(
+            "{binder}q2: SELECT count(*) FROM auth WHERE host IN $Y REQUIRE EXACT;\n{group}"
+        ));
+        assert!(
+            matches!(error(&text), SilError::Syntax { .. }),
+            "{group}: {:?}",
+            parse_intents(&text)
+        );
+    }
+}
+
+/// A group naming one query twice is refused as a group, before planning.
+#[test]
+fn rejects_a_group_naming_a_query_twice() {
+    let text = intent(
+        "q1: SELECT count(*) FROM flows REQUIRE EXACT;
+         GROUP (q1, q1) LATENCY <= 15ms;",
+    );
+    assert!(
+        matches!(error(&text), SilError::InvalidGroup { .. }),
+        "{:?}",
+        parse_intents(&text)
+    );
+}
+
+/// The lightcone is defined only for a hole in the top-level WHERE: a hole
+/// in HAVING has none (and building it does not panic).
+#[test]
+fn a_hole_in_having_has_no_lightcone() {
+    let intent = one(&intent(
+        "q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;
+         q2: SELECT host, count(*) AS c FROM auth GROUP BY host HAVING count(*) > 1 AND host IN $Y REQUIRE EXACT;
+         q3: SELECT count(*) AS c FROM auth HAVING count(*) > 1 AND host IN $Y REQUIRE EXACT;",
+    ));
+    for id in ["q2", "q3"] {
+        let query = intent.queries.iter().find(|q| q.query_id == id).unwrap();
+        assert_eq!(query.lightcone_sql(), None, "{id}");
+    }
+}
+
+/// The alternatives of one choice run on one clock and trigger: a choice
+/// whose alternatives read different variables (one reads `$Y`, one reads
+/// none) is refused.
+#[test]
+fn rejects_a_choice_whose_alternatives_read_different_variables() {
+    let text = intent(
+        "q1: ($Y) := SELECT host FROM flows GROUP BY host REQUIRE EXACT;
+         q2: SELECT count(*) FROM auth WHERE {host IN $Y: 0.5, true: 0.5} REQUIRE EXACT;",
+    );
+    assert!(
+        matches!(error(&text), SilError::InvalidChoice { .. }),
+        "{:?}",
+        parse_intents(&text)
+    );
+}
