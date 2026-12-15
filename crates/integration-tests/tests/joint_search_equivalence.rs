@@ -96,6 +96,7 @@ fn run(
     run_planning(
         roots.to_vec(),
         entries,
+        &[],
         data,
         models,
         PlanSearchSettings::default(),

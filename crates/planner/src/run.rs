@@ -138,21 +138,34 @@ pub struct PlanningRun {
 }
 
 /// Run the planning stages over the frontends' `roots` (query `i` is
-/// `roots[i]`, with workload entry `entries[i]`). Only a Stage 0 or Pass 1
-/// failure is an error; a failed selection is reported in the run.
+/// `roots[i]`, with workload entry `entries[i]`), Stage 3 under
+/// `group_latency_bounds` (`QueryWorkload::group_latency_bounds`). Only a
+/// Stage 0 or Pass 1 failure is an error; a failed selection is reported
+/// in the run.
 pub fn run_planning(
     roots: Vec<QueryRoot>,
     entries: &[QueryWorkloadEntry],
+    group_latency_bounds: &[GroupLatencyBound],
     data: &DataWorkload,
     models: PlanningModels<'_>,
     settings: PlanSearchSettings,
 ) -> Result<PlanningRun, PerComputationCandidateError> {
-    run_planning_until(&roots, entries, data, models, settings, RunUntil::Stage3)
+    run_stages(
+        &roots,
+        entries,
+        group_latency_bounds,
+        &[],
+        0,
+        data,
+        models,
+        settings,
+        RunUntil::Stage3,
+    )
 }
 
-/// [`run_planning`], stopped after the stage `until`: the stages after it
-/// do not run. The queries have no dependencies
-/// (`QueryWorkload::query_dependencies`).
+/// [`run_planning`] without group latency bounds, stopped after the stage
+/// `until`: the stages after it do not run. The queries have no
+/// dependencies (`QueryWorkload::query_dependencies`).
 pub fn run_planning_until(
     roots: &[QueryRoot],
     entries: &[QueryWorkloadEntry],

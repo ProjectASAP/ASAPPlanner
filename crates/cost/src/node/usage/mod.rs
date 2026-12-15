@@ -3179,12 +3179,11 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     {
         if !ingestion {
             // At the deployment's measured bytes per raw row, when given.
-            let at_measured_row_bytes = |bytes: f64| match data_plane_execution
-                .raw_data_bytes_per_row
-            {
-                Some(bytes_per_row) if width > 0 => bytes / width as f64 * bytes_per_row,
-                Some(_) | None => bytes,
-            };
+            let at_measured_row_bytes =
+                |bytes: f64| match data_plane_execution.raw_data_bytes_per_row {
+                    Some(bytes_per_row) if width > 0 => bytes / width as f64 * bytes_per_row,
+                    Some(_) | None => bytes,
+                };
             // Without a retention, the rows its window holds: the store
             // keeps them whatever its predicates select.
             let window_bytes = raw_rows_in_window.map(|rows| rows as f64 * width as f64);

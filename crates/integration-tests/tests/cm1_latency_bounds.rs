@@ -637,7 +637,7 @@ pub(crate) fn every_costed_plan_of(
     let roots = lower_promql_roots(&workload).unwrap();
     let search = PlanSearchSettings::default();
     let until = RunUntil::Stage2;
-    let run = run_planning_until(&roots, &entries, &[], data, models, search, until).unwrap();
+    let run = run_planning_until(&roots, &entries, data, models, search, until).unwrap();
     let physical = run.physical_asap_candidates.unwrap();
     let plans = every_plan(&physical, &entries, data, &cost_inputs);
     // An alternative of an exclusive choice may also read copies of its own,
@@ -646,7 +646,7 @@ pub(crate) fn every_costed_plan_of(
         matches!(
             entry.recurrence,
             QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
-                exclusive_group: Some(_),
+                exclusive_choice: Some(_),
                 ..
             })
         )
