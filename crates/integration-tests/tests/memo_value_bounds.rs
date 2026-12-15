@@ -426,7 +426,8 @@ fn check_case(case: &Case, sizes: DatasetSizes, report: &mut Report) {
             return;
         }
     };
-    let Ok(query_memo) = asap_stage0_memo::memo_of_queries(&roots, &vec![None; roots.len()], &data)
+    let Ok(query_memo) =
+        asap_stage0_memo::memo_of_queries(&roots, &vec![None; roots.len()], &data, &[])
     else {
         report.not_lowered.push(case.name.clone());
         return;

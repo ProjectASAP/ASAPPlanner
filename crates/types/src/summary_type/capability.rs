@@ -23,7 +23,10 @@ use super::{
     ExactKind, SamplingKind, SamplingParams, SketchAlgorithm, SketchStatistic, StatModelKind,
     StatModelParams, WaveletKind, WaveletParams,
 };
+use std::collections::BTreeSet;
+
 use crate::ir::schema::FieldDataType;
+use crate::ir::HoleId;
 pub use asap_sketchlib::{MergedError, StatisticKind};
 
 /// What one summary type can do: its row of the capability table.
@@ -52,6 +55,118 @@ pub struct SupportedSummary {
     pub readouts: Vec<StatisticKind>,
 }
 
+/// The shape of a hole a readout's parameter absorbs (rule R2), or that a
+/// merge absorbs (rule R5): the second table of the design's capability
+/// map. A state serves a hole of this shape for every value of its domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HoleShape {
+    /// A row hole on a key column: `col = $H`, `col IN $Y`. Served by an
+    /// `ItemFrequency` readout on an item column, or by key selection on a
+    /// keyed state's partition column (R4).
+    KeyValue,
+    /// A threshold `col > $T`, for a count over `col`: total − rank(T).
+    Threshold,
+    /// A quantile level `q`.
+    QuantileLevel,
+    /// An aggregate-function hole over frequency moments (distinct, L2,
+    /// entropy): `GSum` with `g` bound.
+    FrequencyMomentFunction,
+    /// A result size `k` (`LIMIT $k`, `topk($k, ..)`), up to a heap's
+    /// capacity.
+    ResultSize,
+    /// An existence hole: `$x` in a set.
+    Membership,
+    /// A group-key hole: group by any subset of the full key.
+    GroupKeySubset,
+    /// A row hole on any combination of a Hydra's dimensions.
+    Subpopulation,
+    /// Any row hole, applied to the sampled rows.
+    AnyRowPredicate,
+    /// A window-range hole: a pane chain of a state that merges in time,
+    /// the bound range's panes merged (R5).
+    WindowRange,
+}
+
+/// What is read from one state at query time: a sketch statistic, or the
+/// finalized value of a keyed exact state (a hashmap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Readout {
+    Statistic(StatisticKind),
+    FinalizedValue,
+}
+
+/// One readout of a summary type's capability row, with what it serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadoutCapability {
+    pub readout: Readout,
+    /// The error of the readout from a merged state.
+    pub merged_error: MergedError,
+    /// The hole shapes the readout's parameter absorbs (R2). Example: KLL's
+    /// `Rank` serves `Threshold`; its `Quantile` serves `QuantileLevel`.
+    pub readout_parameters: BTreeSet<HoleShape>,
+    /// Whether the readout over disjoint subsets adds up to the readout
+    /// over their union (R3): `Total`, `ItemFrequency`, `Rank`, a count's
+    /// or a sum's finalized value; not `Distinct` or `Quantile`.
+    pub adds_over_disjoint_subsets: bool,
+}
+
+/// A state kept at a cut (rule R1): a summary type over the rows of a
+/// static group, one state per value of `partition_columns` (K), its items
+/// made of `item_columns`, its values taken from `value_column`.
+///
+/// Example: candidate C2 of the design's triage example, one Count-Min
+/// with heap over `user` per `host`: `partition_columns: {host}`,
+/// `item_columns: [user]`, `value_column: None`. For a Hydra,
+/// `partition_columns` are its dimensions: one structure for all of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateAtCut {
+    pub summary_type: FieldDataType,
+    pub partition_columns: BTreeSet<String>,
+    pub item_columns: Vec<String>,
+    pub value_column: Option<String>,
+}
+
+/// One hole an operator between the cut and the group reads: its
+/// id, its shape and the columns it applies to (empty for an
+/// operator hole such as `q` or `k`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HoleRead {
+    pub hole: HoleId,
+    pub shape: HoleShape,
+    pub columns: Vec<String>,
+}
+
+/// The holes of `holes` that `state` serves for every value of their
+/// domains, so that they are absorbed by the cut (R2–R5): a readout of its
+/// row serves the hole's shape on the hole's columns, or its merge selects
+/// and merges the partitions or panes the hole binds. An exact computation
+/// (a plain value) serves none. The group's `reads_holes` minus this
+/// set is what keeps a candidate at query time: the capability check,
+/// which replaces the `CandidateExclusion`s of `hole_exclusions`.
+///
+/// Example: a KLL over `bytes` serves `bytes > $T`; a DDSketch over `bytes`
+/// does not (no `Rank` readout).
+///
+/// STEP 2 TEST STUB.
+pub fn served_holes(state: &StateAtCut, holes: &[HoleRead]) -> BTreeSet<HoleId> {
+    let _ = (state, holes);
+    todo!("holes step 2: served_holes")
+}
+
+/// Whether `state`, after the row selections of `holes`, lists the keys a
+/// group above it outputs (R7): its row lists its keys, and no hole selects
+/// rows by an item column, after which a heap no longer holds the subset's
+/// top keys. Example: one Count-Min with heap over `user` per `host` lists
+/// the users of the hosts in `$Y`; one global Count-Min with heap over
+/// `(host, user)` does not (a heavy user within `$Y` need not be in the
+/// global heap).
+///
+/// STEP 2 TEST STUB.
+pub fn lists_keys_after(state: &StateAtCut, holes: &[HoleRead]) -> bool {
+    let _ = (state, holes);
+    todo!("holes step 2: lists_keys_after")
+}
+
 impl SketchStatistic {
     /// The kind of statistic this is.
     pub fn kind(&self) -> StatisticKind {
@@ -63,6 +178,12 @@ impl SketchStatistic {
             Self::FrequencyL2 => StatisticKind::FrequencyL2,
             Self::FrequencyEntropy => StatisticKind::FrequencyEntropy,
             Self::TopK { .. } => StatisticKind::TopK,
+            // STEP 2 TEST STUBS: mapped in the implementation.
+            Self::Rank { .. }
+            | Self::GSum
+            | Self::Membership { .. }
+            | Self::PartialKeySum { .. }
+            | Self::Sample => todo!("holes step 2: SketchStatistic::kind"),
         }
     }
 }
@@ -173,6 +294,26 @@ impl SummaryTypeCapability {
                     | A::HydraUnivMon
             )
         )
+    }
+
+    /// Each readout one state of `summary_type` answers, with its merged
+    /// error, the hole shapes its parameter serves and whether it adds over
+    /// disjoint subsets: the capability map's row. A keyed exact state's
+    /// row has one `FinalizedValue` readout.
+    ///
+    /// STEP 2 TEST STUB.
+    pub fn readout_capabilities(summary_type: &FieldDataType) -> Vec<ReadoutCapability> {
+        let _ = summary_type;
+        todo!("holes step 2: readout_capabilities")
+    }
+
+    /// Whether a state of `summary_type` lists the keys it holds (R7): a
+    /// hashmap or a heap does; a plain Count-Min, an HLL or a KLL does not.
+    ///
+    /// STEP 2 TEST STUB.
+    pub fn lists_keys(summary_type: &FieldDataType) -> bool {
+        let _ = summary_type;
+        todo!("holes step 2: lists_keys")
     }
 
     /// Whether one state of the family answers `statistic`.

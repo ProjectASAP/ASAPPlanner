@@ -340,6 +340,14 @@ impl<I: OperatorInput> ASAPOp<I> {
                     SketchStatistic::FrequencyL2 => ("frequency_l2", DataType::Float64),
                     SketchStatistic::FrequencyEntropy => ("frequency_entropy", DataType::Float64),
                     SketchStatistic::TopK { .. } => ("topk", DataType::Utf8),
+                    // STEP 2 TEST STUBS: no planner path builds these yet.
+                    SketchStatistic::Rank { .. }
+                    | SketchStatistic::GSum
+                    | SketchStatistic::Membership { .. }
+                    | SketchStatistic::PartialKeySum { .. }
+                    | SketchStatistic::Sample => {
+                        todo!("holes step 2: SummaryEstimate schema of {query:?}")
+                    }
                 };
                 if matches!(
                     summary_build(summary_input),

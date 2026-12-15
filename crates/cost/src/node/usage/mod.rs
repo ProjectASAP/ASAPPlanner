@@ -2087,6 +2087,14 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 | SketchStatistic::Quantile { .. }
                 | SketchStatistic::PointCount { .. }
                 | SketchStatistic::Cardinality => 1,
+                // STEP 2 TEST STUBS: no planner path builds these yet.
+                SketchStatistic::Rank { .. }
+                | SketchStatistic::GSum
+                | SketchStatistic::Membership { .. }
+                | SketchStatistic::PartialKeySum { .. }
+                | SketchStatistic::Sample => {
+                    todo!("holes step 2: values per group of {query:?}")
+                }
             };
             let out = edge(
                 input

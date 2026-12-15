@@ -1,0 +1,647 @@
+//! Holes step 2, the capability map (tests T40 to T44): what each summary
+//! type's readouts serve, whether it lists its keys (R7) and adds over
+//! disjoint subsets (R3), the new sketch statistics, and the table of legal
+//! and illegal (state, hole) pairs (the capability check). Every
+//! expected value is read off the design doc's "Capability map" and
+//! "Every candidate for one example" tables (the sketch rows as the pinned
+//! `asap_sketchlib` row says today), never computed by the code under test.
+
+use std::collections::BTreeSet;
+
+use asap_types::ir::scalar::ColumnRef;
+use asap_types::ir::schema::{DataType, FieldDataType};
+use asap_types::ir::HoleId;
+use asap_types::summary_type::{
+    lists_keys_after, served_holes, ExactKind, HoleRead, HoleShape, MergedError, Readout,
+    ReadoutCapability, SketchAlgorithm, SketchStatistic, StateAtCut, StatisticKind,
+    SummaryTypeCapability,
+};
+
+use HoleShape::*;
+use MergedError::{Approximate as A, AsIfBuiltOverUnion as U, Exact as E};
+use StatisticKind as S;
+
+fn sketch(algorithm: SketchAlgorithm) -> FieldDataType {
+    FieldDataType::Sketch(algorithm)
+}
+
+fn exact(kind: ExactKind) -> FieldDataType {
+    FieldDataType::exact(kind)
+}
+
+/// One expected readout: what it reads, its merged error, the hole shapes
+/// its readout parameter serves, whether it adds over disjoint subsets.
+fn r(
+    kind: StatisticKind,
+    error: MergedError,
+    served: &[HoleShape],
+    adds: bool,
+) -> ReadoutCapability {
+    ReadoutCapability {
+        readout: Readout::Statistic(kind),
+        merged_error: error,
+        readout_parameters: served.iter().copied().collect(),
+        adds_over_disjoint_subsets: adds,
+    }
+}
+
+fn finalized(served: &[HoleShape], adds: bool) -> ReadoutCapability {
+    ReadoutCapability {
+        readout: Readout::FinalizedValue,
+        merged_error: E,
+        readout_parameters: served.iter().copied().collect(),
+        adds_over_disjoint_subsets: adds,
+    }
+}
+
+fn sorted(mut readouts: Vec<ReadoutCapability>) -> Vec<ReadoutCapability> {
+    readouts.sort_by_key(|readout| readout.readout);
+    readouts
+}
+
+/// T40. The capability map, row by row: for each summary type, whether it
+/// lists its keys (R7) and each readout with its merged error, the hole
+/// shape its readout parameter absorbs (R2) and whether it adds over disjoint
+/// subsets (R3). A Hydra's readouts also serve a row hole on any
+/// combination of its dimensions (the "Hydra subpopulation" readout row),
+/// adding as the readout they wrap. The hashmap rows: Sum and Count add,
+/// Min and Max do not ("yes for Count, Sum").
+#[test]
+fn each_capability_row_says_what_its_readouts_serve_and_whether_it_lists_keys() {
+    use SketchAlgorithm as Alg;
+    let frequency_top_k = |error| {
+        vec![
+            r(S::ItemFrequency, error, &[KeyValue], true),
+            r(S::TopK, A, &[ResultSize], false),
+        ]
+    };
+    let univmon = vec![
+        r(S::Total, E, &[], true),
+        r(S::FrequencyL2, U, &[], false),
+        r(S::Distinct, U, &[], false),
+        r(S::FrequencyEntropy, A, &[], false),
+        r(S::GSum, A, &[FrequencyMomentFunction], false),
+    ];
+    let kll = vec![
+        r(S::Quantile, U, &[QuantileLevel], false),
+        r(S::Rank, U, &[Threshold], true),
+    ];
+    let rows: Vec<(FieldDataType, bool, Vec<ReadoutCapability>)> = vec![
+        (
+            sketch(Alg::CountMinSketch),
+            false,
+            vec![
+                r(S::ItemFrequency, U, &[KeyValue], true),
+                r(S::Total, U, &[], true),
+            ],
+        ),
+        (
+            sketch(Alg::CountSketch),
+            false,
+            vec![r(S::ItemFrequency, U, &[KeyValue], true)],
+        ),
+        (
+            sketch(Alg::CountSketchWithL2Norm),
+            false,
+            vec![
+                r(S::ItemFrequency, U, &[KeyValue], true),
+                r(S::FrequencyL2, U, &[], false),
+            ],
+        ),
+        (
+            sketch(Alg::CountMinSketchWithHeap),
+            true,
+            frequency_top_k(U),
+        ),
+        (sketch(Alg::CountSketchWithHeap), true, frequency_top_k(U)),
+        (
+            sketch(Alg::CountMinSketchWithSpaceSaving),
+            true,
+            frequency_top_k(U),
+        ),
+        (
+            sketch(Alg::CountSketchWithSpaceSaving),
+            true,
+            frequency_top_k(U),
+        ),
+        (sketch(Alg::CountMinSketchFold), true, frequency_top_k(U)),
+        (sketch(Alg::CountSketchFold), true, frequency_top_k(U)),
+        (sketch(Alg::HLL), false, vec![r(S::Distinct, U, &[], false)]),
+        (
+            sketch(Alg::HLLHip),
+            false,
+            vec![r(S::Distinct, A, &[], false)],
+        ),
+        (sketch(Alg::KMV), false, vec![r(S::Distinct, U, &[], false)]),
+        (sketch(Alg::KLL), false, kll.clone()),
+        (sketch(Alg::KLLDynamic), false, kll),
+        (
+            sketch(Alg::DDSketch),
+            false,
+            vec![
+                r(S::Quantile, U, &[QuantileLevel], false),
+                r(S::QuantileInterpolated, U, &[QuantileLevel], false),
+            ],
+        ),
+        (sketch(Alg::SpaceSaving), true, frequency_top_k(A)),
+        (sketch(Alg::ElasticSketch), true, frequency_top_k(A)),
+        (
+            sketch(Alg::CocoSketch),
+            true,
+            vec![
+                r(S::ItemFrequency, A, &[KeyValue], true),
+                r(S::PartialKeySum, A, &[GroupKeySubset], true),
+            ],
+        ),
+        (
+            sketch(Alg::Bloom),
+            false,
+            vec![r(S::Membership, U, &[Membership], false)],
+        ),
+        (
+            sketch(Alg::SetAggregator),
+            true,
+            vec![
+                r(S::Distinct, E, &[], false),
+                r(S::Membership, E, &[Membership], false),
+            ],
+        ),
+        (sketch(Alg::UnivMon), false, univmon.clone()),
+        (sketch(Alg::UnivMonTwoTier), false, univmon),
+        (
+            sketch(Alg::UnivMonQ),
+            true,
+            vec![
+                r(S::ItemFrequency, U, &[KeyValue], true),
+                r(S::FrequencyL2, U, &[], false),
+                r(S::Distinct, A, &[], false),
+                r(S::Quantile, A, &[QuantileLevel], false),
+                r(S::Rank, A, &[Threshold], true),
+                r(S::GSum, A, &[FrequencyMomentFunction], false),
+                r(S::FrequencyEntropy, A, &[], false),
+                r(S::TopK, A, &[ResultSize], false),
+            ],
+        ),
+        (
+            sketch(Alg::HydraCountMinSketch),
+            false,
+            vec![
+                r(S::ItemFrequency, U, &[KeyValue, Subpopulation], true),
+                r(S::Total, U, &[Subpopulation], true),
+            ],
+        ),
+        (
+            sketch(Alg::HydraCountSketch),
+            false,
+            vec![r(S::ItemFrequency, U, &[KeyValue, Subpopulation], true)],
+        ),
+        (
+            sketch(Alg::HydraKLL),
+            false,
+            vec![
+                r(S::Quantile, U, &[QuantileLevel, Subpopulation], false),
+                r(S::Rank, U, &[Threshold, Subpopulation], true),
+            ],
+        ),
+        (
+            sketch(Alg::HydraHLL),
+            false,
+            vec![r(S::Distinct, U, &[Subpopulation], false)],
+        ),
+        (
+            sketch(Alg::HydraUnivMon),
+            false,
+            vec![
+                r(S::Total, U, &[Subpopulation], true),
+                r(S::Distinct, U, &[Subpopulation], false),
+                r(S::FrequencyL2, U, &[Subpopulation], false),
+                r(S::FrequencyEntropy, A, &[Subpopulation], false),
+            ],
+        ),
+        (
+            exact(ExactKind::Sum),
+            true,
+            vec![finalized(&[KeyValue, GroupKeySubset], true)],
+        ),
+        (
+            exact(ExactKind::Count),
+            true,
+            vec![finalized(&[KeyValue, GroupKeySubset], true)],
+        ),
+        (
+            exact(ExactKind::Min),
+            true,
+            vec![finalized(&[KeyValue, GroupKeySubset], false)],
+        ),
+        (
+            exact(ExactKind::Max),
+            true,
+            vec![finalized(&[KeyValue, GroupKeySubset], false)],
+        ),
+    ];
+    // Every non-experimental sketch row is listed once.
+    let listed: BTreeSet<_> = rows
+        .iter()
+        .filter_map(|(summary_type, ..)| match summary_type {
+            FieldDataType::Sketch(algorithm) => Some(*algorithm),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(listed, SketchAlgorithm::ALL.iter().copied().collect());
+    for (summary_type, lists_keys, readouts) in rows {
+        assert_eq!(
+            SummaryTypeCapability::lists_keys(&summary_type),
+            lists_keys,
+            "{summary_type:?} lists its keys"
+        );
+        assert_eq!(
+            sorted(SummaryTypeCapability::readout_capabilities(&summary_type)),
+            sorted(readouts),
+            "{summary_type:?}"
+        );
+    }
+}
+
+/// T41. A counter's and IRate's state are read as one finalized value per
+/// series, exact, and list their series ("yes, per series").
+#[test]
+fn a_counter_and_irate_list_their_series() {
+    for kind in [ExactKind::Counter, ExactKind::IRate] {
+        assert!(SummaryTypeCapability::lists_keys(&exact(kind)), "{kind:?}");
+        let readouts = SummaryTypeCapability::readout_capabilities(&exact(kind));
+        assert_eq!(
+            readouts
+                .iter()
+                .map(|readout| (readout.readout, readout.merged_error))
+                .collect::<Vec<_>>(),
+            vec![(Readout::FinalizedValue, E)],
+            "{kind:?}"
+        );
+    }
+}
+
+/// T42. The planner's `SketchStatistic` names the five statistics sketchlib's
+/// rows list and it could not express (Rank, GSum, Membership,
+/// PartialKeySum, Sample), each mapped to its `StatisticKind`, and the
+/// capability rows answer them as the map says.
+#[test]
+fn sketch_statistic_names_every_readout_of_the_map() {
+    let rank = SketchStatistic::Rank { value: 1500.0 };
+    let membership = SketchStatistic::Membership {
+        item: "10.0.0.1".into(),
+    };
+    let partial_key_sum = SketchStatistic::PartialKeySum {
+        keys: vec![ColumnRef::Named("host".into())],
+    };
+    for (statistic, kind) in [
+        (&rank, S::Rank),
+        (&SketchStatistic::GSum, S::GSum),
+        (&membership, S::Membership),
+        (&partial_key_sum, S::PartialKeySum),
+        (&SketchStatistic::Sample, S::Sample),
+    ] {
+        assert_eq!(statistic.kind(), kind, "{statistic:?}");
+    }
+    let answers = |algorithm, statistic: &SketchStatistic| {
+        SummaryTypeCapability::of(&sketch(algorithm)).answers(statistic)
+    };
+    assert!(answers(SketchAlgorithm::KLL, &rank));
+    assert!(!answers(SketchAlgorithm::DDSketch, &rank));
+    assert!(answers(SketchAlgorithm::UnivMon, &SketchStatistic::GSum));
+    assert!(!answers(SketchAlgorithm::HLL, &SketchStatistic::GSum));
+    assert!(answers(SketchAlgorithm::Bloom, &membership));
+    assert!(!answers(SketchAlgorithm::HLL, &membership));
+    assert!(answers(SketchAlgorithm::CocoSketch, &partial_key_sum));
+    assert!(!answers(SketchAlgorithm::CountMinSketch, &partial_key_sum));
+}
+
+fn state(
+    summary_type: FieldDataType,
+    partition_columns: &[&str],
+    item_columns: &[&str],
+    value_column: Option<&str>,
+) -> StateAtCut {
+    StateAtCut {
+        summary_type,
+        partition_columns: partition_columns.iter().map(|c| c.to_string()).collect(),
+        item_columns: item_columns.iter().map(|c| c.to_string()).collect(),
+        value_column: value_column.map(str::to_string),
+    }
+}
+
+fn hole(id: &str, shape: HoleShape, columns: &[&str]) -> HoleRead {
+    HoleRead {
+        hole: HoleId::new(id),
+        shape,
+        columns: columns.iter().map(|c| c.to_string()).collect(),
+    }
+}
+
+fn ids(ids: &[&str]) -> BTreeSet<HoleId> {
+    ids.iter().map(|id| HoleId::new(*id)).collect()
+}
+
+/// (case, state, holes, served, lists its keys after the holes).
+type LegalityRow = (
+    &'static str,
+    StateAtCut,
+    Vec<HoleRead>,
+    &'static [&'static str],
+    Option<bool>,
+);
+
+/// T43. The legal and illegal (state, hole) pairs: which holes a state at a cut
+/// serves for every value of their domain ([`served_holes`]), and
+/// whether it still lists the keys a `GROUP BY` above it outputs
+/// ([`lists_keys_after`], R7). `served_holes` is the capability
+/// check: a hole it does not serve keeps the candidate at query time.
+///
+/// The triage rows are the design's candidates C1 to C12 for
+/// `SELECT user, count(*) FROM auth WHERE host IN $Y AND ts > now() - 10m
+/// GROUP BY user ORDER BY count(*) DESC LIMIT $k`, with `Y` = `host IN $Y`
+/// and `k` = `LIMIT $k` where the candidate's readout absorbs it (R2).
+#[test]
+fn a_state_serves_only_the_holes_its_row_absorbs() {
+    use SketchAlgorithm as Alg;
+    let y = || hole("triage.Y", KeyValue, &["host"]);
+    let k = || hole("triage.k", ResultSize, &[]);
+    let t = || hole("thr.T", Threshold, &["bytes"]);
+    let count_hashmap = exact(ExactKind::Count);
+    // (case, state, holes, served, lists its keys after the holes)
+    let rows: Vec<LegalityRow> = vec![
+        // Threshold holes: served by a Rank readout over the threshold's
+        // own column (open question 3, decided 12-14).
+        (
+            "KLL over bytes serves bytes > $T",
+            state(sketch(Alg::KLL), &[], &[], Some("bytes")),
+            vec![t()],
+            &["thr.T"],
+            None,
+        ),
+        (
+            "DDSketch over bytes does not serve bytes > $T",
+            state(sketch(Alg::DDSketch), &[], &[], Some("bytes")),
+            vec![t()],
+            &[],
+            None,
+        ),
+        (
+            "count(DISTINCT user) WHERE bytes > $T: an HLL over user does not",
+            state(sketch(Alg::HLL), &[], &["user"], None),
+            vec![t()],
+            &[],
+            None,
+        ),
+        // C1: hashmap (host, user) -> count; Y by key selection (R4).
+        (
+            "C1 hashmap keyed by (host, user)",
+            state(count_hashmap.clone(), &["host", "user"], &[], None),
+            vec![y()],
+            &["triage.Y"],
+            Some(true),
+        ),
+        // C2 to C5: a heap summary over user, one per host; Y by key
+        // selection with a merge (R4), k by the TopK readout (R2).
+        (
+            "C2 Count-Min with heap over user, per host",
+            state(
+                sketch(Alg::CountMinSketchWithHeap),
+                &["host"],
+                &["user"],
+                None,
+            ),
+            vec![y(), k()],
+            &["triage.Y", "triage.k"],
+            Some(true),
+        ),
+        (
+            "C3 Count Sketch with heap over user, per host",
+            state(sketch(Alg::CountSketchWithHeap), &["host"], &["user"], None),
+            vec![y(), k()],
+            &["triage.Y", "triage.k"],
+            Some(true),
+        ),
+        (
+            "C4 SpaceSaving over user, per host",
+            state(sketch(Alg::SpaceSaving), &["host"], &["user"], None),
+            vec![y(), k()],
+            &["triage.Y", "triage.k"],
+            Some(true),
+        ),
+        (
+            "C4 Elastic over user, per host",
+            state(sketch(Alg::ElasticSketch), &["host"], &["user"], None),
+            vec![y(), k()],
+            &["triage.Y", "triage.k"],
+            Some(true),
+        ),
+        (
+            "C5 UnivMonQ over user, per host",
+            state(sketch(Alg::UnivMonQ), &["host"], &["user"], None),
+            vec![y(), k()],
+            &["triage.Y", "triage.k"],
+            Some(true),
+        ),
+        // C6 / C11: plain Count-Min over user per host serves Y, but lists
+        // no key: alone it is not legal for a GROUP BY that lists users.
+        (
+            "C11 plain Count-Min over user, per host",
+            state(sketch(Alg::CountMinSketch), &["host"], &["user"], None),
+            vec![y()],
+            &["triage.Y"],
+            Some(false),
+        ),
+        // C7: one plain Count-Min over (host, user): Y by ItemFrequency
+        // per y summed (R3); keys need an exact key set (R7).
+        (
+            "C7 plain Count-Min over (host, user)",
+            state(sketch(Alg::CountMinSketch), &[], &["host", "user"], None),
+            vec![y()],
+            &["triage.Y"],
+            Some(false),
+        ),
+        // C8: Hydra Count-Min, dimension host, item user: Y by the
+        // subpopulation readout (R3); no key listing.
+        (
+            "C8 Hydra Count-Min, dimension host, item user",
+            state(sketch(Alg::HydraCountMinSketch), &["host"], &["user"], None),
+            vec![y()],
+            &["triage.Y"],
+            Some(false),
+        ),
+        // C9 as sketchlib's pinned row says today: Hydra UnivMon has no
+        // TopK readout, so k is not served and no key is listed.
+        (
+            "C9 Hydra UnivMon, dimension host, today",
+            state(sketch(Alg::HydraUnivMon), &["host"], &["user"], None),
+            vec![y(), k()],
+            &["triage.Y"],
+            Some(false),
+        ),
+        // C12: HLL over user, global: host is neither a partition nor an
+        // item column, so nothing serves Y.
+        (
+            "C12 HLL over user",
+            state(sketch(Alg::HLL), &[], &["user"], None),
+            vec![y()],
+            &[],
+            None,
+        ),
+        (
+            "C12 KLL over user",
+            state(sketch(Alg::KLL), &[], &[], Some("user")),
+            vec![y()],
+            &[],
+            None,
+        ),
+        // Operator holes served by a readout parameter (R2).
+        (
+            "a quantile level: KLL",
+            state(sketch(Alg::KLL), &[], &[], Some("bytes")),
+            vec![hole("q.c0", QuantileLevel, &[])],
+            &["q.c0"],
+            None,
+        ),
+        (
+            "a quantile level: DDSketch",
+            state(sketch(Alg::DDSketch), &[], &[], Some("bytes")),
+            vec![hole("q.c0", QuantileLevel, &[])],
+            &["q.c0"],
+            None,
+        ),
+        (
+            "q4's aggregate function: one UnivMon over dst",
+            state(sketch(Alg::UnivMon), &["host"], &["dst"], None),
+            vec![hole("q4.c0", FrequencyMomentFunction, &[])],
+            &["q4.c0"],
+            None,
+        ),
+        (
+            "q4's aggregate function: an HLL over dst does not",
+            state(sketch(Alg::HLL), &["host"], &["dst"], None),
+            vec![hole("q4.c0", FrequencyMomentFunction, &[])],
+            &[],
+            None,
+        ),
+        (
+            "LIMIT $k: a plain Count-Min does not",
+            state(sketch(Alg::CountMinSketch), &[], &["host"], None),
+            vec![k()],
+            &[],
+            None,
+        ),
+        (
+            "an existence hole: Bloom",
+            state(sketch(Alg::Bloom), &[], &["host"], None),
+            vec![hole("x.H", Membership, &["host"])],
+            &["x.H"],
+            None,
+        ),
+        (
+            "an existence hole: HLL does not",
+            state(sketch(Alg::HLL), &[], &["host"], None),
+            vec![hole("x.H", Membership, &["host"])],
+            &[],
+            None,
+        ),
+        (
+            "a group-key hole: CocoSketch",
+            state(sketch(Alg::CocoSketch), &[], &["region", "service"], None),
+            vec![hole("g.c0", GroupKeySubset, &["region", "service"])],
+            &["g.c0"],
+            None,
+        ),
+        (
+            "a group-key hole: hashmap rolled up (R6)",
+            state(count_hashmap.clone(), &["region", "service"], &[], None),
+            vec![hole("g.c0", GroupKeySubset, &["region", "service"])],
+            &["g.c0"],
+            None,
+        ),
+        // Window ranges: a pane chain of a state that merges in time (R5).
+        (
+            "a window range: KLL merges its panes",
+            state(sketch(Alg::KLL), &[], &[], Some("bytes")),
+            vec![hole("q5.c0", WindowRange, &[])],
+            &["q5.c0"],
+            None,
+        ),
+        (
+            "a window range: HLLHip has no merge",
+            state(sketch(Alg::HLLHip), &[], &["user"], None),
+            vec![hole("q5.c0", WindowRange, &[])],
+            &[],
+            None,
+        ),
+        (
+            "a window range: a counter merges consecutive windows",
+            state(exact(ExactKind::Counter), &["instance"], &[], None),
+            vec![hole("q5.c0", WindowRange, &[])],
+            &["q5.c0"],
+            None,
+        ),
+        (
+            "a window range: IRate does not merge",
+            state(exact(ExactKind::IRate), &["instance"], &[], None),
+            vec![hole("q5.c0", WindowRange, &[])],
+            &[],
+            None,
+        ),
+        // Exact computations and keys outside the state.
+        (
+            "an exact computation serves no hole",
+            state(FieldDataType::Plain(DataType::Int64), &["host"], &[], None),
+            vec![y()],
+            &[],
+            None,
+        ),
+        (
+            "a hashmap keyed by user does not serve host IN $Y",
+            state(count_hashmap, &["user"], &[], None),
+            vec![y()],
+            &[],
+            None,
+        ),
+        (
+            "Hydra KLL, dimension host: Y and q per subpopulation",
+            state(sketch(Alg::HydraKLL), &["host"], &[], Some("bytes")),
+            vec![y(), hole("q.c0", QuantileLevel, &[])],
+            &["triage.Y", "q.c0"],
+            None,
+        ),
+    ];
+    for (case, state, holes, served, lists) in rows {
+        assert_eq!(served_holes(&state, &holes), ids(served), "{case}");
+        if let Some(lists) = lists {
+            assert_eq!(
+                lists_keys_after(&state, &holes),
+                lists,
+                "{case}: lists keys"
+            );
+        }
+    }
+}
+
+/// T44. C10: one global Count-Min with heap over (host, user) is not legal for
+/// the top users of the hosts in `$Y`: the TopK readout does not absorb
+/// `k` once `Y` selects rows by an item column, and the heap does not list
+/// the subset's keys (a heavy user within `$Y` need not be in the global
+/// heap).
+#[test]
+fn a_global_heap_does_not_serve_a_top_k_within_a_hole() {
+    let state = state(
+        sketch(SketchAlgorithm::CountMinSketchWithHeap),
+        &[],
+        &["host", "user"],
+        None,
+    );
+    let holes = [
+        hole("triage.Y", KeyValue, &["host"]),
+        hole("triage.k", ResultSize, &[]),
+    ];
+    assert!(!served_holes(&state, &holes).contains(&HoleId::new("triage.k")));
+    assert!(!lists_keys_after(&state, &holes));
+    // Without `Y` the same heap lists its keys and serves `k`.
+    assert_eq!(served_holes(&state, &holes[1..]), ids(&["triage.k"]));
+    assert!(lists_keys_after(&state, &holes[1..]));
+}

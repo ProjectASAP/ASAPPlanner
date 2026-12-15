@@ -191,7 +191,7 @@ fn run_stages(
             (!models.ignore_accuracy_guarantees).then(|| entry.requirements.accuracy.clone())
         })
         .collect();
-    let initial = memo_of_queries(roots, &accuracy_targets, data)?;
+    let initial = memo_of_queries(roots, &accuracy_targets, data, &[])?;
     let mut run = PlanningRun {
         stage0_memo: settings.inspect.then(|| initial.clone()),
         pass1_memo: None,

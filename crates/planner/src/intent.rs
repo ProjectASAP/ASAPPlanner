@@ -4,6 +4,7 @@
 //! data plane runs the plan round by round ([`IntentRound`]).
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use asap_frontend_sil::{
     sql_without_order_by_and_limit, ExclusiveChoice, HolePosition, Intent, IntentGroupLatencyBound,
@@ -21,7 +22,7 @@ use asap_types::ir::{NonASAPOp, OperatorNode, QueryRoot, ScalarExpr};
 use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_types::stages::{Lifetime, PhysicalProperties};
 use asap_types::workload::{
-    DataWorkload, GroupLatencyBound, PlanningWorkload, Predictability, Query, QueryLanguage,
+    DataWorkload, GroupLatencyBound, Hole, PlanningWorkload, Predictability, Query, QueryLanguage,
     QueryRequirements, QueryWorkload, QueryWorkloadEntry, RepeatedDemand, RepeatingEntry,
     RepetitionInterval, SqlDialect, TimestampMs,
 };
@@ -181,6 +182,46 @@ pub struct LoweredIntents {
     /// The hole guard: for each bind slot, no candidate holding its first
     /// placeholder runs at ingestion time or is kept across evaluations.
     pub hole_exclusions: Vec<CandidateExclusion>,
+}
+
+/// The intents' queries lowered with their holes in the IR (the
+/// parameterized lowering): row holes as semi- or anti-joins with a
+/// `HoleRelation` leaf, operator holes as `Slot::Hole`, and no
+/// placeholder anywhere. In step 2 only tests read it; `plan_intents`
+/// still plans [`lower_intents`]'s workload.
+#[derive(Debug, Clone)]
+pub struct ParameterizedIntents {
+    /// One per written query that lowers, in program order: a query with
+    /// a weighted choice is one query (`q5`), not one per alternative.
+    pub queries: Vec<ParameterizedQuery>,
+    /// The written queries the parameterized lowering does not support,
+    /// with the reason: `(query_id, reason)`. Example: a hole under `OR`,
+    /// or a choice whose alternatives differ outside a slot position.
+    pub unsupported: Vec<(String, String)>,
+}
+
+/// One written query lowered with its holes in the IR.
+#[derive(Debug, Clone)]
+pub struct ParameterizedQuery {
+    pub query_id: String,
+    pub root: Rc<OperatorNode>,
+    /// Every hole `root` reads, each once.
+    pub holes: Vec<Hole>,
+}
+
+/// Lower `intents` with their holes in the IR, reading the sizes and
+/// result columns of each binder from `lowered` ([`lower_intents`]'s
+/// output: its bind slots' `planned_value_count` bound a relation's rows,
+/// its `VariableDependency::output_position` the binding column).
+///
+/// STEP 2 TEST STUB.
+pub async fn parameterize_intents(
+    intents: &[Intent],
+    lowered: &LoweredIntents,
+    catalog: &SqlCatalog,
+) -> Result<ParameterizedIntents, IntentError> {
+    let _ = (intents, lowered, catalog);
+    todo!("holes step 2: parameterize_intents")
 }
 
 /// Why an intent cannot be planned.
@@ -431,7 +472,7 @@ pub async fn lower_intents(
                 })?;
             if query.output_variables.iter().any(Option::is_some) {
                 let estimated =
-                    memo_of_queries(&[QueryRoot::Operator(root.clone())], &[None], data)
+                    memo_of_queries(&[QueryRoot::Operator(root.clone())], &[None], data, &[])
                         .ok()
                         .and_then(|memo| memo.queries()[0].number_of_values_per_query_evaluation);
                 let names = query.result_column_names();

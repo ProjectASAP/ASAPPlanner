@@ -15,7 +15,7 @@ use asap_types::accuracy::AccuracyTarget;
 use asap_types::ir::{OperatorNode, QueryRoot};
 use asap_types::stages::{Memo, MemoGroupError, MemoGroupId, MemoQuery};
 use asap_types::workload::bounds::{series_read, values_per_result};
-use asap_types::workload::DataWorkload;
+use asap_types::workload::{DataWorkload, Hole};
 
 /// Stage 0: the memo groups of the workload's query roots, query `i`
 /// being `roots[i]` with accuracy target `accuracy_targets[i]` (`None`:
@@ -25,13 +25,22 @@ use asap_types::workload::DataWorkload;
 /// values, `Memo::max_values_per_evaluation`); a `Scan`'s column signs are
 /// the ones `data` declares, which the memo holds (`Memo::new`). Fails
 /// with the first node whose expression is not valid over its children's
-/// groups ([`Memo::find_or_add_group`]); the facade validates the roots
-/// first, so that is a frontend bug.
+/// groups, or that reads a hole `holes` does not declare
+/// (`MemoGroupError::UndeclaredHole`) or declares with a domain of
+/// another kind (`MemoGroupError::HoleKindMismatch`). `holes`
+/// declares every hole the roots read, once each; `&[]` for a
+/// workload without holes; a group's `binding_time` reads who binds each.
+/// The facade validates the roots first, so an invalid expression is a
+/// frontend bug.
 pub fn memo_of_queries(
     roots: &[QueryRoot],
     accuracy_targets: &[Option<AccuracyTarget>],
     data: &DataWorkload,
+    holes: &[Hole],
 ) -> Result<Memo, MemoGroupError> {
+    // STEP 2 TEST STUB: the memo keeps the hole table (`Memo` holds
+    // it next to `source_facts`) and refuses undeclared or mistyped ids.
+    let _ = holes;
     assert_eq!(
         roots.len(),
         accuracy_targets.len(),
@@ -159,7 +168,12 @@ mod tests {
     /// The memo of `roots`, one query per root, without accuracy targets
     /// or data facts.
     fn memo_of_roots(roots: &[QueryRoot]) -> Result<Memo, MemoGroupError> {
-        memo_of_queries(roots, &vec![None; roots.len()], &DataWorkload::default())
+        memo_of_queries(
+            roots,
+            &vec![None; roots.len()],
+            &DataWorkload::default(),
+            &[],
+        )
     }
 
     /// [`memo_of_roots`] of operator roots.
@@ -249,7 +263,7 @@ mod tests {
             Some(AccuracyTarget::max_error(0.01)),
             Some(AccuracyTarget::max_error(0.05)),
         ];
-        let memo = memo_of_queries(&roots, &targets, &DataWorkload::default()).unwrap();
+        let memo = memo_of_queries(&roots, &targets, &DataWorkload::default(), &[]).unwrap();
         assert_eq!(root(&memo, 0), root(&memo, 1));
         assert_eq!(memo.groups().len(), 2);
         assert_eq!(memo.queries()[0].accuracy_target, targets[0]);
@@ -371,7 +385,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let memo = memo_of_queries(&roots, &[None, None], &declared).unwrap();
+        let memo = memo_of_queries(&roots, &[None, None], &declared, &[]).unwrap();
         assert_eq!(
             memo.queries()[0].number_of_values_per_query_evaluation,
             Some(1000)
@@ -401,7 +415,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let memo = memo_of_queries(&[QueryRoot::Operator(scan())], &[None], &data).unwrap();
+        let memo = memo_of_queries(&[QueryRoot::Operator(scan())], &[None], &data, &[]).unwrap();
         use ValueSign::{NonNegative, Unknown};
         // [ts, service, value, latency]
         assert_eq!(

@@ -31,6 +31,19 @@ pub enum SketchStatistic {
     Cardinality,
     /// Read the top-k entries from a heap-backed summary.
     TopK { k: usize },
+    /// The number of values at most `value` (a quantile sketch's rank):
+    /// `count(*) WHERE bytes > $T` is the total minus `Rank { value: T }`.
+    Rank { value: f64 },
+    /// A sum of a function `g` over the item frequencies (UnivMon's
+    /// G-sum): distinct, L2 and entropy are each one `g`.
+    GSum,
+    /// Whether `item` was inserted (a Bloom filter's, a set's).
+    Membership { item: String },
+    /// The summed frequency of the items sharing the values of `keys`, a
+    /// subset of the full key (CocoSketch).
+    PartialKeySum { keys: Vec<ColumnRef> },
+    /// A uniform sample of the rows.
+    Sample,
 }
 
 impl SketchStatistic {

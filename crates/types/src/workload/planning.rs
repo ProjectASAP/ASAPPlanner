@@ -118,6 +118,23 @@ pub enum WorkloadError {
         /// The workload's query count.
         query_count: usize,
     },
+    /// Bad input: query `query_index` reads hole `hole` bound by
+    /// query `upstream_query_index`, which is not before it.
+    #[error("query {query_index} reads {hole} bound by query {upstream_query_index}, which is not before it")]
+    HoleUpstreamNotBefore {
+        hole: String,
+        query_index: usize,
+        upstream_query_index: usize,
+    },
+    /// Bad input: two entries declare hole `hole` differently.
+    #[error("hole {hole} is declared differently by two queries")]
+    HoleDeclaredDifferently { hole: String },
+    /// Bad input: hole `hole`'s domain or source is invalid (a
+    /// choice's probabilities, an empty choice, a zero row bound, an
+    /// expected size above the bound, output positions not matching the
+    /// relation's columns).
+    #[error("hole {hole}: {reason}")]
+    InvalidHoleDomain { hole: String, reason: String },
     /// Bad input: `optional_query_count` is larger than the query count.
     #[error("{optional_query_count} optional queries, but the workload has {query_count} queries")]
     TooManyOptionalQueries {

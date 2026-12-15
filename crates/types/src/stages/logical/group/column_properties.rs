@@ -522,6 +522,12 @@ fn asap_columns(op: &ASAPOp<Input<'_>>, output: &Schema) -> Vec<ColumnProperties
                 Unknown
             }
             SketchStatistic::PointCount { .. } | SketchStatistic::TopK { .. } => state,
+            // STEP 2 TEST STUBS: no planner path builds these yet.
+            SketchStatistic::Rank { .. }
+            | SketchStatistic::GSum
+            | SketchStatistic::Membership { .. }
+            | SketchStatistic::PartialKeySum { .. }
+            | SketchStatistic::Sample => todo!("holes step 2: sign of {query:?}"),
         }),
         // The finalized value has the sign of the aggregate the accumulator
         // computes, over values of the state's recorded sign: a rate over
