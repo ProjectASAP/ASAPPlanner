@@ -1,7 +1,7 @@
 //! Group scope: memo groups, the distinct logical sub-expressions of the
 //! workload, and the properties every candidate of a group shares.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod aggregate_coverage;
 mod column_properties;
@@ -14,6 +14,7 @@ use column_properties::column_lineage_and_signs;
 
 use crate::ir::operator::arguments::{AtModifier, Source, TimeShift};
 use crate::ir::operator::input::OperatorInput;
+use crate::ir::operator::node::HoleUse;
 use crate::ir::scalar::column_resolution::ResolveError;
 use crate::ir::schema::topk::ranked_column;
 use crate::ir::schema::{ColumnId, FieldDataType, Schema};
@@ -23,7 +24,7 @@ use crate::ir::{HoleId, Operator, OperatorResultKind};
 use crate::ir::{NonASAPOp, ScalarExpr};
 use crate::stages::{CandidateForMemoGroup, Memo};
 use crate::summary_type::SketchAlgorithm;
-use crate::workload::HoleSource;
+use crate::workload::{Hole, HoleDomain, HoleSource, HoleValue};
 
 /// A group, by index in the memo's groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
@@ -244,7 +245,17 @@ pub(super) fn derive_group_properties(
     let aggregate_coverage = merge_coverage.or_else(|| aggregate_coverage(&operator).ok());
     let (column_lineage, column_signs) =
         column_lineage_and_signs(group, &operator, &schema, &memo.source_facts);
-    let (reads_holes, binding_time) = holes_and_binding_time(memo, expression)?;
+    let inputs: Vec<&GroupProperties> = operator
+        .children()
+        .into_iter()
+        .map(MemoGroupAsInput::group_properties)
+        .collect();
+    let (reads_holes, binding_time) = holes_and_binding_time(
+        matches!(expression, Operator::NonASAP(NonASAPOp::Scan { .. })),
+        expression.hole_uses(),
+        &memo.holes,
+        &inputs,
+    )?;
     Ok(GroupProperties {
         column_lineage,
         column_signs,
@@ -259,27 +270,28 @@ pub(super) fn derive_group_properties(
     })
 }
 
-/// The holes `expression` reads, its own and its input groups', and its
-/// binding time (rule R0): `Ingestion` for a `Scan`, else `Planning`,
-/// raised to `Round` by a hole an upstream query binds and to `Ask` by a
-/// hole the asker binds, and to every input group's binding time. Fails
-/// when an own hole is not declared in the memo, or is declared with a
-/// domain of another kind than the slot it fills.
+/// The holes a group reads, its own `hole_uses` and its `inputs`' (each
+/// input group's properties), and its binding time (rule R0): `Ingestion`
+/// for a `Scan`, else `Planning`, raised to `Round` by a hole an upstream
+/// query binds, to `Ask` by a hole the asker binds, and to every input's
+/// binding time. Fails when an own hole is not in `holes` (the memo's hole
+/// table), or is declared with a domain of another kind than its use.
 fn holes_and_binding_time(
-    memo: &Memo,
-    expression: &Operator<MemoGroupId>,
+    scan: bool,
+    hole_uses: Vec<(&HoleId, HoleUse<'_>)>,
+    holes: &BTreeMap<HoleId, Hole>,
+    inputs: &[&GroupProperties],
 ) -> Result<(BTreeSet<HoleId>, BindingTime), MemoGroupError> {
     let mut reads_holes = BTreeSet::new();
-    let mut binding_time = match expression {
-        Operator::NonASAP(NonASAPOp::Scan { .. }) => BindingTime::Ingestion,
-        _ => BindingTime::Planning,
+    let mut binding_time = match scan {
+        true => BindingTime::Ingestion,
+        false => BindingTime::Planning,
     };
-    for (id, hole_use) in expression.hole_uses() {
-        let hole = memo
-            .holes
+    for (id, hole_use) in hole_uses {
+        let hole = holes
             .get(id)
             .ok_or_else(|| MemoGroupError::UndeclaredHole(id.clone()))?;
-        if !hole_use.fits(&hole.domain) {
+        if !fits(hole_use, &hole.domain) {
             return Err(MemoGroupError::HoleKindMismatch {
                 hole: id.clone(),
                 read_as: format!("{hole_use:?}"),
@@ -292,12 +304,37 @@ fn holes_and_binding_time(
         });
         reads_holes.insert(id.clone());
     }
-    for input in expression.children() {
-        let properties = &memo.groups()[input.0 as usize].group_properties;
-        reads_holes.extend(properties.reads_holes.iter().cloned());
-        binding_time = binding_time.max(properties.binding_time);
+    for input in inputs {
+        reads_holes.extend(input.reads_holes.iter().cloned());
+        binding_time = binding_time.max(input.binding_time);
     }
     Ok((reads_holes, binding_time))
+}
+
+/// Whether a hole of `domain` may fill `hole_use`: a choice of values of
+/// the slot's kind, or a relation of the same schema.
+fn fits(hole_use: HoleUse<'_>, domain: &HoleDomain) -> bool {
+    match (hole_use, domain) {
+        (
+            HoleUse::Relation(schema),
+            HoleDomain::Relation {
+                schema: declared, ..
+            },
+        ) => schema == declared,
+        (HoleUse::Relation(_), HoleDomain::Choice { .. }) | (_, HoleDomain::Relation { .. }) => {
+            false
+        }
+        (slot, HoleDomain::Choice { alternatives }) => alternatives.iter().all(|alternative| {
+            matches!(
+                (slot, &alternative.value),
+                (HoleUse::Range, HoleValue::Range(_))
+                    | (HoleUse::Reduction, HoleValue::Reduction(_))
+                    | (HoleUse::Measure, HoleValue::Measure(_))
+                    | (HoleUse::QuantileLevel, HoleValue::QuantileLevel(_))
+                    | (HoleUse::RowCount, HoleValue::RowCount(_))
+            )
+        }),
+    }
 }
 
 /// Whether `operator`'s result changes with the evaluation time: a

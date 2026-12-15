@@ -26,8 +26,10 @@ use super::arguments::{AtModifier, Source};
 use super::asap::ASAPOp;
 use super::input::OperatorInput;
 use super::non_asap::NonASAPOp;
+use super::AggIntent;
 use crate::ir::schema::Schema;
 use crate::ir::SchemaDerivationError;
+use crate::ir::{HoleId, Slot};
 
 /// The output category of an operator, derived from the operation and its
 /// inputs. Matching column schemas do not make categories interchangeable.
@@ -696,5 +698,114 @@ mod tests {
         for (operator, expected) in table {
             assert_eq!(operator.keeps_input_window(), expected, "{operator:?}");
         }
+    }
+}
+
+/// What a hole fills where an operator reads it: the kind of value a
+/// `Slot` holds, or the rows of a hole relation of `schema`. A hole's
+/// declared domain must be of this kind (`MemoGroupError::HoleKindMismatch`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum HoleUse<'a> {
+    Range,
+    Reduction,
+    Measure,
+    QuantileLevel,
+    RowCount,
+    Relation(&'a Schema),
+}
+
+impl<C> Operator<C> {
+    /// The holes this operator's own arguments read: every `Slot::Hole`
+    /// among its fields (`TimeRange.range`, `Limit.n`,
+    /// `Aggregate.reduction`, each measure, `Quantile.q`, `TopK.k`) and a
+    /// `HoleRelation`'s id. Not its children's.
+    ///
+    /// Example: `TimeRange { range: Hole("q5.c0"), .. }` reads `{q5.c0}`;
+    /// a `Join` over a `HoleRelation("triage.Y")` reads nothing
+    /// itself (its right child does).
+    pub fn own_holes(&self) -> BTreeSet<HoleId> {
+        self.hole_uses()
+            .into_iter()
+            .map(|(hole, _)| hole.clone())
+            .collect()
+    }
+
+    /// Each hole this operator's own arguments read, with what it fills.
+    pub(crate) fn hole_uses(&self) -> Vec<(&HoleId, HoleUse<'_>)> {
+        use NonASAPOp::*;
+        let Operator::NonASAP(op) = self else {
+            return Vec::new();
+        };
+        let mut uses = Vec::new();
+        match op {
+            HoleRelation { id, schema } => uses.push((id, HoleUse::Relation(schema))),
+            TimeRange { range, .. } => uses.extend(range.hole().map(|h| (h, HoleUse::Range))),
+            Limit { n, .. } => uses.extend(
+                n.iter()
+                    .filter_map(Slot::hole)
+                    .map(|h| (h, HoleUse::RowCount)),
+            ),
+            Aggregate {
+                reduction,
+                measures,
+                ..
+            } => {
+                uses.extend(reduction.hole().map(|h| (h, HoleUse::Reduction)));
+                for measure in measures {
+                    match measure {
+                        Slot::Hole(h) => uses.push((h, HoleUse::Measure)),
+                        Slot::Value(AggIntent::Quantile { q, .. }) => {
+                            uses.extend(q.hole().map(|h| (h, HoleUse::QuantileLevel)))
+                        }
+                        Slot::Value(AggIntent::TopK { k }) => {
+                            uses.extend(k.hole().map(|h| (h, HoleUse::RowCount)))
+                        }
+                        Slot::Value(_) => {}
+                    }
+                }
+            }
+            Scan { .. }
+            | Values { .. }
+            | Filter { .. }
+            | Project { .. }
+            | Join { .. }
+            | SetOp { .. }
+            | Concat { .. }
+            | Dedup { .. }
+            | Sort { .. }
+            | BinaryOp { .. }
+            | SQLWindowFunc { .. }
+            | TimeShift { .. }
+            | TimeRangeCover { .. }
+            | PromqlVectorFromScalar(_)
+            | PromqlRelabel { .. }
+            | PromqlInfoEnrich { .. }
+            | PromqlSeriesSample { .. }
+            | PromqlSubquery { .. } => {}
+        }
+        uses
+    }
+}
+
+impl OperatorNode {
+    /// The holes the tree under this node reads: every node's own holes
+    /// (`Operator::own_holes`), each shared node visited once.
+    pub fn reads_holes(&self) -> BTreeSet<HoleId> {
+        let mut holes = BTreeSet::new();
+        let mut visited = HashSet::new();
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            if !visited.insert(node as *const OperatorNode) {
+                continue;
+            }
+            holes.extend(node.operator.own_holes());
+            pending.extend(
+                node.operator
+                    .children()
+                    .into_iter()
+                    .map(|child| child.as_ref()),
+            );
+        }
+        holes
     }
 }
