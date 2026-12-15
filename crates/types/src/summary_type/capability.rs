@@ -141,8 +141,10 @@ pub struct HoleRead {
 /// domains (rules R2 to R5), so that the cut keeps nothing that depends on
 /// them: the capability check. A hole is absorbed when
 /// - a row hole (`KeyValue`, `Subpopulation`) is on partition columns of
-///   `state` and the state merges groups (R4: the readout selects the bound
-///   partitions and merges them; a Hydra reads them as a subpopulation),
+///   `state` (R4: the readout selects the bound partitions; when the hole's
+///   columns are not among the served group's `group_columns`, it merges
+///   them, which needs a state that merges groups; a Hydra reads them as a
+///   subpopulation),
 ///   or on item columns read by an additive readout of its shape (R3:
 ///   `ItemFrequency` per bound item, summed), or any row hole a sample
 ///   serves;
@@ -151,9 +153,11 @@ pub struct HoleRead {
 /// - a group-key hole is on partition columns of a state that merges
 ///   groups, or on item columns of a key-subset readout (R6);
 /// - an operator hole's shape is served by a readout (R2: `q`, `k`, a
-///   frequency-moment function, membership), and a `k` only when no row
-///   hole selects by an item column (the heap holds the top keys of the
-///   whole state, not of a subset);
+///   frequency-moment function), and a `k` only when no row hole selects
+///   by an item column (the heap holds the top keys of the whole state, not
+///   of a subset);
+/// - an existence hole is read by an exact membership readout (a set), not
+///   a Bloom filter, whose false positives are not matched to a target;
 /// - a window range falls on a state that merges in time (R5).
 ///
 /// With `accuracy_metric` set, the absorbing readout must bound that metric
@@ -166,6 +170,7 @@ pub struct HoleRead {
 /// `bytes` does not (no `Rank` readout).
 pub fn absorbed_holes(
     state: &StateAtCut,
+    group_columns: &BTreeSet<String>,
     holes: &[HoleRead],
     accuracy_metric: Option<&AccuracyMetric>,
 ) -> BTreeSet<HoleId> {
@@ -173,9 +178,8 @@ pub fn absorbed_holes(
     let absorbing = |shape: HoleShape| {
         readouts.iter().filter(move |readout| {
             readout.readout_parameters.contains(&shape)
-                && accuracy_metric.is_none_or(|metric| {
-                    readout_bounds_metric(&state.summary_type, readout, metric)
-                })
+                && accuracy_metric
+                    .is_none_or(|metric| readout.bounds_metric(&state.summary_type, metric))
         })
     };
     let serves = |shape: HoleShape| absorbing(shape).next().is_some();
@@ -187,6 +191,7 @@ pub fn absorbed_holes(
     let on_partitions =
         |hole: &HoleRead| within(&hole.columns, &|c| state.partition_columns.contains(c));
     let on_items = |hole: &HoleRead| within(&hole.columns, &|c| state.item_columns.contains(c));
+    let on_group = |hole: &HoleRead| within(&hole.columns, &|c| group_columns.contains(c));
     let selects_items = holes
         .iter()
         .any(|hole| hole.shape.selects_rows() && on_items(hole));
@@ -201,7 +206,7 @@ pub fn absorbed_holes(
                     && if hydra {
                         serves(HoleShape::Subpopulation)
                     } else {
-                        merges_groups && !readouts.is_empty()
+                        !readouts.is_empty() && (on_group(hole) || merges_groups)
                     })
                     || (on_items(hole) && serves_additively(HoleShape::KeyValue))
                     || serves(HoleShape::AnyRowPredicate)
@@ -218,7 +223,9 @@ pub fn absorbed_holes(
                     || (on_items(hole) && serves(HoleShape::GroupKeySubset))
             }
             HoleShape::Membership => {
-                serves(HoleShape::Membership) || serves(HoleShape::AnyRowPredicate)
+                absorbing(HoleShape::Membership)
+                    .any(|readout| readout.merged_error == MergedError::Exact)
+                    || serves(HoleShape::AnyRowPredicate)
             }
             HoleShape::QuantileLevel
             | HoleShape::FrequencyMomentFunction
@@ -277,37 +284,43 @@ fn statistic_readout(kind: StatisticKind) -> (&'static [HoleShape], bool) {
     }
 }
 
-/// Whether `readout` of `summary_type` bounds an error of `metric`: an
-/// exact readout bounds every metric; a rank readout an absolute or rank
-/// error; a quantile a rank error (KLL, UnivMon-Q), or a relative one
-/// (DDSketch); a distinct count or frequency moment a relative error;
-/// every other readout an absolute error.
-fn readout_bounds_metric(
-    summary_type: &FieldDataType,
-    readout: &ReadoutCapability,
-    metric: &AccuracyMetric,
-) -> bool {
-    use StatisticKind as S;
-    if readout.merged_error == MergedError::Exact {
-        return true;
-    }
-    let Readout::Statistic(kind) = readout.readout else {
-        return true;
-    };
-    match kind {
-        S::Quantile | S::QuantileInterpolated => match summary_type {
-            FieldDataType::Sketch(SketchAlgorithm::DDSketch) => *metric == AccuracyMetric::Relative,
-            _ => *metric == AccuracyMetric::Rank,
-        },
-        S::Rank => matches!(
-            metric,
-            AccuracyMetric::Absolute { .. } | AccuracyMetric::Rank
-        ),
-        S::Distinct | S::FrequencyL2 | S::FrequencyEntropy | S::GSum | S::KeyDistinct => {
-            *metric == AccuracyMetric::Relative
+impl ReadoutCapability {
+    /// Whether the readout, of a state of `summary_type`, bounds an error of
+    /// `metric`: an exact readout bounds every metric; a rank readout an
+    /// absolute or rank error; a quantile a rank error (KLL, UnivMon-Q) or a
+    /// relative one (DDSketch); a distinct count, L2 or G-sum a relative
+    /// error; an entropy an absolute error (in bits: a relative bound fails
+    /// near zero); an approximate membership (a Bloom filter) none; every
+    /// other readout an absolute error.
+    pub fn bounds_metric(&self, summary_type: &FieldDataType, metric: &AccuracyMetric) -> bool {
+        use StatisticKind as S;
+        if self.merged_error == MergedError::Exact {
+            return true;
         }
-        S::Total | S::ItemFrequency | S::TopK | S::Membership | S::PartialKeySum | S::Sample => {
-            matches!(metric, AccuracyMetric::Absolute { .. })
+        let Readout::Statistic(kind) = self.readout else {
+            return true;
+        };
+        match kind {
+            S::Quantile | S::QuantileInterpolated => match summary_type {
+                FieldDataType::Sketch(SketchAlgorithm::DDSketch) => {
+                    *metric == AccuracyMetric::Relative
+                }
+                _ => *metric == AccuracyMetric::Rank,
+            },
+            S::Rank => matches!(
+                metric,
+                AccuracyMetric::Absolute { .. } | AccuracyMetric::Rank
+            ),
+            S::Distinct | S::FrequencyL2 | S::GSum | S::KeyDistinct => {
+                *metric == AccuracyMetric::Relative
+            }
+            S::Membership => false,
+            S::FrequencyEntropy
+            | S::Total
+            | S::ItemFrequency
+            | S::TopK
+            | S::PartialKeySum
+            | S::Sample => matches!(metric, AccuracyMetric::Absolute { .. }),
         }
     }
 }

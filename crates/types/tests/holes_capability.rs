@@ -337,17 +337,23 @@ fn hole(id: &str, shape: HoleShape, columns: &[&str]) -> HoleRead {
     }
 }
 
+fn columns(columns: &[&str]) -> BTreeSet<String> {
+    columns.iter().map(|c| c.to_string()).collect()
+}
+
 fn ids(ids: &[&str]) -> BTreeSet<HoleId> {
     ids.iter().map(|id| HoleId::new(*id)).collect()
 }
 
-/// (case, state, holes, served, lists its keys after the holes).
+/// (case, state, holes, absorbed, lists its keys after the holes, the
+/// served group's keys).
 type LegalityRow = (
     &'static str,
     StateAtCut,
     Vec<HoleRead>,
     &'static [&'static str],
     Option<bool>,
+    &'static [&'static str],
 );
 
 /// T43. The legal and illegal (state, hole) pairs: which holes a state at a cut
@@ -377,6 +383,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![t()],
             &["thr.T"],
             None,
+            &[],
         ),
         (
             "DDSketch over bytes does not serve bytes > $T",
@@ -384,6 +391,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![t()],
             &[],
             None,
+            &[],
         ),
         (
             "count(DISTINCT user) WHERE bytes > $T: an HLL over user does not",
@@ -391,6 +399,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![t()],
             &[],
             None,
+            &[],
         ),
         // C1: hashmap (host, user) -> count; Y by key selection (R4).
         (
@@ -399,6 +408,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y()],
             &["triage.Y"],
             Some(true),
+            &["user"],
         ),
         // C2 to C5: a heap summary over user, one per host; Y by key
         // selection with a merge (R4), k by the TopK readout (R2).
@@ -413,6 +423,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y(), k()],
             &["triage.Y", "triage.k"],
             Some(true),
+            &["user"],
         ),
         (
             "C3 Count Sketch with heap over user, per host",
@@ -420,6 +431,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y(), k()],
             &["triage.Y", "triage.k"],
             Some(true),
+            &["user"],
         ),
         (
             "C4 SpaceSaving over user, per host",
@@ -427,6 +439,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y(), k()],
             &["triage.Y", "triage.k"],
             Some(true),
+            &["user"],
         ),
         (
             "C4 Elastic over user, per host",
@@ -434,6 +447,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y(), k()],
             &["triage.Y", "triage.k"],
             Some(true),
+            &["user"],
         ),
         (
             "C5 UnivMonQ over user, per host",
@@ -441,6 +455,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y(), k()],
             &["triage.Y", "triage.k"],
             Some(true),
+            &["user"],
         ),
         // C6 / C11: plain Count-Min over user per host serves Y, but lists
         // no key: alone it is not legal for a GROUP BY that lists users.
@@ -450,6 +465,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y()],
             &["triage.Y"],
             Some(false),
+            &["user"],
         ),
         // C7: one plain Count-Min over (host, user): Y by ItemFrequency
         // per y summed (R3); keys need an exact key set (R7).
@@ -459,6 +475,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y()],
             &["triage.Y"],
             Some(false),
+            &["user"],
         ),
         // C8: Hydra Count-Min, dimension host, item user: Y by the
         // subpopulation readout (R3); no key listing.
@@ -468,6 +485,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y()],
             &["triage.Y"],
             Some(false),
+            &["user"],
         ),
         // C9 as sketchlib's pinned row says today: Hydra UnivMon has no
         // TopK readout, so k is not served and no key is listed.
@@ -477,6 +495,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y(), k()],
             &["triage.Y"],
             Some(false),
+            &["user"],
         ),
         // C12: HLL over user, global: host is neither a partition nor an
         // item column, so nothing serves Y.
@@ -486,6 +505,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y()],
             &[],
             None,
+            &["user"],
         ),
         (
             "C12 KLL over user",
@@ -493,6 +513,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y()],
             &[],
             None,
+            &["user"],
         ),
         // Operator holes served by a readout parameter (R2).
         (
@@ -501,6 +522,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![hole("q.c0", QuantileLevel, &[])],
             &["q.c0"],
             None,
+            &[],
         ),
         (
             "a quantile level: DDSketch",
@@ -508,6 +530,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![hole("q.c0", QuantileLevel, &[])],
             &["q.c0"],
             None,
+            &[],
         ),
         (
             "q4's aggregate function: one UnivMon over dst",
@@ -515,6 +538,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![hole("q4.c0", FrequencyMomentFunction, &[])],
             &["q4.c0"],
             None,
+            &[],
         ),
         (
             "q4's aggregate function: an HLL over dst does not",
@@ -522,6 +546,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![hole("q4.c0", FrequencyMomentFunction, &[])],
             &[],
             None,
+            &[],
         ),
         (
             "LIMIT $k: a plain Count-Min does not",
@@ -529,13 +554,25 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![k()],
             &[],
             None,
+            &[],
         ),
         (
-            "an existence hole: Bloom",
+            // A Bloom filter's false positives are not matched to a target
+            // yet: only an exact set absorbs an existence hole.
+            "an existence hole: a Bloom filter does not",
             state(sketch(Alg::Bloom), &[], &["host"], None),
+            vec![hole("x.H", Membership, &["host"])],
+            &[],
+            None,
+            &[],
+        ),
+        (
+            "an existence hole: a set (SetAggregator)",
+            state(sketch(Alg::SetAggregator), &[], &["host"], None),
             vec![hole("x.H", Membership, &["host"])],
             &["x.H"],
             None,
+            &[],
         ),
         (
             "an existence hole: HLL does not",
@@ -543,6 +580,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![hole("x.H", Membership, &["host"])],
             &[],
             None,
+            &[],
         ),
         (
             "a group-key hole: CocoSketch",
@@ -550,6 +588,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![hole("g.c0", GroupKeySubset, &["region", "service"])],
             &["g.c0"],
             None,
+            &[],
         ),
         (
             "a group-key hole: hashmap rolled up (R6)",
@@ -557,6 +596,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![hole("g.c0", GroupKeySubset, &["region", "service"])],
             &["g.c0"],
             None,
+            &[],
         ),
         // Window ranges: a pane chain of a state that merges in time (R5).
         (
@@ -565,6 +605,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![hole("q5.c0", WindowRange, &[])],
             &["q5.c0"],
             None,
+            &[],
         ),
         (
             "a window range: HLLHip has no merge",
@@ -572,6 +613,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![hole("q5.c0", WindowRange, &[])],
             &[],
             None,
+            &[],
         ),
         (
             "a window range: a counter merges consecutive windows",
@@ -579,6 +621,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![hole("q5.c0", WindowRange, &[])],
             &["q5.c0"],
             None,
+            &[],
         ),
         (
             "a window range: IRate does not merge",
@@ -586,6 +629,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![hole("q5.c0", WindowRange, &[])],
             &[],
             None,
+            &[],
         ),
         // Exact computations and keys outside the state.
         (
@@ -594,6 +638,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y()],
             &[],
             None,
+            &[],
         ),
         (
             "a hashmap keyed by user does not serve host IN $Y",
@@ -601,6 +646,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y()],
             &[],
             None,
+            &[],
         ),
         (
             "Hydra KLL, dimension host: Y and q per subpopulation",
@@ -608,15 +654,27 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![y(), hole("q.c0", QuantileLevel, &[])],
             &["triage.Y", "q.c0"],
             None,
+            &[],
         ),
         // R4 needs a state that merges groups: a counter merges only
         // consecutive windows of one series.
         (
-            "a counter per instance does not merge instances",
+            "a counter per instance does not merge instances into other groups",
             state(exact(ExactKind::Counter), &["instance"], &[], None),
             vec![hole("x.I", KeyValue, &["instance"])],
             &[],
             None,
+            &[],
+        ),
+        // R4 needs no merge when the hole's columns are the group's keys:
+        // `rate(..) WHERE instance IN $Y GROUP BY instance`.
+        (
+            "a counter per instance serves instance IN $Y grouped by instance",
+            state(exact(ExactKind::Counter), &["instance"], &[], None),
+            vec![hole("x.I", KeyValue, &["instance"])],
+            &["x.I"],
+            None,
+            &["instance"],
         ),
         // R6: a state that merges groups rolls up to any key subset.
         (
@@ -625,10 +683,15 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             vec![hole("g.c0", GroupKeySubset, &["region", "service"])],
             &["g.c0"],
             None,
+            &[],
         ),
     ];
-    for (case, state, holes, served, lists) in rows {
-        assert_eq!(absorbed_holes(&state, &holes, None), ids(served), "{case}");
+    for (case, state, holes, served, lists, group) in rows {
+        assert_eq!(
+            absorbed_holes(&state, &columns(group), &holes, None),
+            ids(served),
+            "{case}"
+        );
         if let Some(lists) = lists {
             assert_eq!(
                 lists_keys_after(&state, &holes),
@@ -656,11 +719,12 @@ fn a_global_heap_cannot_list_the_keys_of_a_hole_subset() {
         hole("triage.Y", KeyValue, &["host"]),
         hole("triage.k", RowCount, &[]),
     ];
-    assert!(!absorbed_holes(&state, &holes, None).contains(&HoleId::new("triage.k")));
+    assert!(!absorbed_holes(&state, &columns(&["user"]), &holes, None)
+        .contains(&HoleId::new("triage.k")));
     assert!(!lists_keys_after(&state, &holes));
     // Without `Y` the same heap lists its keys and serves `k`.
     assert_eq!(
-        absorbed_holes(&state, &holes[1..], None),
+        absorbed_holes(&state, &columns(&["user"]), &holes[1..], None),
         ids(&["triage.k"])
     );
     assert!(lists_keys_after(&state, &holes[1..]));
@@ -671,6 +735,8 @@ fn a_global_heap_cannot_list_the_keys_of_a_hole_subset() {
 /// an absolute or rank target, not a relative one; KLL's quantile absorbs a
 /// quantile level under a rank target only, DDSketch's under a relative
 /// target only; an exact hashmap absorbs its key hole under any target.
+/// UnivMon's entropy bounds an absolute error, not a relative one; a Bloom
+/// filter's membership bounds none, a set's every metric.
 #[test]
 fn an_absorbing_readout_must_bound_the_target_metric() {
     use asap_types::accuracy::AccuracyMetric;
@@ -680,13 +746,35 @@ fn an_absorbing_readout_must_bound_the_target_metric() {
     let t = [hole("thr.T", Threshold, &["bytes"])];
     let q = [hole("q.c0", QuantileLevel, &[])];
     let y = [hole("triage.Y", KeyValue, &["host"])];
+    let readout = |summary_type: &FieldDataType, kind: StatisticKind| {
+        SummaryTypeCapability::readout_capabilities(summary_type)
+            .into_iter()
+            .find(|readout| readout.readout == Readout::Statistic(kind))
+            .expect("the row lists the readout")
+    };
+    // UnivMon's entropy error is additive in bits: absolute, not relative.
+    let univmon = sketch(SketchAlgorithm::UnivMon);
+    let entropy = readout(&univmon, S::FrequencyEntropy);
+    assert!(entropy.bounds_metric(&univmon, &AccuracyMetric::ABSOLUTE));
+    assert!(!entropy.bounds_metric(&univmon, &AccuracyMetric::Relative));
+    // A Bloom filter's membership bounds no metric; a set's is exact.
+    let bloom = sketch(SketchAlgorithm::Bloom);
+    for metric in [
+        AccuracyMetric::ABSOLUTE,
+        AccuracyMetric::Relative,
+        AccuracyMetric::Rank,
+    ] {
+        assert!(!readout(&bloom, S::Membership).bounds_metric(&bloom, &metric));
+    }
+    let set = sketch(SketchAlgorithm::SetAggregator);
+    assert!(readout(&set, S::Membership).bounds_metric(&set, &AccuracyMetric::Relative));
     let check = |case: &str,
                  state: &StateAtCut,
                  holes: &[HoleRead],
                  metric: AccuracyMetric,
                  absorbed: &[&str]| {
         assert_eq!(
-            absorbed_holes(state, holes, Some(&metric)),
+            absorbed_holes(state, &BTreeSet::new(), holes, Some(&metric)),
             ids(absorbed),
             "{case}"
         );
