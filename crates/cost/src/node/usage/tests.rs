@@ -5305,6 +5305,24 @@ fn a_query_time_scan_keeps_its_predicates_share() {
     assert_eq!(scanned * 1_000.0, all_scanned);
 }
 
+/// The raw data a query-time scan keeps is every row its window holds,
+/// whatever its predicates select: the 10 min of `auth` under `host IN (10
+/// values)` keep the 6,000,000 rows' bytes, not the 6,000 it reads.
+#[test]
+fn a_query_time_scan_keeps_every_raw_row_whatever_it_selects() {
+    let settings = CostInputs::default();
+    let data = auth_data(true);
+    let kept_bytes = |predicates| {
+        let scan = auth_scan(predicates, ExecutionTiming::QueryTime);
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(600_000), None, &data, &settings)
+            .unwrap()
+            .raw_scan
+            .expect("a query-time scan keeps raw data")
+            .1
+    };
+    assert_eq!(kept_bytes(vec![in_list(HOST, "h", 10)]), kept_bytes(vec![]));
+}
+
 /// U5. An ingestion-time scan under `host IN (10 values)` sees every
 /// arriving row (10,000 a second, the CPU of an unfiltered scan plus its
 /// predicate on each, 1 + 10 x 2.4 operations) and passes on the 10 a
