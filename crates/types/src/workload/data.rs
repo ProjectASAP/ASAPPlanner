@@ -657,6 +657,38 @@ mod tests {
         }
     }
 
+    /// A declared Zipf exponent is finite and at least 0: a negative one
+    /// would make an upstream top-k's values the lightest (the "heaviest"
+    /// 10 of 10,000 at s = -1 would keep 1.1e-6 of the rows, below the
+    /// uniform 0.001).
+    #[test]
+    fn a_zipf_exponent_is_finite_and_not_negative() {
+        let with = |exponent: f64| DataWorkload {
+            sources: BTreeMap::from([(
+                "auth".to_string(),
+                SourceFacts {
+                    distinct_values_per_label: BTreeMap::from([("host".to_string(), 10_000)]),
+                    zipf_exponent_per_label: BTreeMap::from([("host".to_string(), exponent)]),
+                    ..SourceFacts::default()
+                },
+            )]),
+            ..DataWorkload::default()
+        };
+        assert!(with(0.0).validate().is_ok());
+        assert!(with(1.2).validate().is_ok());
+        for exponent in [-1.0, f64::NAN, f64::INFINITY] {
+            let error = with(exponent).validate().unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    WorkloadError::InvalidZipfExponent { source_name, label, .. }
+                        if source_name == "auth" && label == "host"
+                ),
+                "{exponent}: {error:?}"
+            );
+        }
+    }
+
     /// A declared `rows_held` is positive.
     #[test]
     fn rows_held_must_be_positive() {

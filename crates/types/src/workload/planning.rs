@@ -174,6 +174,17 @@ pub enum WorkloadError {
         min_abs: f64,
         max_abs: f64,
     },
+    /// Bad input: a `zipf_exponent_per_label` entry that is not finite and
+    /// at least 0.
+    #[error(
+        "source {source_name}: zipf_exponent_per_label for label {label} must be \
+         finite and at least 0, got {exponent}"
+    )]
+    InvalidZipfExponent {
+        source_name: String,
+        label: String,
+        exponent: f64,
+    },
     /// Bad input: a source's `rows_held` of zero.
     #[error("a source's rows_held must be greater than zero")]
     ZeroRowsHeld,
