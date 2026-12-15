@@ -1327,12 +1327,13 @@ fn scans_raw_data(plan: &PhysicalASAPDAG) -> bool {
     })
 }
 
-/// T5. A deployment keeping raw rows in memory at 32 bytes per row. The
-/// plan Stage 3 selects for `count_over_time(m[1m])` every minute (1,000
-/// rows per second of `m`, raw data kept) under the default costs scans a
-/// minute of raw rows, 60,000 rows kept on disk; costed for the in-memory
-/// deployment it keeps them as memory, 60,000 x 32 = 1,920,000 bytes, and
-/// nothing on disk. At the memory price that scan is no longer the
+/// A deployment keeping raw rows in memory at 64 bytes per row (twice the
+/// 32 bytes a decoded row of `m` takes). The plan Stage 3 selects for
+/// `count_over_time(m[1m])` every minute (1,000 rows per second of `m`,
+/// raw data kept) under the default costs scans a minute of raw rows,
+/// 60,000 rows kept on disk (1,920,000 bytes); costed for the in-memory
+/// deployment it keeps them as memory, 60,000 x 64 = 3,840,000 bytes, and
+/// nothing on disk. At the memory byte cost that scan is no longer the
 /// cheapest: Stage 3 selects a plan that keeps no raw data, and its
 /// objective is that plan's `plan_cost`.
 #[test]
@@ -1350,12 +1351,12 @@ fn raw_data_kept_in_memory_is_charged_as_memory_at_its_bytes_per_row() {
     };
     let on_disk = usage(&CostInputs::default());
     assert_eq!(on_disk.disk_bytes, 1_920_000, "{on_disk:?}");
-    let in_memory = raw_data_in_memory(Some(32.0));
+    let in_memory = raw_data_in_memory(Some(64.0));
     let kept_in_memory = usage(&in_memory);
     assert_eq!(kept_in_memory.disk_bytes, 0, "{kept_in_memory:?}");
     let raw_bytes = kept_in_memory.average_memory_bytes - on_disk.average_memory_bytes;
     assert!(
-        (raw_bytes - 1_920_000.0).abs() <= 0.02 * 1_920_000.0,
+        (raw_bytes - 3_840_000.0).abs() <= 0.02 * 3_840_000.0,
         "raw rows in memory: {raw_bytes} bytes"
     );
     let (selected, costs) = selected_plan_objective_and_plan_cost(&w, &in_memory, true);
