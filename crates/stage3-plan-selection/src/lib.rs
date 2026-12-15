@@ -58,7 +58,9 @@ use crate::selectable::{Execution, QueryId, SelectableExecutions};
 
 pub use milp::model::cluster::{ClusterLimit, ClusterLimitShortfall};
 #[cfg(feature = "test-support")]
-pub use milp::model::with_selection_milp_solved_whole;
+pub use milp::model::{
+    last_selection_milp_blocks_over_one_column, with_selection_milp_solved_whole,
+};
 pub use report::{
     large_peak_memory_warning, AcceptedAccuracy, ErrorSelectingPlan, OptimalityGap, RejectionCause,
     Selection,
