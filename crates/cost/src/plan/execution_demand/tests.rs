@@ -1,5 +1,6 @@
 use super::*;
 use asap_types::ir::NonASAPOp;
+use asap_types::ir::Slot;
 use asap_types::workload::{DemandEstimate, Rate, RepetitionInterval, TimestampMs};
 
 fn fixed(interval: u32, phase: u64) -> QueryRecurrence {
@@ -178,6 +179,7 @@ fn entries(
             predictability: Default::default(),
             recurrence: recurrence.clone(),
             range_evaluation,
+            holes: Vec::new(),
         })
         .collect()
 }
@@ -234,7 +236,7 @@ fn scan() -> Operator<PhysicalASAPNodeId> {
 
 fn last(seconds: u64, child: PhysicalASAPNodeId) -> Operator<PhysicalASAPNodeId> {
     Operator::NonASAP(asap_types::ir::NonASAPOp::TimeRange {
-        range: std::time::Duration::from_secs(seconds),
+        range: Slot::Value(std::time::Duration::from_secs(seconds)),
         kind: asap_types::ir::TimeRangeKind::Range,
         child,
     })
@@ -381,6 +383,7 @@ fn at_start_inputs_run_once_per_request_of_each_span() {
             step_ms: 30_000,
             span_ms,
         }),
+        holes: Vec::new(),
     };
     let entries = [with_span(3_600_000), with_span(90_000)];
     let rates = computations(

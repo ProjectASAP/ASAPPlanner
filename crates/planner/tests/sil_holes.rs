@@ -1,6 +1,6 @@
 //! Holes step 2: holes in the IR and in the memo (tests T3 to T5 and T11
-//! to T37 of the step 2 test plan). The parameterized lowering
-//! (`parameterize_intents`) turns each row hole into a semi- or anti-join
+//! to T37 of the step 2 test plan). The lowering with holes
+//! (`lower_intents_with_holes`) turns each row hole into a semi- or anti-join
 //! with a `HoleRelation` leaf and each operator hole into a
 //! `Slot::Hole`; the memo derives `reads_holes` and `binding_time` (rule
 //! R0). The planner itself is unchanged in step 2: it still plans
@@ -12,6 +12,7 @@
 //! design fixes), so these tests compile before the operator fields are
 //! `Slot`s.
 
+use asap_types::ir::Slot;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
@@ -20,8 +21,8 @@ use asap_frontend_promql::lower_promql_query_workload;
 use asap_frontend_sil::parse_intents;
 use asap_frontend_sql::lower_sql;
 use asap_planner::intent::{
-    lower_intents, parameterize_intents, IntentPlanningOptions, LoweredIntents,
-    ParameterizedIntents, ParameterizedQuery,
+    lower_intents, lower_intents_with_holes, IntentPlanningOptions, IntentsWithHoles,
+    LoweredIntents, QueryWithHoles,
 };
 use asap_planner::{optimize, OptimizationInput, PlanningModels, SqlCatalog, Stage1ToStage3Pass};
 use asap_stage0_memo::memo_of_queries;
@@ -103,8 +104,8 @@ fn intent_text(name: &str, queries: &str) -> String {
 
 /// `text` (whole intents) lowered both ways: `lower_intents` (M1's
 /// placeholder path, which the planner still plans) and
-/// `parameterize_intents`.
-async fn both(text: &str) -> (LoweredIntents, ParameterizedIntents) {
+/// `lower_intents_with_holes`.
+async fn both(text: &str) -> (LoweredIntents, IntentsWithHoles) {
     let intents = parse_intents(text).expect("a well-formed intent");
     let lowered = lower_intents(
         &intents,
@@ -114,25 +115,25 @@ async fn both(text: &str) -> (LoweredIntents, ParameterizedIntents) {
     )
     .await
     .expect("the intent lowers");
-    let parameterized = parameterize_intents(&intents, &lowered, &catalog())
+    let with_holes = lower_intents_with_holes(&intents, &lowered, &catalog())
         .await
-        .expect("the parameterized lowering runs");
-    (lowered, parameterized)
+        .expect("the lowering with holes runs");
+    (lowered, with_holes)
 }
 
-async fn parameterized(name: &str, queries: &str) -> ParameterizedIntents {
+async fn with_holes(name: &str, queries: &str) -> IntentsWithHoles {
     both(&intent_text(name, queries)).await.1
 }
 
-fn query<'a>(parameterized: &'a ParameterizedIntents, query_id: &str) -> &'a ParameterizedQuery {
-    parameterized
+fn query<'a>(lowered: &'a IntentsWithHoles, query_id: &str) -> &'a QueryWithHoles {
+    lowered
         .queries
         .iter()
         .find(|q| q.query_id == query_id)
         .unwrap_or_else(|| {
             panic!(
-                "no parameterized {query_id}; unsupported: {:?}",
-                parameterized.unsupported
+                "no lowered {query_id}; unsupported: {:?}",
+                lowered.unsupported
             )
         })
 }
@@ -219,16 +220,16 @@ fn is_comparison(
         || *pred == compare(column(right_column), mirrored, column(left_column))
 }
 
-/// The memo of every parameterized query, with every hole they declare
+/// The memo of every query lowered with holes, with every hole they declare
 /// (each once).
-fn memo(parameterized: &ParameterizedIntents) -> Memo {
-    let roots: Vec<QueryRoot> = parameterized
+fn memo(lowered: &IntentsWithHoles) -> Memo {
+    let roots: Vec<QueryRoot> = lowered
         .queries
         .iter()
         .map(|q| QueryRoot::Operator(q.root.clone()))
         .collect();
     let mut holes: Vec<Hole> = Vec::new();
-    for hole in parameterized.queries.iter().flat_map(|q| &q.holes) {
+    for hole in lowered.queries.iter().flat_map(|q| &q.holes) {
         if !holes.iter().any(|h| h.id == hole.id) {
             holes.push(hole.clone());
         }
@@ -250,12 +251,12 @@ fn root_group(memo: &Memo, query_index: usize) -> &MemoGroup {
     }
 }
 
-fn index_of(parameterized: &ParameterizedIntents, query_id: &str) -> usize {
-    parameterized
+fn index_of(lowered: &IntentsWithHoles, query_id: &str) -> usize {
+    lowered
         .queries
         .iter()
         .position(|q| q.query_id == query_id)
-        .unwrap_or_else(|| panic!("no parameterized {query_id}"))
+        .unwrap_or_else(|| panic!("no lowered {query_id}"))
 }
 
 /// The groups whose expression is a hole relation, or a `kind` operator.
@@ -362,7 +363,7 @@ fn a_semi_join_over_a_hole_relation_validates_under_a_time_range() {
     assert_eq!(semi.schema.time_index, Some(0));
     let window = Rc::new(
         OperatorNode::new(Operator::NonASAP(NonASAPOp::TimeRange {
-            range: Duration::from_secs(600),
+            range: Slot::Value(Duration::from_secs(600)),
             kind: TimeRangeKind::Range,
             child: semi,
         }))
@@ -406,7 +407,7 @@ fn a_per_key_threshold_and_a_tuple_in_are_expressible() {
     tuple.validate_structure().expect("tuple IN");
 }
 
-// ── 2.3 Parameterized lowering ──────────────────────────────────────────
+// ── 2.3 Lowering with holes ──────────────────────────────────────────
 
 /// T11. `host IN $Y` lowers to `Join{Semi, auth.host = Y.host, .., Y}`
 /// with no IN-list left, and `Y` is declared as a relation of `[host
@@ -414,7 +415,7 @@ fn a_per_key_threshold_and_a_tuple_in_are_expressible() {
 /// result is a top-k, `[c, host]` (M1's binder tests), so that is column 1.
 #[tokio::test]
 async fn an_in_list_hole_lowers_to_a_semi_join() {
-    let p = parameterized("triage", &format!("{TRIAGE_Q1}\n{TRIAGE_Q2}")).await;
+    let p = with_holes("triage", &format!("{TRIAGE_Q1}\n{TRIAGE_Q2}")).await;
     let q2 = query(&p, "q2");
     let joins = joins_over(&q2.root, "triage.Y");
     assert_eq!(joins.len(), 1, "{:#?}", q2.root);
@@ -464,12 +465,12 @@ fn holds_a_placeholder(json: &Value) -> bool {
     found
 }
 
-/// T12 (I1). No parameterized root of any lowering fixture holds a
+/// T12 (I1). No root lowered with holes of any lowering fixture holds a
 /// placeholder.
 #[tokio::test]
-async fn no_placeholder_reaches_the_parameterized_ir() {
+async fn no_placeholder_reaches_the_ir_with_holes() {
     for (name, text) in lowering_fixtures() {
-        let p = parameterized(name, &text).await;
+        let p = with_holes(name, &text).await;
         assert!(p.unsupported.is_empty(), "{text}: {:?}", p.unsupported);
         for q in &p.queries {
             assert!(
@@ -507,7 +508,7 @@ fn lowering_fixtures() -> Vec<(&'static str, String)> {
 /// T13. `host NOT IN $Y` lowers to an anti-join over a non-null relation.
 #[tokio::test]
 async fn not_in_lowers_to_an_anti_join() {
-    let p = parameterized(
+    let p = with_holes(
         "triage",
         &format!(
             "{TRIAGE_Q1}\n{}",
@@ -563,7 +564,7 @@ async fn comparison_holes_lower_to_one_row_semi_joins() {
             HOST,
         ),
     ] {
-        let p = parameterized("thr", &format!("{binder}\n{reader}")).await;
+        let p = with_holes("thr", &format!("{binder}\n{reader}")).await;
         let q2 = query(&p, "q2");
         let joins = joins_over(&q2.root, hole);
         assert_eq!(joins.len(), 1, "{reader}");
@@ -592,7 +593,7 @@ const HAVING_T: &str =
 /// column, and the conjunct is gone from `having`.
 #[tokio::test]
 async fn a_having_hole_lowers_above_the_aggregate() {
-    let p = parameterized("thr", &format!("{THR_Q1}\n{HAVING_T}")).await;
+    let p = with_holes("thr", &format!("{THR_Q1}\n{HAVING_T}")).await;
     let q2 = query(&p, "q2");
     let joins = joins_over(&q2.root, "thr.T");
     assert_eq!(joins.len(), 1);
@@ -605,15 +606,20 @@ async fn a_having_hole_lowers_above_the_aggregate() {
         );
     };
     assert!(having.is_none(), "{having:?}");
-    let count = left
-        .schema
-        .fields
-        .iter()
-        .position(|f| f.name == "c")
-        .expect("the count column");
-    assert!(
-        is_comparison(pred, count, CompareOpKind::Gt, left.schema.fields.len()),
-        "{pred:?}"
+    // The aggregate's columns are `user`, then its one measure, the count
+    // (Int64), compared as a Float64 with `T.m`, `max(bytes)`.
+    assert_eq!(left.schema.fields.len(), 2);
+    assert_eq!(
+        *pred,
+        compare(
+            ScalarExpr::Cast {
+                expr: Box::new(column(1)),
+                to: DataType::Float64,
+                try_cast: false,
+            },
+            CompareOpKind::Gt,
+            column(2),
+        ),
     );
 }
 
@@ -624,7 +630,7 @@ const SAME_Y_TWICE: &str =
 /// declared hole.
 #[tokio::test]
 async fn one_variable_read_twice_is_one_hole_relation() {
-    let p = parameterized("triage", &format!("{TRIAGE_Q1}\n{SAME_Y_TWICE}")).await;
+    let p = with_holes("triage", &format!("{TRIAGE_Q1}\n{SAME_Y_TWICE}")).await;
     let q2 = query(&p, "q2");
     assert_eq!(joins_over(&q2.root, "triage.Y").len(), 2);
     assert_eq!(
@@ -690,7 +696,7 @@ fn choice(hole: &str, alternatives: Vec<(HoleValue, f64)>) -> Hole {
 /// `q5.c0`, a choice of 300 s (0.6) and 3600 s (0.4), bound by the asker.
 #[tokio::test]
 async fn a_window_choice_lowers_to_a_time_range_hole() {
-    let p = parameterized("w", WINDOW_CHOICE).await;
+    let p = with_holes("w", WINDOW_CHOICE).await;
     assert_eq!(p.queries.len(), 1);
     let q5 = query(&p, "q5");
     let holes = holes_in(&q5.root);
@@ -717,7 +723,7 @@ const QUANTILE_CHOICE: &str =
 /// measure as a whole.
 #[tokio::test]
 async fn a_quantile_level_choice_lowers_to_a_q_hole() {
-    let p = parameterized("w", QUANTILE_CHOICE).await;
+    let p = with_holes("w", QUANTILE_CHOICE).await;
     let q6 = query(&p, "q6");
     let holes = holes_in(&q6.root);
     assert_eq!(holes.len(), 1, "{holes:?}");
@@ -741,7 +747,7 @@ const LIMIT_CHOICE: &str = "q7 EVERY 10s: SELECT host, count(*) AS c FROM flows 
 /// (canonicalize turns the ranking into a top-k), 3 or 10 rows.
 #[tokio::test]
 async fn a_limit_choice_lowers_to_a_top_k_hole() {
-    let p = parameterized("w", LIMIT_CHOICE).await;
+    let p = with_holes("w", LIMIT_CHOICE).await;
     let q7 = query(&p, "q7");
     let holes = holes_in(&q7.root);
     assert_eq!(holes.len(), 1, "{holes:?}");
@@ -766,7 +772,7 @@ const CHOICE_TWICE: &str =
 /// slots.
 #[tokio::test]
 async fn a_choice_written_twice_is_one_hole() {
-    let p = parameterized("w", CHOICE_TWICE).await;
+    let p = with_holes("w", CHOICE_TWICE).await;
     let q8 = query(&p, "q8");
     let holes = holes_in(&q8.root);
     assert_eq!(holes.len(), 2, "{holes:?}");
@@ -896,7 +902,7 @@ async fn each_hole_shape_is_read_by_its_root_and_its_relation_only() {
         ("w", LIMIT_CHOICE.to_string(), "q7", "q7.c0"),
     ];
     for (name, text, reader, hole) in cases {
-        let p = parameterized(name, &text).await;
+        let p = with_holes(name, &text).await;
         let memo = memo(&p);
         assert_eq!(
             root_group(&memo, index_of(&p, reader))
@@ -1039,7 +1045,7 @@ async fn own_holes_covers_every_slot_field() {
 /// subquery's group reads `{Y}`, the root `{Y, T}`.
 #[tokio::test]
 async fn reads_holes_unions_inputs_and_scalar_subqueries() {
-    let p = parameterized(
+    let p = with_holes(
         "triage",
         &format!(
             "{TRIAGE_Q1}
@@ -1092,21 +1098,21 @@ async fn binding_time_is_the_latest_input() {
     );
     assert_eq!(bt(&scanned, 0), BindingTime::Ingestion);
 
-    let p = parameterized("triage", &format!("{TRIAGE_Q1}\n{TRIAGE_Q2}")).await;
+    let p = with_holes("triage", &format!("{TRIAGE_Q1}\n{TRIAGE_Q2}")).await;
     let triage = memo(&p);
     assert_eq!(bt(&triage, index_of(&p, "q2")), BindingTime::Round);
     for scan in groups_of_kind(&triage, "Scan") {
         assert_eq!(scan.group_properties.binding_time, BindingTime::Ingestion);
     }
 
-    let p = parameterized("w", WINDOW_CHOICE).await;
+    let p = with_holes("w", WINDOW_CHOICE).await;
     assert_eq!(bt(&memo(&p), 0), BindingTime::Ask);
 
     let both_kinds = TRIAGE_Q2.replace(
         "INTERVAL '10 minutes'",
         "{INTERVAL '10 minutes': 0.5, INTERVAL '1 hour': 0.5}",
     );
-    let p = parameterized("triage", &format!("{TRIAGE_Q1}\n{both_kinds}")).await;
+    let p = with_holes("triage", &format!("{TRIAGE_Q1}\n{both_kinds}")).await;
     let memo = memo(&p);
     assert_eq!(bt(&memo, index_of(&p, "q2")), BindingTime::Ask);
     let joins = groups_of_kind(&memo, "Join");
@@ -1126,7 +1132,7 @@ async fn properties_are_monotone_on_every_group() {
         memo_of(vec![QueryRoot::Operator(lowered_sql(sql).await)], &[]);
     }
     for (name, text) in lowering_fixtures() {
-        memo(&parameterized(name, &text).await);
+        memo(&with_holes(name, &text).await);
     }
 }
 
@@ -1135,7 +1141,7 @@ async fn properties_are_monotone_on_every_group() {
 /// nothing, bound at ingestion.
 #[tokio::test]
 async fn a_hole_free_subtree_is_shared_with_hole_free_queries() {
-    let p = parameterized(
+    let p = with_holes(
         "triage",
         &format!(
             "{TRIAGE_Q1}\n{TRIAGE_Q2}\nq3 EVERY 10s: SELECT host, count(*) FROM auth GROUP BY host REQUIRE EXACT;"
@@ -1168,7 +1174,7 @@ async fn a_subtree_with_a_hole_is_shared_by_two_queries() {
     let hour = TRIAGE_Q2
         .replace("q2:", "q3:")
         .replace("INTERVAL '10 minutes'", "INTERVAL '1 hour'");
-    let p = parameterized("triage", &format!("{TRIAGE_Q1}\n{TRIAGE_Q2}\n{hour}")).await;
+    let p = with_holes("triage", &format!("{TRIAGE_Q1}\n{TRIAGE_Q2}\n{hour}")).await;
     let memo = memo(&p);
     let joins = groups_of_kind(&memo, "Join");
     assert_eq!(joins.len(), 1, "one auth ⋉ Y group");
@@ -1420,7 +1426,7 @@ async fn planning_a_hole_is_refused_cleanly() {
 /// variable today (`SilError::UnboundVariable`).
 #[tokio::test]
 async fn an_unbound_variable_is_a_row_hole_the_asker_binds() {
-    let p = parameterized(
+    let p = with_holes(
         "a",
         "q2 EVERY 10s: SELECT count(*) AS n FROM auth WHERE host = $H REQUIRE EXACT;",
     )

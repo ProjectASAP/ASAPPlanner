@@ -25,6 +25,7 @@ use super::{
 };
 use std::collections::BTreeSet;
 
+use crate::accuracy::AccuracyMetric;
 use crate::ir::schema::FieldDataType;
 use crate::ir::HoleId;
 pub use asap_sketchlib::{MergedError, StatisticKind};
@@ -55,7 +56,7 @@ pub struct SupportedSummary {
     pub readouts: Vec<StatisticKind>,
 }
 
-/// The shape of a hole a readout's parameter absorbs (rule R2), or that a
+/// The shape of a hole a readout parameter absorbs (rule R2), or that a
 /// merge absorbs (rule R5): the second table of the design's capability
 /// map. A state serves a hole of this shape for every value of its domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -101,7 +102,7 @@ pub struct ReadoutCapability {
     pub readout: Readout,
     /// The error of the readout from a merged state.
     pub merged_error: MergedError,
-    /// The hole shapes the readout's parameter absorbs (R2). Example: KLL's
+    /// The hole shapes the readout parameter absorbs (R2). Example: KLL's
     /// `Rank` serves `Threshold`; its `Quantile` serves `QuantileLevel`.
     pub readout_parameters: BTreeSet<HoleShape>,
     /// Whether the readout over disjoint subsets adds up to the readout
@@ -136,21 +137,88 @@ pub struct HoleRead {
     pub columns: Vec<String>,
 }
 
-/// The holes of `holes` that `state` serves for every value of their
-/// domains, so that they are absorbed by the cut (R2–R5): a readout of its
-/// row serves the hole's shape on the hole's columns, or its merge selects
-/// and merges the partitions or panes the hole binds. An exact computation
-/// (a plain value) serves none. The group's `reads_holes` minus this
-/// set is what keeps a candidate at query time: the capability check,
-/// which replaces the `CandidateExclusion`s of `hole_exclusions`.
+/// The holes of `holes` that `state` absorbs for every value of their
+/// domains (rules R2 to R5), so that the cut keeps nothing that depends on
+/// them: the capability check. A hole is absorbed when
+/// - a row hole (`KeyValue`, `Subpopulation`) is on partition columns of
+///   `state` (R4: the readout selects the bound partitions, merging them
+///   when the state merges groups; a Hydra reads them as a subpopulation),
+///   or on item columns read by an additive readout of its shape (R3:
+///   `ItemFrequency` per bound item, summed);
+/// - a threshold is on `state`'s value column and a readout serves it
+///   (`Rank`: total − rank(T));
+/// - an operator hole's shape is served by a readout (R2: `q`, `k`, a
+///   frequency-moment function, a key subset, membership), and a `k` only
+///   when no row hole selects by an item column (the heap holds the top
+///   keys of the whole state, not of a subset);
+/// - a window range falls on a state that merges in time (R5).
 ///
-/// Example: a KLL over `bytes` serves `bytes > $T`; a DDSketch over `bytes`
-/// does not (no `Rank` readout).
+/// With `accuracy_metric` set, the absorbing readout must bound that metric
+/// too: KLL's rank serves a threshold under an absolute or rank target, its
+/// quantile only under a rank target; DDSketch's quantile only under a
+/// relative one. An exact computation (a plain value) absorbs nothing. The
+/// group's `reads_holes` minus this set keeps a candidate at query time.
 ///
-/// STEP 2 TEST STUB.
-pub fn served_holes(state: &StateAtCut, holes: &[HoleRead]) -> BTreeSet<HoleId> {
-    let _ = (state, holes);
-    todo!("holes step 2: served_holes")
+/// Example: a KLL over `bytes` absorbs `bytes > $T`; a DDSketch over
+/// `bytes` does not (no `Rank` readout).
+pub fn absorbed_holes(
+    state: &StateAtCut,
+    holes: &[HoleRead],
+    accuracy_metric: Option<&AccuracyMetric>,
+) -> BTreeSet<HoleId> {
+    let readouts = SummaryTypeCapability::readout_capabilities(&state.summary_type);
+    let serves = |shape: HoleShape| {
+        readouts.iter().any(|readout| {
+            readout.readout_parameters.contains(&shape)
+                && accuracy_metric.is_none_or(|metric| {
+                    readout_bounds_metric(&state.summary_type, readout, metric)
+                })
+        })
+    };
+    let within = |columns: &[String], set: &dyn Fn(&String) -> bool| {
+        !columns.is_empty() && columns.iter().all(set)
+    };
+    let on_partitions =
+        |hole: &HoleRead| within(&hole.columns, &|c| state.partition_columns.contains(c));
+    let on_items = |hole: &HoleRead| within(&hole.columns, &|c| state.item_columns.contains(c));
+    let selects_items = holes
+        .iter()
+        .any(|hole| hole.shape.selects_rows() && on_items(hole));
+    let hydra = SummaryTypeCapability::shares_one_state_across_groups(&state.summary_type);
+    let merge = SummaryTypeCapability::of(&state.summary_type).merge_inputs;
+    holes
+        .iter()
+        .filter(|hole| match hole.shape {
+            HoleShape::KeyValue | HoleShape::Subpopulation => {
+                (on_partitions(hole)
+                    && if hydra {
+                        serves(HoleShape::Subpopulation)
+                    } else {
+                        merge.is_some() && !readouts.is_empty()
+                    })
+                    || (on_items(hole) && serves(HoleShape::KeyValue))
+                    || serves(HoleShape::AnyRowPredicate)
+            }
+            HoleShape::Threshold => {
+                hole.columns.len() == 1
+                    && state.value_column.as_ref() == hole.columns.first()
+                    && serves(HoleShape::Threshold)
+            }
+            HoleShape::ResultSize => !selects_items && serves(HoleShape::ResultSize),
+            HoleShape::GroupKeySubset => {
+                serves(HoleShape::GroupKeySubset)
+                    && (on_items(hole)
+                        || on_partitions(hole)
+                            && SummaryTypeCapability::merges_groups(&state.summary_type))
+            }
+            HoleShape::QuantileLevel
+            | HoleShape::FrequencyMomentFunction
+            | HoleShape::Membership
+            | HoleShape::AnyRowPredicate => serves(hole.shape),
+            HoleShape::WindowRange => merge.is_some() && !readouts.is_empty(),
+        })
+        .map(|hole| hole.hole.clone())
+        .collect()
 }
 
 /// Whether `state`, after the row selections of `holes`, lists the keys a
@@ -160,11 +228,80 @@ pub fn served_holes(state: &StateAtCut, holes: &[HoleRead]) -> BTreeSet<HoleId> 
 /// the users of the hosts in `$Y`; one global Count-Min with heap over
 /// `(host, user)` does not (a heavy user within `$Y` need not be in the
 /// global heap).
-///
-/// STEP 2 TEST STUB.
 pub fn lists_keys_after(state: &StateAtCut, holes: &[HoleRead]) -> bool {
-    let _ = (state, holes);
-    todo!("holes step 2: lists_keys_after")
+    SummaryTypeCapability::lists_keys(&state.summary_type)
+        && !holes.iter().any(|hole| {
+            hole.shape.selects_rows() && hole.columns.iter().any(|c| state.item_columns.contains(c))
+        })
+}
+
+impl HoleShape {
+    /// Whether a hole of this shape selects rows (a row hole), rather than
+    /// choosing how rows are read.
+    fn selects_rows(self) -> bool {
+        matches!(
+            self,
+            HoleShape::KeyValue
+                | HoleShape::Threshold
+                | HoleShape::Membership
+                | HoleShape::Subpopulation
+                | HoleShape::AnyRowPredicate
+        )
+    }
+}
+
+/// The readout parameters a statistic serves and whether it adds over
+/// disjoint subsets: the capability map's readout table.
+fn statistic_readout(kind: StatisticKind) -> (&'static [HoleShape], bool) {
+    use HoleShape::*;
+    use StatisticKind as S;
+    match kind {
+        S::Total => (&[], true),
+        S::ItemFrequency => (&[KeyValue], true),
+        S::Quantile | S::QuantileInterpolated => (&[QuantileLevel], false),
+        S::Rank => (&[Threshold], true),
+        S::Distinct | S::FrequencyL2 | S::FrequencyEntropy | S::KeyDistinct => (&[], false),
+        S::GSum => (&[FrequencyMomentFunction], false),
+        S::TopK => (&[ResultSize], false),
+        S::Membership => (&[Membership], false),
+        S::PartialKeySum => (&[GroupKeySubset], true),
+        S::Sample => (&[AnyRowPredicate], true),
+    }
+}
+
+/// Whether `readout` of `summary_type` bounds an error of `metric`: an
+/// exact readout bounds every metric; a rank readout an absolute or rank
+/// error; a quantile a rank error (KLL, UnivMon-Q), or a relative one
+/// (DDSketch); a distinct count or frequency moment a relative error;
+/// every other readout an absolute error.
+fn readout_bounds_metric(
+    summary_type: &FieldDataType,
+    readout: &ReadoutCapability,
+    metric: &AccuracyMetric,
+) -> bool {
+    use StatisticKind as S;
+    if readout.merged_error == MergedError::Exact {
+        return true;
+    }
+    let Readout::Statistic(kind) = readout.readout else {
+        return true;
+    };
+    match kind {
+        S::Quantile | S::QuantileInterpolated => match summary_type {
+            FieldDataType::Sketch(SketchAlgorithm::DDSketch) => *metric == AccuracyMetric::Relative,
+            _ => *metric == AccuracyMetric::Rank,
+        },
+        S::Rank => matches!(
+            metric,
+            AccuracyMetric::Absolute { .. } | AccuracyMetric::Rank
+        ),
+        S::Distinct | S::FrequencyL2 | S::FrequencyEntropy | S::GSum | S::KeyDistinct => {
+            *metric == AccuracyMetric::Relative
+        }
+        S::Total | S::ItemFrequency | S::TopK | S::Membership | S::PartialKeySum | S::Sample => {
+            matches!(metric, AccuracyMetric::Absolute { .. })
+        }
+    }
 }
 
 impl SketchStatistic {
@@ -178,12 +315,11 @@ impl SketchStatistic {
             Self::FrequencyL2 => StatisticKind::FrequencyL2,
             Self::FrequencyEntropy => StatisticKind::FrequencyEntropy,
             Self::TopK { .. } => StatisticKind::TopK,
-            // STEP 2 TEST STUBS: mapped in the implementation.
-            Self::Rank { .. }
-            | Self::GSum
-            | Self::Membership { .. }
-            | Self::PartialKeySum { .. }
-            | Self::Sample => todo!("holes step 2: SketchStatistic::kind"),
+            Self::Rank { .. } => StatisticKind::Rank,
+            Self::GSum => StatisticKind::GSum,
+            Self::Membership { .. } => StatisticKind::Membership,
+            Self::PartialKeySum { .. } => StatisticKind::PartialKeySum,
+            Self::Sample => StatisticKind::Sample,
         }
     }
 }
@@ -297,23 +433,89 @@ impl SummaryTypeCapability {
     }
 
     /// Each readout one state of `summary_type` answers, with its merged
-    /// error, the hole shapes its parameter serves and whether it adds over
-    /// disjoint subsets: the capability map's row. A keyed exact state's
-    /// row has one `FinalizedValue` readout.
-    ///
-    /// STEP 2 TEST STUB.
+    /// error, the hole shapes its readout parameter absorbs and whether it
+    /// adds over disjoint subsets: the capability map's row. A keyed exact
+    /// state (a hashmap) has one exact `FinalizedValue` readout, which
+    /// selects keys (R4) and rolls up to a key subset (R6); a Hydra's
+    /// readouts also read any subpopulation.
     pub fn readout_capabilities(summary_type: &FieldDataType) -> Vec<ReadoutCapability> {
-        let _ = summary_type;
-        todo!("holes step 2: readout_capabilities")
+        use HoleShape::{GroupKeySubset, KeyValue, Subpopulation};
+        if let FieldDataType::ExactAggregate(kind, _) = summary_type {
+            let (readout_parameters, adds_over_disjoint_subsets) = match kind {
+                ExactKind::Sum | ExactKind::Count => (vec![KeyValue, GroupKeySubset], true),
+                ExactKind::Min | ExactKind::Max => (vec![KeyValue, GroupKeySubset], false),
+                ExactKind::Counter | ExactKind::IRate => (vec![], false),
+            };
+            return vec![ReadoutCapability {
+                readout: Readout::FinalizedValue,
+                merged_error: MergedError::Exact,
+                readout_parameters: readout_parameters.into_iter().collect(),
+                adds_over_disjoint_subsets,
+            }];
+        }
+        let hydra = Self::shares_one_state_across_groups(summary_type);
+        Self::of(summary_type)
+            .readouts
+            .iter()
+            .map(|&(kind, merged_error)| {
+                let (shapes, adds_over_disjoint_subsets) = statistic_readout(kind);
+                let mut readout_parameters: BTreeSet<HoleShape> = shapes.iter().copied().collect();
+                if hydra {
+                    readout_parameters.insert(Subpopulation);
+                }
+                ReadoutCapability {
+                    readout: Readout::Statistic(kind),
+                    merged_error,
+                    readout_parameters,
+                    adds_over_disjoint_subsets,
+                }
+            })
+            .collect()
     }
 
     /// Whether a state of `summary_type` lists the keys it holds (R7): a
-    /// hashmap or a heap does; a plain Count-Min, an HLL or a KLL does not.
-    ///
-    /// STEP 2 TEST STUB.
+    /// hashmap or a counter per series does, and so do the summaries with a
+    /// heap or a key table; a plain Count-Min, an HLL, a KLL or a Hydra
+    /// does not.
     pub fn lists_keys(summary_type: &FieldDataType) -> bool {
-        let _ = summary_type;
-        todo!("holes step 2: lists_keys")
+        use SketchAlgorithm as A;
+        match summary_type {
+            FieldDataType::ExactAggregate(..) => true,
+            FieldDataType::Sketch(algorithm) => match algorithm {
+                A::CountMinSketchWithHeap
+                | A::CountSketchWithHeap
+                | A::CountMinSketchWithSpaceSaving
+                | A::CountSketchWithSpaceSaving
+                | A::CountMinSketchFold
+                | A::CountSketchFold
+                | A::SpaceSaving
+                | A::ElasticSketch
+                | A::CocoSketch
+                | A::SetAggregator
+                | A::UnivMonQ => true,
+                A::CountMinSketch
+                | A::CountSketch
+                | A::CountSketchWithL2Norm
+                | A::HLL
+                | A::HLLHip
+                | A::KMV
+                | A::KLL
+                | A::KLLDynamic
+                | A::DDSketch
+                | A::Bloom
+                | A::UnivMon
+                | A::UnivMonTwoTier
+                | A::HydraCountMinSketch
+                | A::HydraCountSketch
+                | A::HydraKLL
+                | A::HydraHLL
+                | A::HydraUnivMon => false,
+            },
+            FieldDataType::Plain(_)
+            | FieldDataType::SummarySample(..)
+            | FieldDataType::Wavelet(..)
+            | FieldDataType::StatModel(..) => false,
+        }
     }
 
     /// Whether one state of the family answers `statistic`.

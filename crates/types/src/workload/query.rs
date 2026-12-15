@@ -9,7 +9,8 @@ use crate::stages::EvaluationGrid;
 use serde::{Deserialize, Serialize};
 
 use super::data::validate_rate;
-use super::{Rate, WorkloadError};
+use super::hole::validate_holes;
+use super::{Hole, Rate, WorkloadError};
 
 /// A raw query string in its source language, before any parsing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -371,6 +372,7 @@ pub fn least_common_multiple(a: u64, b: u64) -> u64 {
 ///     invocations: 1,
 ///     execute_at: Some(TimestampMs(10_000)),
 ///     range_evaluation: None,
+///     holes: vec![],
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -385,6 +387,10 @@ pub struct BatchEntry {
     /// default) for one evaluation per invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range_evaluation: Option<RangeEvaluation>,
+    /// The holes the query reads, each declared once; empty (the
+    /// default) for a query without holes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Hole>,
 }
 
 /// One query with repeated demand. Its recurrence does not imply that the
@@ -408,6 +414,7 @@ pub struct BatchEntry {
 ///     predictability: Predictability::Predictable { known_at: None },
 ///     // Each refresh evaluates the last hour at 1-minute steps.
 ///     range_evaluation: Some(RangeEvaluation { step_ms: 60_000, span_ms: 3_600_000 }),
+///     holes: vec![],
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -421,6 +428,10 @@ pub struct RepeatingEntry {
     /// default) for one evaluation per request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range_evaluation: Option<RangeEvaluation>,
+    /// The holes the query reads, each declared once; empty (the
+    /// default) for a query without holes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Hole>,
 }
 
 /// Planner-facing normalized form of either [`BatchEntry`] or
@@ -448,6 +459,7 @@ pub struct RepeatingEntry {
 ///         },
 ///     ),
 ///     range_evaluation: None,
+///     holes: vec![],
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -469,6 +481,10 @@ pub struct QueryWorkloadEntry {
     /// [`RangeEvaluation::evaluations_per_request`] evaluations per run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range_evaluation: Option<RangeEvaluation>,
+    /// The holes the query reads, each declared once; empty (the
+    /// default) for a query without holes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Hole>,
 }
 
 impl QueryWorkloadEntry {
@@ -559,6 +575,7 @@ impl From<&BatchEntry> for QueryWorkloadEntry {
                 execute_at: entry.execute_at,
             },
             range_evaluation: entry.range_evaluation,
+            holes: entry.holes.clone(),
         }
     }
 }
@@ -571,6 +588,7 @@ impl From<&RepeatingEntry> for QueryWorkloadEntry {
             predictability: entry.predictability.clone(),
             recurrence: QueryRecurrence::Repeated(entry.demand.clone()),
             range_evaluation: entry.range_evaluation,
+            holes: entry.holes.clone(),
         }
     }
 }
@@ -696,6 +714,7 @@ impl QueryWorkload {
                 }
             }
         }
+        validate_holes(self.entries())?;
         let query_count = self.entries().count();
         if self.optional_query_count > query_count {
             return Err(WorkloadError::TooManyOptionalQueries {
@@ -880,6 +899,7 @@ mod tests {
             requirements: QueryRequirements::default(),
             predictability: Predictability::Predictable { known_at: None },
             range_evaluation: None,
+            holes: Vec::new(),
         }]);
         assert_eq!(
             workload.validate(),
@@ -1031,6 +1051,7 @@ mod tests {
             invocations: 1,
             execute_at: None,
             range_evaluation: None,
+            holes: Vec::new(),
         }]);
         workload.repeating_queries = Some(vec![RepeatingEntry {
             query: Query("dashboard".into()),
@@ -1043,6 +1064,7 @@ mod tests {
             requirements: QueryRequirements::default(),
             predictability: Predictability::Predictable { known_at: None },
             range_evaluation: None,
+            holes: Vec::new(),
         }]);
 
         let entries: Vec<_> = workload.entries().collect();
@@ -1136,6 +1158,7 @@ mod tests {
             requirements: QueryRequirements::default(),
             predictability: Predictability::Unknown,
             range_evaluation: None,
+            holes: Vec::new(),
         }]);
         assert_eq!(workload.validate(), Err(WorkloadError::InvalidRate(-1.0)));
     }
@@ -1204,6 +1227,7 @@ mod tests {
             requirements: QueryRequirements::default(),
             predictability: Predictability::Unknown,
             range_evaluation: None,
+            holes: Vec::new(),
         };
         let validate = |entries: Vec<RepeatingEntry>| {
             let mut workload = base_workload();
@@ -1255,6 +1279,7 @@ mod tests {
                 requirements: QueryRequirements::default(),
                 predictability: Predictability::Unknown,
                 range_evaluation: None,
+                holes: Vec::new(),
             }]);
             assert!(
                 matches!(
@@ -1282,6 +1307,7 @@ mod tests {
             predictability: Predictability::Predictable { known_at: None },
             recurrence,
             range_evaluation,
+            holes: Vec::new(),
         };
         let every = |interval_ms| {
             QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {

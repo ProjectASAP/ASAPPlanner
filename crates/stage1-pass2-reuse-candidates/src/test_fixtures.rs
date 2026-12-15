@@ -61,6 +61,7 @@ pub fn entry(interval_ms: u32) -> QueryWorkloadEntry {
             exclusive_choice: None,
         }),
         range_evaluation: None,
+        holes: Vec::new(),
     }
 }
 

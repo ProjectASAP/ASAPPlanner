@@ -27,6 +27,7 @@ fn lower(query: &str, accuracy: &AccuracyTarget) -> Rc<OperatorNode> {
                 invocations: 1,
                 execute_at: None,
                 range_evaluation: None,
+                holes: Vec::new(),
             }]),
             repeating_queries: None,
             group_latency_bounds: Vec::new(),

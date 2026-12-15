@@ -46,6 +46,7 @@ fn workload_of(queries: &[(&str, u32)], accuracy: AccuracyTarget) -> PlanningWor
                         },
                         predictability: Predictability::Predictable { known_at: None },
                         range_evaluation: None,
+                        holes: Vec::new(),
                     })
                     .collect(),
             ),
@@ -279,6 +280,7 @@ fn example2() -> (PlanningWorkload, asap_frontend_sql::SqlCatalog) {
                         },
                         predictability: Predictability::Predictable { known_at: None },
                         range_evaluation: None,
+                        holes: Vec::new(),
                     })
                     .collect(),
             ),

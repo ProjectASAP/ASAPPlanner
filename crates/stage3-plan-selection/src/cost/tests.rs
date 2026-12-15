@@ -1,5 +1,6 @@
 //! Tests of [`super::execution_costs`].
 
+use asap_types::ir::Slot;
 use std::time::Duration;
 
 use asap_types::ir::operator::Reduction;
@@ -25,7 +26,7 @@ const DAY_MS: u64 = 86_400_000;
 
 fn range(days: u64, child: MemoGroupId) -> Operator<MemoGroupId> {
     Operator::NonASAP(NonASAPOp::TimeRange {
-        range: Duration::from_millis(days * DAY_MS),
+        range: Slot::Value(Duration::from_millis(days * DAY_MS)),
         kind: TimeRangeKind::Range,
         child,
     })
@@ -169,6 +170,7 @@ fn no_execution_reading_a_producer_costs_less_than_nothing() {
             exclusive_choice: None,
         }),
         range_evaluation: None,
+        holes: Vec::new(),
     };
     let entries = vec![daily.clone(), daily];
     let data: DataWorkload = serde_json::from_value(serde_json::json!({

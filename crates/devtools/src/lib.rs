@@ -42,6 +42,7 @@ pub fn lower_promql_with_sample_interval(
                 invocations: 1,
                 execute_at: None,
                 range_evaluation: None,
+                holes: Vec::new(),
             }]),
             repeating_queries: None,
             group_latency_bounds: Vec::new(),

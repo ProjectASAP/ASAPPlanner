@@ -230,6 +230,7 @@ mod tests {
                     },
                     predictability: Predictability::Predictable { known_at: None },
                     range_evaluation: None,
+                    holes: Vec::new(),
                 }]),
                 group_latency_bounds: Vec::new(),
                 optional_query_count: 0,

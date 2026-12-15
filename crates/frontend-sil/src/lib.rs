@@ -166,7 +166,8 @@ pub enum SilError {
         intent: String,
         queries: Vec<String>,
     },
-    /// A hole reads a variable no query binds.
+    /// A hole reads a variable no query binds where it may hold several
+    /// values (`host IN $Z`); in a comparison the asker binds it.
     #[error("query {query_id} reads ${variable}, which no query binds")]
     UnboundVariable { query_id: String, variable: String },
     /// Two binders of one variable.

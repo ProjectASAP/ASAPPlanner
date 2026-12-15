@@ -48,7 +48,7 @@ fn a_slot_value_serializes_as_the_bare_value() {
     same(Some(3_usize));
     same(Reduction::<usize>::PerEntity);
     same(AggIntent::<usize>::Count);
-    same(AggIntent::<usize>::TopK { k: 10 });
+    same(AggIntent::<usize>::TopK { k: Slot::Value(10) });
 }
 
 /// T2. `Slot::Hole(id)` is `{"hole": "<id>"}` both ways; an object with any
@@ -92,6 +92,7 @@ fn entry_json(sql: &str) -> Value {
         requirements: QueryRequirements::default(),
         predictability: Predictability::Predictable { known_at: None },
         range_evaluation: None,
+        holes: Vec::new(),
     })
     .unwrap()
 }

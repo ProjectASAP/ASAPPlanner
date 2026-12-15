@@ -12,7 +12,7 @@ use asap_types::ir::scalar::ColumnRef;
 use asap_types::ir::schema::{DataType, FieldDataType};
 use asap_types::ir::HoleId;
 use asap_types::summary_type::{
-    lists_keys_after, served_holes, ExactKind, HoleRead, HoleShape, MergedError, Readout,
+    absorbed_holes, lists_keys_after, ExactKind, HoleRead, HoleShape, MergedError, Readout,
     ReadoutCapability, SketchAlgorithm, SketchStatistic, StateAtCut, StatisticKind,
     SummaryTypeCapability,
 };
@@ -351,9 +351,9 @@ type LegalityRow = (
 );
 
 /// T43. The legal and illegal (state, hole) pairs: which holes a state at a cut
-/// serves for every value of their domain ([`served_holes`]), and
+/// serves for every value of their domain ([`absorbed_holes`]), and
 /// whether it still lists the keys a `GROUP BY` above it outputs
-/// ([`lists_keys_after`], R7). `served_holes` is the capability
+/// ([`lists_keys_after`], R7). `absorbed_holes` is the capability
 /// check: a hole it does not serve keeps the candidate at query time.
 ///
 /// The triage rows are the design's candidates C1 to C12 for
@@ -611,7 +611,7 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
         ),
     ];
     for (case, state, holes, served, lists) in rows {
-        assert_eq!(served_holes(&state, &holes), ids(served), "{case}");
+        assert_eq!(absorbed_holes(&state, &holes, None), ids(served), "{case}");
         if let Some(lists) = lists {
             assert_eq!(
                 lists_keys_after(&state, &holes),
@@ -622,13 +622,13 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
     }
 }
 
-/// T44. C10: one global Count-Min with heap over (host, user) is not legal for
-/// the top users of the hosts in `$Y`: the TopK readout does not absorb
-/// `k` once `Y` selects rows by an item column, and the heap does not list
-/// the subset's keys (a heavy user within `$Y` need not be in the global
-/// heap).
+/// T44. C10: one global Count-Min with heap over (host, user) is not legal
+/// for q2's `GROUP BY user` over the hosts in `$Y`, by R7: after `Y` selects
+/// rows by an item column, the heap does not list the subset's user keys (a
+/// heavy user within `$Y` need not be in the global heap), and its TopK
+/// readout does not absorb `k`.
 #[test]
-fn a_global_heap_does_not_serve_a_top_k_within_a_hole() {
+fn a_global_heap_cannot_list_the_keys_of_a_hole_subset() {
     let state = state(
         sketch(SketchAlgorithm::CountMinSketchWithHeap),
         &[],
@@ -639,9 +639,93 @@ fn a_global_heap_does_not_serve_a_top_k_within_a_hole() {
         hole("triage.Y", KeyValue, &["host"]),
         hole("triage.k", ResultSize, &[]),
     ];
-    assert!(!served_holes(&state, &holes).contains(&HoleId::new("triage.k")));
+    assert!(!absorbed_holes(&state, &holes, None).contains(&HoleId::new("triage.k")));
     assert!(!lists_keys_after(&state, &holes));
     // Without `Y` the same heap lists its keys and serves `k`.
-    assert_eq!(served_holes(&state, &holes[1..]), ids(&["triage.k"]));
+    assert_eq!(
+        absorbed_holes(&state, &holes[1..], None),
+        ids(&["triage.k"])
+    );
     assert!(lists_keys_after(&state, &holes[1..]));
+}
+
+/// T46. The capability check matches the target's accuracy metric
+/// (design, open question 3): KLL's rank readout absorbs a threshold under
+/// an absolute or rank target, not a relative one; KLL's quantile absorbs a
+/// quantile level under a rank target only, DDSketch's under a relative
+/// target only; an exact hashmap absorbs its key hole under any target.
+#[test]
+fn an_absorbing_readout_must_bound_the_target_metric() {
+    use asap_types::accuracy::AccuracyMetric;
+    let kll = state(sketch(SketchAlgorithm::KLL), &[], &[], Some("bytes"));
+    let ddsketch = state(sketch(SketchAlgorithm::DDSketch), &[], &[], Some("bytes"));
+    let hashmap = state(exact(ExactKind::Count), &["host", "user"], &[], None);
+    let t = [hole("thr.T", Threshold, &["bytes"])];
+    let q = [hole("q.c0", QuantileLevel, &[])];
+    let y = [hole("triage.Y", KeyValue, &["host"])];
+    let rows: Vec<(&str, &StateAtCut, &[HoleRead], AccuracyMetric, &[&str])> = vec![
+        (
+            "KLL threshold, absolute",
+            &kll,
+            &t,
+            AccuracyMetric::ABSOLUTE,
+            &["thr.T"],
+        ),
+        (
+            "KLL threshold, rank",
+            &kll,
+            &t,
+            AccuracyMetric::Rank,
+            &["thr.T"],
+        ),
+        (
+            "KLL threshold, relative",
+            &kll,
+            &t,
+            AccuracyMetric::Relative,
+            &[],
+        ),
+        (
+            "KLL quantile level, rank",
+            &kll,
+            &q,
+            AccuracyMetric::Rank,
+            &["q.c0"],
+        ),
+        (
+            "KLL quantile level, relative",
+            &kll,
+            &q,
+            AccuracyMetric::Relative,
+            &[],
+        ),
+        (
+            "DDSketch quantile level, relative",
+            &ddsketch,
+            &q,
+            AccuracyMetric::Relative,
+            &["q.c0"],
+        ),
+        (
+            "DDSketch quantile level, rank",
+            &ddsketch,
+            &q,
+            AccuracyMetric::Rank,
+            &[],
+        ),
+        (
+            "hashmap key, relative",
+            &hashmap,
+            &y,
+            AccuracyMetric::Relative,
+            &["triage.Y"],
+        ),
+    ];
+    for (case, state, holes, metric, absorbed) in rows {
+        assert_eq!(
+            absorbed_holes(state, holes, Some(&metric)),
+            ids(absorbed),
+            "{case}"
+        );
+    }
 }

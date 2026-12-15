@@ -23,6 +23,7 @@ use crate::ir::{HoleId, Operator, OperatorResultKind};
 use crate::ir::{NonASAPOp, ScalarExpr};
 use crate::stages::{CandidateForMemoGroup, Memo};
 use crate::summary_type::SketchAlgorithm;
+use crate::workload::HoleSource;
 
 /// A group, by index in the memo's groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
@@ -107,8 +108,6 @@ pub struct GroupProperties {
     /// group's, including groups referenced from scalars (`IN (SELECT ..)`).
     /// Example: `Scan(auth) ⋉ HoleRelation(triage.Y)` reads
     /// `{triage.Y}`; the `Scan(auth)` below it reads nothing.
-    ///
-    /// STEP 2 TEST STUB: always empty until derived.
     pub reads_holes: BTreeSet<HoleId>,
     /// The latest time all of the group's inputs are known (rule R0): the
     /// maximum of `Ingestion` for a `Scan`, `Planning` for a `Values`, per
@@ -116,8 +115,6 @@ pub struct GroupProperties {
     /// (bound by the asker), and its input groups' binding times. The
     /// evaluation time (`$now`) does not count
     /// ([`Self::depends_on_evaluation_time`] carries it).
-    ///
-    /// STEP 2 TEST STUB: always `Planning` until derived.
     pub binding_time: BindingTime,
 }
 
@@ -247,6 +244,7 @@ pub(super) fn derive_group_properties(
     let aggregate_coverage = merge_coverage.or_else(|| aggregate_coverage(&operator).ok());
     let (column_lineage, column_signs) =
         column_lineage_and_signs(group, &operator, &schema, &memo.source_facts);
+    let (reads_holes, binding_time) = holes_and_binding_time(memo, expression)?;
     Ok(GroupProperties {
         column_lineage,
         column_signs,
@@ -256,10 +254,50 @@ pub(super) fn derive_group_properties(
         aggregate_coverage,
         shareable_when_equal: operator.is_shareable_when_equal(),
         scanned_sources: operator.scanned_sources(),
-        // STEP 2 TEST STUBS: derived in the implementation.
-        reads_holes: BTreeSet::new(),
-        binding_time: BindingTime::Planning,
+        reads_holes,
+        binding_time,
     })
+}
+
+/// The holes `expression` reads, its own and its input groups', and its
+/// binding time (rule R0): `Ingestion` for a `Scan`, else `Planning`,
+/// raised to `Round` by a hole an upstream query binds and to `Ask` by a
+/// hole the asker binds, and to every input group's binding time. Fails
+/// when an own hole is not declared in the memo, or is declared with a
+/// domain of another kind than the slot it fills.
+fn holes_and_binding_time(
+    memo: &Memo,
+    expression: &Operator<MemoGroupId>,
+) -> Result<(BTreeSet<HoleId>, BindingTime), MemoGroupError> {
+    let mut reads_holes = BTreeSet::new();
+    let mut binding_time = match expression {
+        Operator::NonASAP(NonASAPOp::Scan { .. }) => BindingTime::Ingestion,
+        _ => BindingTime::Planning,
+    };
+    for (id, hole_use) in expression.hole_uses() {
+        let hole = memo
+            .holes
+            .get(id)
+            .ok_or_else(|| MemoGroupError::UndeclaredHole(id.clone()))?;
+        if !hole_use.fits(&hole.domain) {
+            return Err(MemoGroupError::HoleKindMismatch {
+                hole: id.clone(),
+                read_as: format!("{hole_use:?}"),
+                declared: format!("{:?}", hole.domain),
+            });
+        }
+        binding_time = binding_time.max(match hole.bound_by {
+            HoleSource::Upstream { .. } => BindingTime::Round,
+            HoleSource::Asker => BindingTime::Ask,
+        });
+        reads_holes.insert(id.clone());
+    }
+    for input in expression.children() {
+        let properties = &memo.groups()[input.0 as usize].group_properties;
+        reads_holes.extend(properties.reads_holes.iter().cloned());
+        binding_time = binding_time.max(properties.binding_time);
+    }
+    Ok((reads_holes, binding_time))
 }
 
 /// Whether `operator`'s result changes with the evaluation time: a

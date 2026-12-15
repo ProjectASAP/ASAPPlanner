@@ -55,6 +55,7 @@ fn repeating(query: &str, epsilon: f64) -> RepeatingEntry {
         requirements: requirements(query, epsilon),
         predictability: Predictability::Unknown,
         range_evaluation: None,
+        holes: Vec::new(),
     }
 }
 

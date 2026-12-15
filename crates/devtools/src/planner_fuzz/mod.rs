@@ -638,7 +638,7 @@ impl Planner {
             if planned.node_of.contains_key(&Rc::as_ptr(tree)) {
                 continue;
             }
-            let range_ms = u64::try_from(range.as_millis()).unwrap_or(u64::MAX);
+            let range_ms = u64::try_from(range.expect_value().as_millis()).unwrap_or(u64::MAX);
             for &child in nodes[id].payload.clone().children() {
                 if let Some(retention_ms) = &mut nodes[child].retention_ms {
                     *retention_ms = (*retention_ms).max(range_ms);

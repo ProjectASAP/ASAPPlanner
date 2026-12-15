@@ -1021,8 +1021,10 @@ struct QueryTimes {
 fn query_times(root: &OperatorNode) -> QueryTimes {
     fn walk(node: &OperatorNode, age_ms: i64, anchors: &mut BTreeSet<i64>) -> i64 {
         let (own_window, age_ms) = match &node.operator {
-            Operator::NonASAP(NonASAPOp::TimeRange { range, .. })
-            | Operator::NonASAP(NonASAPOp::PromqlSubquery { range, .. }) => {
+            Operator::NonASAP(NonASAPOp::TimeRange { range, .. }) => {
+                (range.expect_value().as_millis() as i64, age_ms)
+            }
+            Operator::NonASAP(NonASAPOp::PromqlSubquery { range, .. }) => {
                 (range.as_millis() as i64, age_ms)
             }
             Operator::NonASAP(NonASAPOp::TimeShift { shift, .. }) => {

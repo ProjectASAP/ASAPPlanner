@@ -38,15 +38,12 @@ pub fn memo_of_queries(
     data: &DataWorkload,
     holes: &[Hole],
 ) -> Result<Memo, MemoGroupError> {
-    // STEP 2 TEST STUB: the memo keeps the hole table (`Memo` holds
-    // it next to `source_facts`) and refuses undeclared or mistyped ids.
-    let _ = holes;
     assert_eq!(
         roots.len(),
         accuracy_targets.len(),
         "one accuracy target per query"
     );
-    let mut memo = Memo::new(data);
+    let mut memo = Memo::with_holes(data, holes);
     let mut group_of_node = GroupOfNode::new();
     for root in roots {
         for node in root.operator_refs() {
@@ -106,6 +103,7 @@ fn group_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asap_types::ir::Slot;
     use std::collections::BTreeMap;
 
     use asap_types::accuracy::AccuracyTarget;
@@ -142,8 +140,11 @@ mod tests {
 
     fn quantile_agg(by: Vec<usize>, col: Option<usize>, q: f64) -> Rc<OperatorNode> {
         node(NonASAPOp::Aggregate {
-            reduction: Reduction::by(by),
-            measures: vec![AggIntent::Quantile { col, q }],
+            reduction: Slot::Value(Reduction::by(by)),
+            measures: vec![Slot::Value(AggIntent::Quantile {
+                col,
+                q: Slot::Value(q),
+            })],
             output_names: vec![String::new()],
             filters: vec![],
             having: None,
@@ -273,8 +274,8 @@ mod tests {
     /// `vector(scalar(sum by (service) (m)))`.
     fn scalar_of_vector() -> Rc<OperatorNode> {
         let sum_up = node(NonASAPOp::Aggregate {
-            reduction: Reduction::by(vec![1]),
-            measures: vec![AggIntent::Sum { col: Some(2) }],
+            reduction: Slot::Value(Reduction::by(vec![1])),
+            measures: vec![Slot::Value(AggIntent::Sum { col: Some(2) })],
             output_names: vec![String::new()],
             filters: vec![],
             having: None,
@@ -357,7 +358,7 @@ mod tests {
     /// `m{…}` at the evaluation time: the latest sample of each series.
     fn instant_selector(source: Rc<OperatorNode>) -> Rc<OperatorNode> {
         node(NonASAPOp::TimeRange {
-            range: std::time::Duration::from_secs(60),
+            range: Slot::Value(std::time::Duration::from_secs(60)),
             kind: asap_types::ir::TimeRangeKind::Instant,
             child: source,
         })

@@ -47,6 +47,7 @@ fn run_all_stages(
             predictability: Default::default(),
             recurrence: Default::default(),
             range_evaluation: None,
+            holes: Vec::new(),
         }],
         &data,
         asap_planner::PlanningModels::builtin(),

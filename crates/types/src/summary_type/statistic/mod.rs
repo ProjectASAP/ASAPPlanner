@@ -51,11 +51,11 @@ impl SketchStatistic {
     /// when no sketch statistic serves the intent.
     pub fn for_intent(intent: &AggIntent) -> Option<Self> {
         Some(match intent {
-            AggIntent::Quantile { q, .. } => Self::Quantile { q: *q },
+            AggIntent::Quantile { q, .. } => Self::Quantile { q: *q.value()? },
             AggIntent::Cardinality { .. } => Self::Cardinality,
             AggIntent::FrequencyL2 { .. } => Self::FrequencyL2,
             AggIntent::FrequencyEntropy { .. } => Self::FrequencyEntropy,
-            AggIntent::TopK { k, .. } => Self::TopK { k: *k },
+            AggIntent::TopK { k, .. } => Self::TopK { k: *k.value()? },
             AggIntent::Count => Self::PointCount {
                 key: ColumnRef::SampleValue,
                 value: None,

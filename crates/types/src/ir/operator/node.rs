@@ -109,6 +109,7 @@ impl<C> Operator<C> {
             Operator::NonASAP(
                 NonASAPOp::Scan { .. }
                 | NonASAPOp::Values { .. }
+                | NonASAPOp::HoleRelation { .. }
                 | NonASAPOp::Filter { .. }
                 | NonASAPOp::Project { .. }
                 | NonASAPOp::Aggregate { .. }
@@ -160,9 +161,12 @@ impl<C> Operator<C> {
     pub fn covered_window_ms(&self) -> Option<u64> {
         match self {
             // Saturates, so `Some` means exactly "a window", whatever its length.
-            Operator::NonASAP(
-                NonASAPOp::TimeRange { range, .. } | NonASAPOp::TimeRangeCover { range, .. },
-            ) => Some(u64::try_from(range.as_millis()).unwrap_or(u64::MAX)),
+            Operator::NonASAP(NonASAPOp::TimeRange { range, .. }) => {
+                Some(u64::try_from(range.value()?.as_millis()).unwrap_or(u64::MAX))
+            }
+            Operator::NonASAP(NonASAPOp::TimeRangeCover { range, .. }) => {
+                Some(u64::try_from(range.as_millis()).unwrap_or(u64::MAX))
+            }
             Operator::ASAP(
                 ASAPOp::SummaryTumblingWindowChain {
                     tumbling_window_width_ms,
@@ -176,6 +180,7 @@ impl<C> Operator<C> {
             Operator::NonASAP(
                 NonASAPOp::Scan { .. }
                 | NonASAPOp::Values { .. }
+                | NonASAPOp::HoleRelation { .. }
                 | NonASAPOp::Filter { .. }
                 | NonASAPOp::Project { .. }
                 | NonASAPOp::Aggregate { .. }
@@ -221,6 +226,7 @@ impl<C> Operator<C> {
             Operator::NonASAP(
                 NonASAPOp::Scan { .. }
                 | NonASAPOp::Values { .. }
+                | NonASAPOp::HoleRelation { .. }
                 | NonASAPOp::Filter { .. }
                 | NonASAPOp::Project { .. }
                 | NonASAPOp::Aggregate { .. }
@@ -271,6 +277,7 @@ impl<C> Operator<C> {
             Operator::NonASAP(
                 NonASAPOp::Scan { .. }
                 | NonASAPOp::Values { .. }
+                | NonASAPOp::HoleRelation { .. }
                 | NonASAPOp::Aggregate { .. }
                 | NonASAPOp::Join { .. }
                 | NonASAPOp::SetOp { .. }
@@ -546,6 +553,7 @@ impl OperatorNode {
 
 #[cfg(test)]
 mod tests {
+    use crate::ir::Slot;
     use std::time::Duration;
 
     use super::*;
@@ -589,8 +597,8 @@ mod tests {
 
     fn aggregate() -> Operator<u32> {
         Operator::NonASAP(NonASAPOp::Aggregate {
-            reduction: Reduction::PerEntity,
-            measures: vec![AggIntent::Rate],
+            reduction: Slot::Value(Reduction::PerEntity),
+            measures: vec![Slot::Value(AggIntent::Rate)],
             output_names: vec![String::new()],
             filters: vec![],
             having: None,
@@ -600,7 +608,7 @@ mod tests {
 
     fn time_range_five_minutes() -> Operator<u32> {
         Operator::NonASAP(NonASAPOp::TimeRange {
-            range: Duration::from_secs(300),
+            range: Slot::Value(Duration::from_secs(300)),
             kind: TimeRangeKind::Range,
             child: 0,
         })

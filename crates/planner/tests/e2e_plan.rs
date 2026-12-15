@@ -43,6 +43,7 @@ fn batch(sql: &str) -> BatchEntry {
         invocations: 1,
         execute_at: None,
         range_evaluation: None,
+        holes: Vec::new(),
     }
 }
 
@@ -194,6 +195,7 @@ async fn lowers_repeating_sql_entries_too() {
             requirements: approximate_for("approx_percentile_cont"),
             predictability: Predictability::Unknown,
             range_evaluation: None,
+            holes: Vec::new(),
         }]),
     );
     let catalog = lineitem_catalog();
@@ -321,6 +323,7 @@ async fn each_plan_carries_its_selected_root() {
                 requirements: approximate(),
                 predictability: Predictability::Unknown,
                 range_evaluation: None,
+                holes: Vec::new(),
             }]),
             group_latency_bounds: Vec::new(),
             optional_query_count: 0,

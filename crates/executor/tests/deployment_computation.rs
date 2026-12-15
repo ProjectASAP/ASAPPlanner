@@ -36,6 +36,7 @@ fn lower_with(query: &str, accuracy: AccuracyTarget) -> Rc<planner_types::ir::Op
                 invocations: 1,
                 execute_at: None,
                 range_evaluation: None,
+                holes: Vec::new(),
             }]),
             repeating_queries: None,
             group_latency_bounds: Vec::new(),
