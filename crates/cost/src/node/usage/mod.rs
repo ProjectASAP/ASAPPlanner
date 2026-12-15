@@ -417,6 +417,31 @@ pub struct OutputFacts<'a> {
     pub kept_values_per_column: BTreeMap<&'a str, u64>,
 }
 
+impl<'a> OutputFacts<'a> {
+    /// Its restricted columns narrowed to those `other` restricts too, each
+    /// at the most values either keeps: what is known of an output that is
+    /// either one (one memo group's candidates) or rows of both (a node's
+    /// inputs). Example: `{host: 10, user: 5}` and `{host: 20}` give
+    /// `{host: 20}`.
+    pub fn keep_columns_restricted_in(&mut self, other: &OutputFacts<'a>) {
+        keep_columns_restricted_in(
+            &mut self.kept_values_per_column,
+            &other.kept_values_per_column,
+        );
+    }
+}
+
+/// [`OutputFacts::keep_columns_restricted_in`] over the kept values alone.
+fn keep_columns_restricted_in(kept: &mut BTreeMap<&str, u64>, other: &BTreeMap<&str, u64>) {
+    kept.retain(|column, values| match other.get(column) {
+        Some(&other_values) => {
+            *values = (*values).max(other_values);
+            true
+        }
+        None => false,
+    });
+}
+
 /// How the rows of one window spread over a chain's groups, which sets
 /// how many of them the window holds a state for
 /// ([`groups_reached_share`]).
@@ -858,22 +883,16 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // every input, at its most values over them.
     let input_kept_values: BTreeMap<&'a str, u64> = match producers {
         [] => BTreeMap::new(),
-        [first, rest @ ..] => first
-            .output_facts
-            .kept_values_per_column
-            .iter()
-            .filter_map(|(&column, &values)| {
-                rest.iter()
-                    .try_fold(values, |most, producer| {
-                        producer
-                            .output_facts
-                            .kept_values_per_column
-                            .get(column)
-                            .map(|&other| most.max(other))
-                    })
-                    .map(|values| (column, values))
-            })
-            .collect(),
+        [first, rest @ ..] => {
+            let mut kept = first.output_facts.kept_values_per_column.clone();
+            for producer in rest {
+                keep_columns_restricted_in(
+                    &mut kept,
+                    &producer.output_facts.kept_values_per_column,
+                );
+            }
+            kept
+        }
     };
     // The share of rows a `Scan`'s predicates or a `Filter`'s keeps, and
     // the restricted columns' values it leaves (`kept_share`); `None` for
