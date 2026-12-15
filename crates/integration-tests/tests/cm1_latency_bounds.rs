@@ -1101,7 +1101,7 @@ async fn check_group(
 /// combination's Graham value, the plan is the oracle's.
 #[tokio::test]
 async fn g1_group_bound_matches_the_oracle() {
-    let (table, all) = max_and_min(1_000_000.0, 3_333.0).await;
+    let (table, all) = max_and_min(1_000_000.0, 3_000.0).await;
     let values: Vec<f64> = all
         .iter()
         .map(|c| c.graham_ms(&[0, 1], &[], Some(2)))
@@ -1130,7 +1130,7 @@ async fn g1_group_bound_matches_the_oracle() {
 /// admits a dearer one or none; the plan is the oracle's for each bound.
 #[tokio::test]
 async fn g2_a_dependent_runs_after_its_binder() {
-    let (table, all) = max_and_min(1_000_000.0, 3_333.0).await;
+    let (table, all) = max_and_min(1_000_000.0, 3_000.0).await;
     let dependencies = [(0, 1)];
     let independent: Vec<f64> = all
         .iter()
@@ -1173,7 +1173,7 @@ async fn g2_a_dependent_runs_after_its_binder() {
 /// the scan once and with it twice admits the shared plan, the cheapest.
 #[tokio::test]
 async fn g3_a_shared_node_counts_once_in_the_groups_work() {
-    let (table, all) = max_and_min(1_000_000.0, 3_333.0).await;
+    let (table, all) = max_and_min(1_000_000.0, 3_000.0).await;
     let scans = &all[0];
     assert_eq!(scans.on_chain, [false, false]);
     let shared = scans
@@ -1258,7 +1258,7 @@ async fn g4_background_cores_reduce_the_parallelism() {
 /// between the combinations' CP select the oracle's plan.
 #[tokio::test]
 async fn g5_without_a_core_count_the_critical_path_is_bounded() {
-    let (table, all) = max_and_min(1_000_000.0, 3_333.0).await;
+    let (table, all) = max_and_min(1_000_000.0, 3_000.0).await;
     let values: Vec<f64> = all
         .iter()
         .map(|c| c.critical_path_ms(&[0, 1], &[]))
@@ -1559,7 +1559,7 @@ fn least(bounds: &Bounds, target: Target, all: &[Combination]) -> f64 {
 /// is met only on its chain; both read chains and only q0 is marked.
 #[tokio::test]
 async fn b1_an_unmeetable_bound_loosens_no_other() {
-    let (table, all) = max_and_min(1_000_000.0, 3_333.0).await;
+    let (table, all) = max_and_min(1_000_000.0, 3_000.0).await;
     let (scans, chains) = (&all[0], &all[3]);
     let bounds = Bounds {
         max_latency_ms: vec![
@@ -1775,7 +1775,7 @@ async fn b6_excesses_come_before_cost_and_the_meetable_ones_first() {
 /// nothing when there are none).
 #[tokio::test]
 async fn x1_without_bounds_the_plan_is_the_cheapest() {
-    let (table, all) = max_and_min(1_000_000.0, 3_333.0).await;
+    let (table, all) = max_and_min(1_000_000.0, 3_000.0).await;
     let workload = workload(
         vec![every(MAX, 10_000, None), every(MIN, 10_000, None)],
         json!([]),
