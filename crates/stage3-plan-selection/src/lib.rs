@@ -57,6 +57,8 @@ use crate::report::{accepted_accuracy, excluded_by_deployment, infeasible};
 use crate::selectable::{Execution, QueryId, SelectableExecutions};
 
 pub use milp::model::cluster::{ClusterLimit, ClusterLimitShortfall};
+#[cfg(feature = "test-support")]
+pub use milp::model::with_selection_milp_solved_whole;
 pub use report::{
     large_peak_memory_warning, AcceptedAccuracy, ErrorSelectingPlan, OptimalityGap, RejectionCause,
     Selection,

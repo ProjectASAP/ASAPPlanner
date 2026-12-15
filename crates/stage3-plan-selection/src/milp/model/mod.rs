@@ -42,12 +42,14 @@ use super::upper_bound::dearer_than_a_feasible_plan;
 use crate::cost::ExecutionCosts;
 use crate::selectable::{Execution, QueryId, SelectableExecutions};
 use independent_blocks::{
-    independent_blocks, solve_by_blocks, HighsSettings, Milp, MilpSolveError,
+    blocks_to_solve, solve_by_blocks, HighsSettings, Milp, MilpSolveError,
     MOST_BLOCK_SOLVER_THREADS,
 };
 
 pub(crate) mod cluster;
 mod independent_blocks;
+#[cfg(feature = "test-support")]
+pub use independent_blocks::with_selection_milp_solved_whole;
 
 /// What the MILP is built over.
 #[derive(Clone, Copy)]
@@ -811,7 +813,7 @@ pub(crate) fn solve_selection_reporting_lp_bound(
     // Solved block by block ([`independent_blocks`]): blocks share no
     // variable and no row, so the optimum is the whole model's.
     let milp = Milp::of(&problem, &objective, &constraints);
-    let blocks = independent_blocks(&milp);
+    let blocks = blocks_to_solve(&milp);
     let mut highs_settings = HighsSettings::default();
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
