@@ -117,6 +117,54 @@ pub(super) struct MilpBlocks {
     pub(super) rows_without_columns: Vec<usize>,
 }
 
+impl MilpBlocks {
+    /// `milp` as one block, every column and row in it: the MILP solved
+    /// whole, as the planner solved it before the split.
+    #[cfg(any(test, feature = "test-support"))]
+    fn whole(milp: &Milp) -> Self {
+        MilpBlocks {
+            blocks: vec![MilpBlock {
+                columns: (0..milp.columns.len()).collect(),
+                rows: (0..milp.rows.len()).collect(),
+            }],
+            loose_columns: Vec::new(),
+            rows_without_columns: Vec::new(),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Set inside [`with_selection_milp_solved_whole`].
+    static SOLVE_WHOLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `plan` with every selection MILP on this thread solved as one
+/// HiGHS problem instead of block by block, so a test can check that the
+/// split finds the whole model's optimum on planner-built MILPs.
+#[cfg(feature = "test-support")]
+pub fn with_selection_milp_solved_whole<R>(plan: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SOLVE_WHOLE.set(false);
+        }
+    }
+    SOLVE_WHOLE.set(true);
+    let _reset = Reset;
+    plan()
+}
+
+/// The blocks the planner solves `milp` by: [`independent_blocks`], or the
+/// whole MILP as one block inside [`with_selection_milp_solved_whole`].
+pub(super) fn blocks_to_solve(milp: &Milp) -> MilpBlocks {
+    #[cfg(any(test, feature = "test-support"))]
+    if SOLVE_WHOLE.get() {
+        return MilpBlocks::whole(milp);
+    }
+    independent_blocks(milp)
+}
+
 /// The independent blocks of `milp`.
 pub(super) fn independent_blocks(milp: &Milp) -> MilpBlocks {
     let column_count = milp.columns.len();
@@ -286,20 +334,14 @@ pub(super) fn solve_by_blocks(
     Ok(SolvedMilp { columns, objective })
 }
 
-/// `milp` as one HiGHS problem, every column and row in one block: what
-/// the planner solved before the split, kept for tests that compare the
-/// two.
+/// `milp` as one HiGHS problem ([`MilpBlocks::whole`]), for tests that
+/// compare it with the split.
 #[cfg(test)]
 pub(super) fn solve_whole(
     milp: &Milp,
     settings: HighsSettings,
 ) -> Result<SolvedMilp, MilpSolveError> {
-    let block = MilpBlock {
-        columns: (0..milp.columns.len()).collect(),
-        rows: (0..milp.rows.len()).collect(),
-    };
-    let (columns, objective) = solve_block(milp, &block, settings)?;
-    Ok(SolvedMilp { columns, objective })
+    solve_by_blocks(milp, &MilpBlocks::whole(milp), settings, 1)
 }
 
 /// HiGHS's default primal feasibility tolerance (absolute), to which a
