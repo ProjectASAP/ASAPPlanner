@@ -352,7 +352,7 @@ impl SourceFacts {
     /// count. Only labels some declared set names are searched over (every
     /// other label contributes its own count); with more than 16 of them,
     /// only the per-label product is used.
-    pub(crate) fn declared_distinct_combinations(&self, labels: &[&str]) -> Option<u64> {
+    pub fn declared_distinct_combinations(&self, labels: &[&str]) -> Option<u64> {
         let mut keys = labels.to_vec();
         keys.sort_unstable();
         keys.dedup();

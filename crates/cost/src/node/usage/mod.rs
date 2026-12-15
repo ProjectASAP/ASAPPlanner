@@ -2747,8 +2747,10 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             .as_ref()
             .and_then(|keys| keys.get(source));
         match key.and_then(|key| {
-            let facts = data.sources.get(source)?;
-            distinct_key_values(facts, key)
+            let key: Vec<&str> = key.iter().map(String::as_str).collect();
+            data.sources
+                .get(source)?
+                .declared_distinct_combinations(&key)
         }) {
             Some(key_values) => Some(series.map_or(key_values, |s| s.min(key_values))),
             None => series,
@@ -3872,23 +3874,5 @@ fn split(input: EdgeStatistics, partitions: u64) -> PartitionStatistics {
 
 mod kept_share;
 mod raw_read;
-/// The distinct values of `key`'s columns together in `facts`: a declared
-/// label set equal to `key`, else one column's declared values, else the
-/// product of each column's (at most saturating); `None` when a column
-/// declares none.
-fn distinct_key_values(
-    facts: &asap_types::workload::SourceFacts,
-    key: &std::collections::BTreeSet<String>,
-) -> Option<u64> {
-    if let Some(set) = facts.distinct_values_per_label_set.iter().find(|set| {
-        set.labels.len() == key.len() && set.labels.iter().all(|label| key.contains(label))
-    }) {
-        return Some(set.distinct_values);
-    }
-    key.iter().try_fold(1u64, |product, column| {
-        Some(product.saturating_mul(*facts.distinct_values_per_label.get(column)?))
-    })
-}
-
 #[cfg(test)]
 mod tests;

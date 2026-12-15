@@ -878,20 +878,12 @@ pub(super) fn objective_scale(largest: f64) -> f64 {
 pub(crate) fn solve_selection(
     inputs: &SelectionInputs<'_>,
 ) -> Result<SolvedSelection, SelectionMilpError> {
-    solve_selection_reporting_lp_bound(inputs, false)
+    solve_selection_for(inputs, false, None)
 }
 
 /// [`solve_selection`], first solving the LP relaxation of the same model
 /// when `report_lp_bound` (`LatencySelectionChecks::report_root_lp_bound`),
-/// for [`SolvedSelection::lp_bound_per_second`].
-pub(crate) fn solve_selection_reporting_lp_bound(
-    inputs: &SelectionInputs<'_>,
-    report_lp_bound: bool,
-) -> Result<SolvedSelection, SelectionMilpError> {
-    solve_selection_for(inputs, report_lp_bound, None)
-}
-
-/// [`solve_selection_reporting_lp_bound`] with cost model 1's latency rows
+/// for [`SolvedSelection::lp_bound_per_second`], with cost model 1's latency rows
 /// of `latency` ([`latency_bounds`]), when given: its excluded executions
 /// left out, and an execution left out for being dearer than a feasible
 /// plan only when that plan meets the rows (the greedy one may not, so its
