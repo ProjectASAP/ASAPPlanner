@@ -696,22 +696,25 @@ impl QueryWorkload {
                 }
             }
         }
-        let queries = self.entries().count();
-        if self.optional_query_count > queries {
+        let query_count = self.entries().count();
+        if self.optional_query_count > query_count {
             return Err(WorkloadError::TooManyOptionalQueries {
-                optional: self.optional_query_count,
-                queries,
+                optional_query_count: self.optional_query_count,
+                query_count,
             });
         }
-        for (group, bound) in self.group_latency_bounds.iter().enumerate() {
+        for (group_index, bound) in self.group_latency_bounds.iter().enumerate() {
             let mut indices = bound.query_indices.clone();
             indices.sort_unstable();
             indices.dedup();
             if indices.is_empty()
                 || indices.len() != bound.query_indices.len()
-                || indices.last().is_some_and(|&last| last >= queries)
+                || indices.last().is_some_and(|&last| last >= query_count)
             {
-                return Err(WorkloadError::InvalidGroupLatencyQueries { group, queries });
+                return Err(WorkloadError::InvalidGroupLatencyQueries {
+                    group_index,
+                    query_count,
+                });
             }
             if !bound.max_latency_ms.is_finite() || bound.max_latency_ms < 0.0 {
                 return Err(WorkloadError::InvalidLatency(bound.max_latency_ms));

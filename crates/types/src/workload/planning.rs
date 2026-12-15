@@ -107,20 +107,23 @@ pub enum WorkloadError {
     /// finite.
     #[error("response latency must be finite and non-negative, got {0} ms")]
     InvalidLatency(f64),
-    /// Bad input: group latency bound `group` names no query, a query
-    /// twice, or a position past the workload's `queries`.
+    /// Bad input: group latency bound `group_index` names no query, a
+    /// query twice, or a position past the workload's `query_count`.
     #[error(
-        "group latency bound {group} must name each of its queries once, by a position below {queries}"
+        "group latency bound {group_index} must name each of its queries once, by a position below {query_count}"
     )]
     InvalidGroupLatencyQueries {
         /// Its position in `group_latency_bounds`.
-        group: usize,
+        group_index: usize,
         /// The workload's query count.
-        queries: usize,
+        query_count: usize,
     },
     /// Bad input: `optional_query_count` is larger than the query count.
-    #[error("{optional} optional queries, but the workload has {queries} queries")]
-    TooManyOptionalQueries { optional: usize, queries: usize },
+    #[error("{optional_query_count} optional queries, but the workload has {query_count} queries")]
+    TooManyOptionalQueries {
+        optional_query_count: usize,
+        query_count: usize,
+    },
     /// Bad input: a source's stream norm bound that is negative or not
     /// finite.
     #[error("a stream norm must be finite and non-negative, got {0}")]
