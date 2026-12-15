@@ -794,6 +794,31 @@ async fn p12_a_filtered_scan_costs_what_it_keeps_and_goes_through() {
     }
 }
 
+/// P20. A scan whose predicate on the series key keeps less than one row
+/// goes through the rows of its window, not more: `a = 'x'` keeps 1 of
+/// 400,000 values, 0.05 of the 20,000 rows of the last second (at least one
+/// is kept), and the scan goes through the 400,000 series of those 20,000
+/// rows in one slice, as many as a share of one row in 400,000 cannot give
+/// back (400,000 rows in two slices).
+#[tokio::test]
+async fn p20_a_scan_keeping_less_than_a_row_goes_through_its_windows_rows() {
+    let query =
+        "SELECT b, count(*) FROM log WHERE a = 'x' AND ts > now() - INTERVAL '1 second' GROUP BY b";
+    let mut settings = RawStorePrices::measured().added_to(free_queries(None));
+    settings["series_key_columns"] = json!({"log": ["a"]});
+    let (rows, series) = (ERROR_LOG.rows(1_000), 400e3);
+    let on_one_thread = measured::FILTERED_NS_PER_KEPT_ROW_ON_ONE_THREAD * 1e-6;
+    let on_many = (measured::FILTERED_NS_PER_SERIES * series_in_slice(series, rows)
+        + measured::FILTERED_NS_PER_KEPT_SERIES * series_in_slice(1.0, 1.0)
+        + measured::FILTERED_NS_PER_KEPT_ROW)
+        * 1e-6;
+    let planned = ERROR_LOG
+        .plan(&[(query, 10_000)], From::Scan, &settings)
+        .await;
+    let cpu_ms = query_cpu_ms(&planned.unwrap(), 10_000);
+    assert_close("one slice of 20,000 rows", cpu_ms, on_one_thread + on_many);
+}
+
 /// P13. A read that several operators share is paid for once per run, its label
 /// columns too: beside the count by `b`, in the same round, the largest value by
 /// `b` or by `c` adds no read. (Every label column of the source counts as read.

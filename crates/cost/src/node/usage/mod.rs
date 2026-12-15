@@ -2802,11 +2802,11 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         {
             filtered_read(table).map(|price| {
                 let series = series_used(source_name(source));
-                // The rows read are those of the series its predicates select.
-                let rows_selected = scan_rows_read.unwrap_or(out.rows) as f64;
-                let share_selected = selected_by_predicate.as_ref().map_or(1.0, |s| s.share);
+                // It goes through every row of its window: those it reads are
+                // of the series its predicates select.
+                let rows_in_window = raw_rows_in_window.unwrap_or(out.rows) as f64;
                 let scan = raw_read::FilteredScan {
-                    rows: rows_selected / share_selected,
+                    rows: rows_in_window,
                     rows_kept: out.rows as f64,
                     rows_per_ms,
                     series,
