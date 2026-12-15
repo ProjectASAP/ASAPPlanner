@@ -1618,3 +1618,29 @@ async fn a_count_ranked_binding_marks_its_placeholders_heaviest() {
         .heaviest_value_placeholders
         .is_empty());
 }
+
+/// A count-ranked `LIMIT 1` read by `host = $Y` binds the heaviest host
+/// as an `IN`-list of one does: its placeholder is listed heaviest, so the
+/// equality keeps the top host's share under a declared skew (H_1/H_N,
+/// 0.102 of 10,000 at s = 1), not 1/N.
+#[tokio::test]
+async fn a_top_1_binding_read_by_an_equality_marks_its_placeholder_heaviest() {
+    let top = lowered(
+        "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows WHERE ts > $now - INTERVAL '1 hour' GROUP BY host ORDER BY c DESC LIMIT 1 REQUIRE EXACT;
+         q2: SELECT user, count(*) AS c FROM auth WHERE host = $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user REQUIRE EXACT;",
+    )
+    .await;
+    assert_eq!(
+        round_query(&top, "q2").bind_slots[0].position,
+        HolePosition::Comparison
+    );
+    assert_eq!(
+        top.workload
+            .data_workload
+            .as_ref()
+            .unwrap()
+            .heaviest_value_placeholders
+            .len(),
+        1
+    );
+}
