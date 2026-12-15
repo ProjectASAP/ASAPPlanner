@@ -206,8 +206,8 @@ mod tests {
         );
     }
 
-    /// Q2 of the IN-list selectivity plan: the uniform rows-per-value
-    /// assumption names the column and affects cost only.
+    /// The uniform rows-per-value assumption names the column and affects
+    /// cost only.
     #[test]
     fn the_uniform_rows_per_value_warning_names_the_column() {
         let uniform = AssumedDataFact {

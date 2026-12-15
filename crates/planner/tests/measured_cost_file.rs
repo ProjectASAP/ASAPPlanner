@@ -2,7 +2,7 @@
 //! measured-cost-files/`): a `CostInputs` file holding the deployment's
 //! measured time per unit of each operator (`measured_operation_costs`,
 //! per row and per series for a scan), its view window cache, where it
-//! keeps raw rows and their bytes, and the scale of the formula-priced
+//! keeps raw rows and their bytes, and the scale of the formula-costed
 //! nodes. The intents are three SIL programs whose runs on one machine
 //! were measured (`tests/measured_cost_file/<intent>/`: each its SIL text,
 //! its tables' label columns and its data facts): `drill_cnt` (top-10
@@ -108,10 +108,10 @@ fn within(predicted: f64, measured: f64, ratio: f64) -> bool {
     predicted <= measured * ratio && measured <= predicted * ratio
 }
 
-/// T1. Each measured cost file is `CostInputs` that validate, and the
+/// Each measured cost file is `CostInputs` that validate, and the
 /// slower machine's is the measured machine's at 1.25x: every measured time
 /// (per unit, per series, per invocation, per state emitted) and the
-/// formula-priced nodes' scale (`frozen_calibration_factor`) 1.25 times
+/// formula-costed nodes' scale (`frozen_calibration_factor`) 1.25 times
 /// the measured machine's, everything else equal.
 #[test]
 fn the_measured_cost_files_validate_and_the_slower_machine_is_one_factor_slower() {
@@ -151,7 +151,7 @@ fn the_measured_cost_files_validate_and_the_slower_machine_is_one_factor_slower(
     assert_eq!(scaled, slower);
 }
 
-/// T1. With the measured cost file, every node of the three intents' plans
+/// With the measured cost file, every node of the three intents' plans
 /// in every mode whose operator the file measures is priced from it: scans,
 /// time ranges, chains, window merges, merges, finalizes and estimates; the
 /// rest (aggregates, summary builds of families it does not measure,
@@ -187,7 +187,7 @@ async fn every_measured_operator_is_priced_from_the_file() {
     }
 }
 
-/// T3. With the measured cost file, the predictions of the queries whose
+/// With the measured cost file, the predictions of the queries whose
 /// plan does not depend on a binding are within 1.5x of their measured
 /// median time per evaluation, in every mode: `drill_cnt` q1 merges and
 /// finalizes 10,000 hosts' kept counts (25.2 ms measured), `dash` q1 500
@@ -291,7 +291,7 @@ fn ingestion_ms_per_second_over(
         .sum()
 }
 
-/// T3. With the measured cost file, full intent planning keeps shared
+/// With the measured cost file, full intent planning keeps shared
 /// state for `dash` and `rca` and costs less than computing them at query
 /// time, and predicts the upkeep of the state the measured runs kept within
 /// 1.5x of its measured ingestion-time CPU (precompute and persist threads):
@@ -335,8 +335,8 @@ async fn full_intent_keeps_the_measured_cheaper_state_and_predicts_its_upkeep() 
     }
 }
 
-/// T4. With the hosts' declared Zipf(1) skew (item 6), q2's IN-list over
-/// q1's top-10 hosts keeps the 29.9% of `auth` they hold, not 0.1%. Priced
+/// With the hosts' declared Zipf(1) skew (`SourceFacts::zipf_exponent_per_label`),
+/// q2's IN-list over q1's top-10 hosts keeps the 29.9% of `auth` they hold, not 0.1%. Priced
 /// from the measured cost file, full intent planning keeps the (host, user)
 /// counts (state the on-demand plan does not keep) and costs less than the
 /// on-demand plan of the same file; with the formulas alone it does not.

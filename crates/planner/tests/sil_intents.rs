@@ -1350,7 +1350,7 @@ async fn binder_of_an_unranked_measure_in_a_top_k_is_not_the_ranked_column() {
     }
 }
 
-// IN-list selectivity (test plan `sil-inlist-selectivity`, section 4.3):
+// IN-list selectivity:
 // the cost of a dependent query reads |$Y| from its IN-list.
 
 /// `intent` (full statements) planned in `mode` over `data` under the
@@ -1419,12 +1419,11 @@ fn top_k_hosts_then_their_users(k: usize) -> String {
     )
 }
 
-/// S1. With the hole read at query time (on-demand holes), q2 reads the
+/// With the hole read at query time (on-demand holes), q2 reads the
 /// rows of the |$Y| bound hosts: binding 50 of 1,000 hosts costs it more
 /// than binding 5, and its time range over the rows read costs 10x as
 /// much (the scan's raw data kept on disk, the per-request cost and the
-/// aggregate's per-group work do not scale with |$Y|). Before the IN-list
-/// rule both cost the same.
+/// aggregate's per-group work do not scale with |$Y|).
 #[tokio::test]
 async fn dependent_query_cost_grows_with_the_binding_size() {
     let data = data(1_000, 1_000, 10_000.0);
@@ -1473,7 +1472,7 @@ fn slot_size_of(plan: &IntentPlan, query_id: &str) -> u64 {
         .planned_value_count
 }
 
-/// S2. The lightcone's state is kept for every host whatever the binding
+/// The lightcone's state is kept for every host whatever the binding
 /// (the hole guard keeps the IN-list at query time): the full-mode
 /// workload planned with the hole guard and no query-time scan (so q2
 /// reads the lightcone) builds the same chains at the same costs for
@@ -1537,7 +1536,7 @@ async fn the_lightcone_build_does_not_shrink_with_the_binding_size() {
     assert_eq!(ingestion_costs(5).await, ingestion_costs(50).await);
 }
 
-/// E6's `drill_cnt` x1 facts: `flows` 20,000 rows/s over 10,000 hosts,
+/// The `drill_cnt` intent's facts at scale x1: `flows` 20,000 rows/s over 10,000 hosts,
 /// `auth` 10,000 rows/s over 10,000 hosts and 100,000 users.
 fn drill_cnt_x1_data() -> DataWorkload {
     serde_json::from_value(serde_json::json!({
@@ -1554,7 +1553,7 @@ fn drill_cnt_x1_data() -> DataWorkload {
     .unwrap()
 }
 
-/// E6's `drill_cnt` intent (q1 the top 10 hosts of `flows` over 1 h, q2
+/// The `drill_cnt` intent (q1 the top 10 hosts of `flows` over 1 h, q2
 /// their users' `auth` rows over 10 min).
 const DRILL_CNT: &str = "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows
     WHERE ts > $now - INTERVAL '1 hour' GROUP BY host ORDER BY c DESC LIMIT 10
@@ -1562,10 +1561,10 @@ const DRILL_CNT: &str = "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows
 q2: SELECT user, count(*) AS c FROM auth WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes'
     GROUP BY user REQUIRE ERROR rel <= 0.05 DELTA 0.05;";
 
-/// S3. At `drill_cnt` x1, 10 of 10,000 hosts bound, q2 reading them at
+/// At `drill_cnt` x1, 10 of 10,000 hosts bound, q2 reading them at
 /// query time (≈0.15/s) is far cheaper than keeping the (host, user)
 /// lightcone (≈68/s): the full intent keeps no lightcone query and costs
-/// what the on-demand plan costs. Today it keeps the lightcone.
+/// what the on-demand plan costs.
 #[tokio::test]
 async fn full_intent_drops_the_lightcone_for_a_small_binding() {
     let data = drill_cnt_x1_data();

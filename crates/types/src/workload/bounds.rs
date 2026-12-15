@@ -732,10 +732,9 @@ mod tests {
         assert_eq!(source_rows_per_ms(&BTreeSet::new(), &data), Some(4.0));
     }
 
-    // IN-list selectivity (test plan `sil-inlist-selectivity`, section
-    // 4.1): a key restricted by IN-lists below the grouping counts its kept
-    // values, and the declared series scale by the restricted columns'
-    // shares.
+    // IN-list selectivity: a key restricted by IN-lists below the grouping
+    // counts its kept values, and the declared series scale by the restricted
+    // columns' shares.
 
     /// `auth`'s `(host, user, value)` columns, unchanged.
     fn auth_columns() -> Schema {
@@ -786,7 +785,7 @@ mod tests {
         )
     }
 
-    /// T1. `GROUP BY host` under `host IN (10 values)`: 10 groups, not
+    /// `GROUP BY host` under `host IN (10 values)`: 10 groups, not
     /// the 10,000 declared hosts.
     #[test]
     fn a_restricted_key_counts_its_kept_values() {
@@ -796,7 +795,7 @@ mod tests {
         );
     }
 
-    /// T2. `GROUP BY host, user` with the set `(host, user)` declared at
+    /// `GROUP BY host, user` with the set `(host, user)` declared at
     /// 100,000, under `host IN (10 of 10,000)`: the set's combinations times
     /// the host share, 100,000 x 10/10,000 = 100.
     #[test]
@@ -812,7 +811,7 @@ mod tests {
         );
     }
 
-    /// T3. `GROUP BY user` under `host IN (10 of 10,000)`: each of the
+    /// `GROUP BY user` under `host IN (10 of 10,000)`: each of the
     /// 100,000 series has one host, so 100 series are left, which bound the
     /// users (100,000 declared).
     #[test]
@@ -823,11 +822,11 @@ mod tests {
         );
     }
 
-    /// T4 (anchor). With no kept values the bound is today's: the smallest
+    /// With no kept values the bound is unchanged: the smallest
     /// of the declared values (or label set), the declared series and the
     /// rows read.
     #[test]
-    fn no_kept_values_is_todays_bound() {
+    fn no_kept_values_keeps_the_declared_bound() {
         assert_eq!(bound(&[0], &auth(None, None), 1_000_000, &[]), 10_000);
         assert_eq!(bound(&[0], &auth(None, None), 6_000, &[]), 6_000);
         assert_eq!(

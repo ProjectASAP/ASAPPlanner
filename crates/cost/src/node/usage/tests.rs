@@ -5069,7 +5069,7 @@ fn a_negating_projection_drops_the_non_negative_fact() {
     assert!(projected(ScalarExpr::Column(0)).non_negative);
 }
 
-// IN-list selectivity (test plan `sil-inlist-selectivity`, section 4.1):
+// IN-list selectivity:
 // a predicate `column IN (k values)` on a source column passed on unchanged
 // whose `distinct_values_per_label` the sources declare (N) keeps k/N of
 // the rows, wherever it is evaluated; anything else keeps every row.
@@ -5188,7 +5188,7 @@ fn filtered<'a>(
     node_resource_usage_and_cost(filter, &[input], (1, 1.0), None, None, data, settings).unwrap()
 }
 
-/// U1. A query-time `host IN (10 values)` over 100,000 raw rows of `auth`
+/// A query-time `host IN (10 values)` over 100,000 raw rows of `auth`
 /// (10,000 hosts declared) keeps 10/10,000 of them, 100, and evaluates its
 /// predicate on each of the 100,000 it reads, as a `TRUE` filter does.
 #[test]
@@ -5231,7 +5231,7 @@ fn a_filter_keeps_its_in_list_share_of_rows() {
     );
 }
 
-/// U2. Pass 2's compensation `host = 'h0' OR … OR host = 'h9'` is the same
+/// Pass 2's compensation `host = 'h0' OR … OR host = 'h9'` is the same
 /// 10-value IN-list: it keeps 100 of 100,000 rows.
 #[test]
 fn an_or_of_equalities_keeps_the_share_of_its_in_list() {
@@ -5250,7 +5250,7 @@ fn an_or_of_equalities_keeps_the_share_of_its_in_list() {
     assert_eq!(usage.output_facts.statistics.rows, 100);
 }
 
-/// U3. `host = 'h1'` keeps one host of 10,000: 10 of 100,000 rows.
+/// `host = 'h1'` keeps one host of 10,000: 10 of 100,000 rows.
 #[test]
 fn an_equality_keeps_one_value() {
     let settings = CostInputs::default();
@@ -5268,10 +5268,10 @@ fn an_equality_keeps_one_value() {
     assert_eq!(usage.output_facts.statistics.rows, 10);
 }
 
-/// U4. A query-time scan of 10 min of `auth` under `host IN (10 values)`
-/// selects the 10 hosts' series before reading their samples (Q1: a label
-/// IN-list is a series selection): it reads and outputs 6,000 of the
-/// 6,000,000 rows, which still span 10 min, at 0.01 rows per ms.
+/// A query-time scan of 10 min of `auth` under `host IN (10 values)`
+/// selects the 10 hosts' series before reading their samples (a label
+/// IN-list selects series): it reads and outputs 6,000 of the 6,000,000
+/// rows, which still span 10 min, at 0.01 rows per ms.
 #[test]
 fn a_query_time_scan_keeps_its_predicates_share() {
     let settings = CostInputs::default();
@@ -5301,7 +5301,7 @@ fn a_query_time_scan_keeps_its_predicates_share() {
     assert_eq!(rows, 6_000);
     assert_eq!(span_ms, Some(600_000));
     assert_eq!(rows_per_ms, Some(0.01));
-    // Q1: it reads the selected rows only.
+    // It reads the selected rows only.
     assert_eq!(scanned * 1_000.0, all_scanned);
 }
 
@@ -5323,7 +5323,7 @@ fn a_query_time_scan_keeps_every_raw_row_whatever_it_selects() {
     assert_eq!(kept_bytes(vec![in_list(HOST, "h", 10)]), kept_bytes(vec![]));
 }
 
-/// U5. An ingestion-time scan under `host IN (10 values)` sees every
+/// An ingestion-time scan under `host IN (10 values)` sees every
 /// arriving row (10,000 a second, the CPU of an unfiltered scan plus its
 /// predicate on each, 1 + 10 x 2.4 operations) and passes on the 10 a
 /// second of the selected hosts, at 0.01 rows per ms.
@@ -5349,8 +5349,9 @@ fn an_ingestion_time_scan_reads_every_arriving_row() {
     );
 }
 
-/// U6. A 10 s count-by-user chain at ingestion time over U5's scan counts
-/// the selected hosts' rows: 100 a window (0.01 rows per ms), into at most
+/// A 10 s count-by-user chain at ingestion time over an ingestion-time
+/// scan of `auth` under `host IN (10 values)` counts the selected hosts'
+/// rows: 100 a window (0.01 rows per ms), into at most
 /// 100 users' states, not 100,000.
 #[test]
 fn an_ingestion_time_chain_over_a_filtered_scan_counts_the_kept_rows_and_groups() {
@@ -5397,8 +5398,8 @@ fn an_ingestion_time_chain_over_a_filtered_scan_counts_the_kept_rows_and_groups(
     );
 }
 
-/// The usage of a query-time `count(*) GROUP BY key` over U4's scan (10
-/// min of `auth` under `host IN (10 values)`).
+/// The usage of a query-time `count(*) GROUP BY key` over a query-time
+/// scan of 10 min of `auth` under `host IN (10 values)`.
 fn count_by_over_selected_hosts(key: usize) -> u64 {
     let settings = CostInputs::default();
     let data = auth_data(true);
@@ -5433,14 +5434,14 @@ fn count_by_over_selected_hosts(key: usize) -> u64 {
     groups.unwrap_or_else(|| panic!("no group count in {detail}"))
 }
 
-/// U7. `GROUP BY host` under `host IN (10 values)` has the 10 kept hosts
+/// `GROUP BY host` under `host IN (10 values)` has the 10 kept hosts
 /// as its groups, not min(10,000 hosts, 6,000 rows).
 #[test]
 fn a_restricted_group_key_has_its_kept_values_as_groups() {
     assert_eq!(count_by_over_selected_hosts(HOST), 10);
 }
 
-/// U8. `GROUP BY user` under `host IN (10 values)`: each series has one
+/// `GROUP BY user` under `host IN (10 values)`: each series has one
 /// host, so the selected series are 100,000 x 10/10,000 = 100, which bound
 /// the users, not min(100,000 users, 6,000 rows).
 #[test]
@@ -5462,7 +5463,7 @@ fn host_user_count_states_schema() -> Schema {
     ])
 }
 
-/// U9. The lightcone's compensation: `host = 'h0' OR …` (10 hosts) over
+/// The lightcone's compensation: `host = 'h0' OR …` (10 hosts) over
 /// 100,000 `(host, user)` count states of `auth` keeps 100 of them, and a
 /// merge by user over those merges 100 states into 100 groups, not
 /// 100,000 into 100,000.
@@ -5538,7 +5539,7 @@ fn a_merge_by_key_over_a_filtered_state_merges_the_kept_states() {
     );
 }
 
-/// U10. `host IN (100 values)` at the scan, then `host IN (10 of them)`
+/// `host IN (100 values)` at the scan, then `host IN (10 of them)`
 /// above it: the second keeps 10 of the 100 hosts left, not 10 of 10,000,
 /// so together they keep 10/10,000 of the 6,000,000 rows, 6,000.
 #[test]
@@ -5555,9 +5556,9 @@ fn a_second_in_list_on_the_same_column_narrows_the_kept_values() {
     assert_eq!(usage.output_facts.statistics.rows, 6_000);
 }
 
-/// U11. IN-lists on two independent columns multiply: `host IN (10)` and
+/// IN-lists on two independent columns multiply: `host IN (10)` and
 /// `user IN (5,000)` keep 10/10,000 x 5,000/100,000 of 6,000,000 rows,
-/// 300. (5,000 users rather than the plan's 5, whose 0.3 rows would round
+/// 300. (5,000 users rather than 5, whose 0.3 rows would round
 /// to the 1-row floor and hide the product.)
 #[test]
 fn in_lists_on_two_columns_multiply() {
@@ -5575,7 +5576,7 @@ fn in_lists_on_two_columns_multiply() {
     assert_eq!(usage.output_facts.statistics.rows, 300);
 }
 
-/// U12 (anchor). An IN-list of more values than the column takes (20,000
+/// An IN-list of more values than the column takes (20,000
 /// of 10,000 hosts) keeps every row.
 #[test]
 fn more_values_than_the_column_takes_keep_every_row() {
@@ -5594,7 +5595,7 @@ fn more_values_than_the_column_takes_keep_every_row() {
     assert_eq!(usage.output_facts.statistics.rows, 100_000);
 }
 
-/// U13 (anchor). Without `host` in `distinct_values_per_label`, an IN-list
+/// Without `host` in `distinct_values_per_label`, an IN-list
 /// on it keeps every row: a filter, a query-time scan and a grouping see
 /// what they see without the predicate, and cost that plus evaluating it,
 /// 10 compared values per row read
@@ -5664,7 +5665,7 @@ fn an_undeclared_column_keeps_every_row() {
     );
 }
 
-/// U14 (anchor, Q3). Only `In` constraints have a share: `host NOT IN
+/// Only `In` constraints have a share: `host NOT IN
 /// (…)`, `value > 3` and `lower(host) IN (…)` (a computed column) keep
 /// every row.
 #[test]
@@ -5708,7 +5709,7 @@ fn not_in_ranges_and_computed_columns_keep_every_row() {
     }
 }
 
-/// U15 (Q7). A share never rounds a non-empty input to no rows: 3 rows
+/// A share never rounds a non-empty input to no rows: 3 rows
 /// under `host IN (10 of 10,000)` keep 1; no rows keep none.
 #[test]
 fn the_share_never_rounds_rows_to_zero() {
@@ -5731,7 +5732,7 @@ fn the_share_never_rounds_rows_to_zero() {
     assert_eq!(none.output_facts.statistics.rows, 0);
 }
 
-/// U16 (Q2). Rows per host are assumed uniform: a filter whose IN-list
+/// Rows per host are assumed uniform: a filter whose IN-list
 /// keeps a share of `auth`'s rows names that assumption once, for `auth`
 /// and `host`; an IN-list on an undeclared column (share 1) assumes
 /// nothing.
@@ -5768,9 +5769,8 @@ fn an_in_list_share_names_the_uniform_rows_per_value_assumption() {
     assert!(usage.cost.assumed_data_facts.is_empty());
 }
 
-// Cost calibration against a deployment's measurements (proposal
-// the cost calibration proposal, section 5): per-series scan unit (T2), named
-// scan and filter constants, active groups per window (T6).
+// Cost calibration against a deployment's measurements: the per-series scan
+// unit, named scan and filter constants, and the groups a window reaches.
 
 /// A deployment's measured cost file with one query-time `Scan` entry:
 /// `ns_per_row` per row read and `ns_per_series` per series visited.
@@ -5810,7 +5810,7 @@ fn auth_data_with_series(series: u64) -> DataWorkload {
     data
 }
 
-/// T2. A measured `Scan` entry charges each series the scan visits beside
+/// A measured `Scan` entry charges each series the scan visits beside
 /// each row it reads: 10 min of `auth` (6,000,000 rows) at 41 ns per row
 /// and 8,700 ns per series is 246 + 870 = 1,116 ms over its 100,000
 /// series and 246 + 87 = 333 ms over 10,000. Without `ns_per_series` the
@@ -5843,7 +5843,7 @@ fn a_measured_scan_charges_each_series_it_visits() {
     assert_close(work_ms(&rows_only, 100_000), 246.0, 1e-9, "per row only");
 }
 
-/// T2. `ns_per_series` is a number like every other price: a negative one
+/// `ns_per_series` is a number like every other measured cost: a negative one
 /// is refused.
 #[test]
 fn a_negative_ns_per_series_is_refused() {
@@ -5888,7 +5888,7 @@ fn auth_data_unsampled() -> DataWorkload {
     data
 }
 
-/// T6. A window holds a state only for the groups its rows reach: a 10 s
+/// A window holds a state only for the groups its rows reach: a 10 s
 /// window of `auth` (rows at random, no sample interval) holds 100,000
 /// rows over its 100,000 (host, user) groups, of which 100,000 · (1 −
 /// e^−1) = 63,212 appear (`expected_distinct_values`). So the chain emits
@@ -5913,7 +5913,7 @@ fn a_chain_emits_and_keeps_states_only_for_the_groups_its_windows_reach() {
     )
     .unwrap();
     // Its readers read every group's state per window (the measured merge
-    // prices were fitted on those counts); its memory holds those reached.
+    // costs were fitted on those counts); its memory holds those reached.
     assert_eq!(usage.output_facts.statistics.rows, 100_000, "the groups");
     assert!(
         usage.cost.detail.contains("6321.2 states emitted"),
@@ -5929,7 +5929,7 @@ fn a_chain_emits_and_keeps_states_only_for_the_groups_its_windows_reach() {
     );
 }
 
-/// I1. Periodic series: `auth`'s 100,000 series each sampled every 10 s
+/// Periodic series: `auth`'s 100,000 series each sampled every 10 s
 /// put exactly one row of every series in a 10 s window, so the window
 /// holds all 100,000 states (random draws would say 63,212); 10,000 series
 /// every 15 s in 10 s windows hold 2/3 of them.
@@ -5972,7 +5972,7 @@ fn a_chain_over_periodic_series_reaches_rows_over_groups_of_them() {
     );
 }
 
-/// T6. A dense chain is unchanged: 1,000 series at 1 Hz put 10,000 rows in
+/// A dense chain is unchanged: 1,000 series at 1 Hz put 10,000 rows in
 /// each 10 s window, so every series appears (periodic: 10,000 / 1,000,
 /// capped at all of them) and the chain emits 100 states per second.
 #[test]
@@ -6015,7 +6015,7 @@ fn a_dense_chain_emits_a_state_for_every_group() {
     );
 }
 
-/// T2 over a selecting scan: at query time a series store reads only the
+/// The per-series scan charge over a selecting scan: at query time a series store reads only the
 /// series its label predicates select. 10 min of `auth` under `host IN (10
 /// of 10,000)` reads 6,000 rows of 100 of its 100,000 series: 6,000 x 41
 /// + 100 x 8,700 ns = 1.116 ms.
@@ -6037,7 +6037,8 @@ fn a_measured_scan_visits_only_the_series_its_predicates_select() {
     assert_close(usage.work_ms_per_execution, 1.116, 1e-9, "100 series");
 }
 
-/// T6 under a declared skew (item 6's `zipf_exponent_per_label`): with
+/// The groups a window reaches under a declared skew
+/// (`SourceFacts::zipf_exponent_per_label`): with
 /// `host` declared Zipf(1), a 10 s window of `auth` (100,000 rows over
 /// 10,000 hosts of 10 users each) reaches Σ 10·(1 − e^(−100,000·p_i/10))
 /// = 28,134 of its 100,000 (host, user) groups, not the 63,212 uniform
@@ -6074,7 +6075,7 @@ fn a_chain_under_a_declared_skew_reaches_fewer_groups() {
     assert_close(emitted, 2_813.4, 0.02, "states emitted per second");
 }
 
-/// I3. An ingestion-time scan visits no series: its arriving rows come
+/// An ingestion-time scan visits no series: its arriving rows come
 /// sample by sample, so a phase-less measured entry's `ns_per_series`
 /// charges nothing there; 10,000 arriving rows of `auth` at 41 ns are
 /// 0.41 ms per second.

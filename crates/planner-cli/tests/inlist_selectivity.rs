@@ -1,11 +1,11 @@
-//! IN-list selectivity end to end (test plan `sil-inlist-selectivity`,
-//! sections 4.2 and Q5): `asap_planner` over E6's `drill_cnt` x1 facts,
-//! q1 the top 10 hosts of `flows`, q2 the users of `auth` under `host IN
+//! IN-list selectivity end to end: `asap_planner` over the `drill_cnt` intent's facts at scale
+//! x1, q1 the top 10 hosts of `flows`, q2 the users of `auth` under `host IN
 //! (k values)`, lowered as the SIL frontend lowers them (placeholders
 //! `'__sil_Y_i'`, the hole guard as deployment exclusions), with the
 //! lightcone query `SELECT host, user, count(*) … GROUP BY host, user` in
-//! full mode. Fixtures in `tests/inlist_selectivity/`: `data.json` (E6's
-//! `drill_cnt.x1/data.json`), `tables.json`, and `query_workload.json` (the
+//! full mode. Fixtures in `tests/inlist_selectivity/`: `data.json` (the
+//! `drill_cnt` intent's facts at scale x1, `drill_cnt.x1/data.json`),
+//! `tables.json`, and `query_workload.json` (the
 //! lowered full-mode workload, q2's IN-list as `{in_list}`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -259,8 +259,8 @@ fn planned(selection: &Value) -> Planned {
     }
 }
 
-/// On-demand holes (mode 2): q1 and q2 with `k` placeholders, the hole
-/// guard, no lightcone.
+/// On-demand holes (`IntentPlanningMode::IntentOnDemandHoles`): q1 and q2 with `k`
+/// placeholders, the hole guard, no lightcone.
 fn on_demand(k: usize) -> Planned {
     plan(
         &workload(k, Values::Placeholders, false, true),
@@ -295,12 +295,11 @@ fn close(a: f64, b: f64, tolerance: f64) -> bool {
     (a - b).abs() <= tolerance * b.abs()
 }
 
-/// E1. In mode 2, q2 reads the selected hosts' rows at query time, so its
+/// In on-demand holes, q2 reads the selected hosts' rows at query time, so its
 /// cost grows with |$Y|: `auth`'s 10,000 rows/s over 10,000 hosts are 600
-/// rows per host in 10 min, so its scan reads 600·k rows (Q1) and its
+/// rows per host in 10 min, so its scan reads 600·k rows and its
 /// aggregate groups them into at most 10·k users (100,000 series, 10 per
-/// host); q1's nodes are the same for every |$Y|. Today every |$Y| costs
-/// 177.9132/s (scan 6,000,000 rows into 100,000 groups).
+/// host); q1's nodes are the same for every |$Y|.
 #[test]
 fn query_time_cost_grows_with_the_in_list_size() {
     let sizes = [1, 10, 100, 1_000];
@@ -347,12 +346,11 @@ fn query_time_cost_grows_with_the_in_list_size() {
     }
 }
 
-/// E2. The lightcone's kept state is built without the IN-list (the hole
+/// The lightcone's kept state is built without the IN-list (the hole
 /// guard keeps every placeholder at query time), so its (host, user) chain
 /// build costs the same for every |$Y|; only the query-time compensation
 /// filter and what reads it shrink with k/N. q2 is forced onto the
-/// lightcone (no query-time scan). Today the filter passes 100,000 rows
-/// and the merge by user merges 100,000 states for every |$Y|.
+/// lightcone (no query-time scan).
 #[test]
 fn kept_state_cost_does_not_depend_on_the_in_list_size() {
     let small = full(10, &[no_query_time_scan()]);
@@ -394,11 +392,11 @@ fn kept_state_cost_does_not_depend_on_the_in_list_size() {
     );
 }
 
-/// E3. With 10 of 10,000 hosts bound, reading them at query time (≈28/s)
+/// With 10 of 10,000 hosts bound, reading them at query time (≈28/s)
 /// is far cheaper than keeping the (host, user) lightcone (≈68/s of
 /// ingestion alone): the full-intent plan reads no (host, user) state for
-/// q2 and costs what mode 2 costs, plus the lightcone root's own
-/// once-in-49-days evaluation. Today q2 reads the lightcone, 169.2572/s.
+/// q2 and costs what on-demand holes cost, plus the lightcone root's own
+/// once-in-49-days evaluation.
 #[test]
 fn the_lightcone_is_dropped_when_few_keys_are_bound() {
     let planned = full(10, &[]);
@@ -418,10 +416,9 @@ fn the_lightcone_is_dropped_when_few_keys_are_bound() {
     );
 }
 
-/// E4. The planner reads k from the plan's IN-list the same way for SIL
+/// The planner reads k from the plan's IN-list the same way for SIL
 /// placeholders and literal hosts: under the same exclusions (each with
-/// its own first value), equal costs and per-node lines. Passes today
-/// (both ignore the IN-list); kept as the consistency pin.
+/// its own first value), equal costs and per-node lines.
 #[test]
 fn placeholders_and_literals_cost_the_same() {
     let placeholders = plan(
@@ -441,11 +438,10 @@ fn placeholders_and_literals_cost_the_same() {
     assert_eq!(lines(&placeholders), lines(&literals));
 }
 
-/// E5. Plain literal SQL without the hole guard folds `host IN ('h0', …)`
+/// Plain literal SQL without the hole guard folds `host IN ('h0', …)`
 /// into an ingestion-time scan, whose chain then holds only the selected
 /// hosts' users: 100 groups for 10 hosts (100,000 series x 10/10,000),
-/// ≈29/s; 1,000 hosts cost more. Today the chain is priced for 100,000
-/// groups, 140.9361/s.
+/// ≈29/s; 1,000 hosts cost more.
 #[test]
 fn a_literal_in_list_shrinks_its_ingestion_time_state() {
     let literal = |k| {
@@ -475,15 +471,13 @@ fn a_literal_in_list_shrinks_its_ingestion_time_state() {
     assert!(small.cost_per_second < large.cost_per_second);
 }
 
-/// E6 (anchor). Without `host` declared, an IN-list on it keeps every row:
-/// mode 2, full intent and plain literal SQL cost exactly today's
-/// 192.9132, 169.4972 and 141.1861 per second (177.9132, 169.2572 and
-/// 140.9361 before the cost calibration: each scan and filter now
-/// evaluates its 10-value IN-list on every row it reads, +15.0, +0.24 and
-/// +0.25 per second; `auth`'s periodic series each reach every 10 s window,
-/// so its chain keeps every group).
+/// Without `host` declared, an IN-list on it keeps every row: on-demand holes,
+/// full intent and plain literal SQL cost 192.9132, 169.4972 and 141.1861 per
+/// second (each scan and filter still evaluates its 10-value IN-list on every
+/// row it reads; `auth`'s periodic series each reach every 10 s window, so its
+/// chain keeps every group).
 #[test]
-fn an_undeclared_label_reproduces_todays_costs() {
+fn an_undeclared_label_keeps_every_row() {
     let rounded = |cost: f64| (cost * 1e4).round() / 1e4;
     let mode2 = plan(
         &workload(10, Values::Placeholders, false, false),
@@ -532,9 +526,9 @@ fn scanned_rows(planned: &Planned) -> u64 {
     number_after(&scans[0].detail, "scan ")
 }
 
-/// E7. A PromQL label matcher is an `In` of one value: with `job` declared
+/// A PromQL label matcher is an `In` of one value: with `job` declared
 /// at 10 values, `m{job="a"}` reads a tenth of `m`'s rows; with `job`
-/// undeclared it reads all of them, as today.
+/// undeclared it reads all of them.
 #[test]
 fn a_promql_label_matcher_keeps_its_share() {
     let all = scanned_rows(&promql_rate_of_one_job(None, false));
@@ -545,14 +539,12 @@ fn a_promql_label_matcher_keeps_its_share() {
     );
 }
 
-// Q5: the lightcone's compensation filter applied before the time merge.
+// The lightcone's compensation filter applied before the time merge.
 
-/// Q5-E1. In the forced-lightcone plan the compensation filter reads the
+/// In the forced-lightcone plan the compensation filter reads the
 /// windows' states (the `TimeRangeCover` over the (host, user) chain), so
 /// the time merge after it merges k/N of the 1,003,333 states: no
-/// query-time merge on q2's path merges more than the filter keeps. Today
-/// the filter sits above `SummaryMerge` (time), which merges 1,003,333
-/// states for every |$Y|.
+/// query-time merge on q2's path merges more than the filter keeps.
 #[test]
 fn the_compensation_filter_runs_before_the_time_merge() {
     let planned = full(10, &[no_query_time_scan()]);
@@ -580,26 +572,24 @@ fn the_compensation_filter_runs_before_the_time_merge() {
     }
 }
 
-/// Q5-E2. Forced onto the lightcone at |$Y| = 10, the compensation filter
-/// below the window merge makes the lightcone cost q1 (≈27.85/s) plus the
-/// (host, user) chain (≈53.8/s) plus q2's query time over the kept hosts'
-/// windows (≈7.4/s): about the ≈97.0/s the test plan estimated for a
-/// filter over the cover levels (the selection found a cheaper shape: one
-/// 10 s level, no wider levels to maintain, 89.03/s; 98.22/s with the
-/// cost calibration's scan and filter predicates; at least 30/s for the
-/// chain). Without Q5 (filter
-/// above the time merge) ≈130.9/s; before the IN-list rule 169.2572/s.
+/// Forced onto the lightcone at |$Y| = 10, the compensation filter below the
+/// window merge makes the lightcone cost q1 (≈27.85/s) plus the (host, user)
+/// chain (≈53.8/s) plus q2's query time over the kept hosts' windows
+/// (≈7.4/s). The selection finds a cheap shape: one 10 s level, no wider
+/// levels to maintain, 89.03/s (98.22/s with the cost calibration's scan and
+/// filter predicates; at least 30/s for the chain). With the filter above the
+/// time merge it is ≈130.9/s.
 #[test]
 fn filtering_before_the_time_merge_cuts_the_forced_lightcone_cost() {
     let planned = full(10, &[no_query_time_scan()]);
     assert!(
         planned.cost_per_second <= 99.0 && planned.cost_per_second > 27.85 + 30.0,
-        "{} (at most ≈97.0/s expected)",
+        "{} (at most 99/s expected)",
         planned.cost_per_second
     );
 }
 
-/// Q5-E3 (invariants). With the filter below the time merge, every node
+/// With the filter below the time merge, every node
 /// holding a placeholder still runs at query time (so none is kept across
 /// evaluations: only ingestion-time nodes are), and the lightcone's chain
 /// build is the same for |$Y| = 10 and 1,000 (byte-identical lines).
@@ -619,13 +609,11 @@ fn the_hole_guard_holds_with_the_filter_below_the_time_merge() {
     );
 }
 
-/// Q5-M1 (plan space). Pass 2 offers the compensation filter below the
+/// Pass 2 offers the compensation filter below the
 /// time merge: some memo group has a `SummaryMerge` candidate over a group
 /// computed by a `Filter` holding the IN-list's placeholders, over a group
 /// computed by a `TimeRangeCover` (or `TimeRange`) of the lightcone's chain
-/// windows. Today the only compensation `Filter` reads the lightcone's
-/// summary state group (a `SummaryMerge` / `SummaryAgg` over the whole
-/// window).
+/// windows.
 #[test]
 fn pass2_offers_the_compensation_filter_over_the_windows() {
     let document = document(
@@ -670,7 +658,7 @@ fn pass2_offers_the_compensation_filter_over_the_windows() {
     );
 }
 
-/// E8 (skew). With a Zipf(1) skew declared on `auth`'s hosts and q2's
+/// With a Zipf(1) skew declared on `auth`'s hosts and q2's
 /// placeholders marked as the heaviest hosts (`heaviest_value_placeholders`,
 /// which the SIL lowering adds for a count-ranked `ORDER BY … DESC LIMIT
 /// k`), q2's scan keeps the top 10 hosts' share H_10/H_10000 = 0.2993 of
@@ -708,7 +696,7 @@ fn a_single_bound_host_merges_its_windows_exactly() {
     assert_eq!(planned.reached_of(1, "Filter").len(), 1);
 }
 
-/// E9 (skew, lightcone). The heaviest 10 hosts hold 0.2993 of `auth`'s
+/// The heaviest 10 hosts hold 0.2993 of `auth`'s
 /// rows but only 10 of its 10,000 hosts' (host, user) states, one per key
 /// and window: forced onto the lightcone, the compensation filter keeps
 /// 10/10,000 of the windows' states (its values' share), not 0.2993.

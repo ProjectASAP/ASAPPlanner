@@ -792,8 +792,7 @@ pub async fn plan_intents(
             capabilities
                 .excluded_candidates
                 .extend(lowered.hole_exclusions.iter().cloned());
-            let planned =
-                plan_query_at_a_time(&lowered, catalog, models, &capabilities).await?;
+            let planned = plan_query_at_a_time(&lowered, catalog, models, &capabilities).await?;
             (lowered, planned)
         }
         IntentPlanningMode::IntentOnDemandHoles => {

@@ -588,7 +588,7 @@ async fn exact_aggregates_of_an_int64_column_are_built_at_ingestion_time() {
 }
 
 /// The lightcone shape the planner picks when keeping per-(service, user)
-/// state pays (SIL intents, Q5): the dependent count by user over
+/// state pays: the dependent count by user over
 /// `service IN ('s0')` reads the (service, user) count chain's windows
 /// through a key `Filter`, regrouped by a `SummaryMerge` by the chain's
 /// keys, then merged by user; the lightcone query itself is evaluated
