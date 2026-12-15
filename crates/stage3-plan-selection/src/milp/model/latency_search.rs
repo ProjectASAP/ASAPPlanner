@@ -378,10 +378,15 @@ impl<'a> Search<'a> {
                 });
             }
             run.solves += 1;
-            // One as good as a plan cut off may be cut off with it.
+            // One as good as a plan cut off may be cut off with it, and one
+            // the rows do not admit bounds the cost below what they allow.
             let start = best.filter(|&best| {
-                let plan = &self.kept[best].solved;
-                !cut_off.contains(&best) && !run.cuts.iter().any(|cut| cut.cuts_off(plan))
+                let KeptPlan {
+                    solved, latency, ..
+                } = &self.kept[best];
+                !cut_off.contains(&best)
+                    && !run.cuts.iter().any(|cut| cut.cuts_off(solved))
+                    && latency.within_rows(stage.limits, stage.most_excess)
             });
             let (solved, least) = match self.solve_once(stage, &run, start) {
                 Ok(solved) => solved,

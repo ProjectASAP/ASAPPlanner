@@ -1294,6 +1294,33 @@ impl PlanLatency {
             .sum()
     }
 
+    /// Whether the rows of `limits` and of the sums bounded by `most_excess`
+    /// (`(Meetable, Unmeetable)`) admit the plan: a limit or sum the search
+    /// sets admits a margin less than it accepts
+    /// ([`TargetLimit::most_admitted_ms`], [`most_admitted_sum`]). Only such a
+    /// plan may start a solve, whose cost then bounds it.
+    pub(super) fn within_rows(
+        &self,
+        limits: &[TargetLimit],
+        most_excess: (Option<f64>, Option<f64>),
+    ) -> bool {
+        let limits_admit = limits
+            .iter()
+            .filter(|limit| limit.excess.is_none())
+            .all(|limit| self.value(limit.target) <= limit.most_admitted_ms());
+        let sums_admit = [
+            (Excess::Meetable, most_excess.0),
+            (Excess::Unmeetable, most_excess.1),
+        ]
+        .into_iter()
+        .all(|(class, most)| {
+            most.is_none_or(|most| {
+                self.excess_at(limits, class, self.background) <= most_admitted_sum(most)
+            })
+        });
+        limits_admit && sums_admit
+    }
+
     /// Whether the work of `round` finishes within its interval on the cores
     /// the background leaves free.
     pub(super) fn fits(&self, rounds: &[Round], round: usize) -> bool {
@@ -1710,5 +1737,42 @@ mod tests {
         // Within it, and counted there already.
         assert_eq!(at(3.0, &[0.2]), None);
         assert_eq!(at(4.4, &[0.2, b]), None);
+    }
+    /// A target of 1,000 ms whose least is 2,500 ms gets a limit the search
+    /// sets, 2,523.74 ms. A plan of 2,523.73 ms is accepted, but the rows
+    /// admit at most 2,523.71 ms, so it cannot start a solve that bounds the
+    /// cost by it; one of 2,500 ms can. A sum of excesses bounded by 0.2006
+    /// likewise admits 0.2005 and not 0.2006.
+    #[test]
+    fn a_plan_the_rows_do_not_admit_is_no_start() {
+        let limit = LatencyLimit {
+            ms: 2_500.0 * 1.01 / 1.0005,
+        };
+        let relaxed = TargetLimit {
+            target: LatencyTarget::Query(0),
+            limit,
+            excess: None,
+            relaxed: true,
+        };
+        let plan = |ms: f64| PlanLatency {
+            query_ms: BTreeMap::from([(0, ms)]),
+            group_parts: Vec::new(),
+            cores: None,
+            background: 0.0,
+            round_work: Vec::new(),
+        };
+        let near = plan(limit.ms - 0.01);
+        assert!(limit.accepts(near.value(relaxed.target)));
+        assert!(!near.within_rows(&[relaxed], (None, None)));
+        assert!(plan(2_500.0).within_rows(&[relaxed], (None, None)));
+        let over = TargetLimit {
+            limit: LatencyLimit { ms: 1_000.0 },
+            excess: Some(Excess::Meetable),
+            relaxed: false,
+            ..relaxed
+        };
+        let most = 0.2006;
+        assert!(!plan(1_200.6).within_rows(&[over], (Some(most), None)));
+        assert!(plan(1_200.5).within_rows(&[over], (Some(most), None)));
     }
 }
