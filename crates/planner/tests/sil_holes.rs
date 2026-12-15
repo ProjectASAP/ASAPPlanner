@@ -1,16 +1,14 @@
-//! Holes step 2: holes in the IR and in the memo (tests T3 to T5 and T11
-//! to T37 of the step 2 test plan). The lowering with holes
+//! Holes in the IR and in the memo (tests T3 to T5, T11 to T37 and T45
+//! to T48 of the holes test plan). The lowering with holes
 //! (`lower_intents_with_holes`) turns each row hole into a semi- or anti-join
 //! with a `HoleRelation` leaf and each operator hole into a
 //! `Slot::Hole`; the memo derives `reads_holes` and `binding_time` (rule
-//! R0). The planner itself is unchanged in step 2: it still plans
-//! `lower_intents`'s workload, and a hole that reaches it is refused.
+//! R0). The planner plans `lower_intents`'s workload, and refuses a query
+//! that reads a hole.
 //!
 //! Expected values are written by hand from the SIL text and the design,
-//! never computed by the code under test. IR with holes is built and read
-//! through `asap_types::test_support::holes` (the serialized form the
-//! design fixes), so these tests compile before the operator fields are
-//! `Slot`s.
+//! never computed by the code under test. A slot is replaced by a hole
+//! through `asap_types::test_support::holes`.
 
 use asap_types::ir::Slot;
 use std::collections::BTreeSet;
@@ -70,10 +68,20 @@ const BYTES: usize = 4;
 /// The first column of a hole relation joined to a table: `left ++ right`.
 const WIDTH: usize = 8;
 
+/// `flows` and `auth`; `events`, whose `host` may be NULL; `packets`, with
+/// an Int64 `port` after the other columns.
 fn catalog() -> SqlCatalog {
+    let mut events = table_schema();
+    events.fields[HOST].nullable = true;
+    let mut packets = table_schema();
+    packets
+        .fields
+        .push(Field::plain("port", DataType::Int64, false));
     SqlCatalog::new()
         .with_table("flows", table_schema())
         .with_table("auth", table_schema())
+        .with_table("events", events)
+        .with_table("packets", packets)
 }
 
 /// 300 hosts, 1000 users, 1000 rows a second, in both tables.
@@ -708,8 +716,8 @@ async fn a_window_choice_lowers_to_a_time_range_hole() {
         vec![choice(
             "q5.c0",
             vec![
-                (HoleValue::Range(Duration::from_secs(300)), 0.6),
-                (HoleValue::Range(Duration::from_secs(3600)), 0.4),
+                (HoleValue::WindowRange(Duration::from_secs(300)), 0.6),
+                (HoleValue::WindowRange(Duration::from_secs(3600)), 0.4),
             ]
         )]
     );
@@ -783,7 +791,7 @@ async fn a_choice_written_twice_is_one_hole() {
 }
 
 /// T22 (A2). An aggregate-function choice and a group-key choice change the
-/// output schema: unsupported in step 2, and M1's expansion is unchanged.
+/// output schema: unsupported, and the expansion into alternatives is unchanged.
 #[tokio::test]
 async fn aggregate_and_group_key_choices_stay_unsupported() {
     let (lowered, p) = both(&intent_text(
@@ -1230,8 +1238,8 @@ fn window_hole(hole: &str) -> Hole {
     choice(
         hole,
         vec![
-            (HoleValue::Range(Duration::from_secs(300)), 0.5),
-            (HoleValue::Range(Duration::from_secs(3600)), 0.5),
+            (HoleValue::WindowRange(Duration::from_secs(300)), 0.5),
+            (HoleValue::WindowRange(Duration::from_secs(3600)), 0.5),
         ],
     )
 }
@@ -1379,7 +1387,7 @@ async fn memos_without_holes_are_unchanged() {
     }
 }
 
-// ── 2.5 The planner never plans a hole in step 2 ────────────────────────
+// ── 2.5 The planner never plans a hole ──────────────────────────────────
 
 /// T37 (I9). A hole that reaches Stages 1 to 3 is refused with an error,
 /// never a panic and never read as a value: a semi-join over a hole
@@ -1457,4 +1465,60 @@ async fn an_unbound_variable_is_a_row_hole_the_asker_binds() {
         root_group(&memo, 0).group_properties.binding_time,
         BindingTime::Ask
     );
+}
+
+/// T47. `host NOT IN $Y` over a `host` that may be NULL also keeps
+/// `host IS NOT NULL`: SQL drops a row whose `host` is NULL, which the
+/// anti-join on `host = Y.host` alone would keep.
+#[tokio::test]
+async fn not_in_over_a_nullable_column_drops_its_nulls() {
+    let p = with_holes(
+        "triage",
+        &format!(
+            "{TRIAGE_Q1}\nq2: SELECT count(*) AS n FROM events WHERE host NOT IN $Y REQUIRE EXACT;"
+        ),
+    )
+    .await;
+    let q2 = query(&p, "q2");
+    let joins = joins_over(&q2.root, "triage.Y");
+    assert_eq!(joins.len(), 1);
+    assert_eq!(join_parts(&joins[0]).0, JoinKind::Anti);
+    let not_null = ScalarExpr::IsNotNull(Box::new(column(HOST)));
+    let held = nodes(&q2.root).iter().any(|node| match &node.operator {
+        Operator::NonASAP(NonASAPOp::Scan { predicates, .. }) => predicates
+            .iter()
+            .any(|p| p.0.conjuncts().contains(&not_null)),
+        Operator::NonASAP(NonASAPOp::Filter { pred, .. }) => pred.0.conjuncts().contains(&not_null),
+        _ => false,
+    });
+    assert!(held, "{:#?}", q2.root);
+}
+
+/// T48. A variable the asker binds takes the type of the expression it is
+/// compared with, even when another variable's Int64 placeholders stand in
+/// the same query: `bytes > $H` gives a Float64 relation `[bytes]`.
+#[tokio::test]
+async fn an_asker_variable_takes_the_type_of_its_own_comparison() {
+    let p = with_holes(
+        "a",
+        "q1 EVERY 10s: ($P, _) := SELECT port, count(*) AS c FROM packets
+             GROUP BY port ORDER BY c DESC LIMIT 3 REQUIRE EXACT;
+         q2: SELECT count(*) AS n FROM packets WHERE port IN $P AND bytes > $H REQUIRE EXACT;",
+    )
+    .await;
+    let q2 = query(&p, "q2");
+    let asker = q2
+        .holes
+        .iter()
+        .find(|hole| hole.id == id("a.H"))
+        .expect("the asker's hole");
+    assert_eq!(
+        asker.domain,
+        HoleDomain::Relation {
+            schema: Schema::new(vec![Field::plain("bytes", DataType::Float64, false)]),
+            max_rows: 1,
+            expected_rows: Some(1),
+        }
+    );
+    assert_eq!(asker.bound_by, HoleSource::Asker);
 }

@@ -716,13 +716,7 @@ impl<I: OperatorInput> NonASAPOp<I> {
                     Slot::Value(reduction) => reduction,
                     Slot::Hole(hole) => return Err(schema_hole(hole)),
                 };
-                let measures = measures
-                    .iter()
-                    .map(|measure| match measure {
-                        Slot::Value(measure) => Ok(measure.clone()),
-                        Slot::Hole(hole) => Err(schema_hole(hole)),
-                    })
-                    .collect::<Result<Vec<AggIntent>, _>>()?;
+                let measures = measure_values(measures).map_err(schema_hole)?;
                 if let [AggIntent::TopK { k, .. }] = measures.as_slice() {
                     let name = crate::ir::schema::topk::topk_output_name(k, output_names);
                     let cols =
@@ -2270,4 +2264,15 @@ mod tests {
         }
         assert_eq!(operators[2].children(), vec![&1, &12, &11, &13]);
     }
+}
+
+/// The values of an aggregate's `measures`, or the first hole among them.
+pub(crate) fn measure_values(measures: &[Slot<AggIntent>]) -> Result<Vec<AggIntent>, &HoleId> {
+    measures
+        .iter()
+        .map(|measure| match measure {
+            Slot::Value(measure) => Ok(measure.clone()),
+            Slot::Hole(hole) => Err(hole),
+        })
+        .collect()
 }

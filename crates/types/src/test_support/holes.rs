@@ -1,32 +1,29 @@
-//! Building and reading IR with holes in tests, through the serialized
-//! form the design fixes (`Slot::Hole` as `{"hole": "<id>"}`,
-//! `NonASAPOp::HoleRelation { id, schema }`), so that the holes
-//! tests compile before the operator fields become `Slot`s. Until then,
-//! every builder here panics with the deserialization error.
+//! Building and reading IR with holes in tests. A slot is replaced by a
+//! hole through the serialized form (`Slot::Hole` as `{"hole": "<id>"}`),
+//! which reaches any slot of any node by a JSON pointer.
 
 use std::rc::Rc;
 
 use serde_json::Value;
 
 use crate::ir::schema::Schema;
-use crate::ir::{HoleId, OperatorNode};
+use crate::ir::{HoleId, NonASAPOp, Operator, OperatorNode};
 
 /// The serialized form of `Slot::Hole(id)`.
-pub fn hole_json(id: &str) -> Value {
+fn hole_json(id: &str) -> Value {
     serde_json::json!({ "hole": id })
 }
 
 /// The leaf `HoleRelation { id, schema }`: a relation of `schema`
 /// whose rows arrive at binding time.
 pub fn hole_relation(id: &str, schema: &Schema) -> Rc<OperatorNode> {
-    let json = serde_json::json!({
-        "operator": {"NonASAP": {"HoleRelation": {"id": id, "schema": schema}}},
-        "result_kind": "relation",
-        "schema": schema,
-    });
-    Rc::new(serde_json::from_value(json).unwrap_or_else(|error| {
-        panic!("holes step 2: NonASAPOp::HoleRelation is not in the IR yet: {error}")
-    }))
+    Rc::new(OperatorNode::with_schema(
+        Operator::NonASAP(NonASAPOp::HoleRelation {
+            id: HoleId::new(id),
+            schema: schema.clone(),
+        }),
+        schema.clone(),
+    ))
 }
 
 /// `node` with the slot at JSON `pointer` (relative to the node, e.g.
@@ -38,9 +35,10 @@ pub fn with_hole(node: &OperatorNode, pointer: &str, id: &str) -> Rc<OperatorNod
     *json
         .pointer_mut(pointer)
         .unwrap_or_else(|| panic!("no field at {pointer}")) = hole_json(id);
-    Rc::new(serde_json::from_value(json).unwrap_or_else(|error| {
-        panic!("holes step 2: the field at {pointer} is not a Slot yet: {error}")
-    }))
+    Rc::new(
+        serde_json::from_value(json)
+            .unwrap_or_else(|error| panic!("the field at {pointer} is not a Slot: {error}")),
+    )
 }
 
 /// Every `Slot::Hole` in `node`'s tree, with the JSON pointer of the slot
@@ -78,10 +76,10 @@ pub fn hole_relations_in(node: &OperatorNode) -> Vec<(String, HoleId, Schema)> {
 
 /// Whether `node` is a `HoleRelation` leaf, and its id.
 pub fn hole_relation_id(node: &OperatorNode) -> Option<HoleId> {
-    let json = serde_json::to_value(node).expect("an IR node serializes");
-    json.pointer("/operator/NonASAP/HoleRelation/id")
-        .and_then(Value::as_str)
-        .map(HoleId::new)
+    match &node.operator {
+        Operator::NonASAP(NonASAPOp::HoleRelation { id, .. }) => Some(id.clone()),
+        _ => None,
+    }
 }
 
 /// Calls `visit` with every JSON value under `value` and its pointer.

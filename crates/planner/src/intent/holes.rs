@@ -32,9 +32,9 @@ use crate::SqlCatalog;
 
 /// The intents' queries lowered with their holes in the IR (the lowering
 /// with holes): row holes as semi- or anti-joins with a `HoleRelation`
-/// leaf, operator holes as `Slot::Hole`, and no placeholder anywhere. In
-/// step 2 only tests read it; `plan_intents` still plans
-/// [`lower_intents`](super::lower_intents)'s workload.
+/// leaf, operator holes as `Slot::Hole`, and no placeholder anywhere.
+/// `plan_intents` plans [`lower_intents`](super::lower_intents)'s workload,
+/// not this one.
 #[derive(Debug, Clone)]
 pub struct IntentsWithHoles {
     /// One per written query that lowers, in round order: a query with a
@@ -51,7 +51,8 @@ pub struct IntentsWithHoles {
 pub struct QueryWithHoles {
     pub query_id: String,
     pub root: Rc<OperatorNode>,
-    /// Every hole `root` reads, each once.
+    /// Every hole `root` reads, each once. An upstream's `query_index` is
+    /// its binder's position in [`IntentsWithHoles::queries`].
     pub holes: Vec<Hole>,
 }
 
@@ -59,9 +60,9 @@ pub struct QueryWithHoles {
 /// with placeholders, its bind slots and its binder's result column from
 /// `lowered` ([`lower_intents`](super::lower_intents)' output). Hole ids
 /// are `{intent}.{variable}` for a row hole and `{query}.c0` for a
-/// query's choice. A query `lowered_sql` fails to lower is an error; a
-/// shape the lowering with holes does not support is listed in
-/// `unsupported` with its reason.
+/// query's choice (one choice per query). A query `lower_sql` fails to
+/// lower is an error; a shape the lowering with holes does not support is
+/// listed in `unsupported` with its reason.
 pub async fn lower_intents_with_holes(
     intents: &[Intent],
     lowered: &LoweredIntents,
@@ -352,25 +353,30 @@ fn rewrite(
         }) => {
             let (joins, kept) = split(
                 predicates
-                    .into_iter()
-                    .flat_map(|p| conjuncts(p.0))
+                    .iter()
+                    .flat_map(|p| p.0.conjuncts().to_vec())
                     .collect(),
+                &schema,
                 holes,
             );
+            let predicates = match joins.is_empty() {
+                true => predicates,
+                false => kept.into_iter().map(Predicate).collect(),
+            };
             let scan = with_schema(Operator::NonASAP(NonASAPOp::Scan {
                 source,
-                predicates: kept.into_iter().map(Predicate).collect(),
+                predicates,
                 schema,
             }));
             joined(scan, joins, holes)
         }
         Operator::NonASAP(NonASAPOp::Filter { pred, child }) => {
-            let (joins, kept) = split(conjuncts(pred.0), holes);
+            let (joins, kept) = split(pred.0.conjuncts().to_vec(), &child.schema, holes);
             let joined = joined(child, joins, holes);
             match kept.len() {
                 0 => joined,
                 _ => with_schema(Operator::NonASAP(NonASAPOp::Filter {
-                    pred: Predicate(conjunction(kept)),
+                    pred: Predicate(ScalarExpr::conjunction(kept)),
                     child: joined,
                 })),
             }
@@ -383,13 +389,13 @@ fn rewrite(
             having: Some(having),
             child,
         }) => {
-            let (joins, kept) = split(conjuncts(having.0), holes);
+            let (joins, kept) = split(having.0.conjuncts().to_vec(), &node.schema, holes);
             let aggregate = with_schema(Operator::NonASAP(NonASAPOp::Aggregate {
                 reduction,
                 measures,
                 output_names,
                 filters,
-                having: (!kept.is_empty()).then(|| Predicate(conjunction(kept))),
+                having: (!kept.is_empty()).then(|| Predicate(ScalarExpr::conjunction(kept))),
                 child,
             }));
             joined(aggregate, joins, holes)
@@ -413,18 +419,45 @@ struct HoleJoin {
     hole_on_left: bool,
 }
 
-/// `exprs` split into the conjuncts that are a comparison or IN list with
-/// one hole's placeholders, as joins, and the others.
-fn split(exprs: Vec<ScalarExpr>, holes: &[RowHole]) -> (Vec<HoleJoin>, Vec<ScalarExpr>) {
+/// `exprs`, conjuncts over `input`, split into the ones that are a
+/// comparison or IN list with one hole's placeholders, as joins, and the
+/// others. `x NOT IN $Y` also keeps `x IS NOT NULL` when `x` may be NULL:
+/// SQL drops such a row, which an anti-join on `x = Y.y` would keep.
+fn split(
+    exprs: Vec<ScalarExpr>,
+    input: &Schema,
+    holes: &[RowHole],
+) -> (Vec<HoleJoin>, Vec<ScalarExpr>) {
     let mut joins = Vec::new();
     let mut kept = Vec::new();
     for expr in exprs {
         match hole_join(&expr, holes) {
-            Some(join) => joins.push(join),
+            Some(join) => {
+                let nullable = match &join.compared {
+                    ScalarExpr::Column(index) => {
+                        input.fields.get(*index).is_none_or(|f| f.nullable)
+                    }
+                    _ => true,
+                };
+                if join.kind == JoinKind::Anti && nullable {
+                    kept.push(ScalarExpr::IsNotNull(Box::new(join.compared.clone())));
+                }
+                joins.push(join);
+            }
             None => kept.push(expr),
         }
     }
     (joins, kept)
+}
+
+/// The one hole of `holes` whose placeholders `matches` accepts; `None` when
+/// none does, or several do (two Int64 placeholders a cast to Float64
+/// made equal), which leaves the conjunct a placeholder and the query
+/// unsupported.
+fn the_hole(holes: &[RowHole], matches: impl Fn(&RowHole) -> bool) -> Option<usize> {
+    let mut found = (0..holes.len()).filter(|&index| matches(&holes[index]));
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
 }
 
 fn hole_join(expr: &ScalarExpr, holes: &[RowHole]) -> Option<HoleJoin> {
@@ -435,7 +468,7 @@ fn hole_join(expr: &ScalarExpr, holes: &[RowHole]) -> Option<HoleJoin> {
             list,
             negated,
         } => {
-            let hole = holes.iter().position(|hole| {
+            let hole = the_hole(holes, |hole| {
                 !list.is_empty() && list.iter().all(|item| hole.is_placeholder(item))
             })?;
             (!holds(compared)).then(|| HoleJoin {
@@ -453,7 +486,7 @@ fn hole_join(expr: &ScalarExpr, holes: &[RowHole]) -> Option<HoleJoin> {
         ScalarExpr::Compare {
             left, op, right, ..
         } => {
-            let on = |side: &ScalarExpr| holes.iter().position(|hole| hole.is_placeholder(side));
+            let on = |side: &ScalarExpr| the_hole(holes, |hole| hole.is_placeholder(side));
             let (hole, compared, hole_on_left) = match (on(left), on(right)) {
                 (None, Some(hole)) => (hole, left, false),
                 (Some(hole), None) => (hole, right, true),
@@ -502,22 +535,6 @@ fn joined(left: Rc<OperatorNode>, joins: Vec<HoleJoin>, holes: &mut [RowHole]) -
             schema,
         ))
     })
-}
-
-/// The conjuncts of `expr`: the items of an AND, else `expr` alone.
-fn conjuncts(expr: ScalarExpr) -> Vec<ScalarExpr> {
-    match expr {
-        ScalarExpr::BoolAnd(items) => items.into_iter().flat_map(conjuncts).collect(),
-        expr => vec![expr],
-    }
-}
-
-/// The AND of `exprs`, or the one expression.
-fn conjunction(mut exprs: Vec<ScalarExpr>) -> ScalarExpr {
-    match exprs.len() {
-        1 => exprs.remove(0),
-        _ => ScalarExpr::BoolAnd(exprs),
-    }
 }
 
 fn contains_placeholder(expr: &ScalarExpr, hole: &RowHole) -> bool {
@@ -675,7 +692,7 @@ fn slot_values(
     let kind = object.get("kind").and_then(Value::as_str);
     let value = |value: &Value| -> Option<HoleValue> {
         match (key, kind) {
-            ("range", _) if pointer.ends_with("/TimeRange") => Some(HoleValue::Range(
+            ("range", _) if pointer.ends_with("/TimeRange") => Some(HoleValue::WindowRange(
                 serde_json::from_value::<Duration>(value.clone()).ok()?,
             )),
             ("n", _) if pointer.ends_with("/Limit") => {

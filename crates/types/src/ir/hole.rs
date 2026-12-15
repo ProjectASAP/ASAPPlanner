@@ -16,9 +16,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The identity of one hole: `"{intent}.{variable}"` for a row hole
-/// (`"triage.Y"`), `"{written_query_id}.c{n}"` for the `n`-th distinct
-/// choice of a written query, in text order (`"q5.c0"`). Serialized as the
-/// bare string.
+/// (`"triage.Y"`), `"{written_query_id}.c0"` for the choice of a written
+/// query (`"q5.c0"`). Serialized as the bare string.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HoleId(pub String);
@@ -77,12 +76,6 @@ impl<T> Slot<T> {
 impl<T: PartialEq> PartialEq<T> for Slot<T> {
     fn eq(&self, other: &T) -> bool {
         self.value() == Some(other)
-    }
-}
-
-impl<T> From<T> for Slot<T> {
-    fn from(value: T) -> Self {
-        Slot::Value(value)
     }
 }
 

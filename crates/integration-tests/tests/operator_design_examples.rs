@@ -80,7 +80,7 @@ async fn sql_sum_projection_before_and_after_summary_rewrite() {
                     input: SummaryUpdate::column(ColumnRef::Named(
                         child.schema.fields[*column].name.clone(),
                     )),
-                    reduction: reduction.clone().expect_value().clone(),
+                    reduction: reduction.expect_value().clone(),
                     filter: None,
                 }))
                 .unwrap(),

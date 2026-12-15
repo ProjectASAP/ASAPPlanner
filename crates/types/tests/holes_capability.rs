@@ -1,4 +1,4 @@
-//! Holes step 2, the capability map (tests T40 to T44): what each summary
+//! The capability map (tests T40 to T44 and T46): what each summary
 //! type's readouts serve, whether it lists its keys (R7) and adds over
 //! disjoint subsets (R3), the new sketch statistics, and the table of legal
 //! and illegal (state, hole) pairs (the capability check). Every
@@ -72,7 +72,7 @@ fn each_capability_row_says_what_its_readouts_serve_and_whether_it_lists_keys() 
     let frequency_top_k = |error| {
         vec![
             r(S::ItemFrequency, error, &[KeyValue], true),
-            r(S::TopK, A, &[ResultSize], false),
+            r(S::TopK, A, &[RowCount], false),
         ]
     };
     let univmon = vec![
@@ -179,7 +179,7 @@ fn each_capability_row_says_what_its_readouts_serve_and_whether_it_lists_keys() 
                 r(S::Rank, A, &[Threshold], true),
                 r(S::GSum, A, &[FrequencyMomentFunction], false),
                 r(S::FrequencyEntropy, A, &[], false),
-                r(S::TopK, A, &[ResultSize], false),
+                r(S::TopK, A, &[RowCount], false),
             ],
         ),
         (
@@ -364,7 +364,7 @@ type LegalityRow = (
 fn a_state_serves_only_the_holes_its_row_absorbs() {
     use SketchAlgorithm as Alg;
     let y = || hole("triage.Y", KeyValue, &["host"]);
-    let k = || hole("triage.k", ResultSize, &[]);
+    let k = || hole("triage.k", RowCount, &[]);
     let t = || hole("thr.T", Threshold, &["bytes"]);
     let count_hashmap = exact(ExactKind::Count);
     // (case, state, holes, served, lists its keys after the holes)
@@ -609,6 +609,23 @@ fn a_state_serves_only_the_holes_its_row_absorbs() {
             &["triage.Y", "q.c0"],
             None,
         ),
+        // R4 needs a state that merges groups: a counter merges only
+        // consecutive windows of one series.
+        (
+            "a counter per instance does not merge instances",
+            state(exact(ExactKind::Counter), &["instance"], &[], None),
+            vec![hole("x.I", KeyValue, &["instance"])],
+            &[],
+            None,
+        ),
+        // R6: a state that merges groups rolls up to any key subset.
+        (
+            "a group-key hole: HLL per (region, service) rolled up",
+            state(sketch(Alg::HLL), &["region", "service"], &["user"], None),
+            vec![hole("g.c0", GroupKeySubset, &["region", "service"])],
+            &["g.c0"],
+            None,
+        ),
     ];
     for (case, state, holes, served, lists) in rows {
         assert_eq!(absorbed_holes(&state, &holes, None), ids(served), "{case}");
@@ -637,7 +654,7 @@ fn a_global_heap_cannot_list_the_keys_of_a_hole_subset() {
     );
     let holes = [
         hole("triage.Y", KeyValue, &["host"]),
-        hole("triage.k", ResultSize, &[]),
+        hole("triage.k", RowCount, &[]),
     ];
     assert!(!absorbed_holes(&state, &holes, None).contains(&HoleId::new("triage.k")));
     assert!(!lists_keys_after(&state, &holes));

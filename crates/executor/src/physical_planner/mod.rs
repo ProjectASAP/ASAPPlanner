@@ -549,7 +549,7 @@ fn compile_internal(
                         })?;
                         Operator::window(
                             input.clone(),
-                            measure.clone().expect_value().clone(),
+                            measure.expect_value().clone(),
                             coordinate,
                             value,
                             groups,

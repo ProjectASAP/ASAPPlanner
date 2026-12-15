@@ -27,6 +27,7 @@
     clippy::match_wildcard_for_single_variants
 )]
 
+use crate::ir::operator::non_asap::measure_values;
 use crate::ir::Slot;
 use std::collections::BTreeMap;
 
@@ -288,13 +289,8 @@ fn non_asap_columns(
             child,
             ..
         } => {
-            let (Slot::Value(reduction), Some(measures)) = (
-                reduction,
-                measures
-                    .iter()
-                    .map(|measure| measure.value().cloned())
-                    .collect::<Option<Vec<AggIntent>>>(),
-            ) else {
+            let (Slot::Value(reduction), Ok(measures)) = (reduction, measure_values(measures))
+            else {
                 return all_computed(output.fields.len());
             };
             if let [AggIntent::TopK { k, .. }] = measures.as_slice() {

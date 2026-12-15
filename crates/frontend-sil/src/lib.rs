@@ -180,8 +180,9 @@ pub enum SilError {
     /// A hole outside `IN $x` or a comparison operand.
     #[error("query {query_id}: ${variable} is not in a constant position (IN list or comparison)")]
     HoleInNonConstantPosition { query_id: String, variable: String },
-    /// A `PARAM` declaration: holes come only from query outputs.
-    #[error("client parameters are not supported (PARAM ${variable}); holes come only from query outputs")]
+    /// A `PARAM` declaration: a hole is bound by a query's output, or by
+    /// the asker when no query binds it.
+    #[error("client parameters are not supported (PARAM ${variable}); a hole is bound by a query's output or by the asker")]
     ClientParameterNotSupported { variable: String },
     /// A binder named `$now`.
     #[error("query {query_id} binds the built-in ${variable}")]

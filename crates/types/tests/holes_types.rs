@@ -1,4 +1,4 @@
-//! Holes step 2, types and workload (tests T1, T2, T6 to T10 of the step 2
+//! Holes in types and the workload (tests T1, T2, T6 to T10 of the holes
 //! test plan): the serialized form of `Slot`, and the holes a
 //! workload declares. Expected values are written from the design and the
 //! test plan, not computed by the code under test.
@@ -144,7 +144,7 @@ fn window_choice(alternatives: &[(u64, f64)]) -> Hole {
             alternatives: alternatives
                 .iter()
                 .map(|&(secs, probability)| WeightedValue {
-                    value: HoleValue::Range(Duration::from_secs(secs)),
+                    value: HoleValue::WindowRange(Duration::from_secs(secs)),
                     probability,
                 })
                 .collect(),
@@ -167,7 +167,7 @@ fn an_entry_without_holes_reads_and_writes_as_before() {
 
     let with = entry_with(READER, &[y(3)]);
     let read: RepeatingEntry =
-        serde_json::from_value(with.clone()).expect("holes step 2: RepeatingEntry carries `holes`");
+        serde_json::from_value(with.clone()).expect("RepeatingEntry carries `holes`");
     assert_eq!(serde_json::to_value(&read).unwrap(), with);
     let planning = workload(vec![entry_json(BINDER), with]).unwrap();
     let entries: Vec<_> = planning.query_workload.entries().collect();
@@ -192,7 +192,7 @@ fn an_upstream_must_precede_its_reader() {
             output_positions: vec![1],
         };
         let planning = workload(vec![entry_with(READER, &[hole]), entry_json(BINDER)])
-            .expect("holes step 2: entries carry `holes`");
+            .expect("entries carry `holes`");
         assert!(
             matches!(
                 planning.validate(),
@@ -219,7 +219,7 @@ fn two_declarations_of_one_hole_must_be_equal() {
         entry_with(READER, &[y(3)]),
         entry_with(READER, &[y(10)]),
     ])
-    .expect("holes step 2: entries carry `holes`");
+    .expect("entries carry `holes`");
     assert!(
         matches!(
             planning.validate(),
@@ -239,7 +239,7 @@ fn two_declarations_of_one_hole_must_be_equal() {
 
 fn invalid_domain(hole: Hole) -> bool {
     let planning = workload(vec![entry_json(BINDER), entry_with(READER, &[hole])])
-        .expect("holes step 2: entries carry `holes`");
+        .expect("entries carry `holes`");
     matches!(
         planning.validate(),
         Err(WorkloadError::InvalidHoleDomain { .. })

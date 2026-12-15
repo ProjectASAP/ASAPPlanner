@@ -130,7 +130,8 @@ pub enum BindingTime {
     Ingestion,
     /// Each round, from an upstream query's result (`host IN $Y`).
     Round,
-    /// Each ask, from the asker (a weighted choice).
+    /// Each ask, from the asker (a weighted choice, or a variable no query
+    /// binds).
     Ask,
 }
 
@@ -327,7 +328,7 @@ fn fits(hole_use: HoleUse<'_>, domain: &HoleDomain) -> bool {
         (slot, HoleDomain::Choice { alternatives }) => alternatives.iter().all(|alternative| {
             matches!(
                 (slot, &alternative.value),
-                (HoleUse::Range, HoleValue::Range(_))
+                (HoleUse::WindowRange, HoleValue::WindowRange(_))
                     | (HoleUse::Reduction, HoleValue::Reduction(_))
                     | (HoleUse::Measure, HoleValue::Measure(_))
                     | (HoleUse::QuantileLevel, HoleValue::QuantileLevel(_))

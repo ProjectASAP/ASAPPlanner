@@ -74,7 +74,7 @@ pub enum HoleShape {
     FrequencyMomentFunction,
     /// A result size `k` (`LIMIT $k`, `topk($k, ..)`), up to a heap's
     /// capacity.
-    ResultSize,
+    RowCount,
     /// An existence hole: `$x` in a set.
     Membership,
     /// A group-key hole: group by any subset of the full key.
@@ -141,16 +141,19 @@ pub struct HoleRead {
 /// domains (rules R2 to R5), so that the cut keeps nothing that depends on
 /// them: the capability check. A hole is absorbed when
 /// - a row hole (`KeyValue`, `Subpopulation`) is on partition columns of
-///   `state` (R4: the readout selects the bound partitions, merging them
-///   when the state merges groups; a Hydra reads them as a subpopulation),
+///   `state` and the state merges groups (R4: the readout selects the bound
+///   partitions and merges them; a Hydra reads them as a subpopulation),
 ///   or on item columns read by an additive readout of its shape (R3:
-///   `ItemFrequency` per bound item, summed);
+///   `ItemFrequency` per bound item, summed), or any row hole a sample
+///   serves;
 /// - a threshold is on `state`'s value column and a readout serves it
 ///   (`Rank`: total − rank(T));
+/// - a group-key hole is on partition columns of a state that merges
+///   groups, or on item columns of a key-subset readout (R6);
 /// - an operator hole's shape is served by a readout (R2: `q`, `k`, a
-///   frequency-moment function, a key subset, membership), and a `k` only
-///   when no row hole selects by an item column (the heap holds the top
-///   keys of the whole state, not of a subset);
+///   frequency-moment function, membership), and a `k` only when no row
+///   hole selects by an item column (the heap holds the top keys of the
+///   whole state, not of a subset);
 /// - a window range falls on a state that merges in time (R5).
 ///
 /// With `accuracy_metric` set, the absorbing readout must bound that metric
@@ -167,14 +170,17 @@ pub fn absorbed_holes(
     accuracy_metric: Option<&AccuracyMetric>,
 ) -> BTreeSet<HoleId> {
     let readouts = SummaryTypeCapability::readout_capabilities(&state.summary_type);
-    let serves = |shape: HoleShape| {
-        readouts.iter().any(|readout| {
+    let absorbing = |shape: HoleShape| {
+        readouts.iter().filter(move |readout| {
             readout.readout_parameters.contains(&shape)
                 && accuracy_metric.is_none_or(|metric| {
                     readout_bounds_metric(&state.summary_type, readout, metric)
                 })
         })
     };
+    let serves = |shape: HoleShape| absorbing(shape).next().is_some();
+    let serves_additively =
+        |shape: HoleShape| absorbing(shape).any(|readout| readout.adds_over_disjoint_subsets);
     let within = |columns: &[String], set: &dyn Fn(&String) -> bool| {
         !columns.is_empty() && columns.iter().all(set)
     };
@@ -185,6 +191,7 @@ pub fn absorbed_holes(
         .iter()
         .any(|hole| hole.shape.selects_rows() && on_items(hole));
     let hydra = SummaryTypeCapability::shares_one_state_across_groups(&state.summary_type);
+    let merges_groups = SummaryTypeCapability::merges_groups(&state.summary_type);
     let merge = SummaryTypeCapability::of(&state.summary_type).merge_inputs;
     holes
         .iter()
@@ -194,26 +201,27 @@ pub fn absorbed_holes(
                     && if hydra {
                         serves(HoleShape::Subpopulation)
                     } else {
-                        merge.is_some() && !readouts.is_empty()
+                        merges_groups && !readouts.is_empty()
                     })
-                    || (on_items(hole) && serves(HoleShape::KeyValue))
+                    || (on_items(hole) && serves_additively(HoleShape::KeyValue))
                     || serves(HoleShape::AnyRowPredicate)
             }
             HoleShape::Threshold => {
                 hole.columns.len() == 1
                     && state.value_column.as_ref() == hole.columns.first()
                     && serves(HoleShape::Threshold)
+                    || serves(HoleShape::AnyRowPredicate)
             }
-            HoleShape::ResultSize => !selects_items && serves(HoleShape::ResultSize),
+            HoleShape::RowCount => !selects_items && serves(HoleShape::RowCount),
             HoleShape::GroupKeySubset => {
-                serves(HoleShape::GroupKeySubset)
-                    && (on_items(hole)
-                        || on_partitions(hole)
-                            && SummaryTypeCapability::merges_groups(&state.summary_type))
+                (on_partitions(hole) && merges_groups)
+                    || (on_items(hole) && serves(HoleShape::GroupKeySubset))
+            }
+            HoleShape::Membership => {
+                serves(HoleShape::Membership) || serves(HoleShape::AnyRowPredicate)
             }
             HoleShape::QuantileLevel
             | HoleShape::FrequencyMomentFunction
-            | HoleShape::Membership
             | HoleShape::AnyRowPredicate => serves(hole.shape),
             HoleShape::WindowRange => merge.is_some() && !readouts.is_empty(),
         })
@@ -262,7 +270,7 @@ fn statistic_readout(kind: StatisticKind) -> (&'static [HoleShape], bool) {
         S::Rank => (&[Threshold], true),
         S::Distinct | S::FrequencyL2 | S::FrequencyEntropy | S::KeyDistinct => (&[], false),
         S::GSum => (&[FrequencyMomentFunction], false),
-        S::TopK => (&[ResultSize], false),
+        S::TopK => (&[RowCount], false),
         S::Membership => (&[Membership], false),
         S::PartialKeySum => (&[GroupKeySubset], true),
         S::Sample => (&[AnyRowPredicate], true),

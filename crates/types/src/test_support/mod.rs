@@ -5,7 +5,7 @@
 /// Forwards to this crate's private functions, plus fixtures the executor's
 /// tests build.
 pub mod forwarders;
-/// Building and reading IR with holes (parameters) in tests.
+/// Building and reading IR with holes in tests.
 pub mod holes;
 /// Memo builders the stage and accuracy crates' tests share.
 pub mod memo_builders;

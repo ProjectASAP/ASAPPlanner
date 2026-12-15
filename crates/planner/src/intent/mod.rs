@@ -389,8 +389,14 @@ pub async fn lower_intents(
                 let column_type = match binder {
                     Some(binder) => binder.column_type.clone(),
                     None => {
-                        asker_column_type(query, &hole.variable, &placeholder_texts, catalog)
-                            .await?
+                        asker_column_type(
+                            query,
+                            &hole.variable,
+                            &placeholder_texts,
+                            placeholder_count,
+                            catalog,
+                        )
+                        .await?
                     }
                 };
                 let first = *first_placeholder
@@ -737,16 +743,18 @@ async fn lightcone_entry(
 /// does), in `query`: the first of Utf8, Int64 and Float64 whose
 /// placeholder the query, lowered with `placeholder_texts` for its other
 /// variables, compares with an expression as it is, not cast to the
-/// placeholder's type. `host = $H` over a Utf8 `host` gives Utf8.
+/// placeholder's type. The probe is placeholder `unused`, which no other
+/// variable holds. `host = $H` over a Utf8 `host` gives Utf8.
 async fn asker_column_type(
     query: &IntentQuery,
     variable: &str,
     placeholder_texts: &BTreeMap<String, Vec<String>>,
+    unused: u64,
     catalog: &SqlCatalog,
 ) -> Result<FieldDataType, IntentError> {
     for data_type in [DataType::Utf8, DataType::Int64, DataType::Float64] {
         let column_type = FieldDataType::Plain(data_type);
-        let (texts, values) = placeholders(variable, Some(&column_type), 0, 1)?;
+        let (texts, values) = placeholders(variable, Some(&column_type), unused, 1)?;
         let mut texts_with = placeholder_texts.clone();
         texts_with.insert(variable.to_string(), texts);
         let Ok(root) = lower_sql(&query.sql_with_placeholders(&texts_with), catalog).await else {

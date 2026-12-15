@@ -185,8 +185,8 @@ fn rejects_holes_in_non_constant_positions() {
     }
 }
 
-/// No client parameters: a PARAM declaration is refused, and a hole no
-/// query binds is unbound.
+/// No client parameters: a PARAM declaration is refused, and a comparison
+/// with a variable no query binds is a hole the asker binds.
 #[test]
 fn rejects_a_client_parameter() {
     assert_eq!(

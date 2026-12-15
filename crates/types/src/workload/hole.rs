@@ -54,7 +54,7 @@ pub struct WeightedValue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HoleValue {
     /// `TimeRange.range`.
-    Range(Duration),
+    WindowRange(Duration),
     /// `Aggregate.reduction`.
     Reduction(Reduction),
     /// One of `Aggregate.measures`.
@@ -75,6 +75,7 @@ pub enum HoleSource {
         query_index: usize,
         output_positions: Vec<usize>,
     },
-    /// Each time the query is asked, by the asker (a SIL weighted choice).
+    /// Each time the query is asked, by the asker: a SIL weighted choice,
+    /// or a variable no query binds, compared with one value.
     Asker,
 }

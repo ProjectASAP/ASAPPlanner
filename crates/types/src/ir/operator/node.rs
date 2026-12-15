@@ -706,7 +706,7 @@ mod tests {
 /// declared domain must be of this kind (`MemoGroupError::HoleKindMismatch`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum HoleUse<'a> {
-    Range,
+    WindowRange,
     Reduction,
     Measure,
     QuantileLevel,
@@ -739,7 +739,7 @@ impl<C> Operator<C> {
         let mut uses = Vec::new();
         match op {
             HoleRelation { id, schema } => uses.push((id, HoleUse::Relation(schema))),
-            TimeRange { range, .. } => uses.extend(range.hole().map(|h| (h, HoleUse::Range))),
+            TimeRange { range, .. } => uses.extend(range.hole().map(|h| (h, HoleUse::WindowRange))),
             Limit { n, .. } => uses.extend(
                 n.iter()
                     .filter_map(Slot::hole)
@@ -798,7 +798,12 @@ impl OperatorNode {
             if !visited.insert(node as *const OperatorNode) {
                 continue;
             }
-            holes.extend(node.operator.own_holes());
+            holes.extend(
+                node.operator
+                    .hole_uses()
+                    .into_iter()
+                    .map(|(hole, _)| hole.clone()),
+            );
             pending.extend(
                 node.operator
                     .children()
