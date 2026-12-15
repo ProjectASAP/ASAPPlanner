@@ -19,11 +19,10 @@ good_lp = { version = "=1.15.3", default-features = false, features = ["highs"] 
 highs = "=2.4.0"
 
 [features]
-# `with_selection_milp_solved_whole`, for tests that check the block split
-# against the whole selection MILP.
+# `with_selection_milp_solved_whole` and
+# `last_selection_milp_blocks_over_one_column`, for tests that check the
+# block split against the whole selection MILP.
 test-support = []
 
 [dev-dependencies]
-# Reads the MPS files of the block-split check (`independent_blocks`).
-highs-sys = "=1.15.0"
 asap-types = { path = "../types", features = ["test-support"] }
