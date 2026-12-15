@@ -996,16 +996,20 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             )
         })
     };
-    // The share of the declared series its input keeps: each series has
-    // one value per label, so a label restricted to k of its N values
-    // keeps k/N of them.
-    let kept_series_share: f64 = input_kept_values
-        .iter()
-        .filter_map(|(&column, &values)| {
-            declared_distinct_values(Some(column))
-                .map(|declared| (values as f64 / declared.max(1) as f64).min(1.0))
-        })
-        .product();
+    // The share of the declared series that columns restricted to
+    // `kept_values_per_column` values keep: each series has one value per
+    // label, so a label restricted to k of its N values keeps k/N of them.
+    let declared_series_share = |kept_values_per_column: &BTreeMap<&str, u64>| -> f64 {
+        kept_values_per_column
+            .iter()
+            .filter_map(|(&column, &values)| {
+                declared_distinct_values(Some(column))
+                    .map(|declared| (values as f64 / declared.max(1) as f64).min(1.0))
+            })
+            .product()
+    };
+    // The share its input keeps.
+    let kept_series_share = declared_series_share(&input_kept_values);
     let kept_series = |series: u64| ((series as f64 * kept_series_share).round() as u64).max(1);
     // What the sources declare about a column's values: its distinct
     // values and, when every source declares the same one, its skew.
@@ -2466,18 +2470,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // per row read; none for any other node.
     let series_visited = match &node.payload {
         Payload::NonASAP(NonASAPOp::Scan { .. }) => {
-            let selected_share: f64 = match (ingestion, kept_by_predicate.as_ref()) {
-                (false, Some(kept)) => kept
-                    .kept_values_per_column
-                    .iter()
-                    .filter_map(|(&column, &values)| {
-                        declared_distinct_values(Some(column))
-                            .map(|declared| (values as f64 / declared.max(1) as f64).min(1.0))
-                    })
-                    .product(),
-                (false, None) => 1.0,
-                (true, _) => 0.0,
-            };
+            let selected_share = kept_by_predicate.as_ref().map_or(1.0, |kept| {
+                declared_series_share(&kept.kept_values_per_column)
+            });
             series.filter(|_| !ingestion).map_or(0, |series| {
                 ((series as f64 * selected_share).round() as u64)
                     .max(1)

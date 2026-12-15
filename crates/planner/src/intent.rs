@@ -792,7 +792,7 @@ pub async fn plan_intents(
                 .excluded_candidates
                 .extend(lowered.hole_exclusions.iter().cloned());
             let planned =
-                plan_query_at_a_time(&lowered, catalog, data, models, &capabilities).await?;
+                plan_query_at_a_time(&lowered, catalog, models, &capabilities).await?;
             (lowered, planned)
         }
         IntentPlanningMode::IntentOnDemandHoles => {
@@ -904,13 +904,16 @@ fn better(
 async fn plan_query_at_a_time(
     lowered: &LoweredIntents,
     catalog: &SqlCatalog,
-    data: &DataWorkload,
     models: PlanningModels<'_>,
     capabilities: &asap_types::deployment_capabilities::DeploymentCapabilities,
 ) -> Result<(InstallablePlan, SelectedPlanReport), IntentError> {
     let capabilities = executor_summaries_when_unrestricted(capabilities);
     // The lowered data: the caller's with the heaviest-value bindings.
-    let data = lowered.workload.data_workload.as_ref().unwrap_or(data);
+    let data = lowered
+        .workload
+        .data_workload
+        .as_ref()
+        .expect("lowering sets the data workload");
     let entries: Vec<RepeatingEntry> = lowered
         .workload
         .query_workload
