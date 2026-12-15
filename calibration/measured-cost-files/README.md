@@ -17,7 +17,7 @@ CPU ns of the data plane's threads:
 | `TimeRange` at query time | 0 | inside the scan's per-row time |
 | `Scan` at ingestion time | 150 ns per arriving row | chain upkeep of four chains, one and two label columns (85-305 ns per row with the update) |
 | chain update (exact; DDSketch 116), at ingestion and in a query-time chain | 55 ns per row | the same fit |
-| state emitted at a window close, persist included | 3,900 ns, exact and DDSketch (`ns_per_state_emitted`, the whole cost of emitting a state: it replaces the formula's emit term) | the same fit |
+| state emitted at a window close, persist included | 3,900 ns (charged as the formula's emit plus `ns_per_state_emitted`: 2,400 exact, 1,400 DDSketch) | the same fit |
 | `SummaryMergeWindows` (exact) | 780 ns per narrower state merged (about 3,900 per state it emits) | the same fit |
 | `SummaryMerge` at query time | 200 ns per exact state, 1,200 per DDSketch state, all-in | three merges of 92k-1M states (predicted/measured 0.75-1.25) |
 | `FinalizeExactAccumulator` | 300 ns per group | the same merges |

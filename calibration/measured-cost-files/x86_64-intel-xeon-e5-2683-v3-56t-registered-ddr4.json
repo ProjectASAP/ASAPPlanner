@@ -32,7 +32,7 @@
     "phase": "ingestion_time",
     "exact": "Count",
     "ns_per_unit": 55.0,
-    "ns_per_state_emitted": 3900.0,
+    "ns_per_state_emitted": 2400.0,
     "memory_bytes_per_state": 48.0
    },
    {
@@ -40,7 +40,7 @@
     "phase": "ingestion_time",
     "exact": "Max",
     "ns_per_unit": 55.0,
-    "ns_per_state_emitted": 3900.0,
+    "ns_per_state_emitted": 2400.0,
     "memory_bytes_per_state": 48.0
    },
    {
@@ -52,7 +52,7 @@
      }
     },
     "ns_per_unit": 116.0,
-    "ns_per_state_emitted": 3900.0
+    "ns_per_state_emitted": 1400.0
    },
    {
     "operator": "SummaryTumblingWindowChain",
