@@ -11,7 +11,8 @@ use std::collections::{HashMap, HashSet};
 use asap_types::ir::operator::arguments::{AtModifier, TimeShift};
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator};
 use asap_types::stages::{
-    CandidateForMemoGroup, CandidateForMemoGroupId, LogicalASAPMemoCandidates, MemoGroupId,
+    CandidateForMemoGroup, CandidateForMemoGroupId, LogicalASAPMemoCandidates, MemoGroup,
+    MemoGroupId,
 };
 
 /// The candidates of group `group` that Pass 2 kept.
@@ -69,15 +70,15 @@ pub(super) fn ingestion_time_offered_per_group(
 /// group (its stored result is read wherever it is final,
 /// `PhysicalASAPMemoCandidates::delivers_on`), unless
 /// the group is read under an absolute `@ T`
-/// ([`read_at_absolute_time_per_group`]).
+/// ([`read_at_absolute_time_per_group`]) or shifts a `Scan`'s raw rows
+/// ([`shifts_raw_rows`]).
 pub(super) fn across_evaluations_offered_per_group(
     logical: &LogicalASAPMemoCandidates,
     eliminated: &HashSet<CandidateForMemoGroupId>,
 ) -> Vec<bool> {
     let read_at_absolute_time = read_at_absolute_time_per_group(logical, eliminated);
-    logical
-        .memo
-        .groups()
+    let groups = logical.memo.groups();
+    groups
         .iter()
         .zip(&logical.evaluation_grid_of_group)
         .zip(read_at_absolute_time)
@@ -90,8 +91,29 @@ pub(super) fn across_evaluations_offered_per_group(
                 || evaluation_grid.is_some()
                 || !group.group_properties.depends_on_evaluation_time)
                 && !read_at_absolute_time
+                && !shifts_raw_rows(&group.expression, groups)
         })
         .collect()
+}
+
+/// Whether `expression` is a `TimeShift` without `@` over a `Scan`, as in
+/// `m offset 30s`: its rows are the `Scan`'s raw rows, shifted. A runtime
+/// keeps raw rows only as a `Scan`'s raw data, so kept across evaluations
+/// the shift is a view reading a `Scan` outside a raw-data window, which
+/// the runtime cannot refresh
+/// (`InstallableDagError::ViewReadsUnwindowedSource`). Keeping the `Scan`
+/// and shifting at query time, which is free, serves the same rows.
+fn shifts_raw_rows(expression: &Operator<MemoGroupId>, groups: &[MemoGroup]) -> bool {
+    match expression {
+        Operator::NonASAP(NonASAPOp::TimeShift {
+            shift: TimeShift { at: None, .. },
+            child,
+        }) => matches!(
+            groups[child.0 as usize].expression,
+            Operator::NonASAP(NonASAPOp::Scan { .. })
+        ),
+        _ => false,
+    }
 }
 
 /// Per group, by `MemoGroupId`: whether it is read under an absolute

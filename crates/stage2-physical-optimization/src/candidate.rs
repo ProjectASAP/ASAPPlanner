@@ -51,7 +51,7 @@ pub(super) struct OfferedPhysicalProperties {
 ///   known bound ([`ingestion_row_order`] is not `Unordered`);
 /// - `AcrossEvaluations` only when `across_evaluations_offered_for_group`
 ///   (a chain, a group on a known grid or a time-independent group, not
-///   read under an absolute `@ T`);
+///   read under an absolute `@ T` and not a shift of raw rows);
 /// - (IngestionTime, None) not for a summary build (`SummaryAgg`, a chain,
 ///   `MaintainPopulation`): fed at ingestion time, it keeps its state
 ///   between batches, so it is materialized;

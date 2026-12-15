@@ -624,7 +624,9 @@ fn a_time_independent_group_without_a_grid_is_materialized_across_evaluations() 
 /// no window, so it is not materialized across evaluations: a runtime
 /// keeps raw rows only as the scan's raw data, and a view reading a scan
 /// outside a window cannot be refreshed
-/// (`InstallableDagError::ViewReadsUnwindowedSource`). The scan still is.
+/// (`InstallableDagError::ViewReadsUnwindowedSource`). The scan still is,
+/// at ingestion time only as kept raw data: no ingestion-time candidate
+/// reads its rows.
 #[test]
 fn a_shift_of_raw_rows_is_not_materialized_across_evaluations() {
     let mut memo = memo();
@@ -654,6 +656,6 @@ fn a_shift_of_raw_rows_is_not_materialized_across_evaluations() {
     ));
     assert_eq!(
         offered(&physical, scan),
-        physical_properties_list(&[QT_NONE, QT_ONE, QT_ACROSS, IT_NONE, IT_ACROSS])
+        physical_properties_list(&[QT_NONE, QT_ONE, QT_ACROSS, IT_ACROSS])
     );
 }
