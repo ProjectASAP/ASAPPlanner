@@ -1411,3 +1411,44 @@ async fn planning_a_hole_is_refused_cleanly() {
         assert!(result.is_err(), "a hole was planned");
     }
 }
+
+/// T45 (the asker case, design "Holes bound by the asker"). A row hole no
+/// query of the intent binds is bound by the asker at each ask: `host =
+/// $H` with `$H` unbound is a semi-join with a one-row relation of
+/// `[host Utf8]`, `max_rows` 1, `expected_rows` 1, bound by `Asker`, and
+/// the root's binding time is `Ask`, not `Round`. SIL refuses an unbound
+/// variable today (`SilError::UnboundVariable`).
+#[tokio::test]
+async fn an_unbound_variable_is_a_row_hole_the_asker_binds() {
+    let p = parameterized(
+        "a",
+        "q2 EVERY 10s: SELECT count(*) AS n FROM auth WHERE host = $H REQUIRE EXACT;",
+    )
+    .await;
+    let q2 = query(&p, "q2");
+    let joins = joins_over(&q2.root, "a.H");
+    assert_eq!(joins.len(), 1);
+    let (kind, pred, left, _) = join_parts(&joins[0]);
+    assert_eq!(kind, JoinKind::Semi);
+    assert!(
+        is_comparison(pred, HOST, CompareOpKind::Eq, left.schema.fields.len()),
+        "{pred:?}"
+    );
+    assert_eq!(
+        q2.holes,
+        vec![Hole {
+            id: id("a.H"),
+            domain: HoleDomain::Relation {
+                schema: host_schema(),
+                max_rows: 1,
+                expected_rows: Some(1),
+            },
+            bound_by: HoleSource::Asker,
+        }]
+    );
+    let memo = memo(&p);
+    assert_eq!(
+        root_group(&memo, 0).group_properties.binding_time,
+        BindingTime::Ask
+    );
+}
