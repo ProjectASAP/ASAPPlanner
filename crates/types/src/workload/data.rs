@@ -482,6 +482,15 @@ impl DataWorkload {
                     });
                 }
             }
+            for (label, &exponent) in &facts.zipf_exponent_per_label {
+                if !(exponent.is_finite() && exponent >= 0.0) {
+                    return Err(WorkloadError::InvalidZipfExponent {
+                        source_name: source_name.clone(),
+                        label: label.clone(),
+                        exponent,
+                    });
+                }
+            }
             if facts.max_distinct_per_evaluation == Some(0) {
                 return Err(WorkloadError::ZeroMaxDistinct);
             }
