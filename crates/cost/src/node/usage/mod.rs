@@ -686,6 +686,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     let mut raw_scan = None;
     // A query-time scan's raw rows retained.
     let mut raw_retained_rows = None;
+    // The raw rows a query-time scan's window holds, before its predicates
+    // select any.
+    let mut raw_rows_in_window: Option<u64> = None;
     // What each summary state it outputs folds, when it builds or merges
     // states (else passed on below).
     let mut built_state_input_rows: Option<StateInputRows> = None;
@@ -1373,6 +1376,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 // predicates name before reading their rows, so it reads
                 // only the rows they keep.
                 let selected_rows = kept_share::rows_kept(rows.max(1), share_kept);
+                if !ingestion {
+                    raw_rows_in_window = Some(rows);
+                }
                 let out = edge(match ingestion {
                     true => rows.max(1),
                     false => selected_rows,
@@ -2756,9 +2762,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     }
     if let Payload::NonASAP(NonASAPOp::Scan { source, .. }) = &node.payload {
         if !ingestion {
-            let retained = match retained_raw_bytes(raw_retained_rows) {
-                Some(bytes) => bytes,
-                None => out.bytes as f64,
+            // Without a retention, the rows its window holds: the store
+            // keeps them whatever its predicates select.
+            let retained = match (retained_raw_bytes(raw_retained_rows), raw_rows_in_window) {
+                (Some(bytes), _) => bytes,
+                (None, Some(rows)) => rows as f64 * width as f64,
+                (None, None) => out.bytes as f64,
             };
             // At the deployment's measured bytes per raw row, when given.
             let retained = match data_plane_execution.raw_data_bytes_per_row {
