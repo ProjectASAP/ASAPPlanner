@@ -59,27 +59,12 @@ async fn view_refreshes_compile_only_the_nodes_below_them() {
     );
 }
 
-/// The plan of the `sum_over_time(latency[1h])` panel as Stage 3 builds
-/// it: a chain of 10-minute windows of exact sums per `job` over
-/// `latency`, built at ingestion and retained for `chain_retention_ms`,
-/// read through `TimeRange(1h)` by a merge and its finalization at query
-/// time; and the chain's node id. With `shift_view` `(offset_ms,
-/// retention_ms)`, the `TimeRange` reads the chain through a `TimeShift`
-/// by `offset_ms`, materialized at ingestion and retained for
-/// `retention_ms`.
-fn chain_plan(
-    chain_retention_ms: Option<u64>,
-    shift_view: Option<(i64, u64)>,
-) -> (PhysicalASAPDAG, PhysicalASAPNodeId) {
-    use asap_types::ir::operator::{Reduction, Source};
-    use asap_types::ir::scalar::ColumnRef;
-    use asap_types::ir::schema::{DataType, Field, FieldDataType, Schema};
-    use asap_types::ir::{ASAPOp, NonASAPOp, Operator, OperatorNode, QueryRoot, TimeRangeKind};
-    use asap_types::plan::physical_asap_dag::ViewCoverage;
-    use asap_types::stages::{Lifetime, StorageMedium};
-    use asap_types::summary_type::{ExactKind, ExactParams, SummaryUpdate};
-    let node = |operator| OperatorNode::new_shared(operator).unwrap();
-    let scan = node(Operator::NonASAP(NonASAPOp::Scan {
+/// A `Scan` of `latency(job, ts, value)`.
+fn latency_scan() -> Rc<asap_types::ir::OperatorNode> {
+    use asap_types::ir::operator::Source;
+    use asap_types::ir::schema::{DataType, Field, Schema};
+    use asap_types::ir::{NonASAPOp, Operator, OperatorNode};
+    OperatorNode::new_shared(Operator::NonASAP(NonASAPOp::Scan {
         source: Source::TimeSeries {
             metric: "latency".into(),
         },
@@ -93,7 +78,31 @@ fn chain_plan(
             1,
             vec![],
         ),
-    }));
+    }))
+    .unwrap()
+}
+
+/// The plan of the `sum_over_time(latency[1h])` panel as Stage 3 builds
+/// it: a chain of 10-minute windows of exact sums per `job` over
+/// `latency`, built at ingestion and retained for `chain_retention_ms`,
+/// read through `TimeRange(1h)` by a merge and its finalization at query
+/// time; and the chain's node id. With `shift_view` `(offset_ms,
+/// retention_ms)`, the `TimeRange` reads the chain through a `TimeShift`
+/// by `offset_ms`, materialized at ingestion and retained for
+/// `retention_ms`.
+fn chain_plan(
+    chain_retention_ms: Option<u64>,
+    shift_view: Option<(i64, u64)>,
+) -> (PhysicalASAPDAG, PhysicalASAPNodeId) {
+    use asap_types::ir::operator::Reduction;
+    use asap_types::ir::scalar::ColumnRef;
+    use asap_types::ir::schema::FieldDataType;
+    use asap_types::ir::{ASAPOp, NonASAPOp, Operator, OperatorNode, QueryRoot, TimeRangeKind};
+    use asap_types::plan::physical_asap_dag::ViewCoverage;
+    use asap_types::stages::{Lifetime, StorageMedium};
+    use asap_types::summary_type::{ExactKind, ExactParams, SummaryUpdate};
+    let node = |operator| OperatorNode::new_shared(operator).unwrap();
+    let scan = latency_scan();
     let chain = node(Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
         child: scan,
         summary_type: FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum),
@@ -502,29 +511,15 @@ async fn a_shifted_instant_selector_without_raw_data_is_refused_by_the_capabilit
 /// data is kept.
 #[test]
 fn a_whole_stream_summary_is_installed_as_one_view_without_a_window() {
-    use asap_types::ir::operator::{Reduction, Source};
+    use asap_types::ir::operator::Reduction;
     use asap_types::ir::scalar::ColumnRef;
-    use asap_types::ir::schema::{DataType, Field, FieldDataType, Schema};
-    use asap_types::ir::{ASAPOp, NonASAPOp, Operator, OperatorNode, QueryRoot};
+    use asap_types::ir::schema::FieldDataType;
+    use asap_types::ir::{ASAPOp, Operator, OperatorNode, QueryRoot};
     use asap_types::plan::physical_asap_dag::ViewCoverage;
     use asap_types::stages::{Lifetime, StorageMedium};
     use asap_types::summary_type::{ExactKind, ExactParams, SummaryUpdate};
     let node = |operator| OperatorNode::new_shared(operator).unwrap();
-    let scan = node(Operator::NonASAP(NonASAPOp::Scan {
-        source: Source::TimeSeries {
-            metric: "latency".into(),
-        },
-        predicates: vec![],
-        schema: Schema::with_time_index(
-            vec![
-                Field::plain("job", DataType::Utf8, false),
-                Field::plain("ts", DataType::Timestamp, false),
-                Field::plain("value", DataType::Float64, false),
-            ],
-            1,
-            vec![],
-        ),
-    }));
+    let scan = latency_scan();
     let sum = node(Operator::ASAP(ASAPOp::SummaryAgg {
         child: scan,
         summary_type: FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum),
