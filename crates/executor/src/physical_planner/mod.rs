@@ -208,9 +208,10 @@ fn compile_internal(
         if let Some(view) = views_by_node.get(&id) {
             // A chain's rows are read through the `TimeRange`s above it,
             // which select its windows; any other view's state is read for
-            // the window of data it summarizes. Either is exact, so bounded.
+            // the window of data it summarizes, or whole when it summarizes
+            // every row.
             let read_window = match node.payload.chain_tumbling_window_width_ms() {
-                Some(_) => window_read_above(id, &graph),
+                Some(_) => window_read_above(id, &graph).map(Some),
                 None => window_below(id, &graph),
             }
             .ok_or_else(|| invalid(format!("materialized view {id} is read unbounded")))?;

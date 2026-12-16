@@ -7,12 +7,64 @@
 use super::views::ViewIndex;
 use super::{InstallableDagError, RawDataRetention};
 use crate::ir::operator::arguments::Source;
+use crate::ir::operator::asap::ASAPOp;
 use crate::ir::operator::node::Operator;
 use crate::ir::operator::non_asap::NonASAPOp;
 use crate::ir::properties::execution_data_state::ExecutionTiming;
 use crate::ir::schema::Schema;
 use crate::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPDAGNode, PhysicalASAPNodeId};
 use crate::stages::Lifetime;
+
+/// How a node's rows depend on raw data read outside a window: with no
+/// `TimeRange` or chain between the node and a `Scan` (and, in an
+/// installed DAG, no materialized view, whose readers read its stored
+/// state). One rule, [`Self::can_keep_across_evaluations`], says what a
+/// runtime can keep across evaluations: Stage 2 offers `AcrossEvaluations`
+/// by it, and installation refuses a view it rejects
+/// ([`InstallableDagError::ViewReadsUnwindowedSource`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RawDataOutsideWindow {
+    /// It reads no raw data outside a window.
+    NotRead,
+    /// Its rows are raw rows: a `Scan`'s, or those a `TimeShift`,
+    /// `Filter` or `Project` passes on from one (`m offset 30s`).
+    RawRows,
+    /// Its rows are computed from raw rows read outside a window, e.g.
+    /// `count(*)` over every row of a table.
+    ComputedFromRawRows,
+}
+
+impl RawDataOutsideWindow {
+    /// What `operator`'s rows are, given `inputs`, the most of its
+    /// inputs' (`NotRead` for no input).
+    pub fn of<C>(operator: &Operator<C>, inputs: Self) -> Self {
+        match operator {
+            Operator::NonASAP(NonASAPOp::Scan { .. }) => Self::RawRows,
+            _ if operator.covered_window_ms().is_some() || inputs == Self::NotRead => Self::NotRead,
+            Operator::NonASAP(
+                NonASAPOp::TimeShift { .. } | NonASAPOp::Filter { .. } | NonASAPOp::Project { .. },
+            ) => inputs,
+            _ => Self::ComputedFromRawRows,
+        }
+    }
+
+    /// Whether a runtime can keep `operator`'s output across evaluations,
+    /// given `inputs`, the most of its inputs': a `Scan`, as its source's
+    /// raw data; a summary state built from raw rows (`SummaryAgg`,
+    /// `MaintainPopulation`), each ingested batch merged into it, as a view
+    /// without a window; any other node only when it reads no raw data
+    /// outside a window. E.g. the `TimeShift` of `m offset 30s` is not:
+    /// keeping the `Scan` and shifting at query time serves the same rows.
+    pub fn can_keep_across_evaluations<C>(operator: &Operator<C>, inputs: Self) -> bool {
+        match operator {
+            Operator::NonASAP(NonASAPOp::Scan { .. }) => true,
+            Operator::ASAP(ASAPOp::SummaryAgg { .. } | ASAPOp::MaintainPopulation { .. }) => {
+                inputs != Self::ComputedFromRawRows
+            }
+            _ => Self::of(operator, inputs) == Self::NotRead,
+        }
+    }
+}
 
 impl PhysicalASAPDAG {
     /// For each raw-data source some raw-data `Scan` (at query time, or

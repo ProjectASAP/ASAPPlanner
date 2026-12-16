@@ -10,9 +10,9 @@ use std::collections::{HashMap, HashSet};
 
 use asap_types::ir::operator::arguments::{AtModifier, TimeShift};
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator};
+use asap_types::plan::materialized_view::RawDataOutsideWindow;
 use asap_types::stages::{
-    CandidateForMemoGroup, CandidateForMemoGroupId, LogicalASAPMemoCandidates, MemoGroup,
-    MemoGroupId,
+    CandidateForMemoGroup, CandidateForMemoGroupId, LogicalASAPMemoCandidates, Memo, MemoGroupId,
 };
 
 /// The candidates of group `group` that Pass 2 kept.
@@ -70,15 +70,15 @@ pub(super) fn ingestion_time_offered_per_group(
 /// group (its stored result is read wherever it is final,
 /// `PhysicalASAPMemoCandidates::delivers_on`), unless
 /// the group is read under an absolute `@ T`
-/// ([`read_at_absolute_time_per_group`]) or shifts a `Scan`'s raw rows
-/// ([`shifts_raw_rows`]).
+/// ([`read_at_absolute_time_per_group`]).
 pub(super) fn across_evaluations_offered_per_group(
     logical: &LogicalASAPMemoCandidates,
     eliminated: &HashSet<CandidateForMemoGroupId>,
 ) -> Vec<bool> {
     let read_at_absolute_time = read_at_absolute_time_per_group(logical, eliminated);
-    let groups = logical.memo.groups();
-    groups
+    logical
+        .memo
+        .groups()
         .iter()
         .zip(&logical.evaluation_grid_of_group)
         .zip(read_at_absolute_time)
@@ -91,29 +91,51 @@ pub(super) fn across_evaluations_offered_per_group(
                 || evaluation_grid.is_some()
                 || !group.group_properties.depends_on_evaluation_time)
                 && !read_at_absolute_time
-                && !shifts_raw_rows(&group.expression, groups)
         })
         .collect()
 }
 
-/// Whether `expression` is a `TimeShift` without `@` over a `Scan`, as in
-/// `m offset 30s`: its rows are the `Scan`'s raw rows, shifted. A runtime
-/// keeps raw rows only as a `Scan`'s raw data, so kept across evaluations
-/// the shift is a view reading a `Scan` outside a raw-data window, which
-/// the runtime cannot refresh
-/// (`InstallableDagError::ViewReadsUnwindowedSource`). Keeping the `Scan`
-/// and shifting at query time, which is free, serves the same rows.
-fn shifts_raw_rows(expression: &Operator<MemoGroupId>, groups: &[MemoGroup]) -> bool {
-    match expression {
-        Operator::NonASAP(NonASAPOp::TimeShift {
-            shift: TimeShift { at: None, .. },
-            child,
-        }) => matches!(
-            groups[child.0 as usize].expression,
-            Operator::NonASAP(NonASAPOp::Scan { .. })
-        ),
-        _ => false,
+/// Per group, by `MemoGroupId`: the raw data its rows depend on outside a
+/// window ([`RawDataOutsideWindow::of`] over its expression), each group
+/// after its inputs. A candidate is offered `AcrossEvaluations` only when
+/// a runtime can keep it ([`can_keep_across_evaluations`]).
+pub(super) fn raw_data_outside_window_per_group(memo: &Memo) -> Vec<RawDataOutsideWindow> {
+    let groups = memo.groups();
+    let order = memo
+        .topological_order()
+        .unwrap_or_else(|| (0..groups.len() as u32).map(MemoGroupId).collect());
+    let mut read = vec![RawDataOutsideWindow::NotRead; groups.len()];
+    for group in order {
+        let expression = &groups[group.0 as usize].expression;
+        read[group.0 as usize] =
+            RawDataOutsideWindow::of(expression, inputs_read(expression, &read));
     }
+    read
+}
+
+/// Whether a runtime can keep `operator`, a candidate over input groups
+/// whose raw data is `read` ([`raw_data_outside_window_per_group`]), across
+/// evaluations ([`RawDataOutsideWindow::can_keep_across_evaluations`]):
+/// not, e.g., the `TimeShift` of `m offset 30s`, or `count(*)` over every
+/// row of a table.
+pub(super) fn can_keep_across_evaluations(
+    operator: &Operator<MemoGroupId>,
+    read: &[RawDataOutsideWindow],
+) -> bool {
+    RawDataOutsideWindow::can_keep_across_evaluations(operator, inputs_read(operator, read))
+}
+
+/// The most raw data outside a window `operator`'s input groups read.
+fn inputs_read(
+    operator: &Operator<MemoGroupId>,
+    read: &[RawDataOutsideWindow],
+) -> RawDataOutsideWindow {
+    operator
+        .children()
+        .into_iter()
+        .map(|input| read[input.0 as usize])
+        .max()
+        .unwrap_or(RawDataOutsideWindow::NotRead)
 }
 
 /// Per group, by `MemoGroupId`: whether it is read under an absolute

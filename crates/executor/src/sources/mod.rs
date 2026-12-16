@@ -54,8 +54,9 @@ enum ScanInput {
     /// the store's.
     MaterializedView {
         view: MaterializedView,
-        /// The rows a read selects, back from the evaluation time.
-        read_window: TimeWindow,
+        /// The rows a read selects, back from the evaluation time; `None`
+        /// for a state over every row, read up to the evaluation time.
+        read_window: Option<TimeWindow>,
         /// A chain read only as a level of `TimeRangeCover`s: a query run
         /// reads only the union of the windows they take from it.
         cover_reads: Option<Vec<CoverLevel>>,
@@ -100,7 +101,7 @@ impl Scan {
         store: Arc<dyn DataStore>,
         view: MaterializedView,
         output: SchemaRef,
-        read_window: TimeWindow,
+        read_window: Option<TimeWindow>,
         cover_reads: Option<Vec<CoverLevel>>,
     ) -> Self {
         Self {
@@ -186,20 +187,24 @@ impl Scan {
     fn start_materialized_view<'a>(
         &'a self,
         view: &'a MaterializedView,
-        read_window: TimeWindow,
+        read_window: Option<TimeWindow>,
         cover_reads: Option<&[CoverLevel]>,
         context: RunContext,
     ) -> Result<OutputStream<'a, Batch>, Error> {
         // A query run reads the window back from its evaluation time; an
         // ingestion run reads the window ending at its end, whatever the
-        // offset.
+        // offset. A state over every row is read up to that time.
+        let ends_before_evaluation_ms =
+            read_window.map_or(0, |window| window.ends_before_evaluation_ms);
         let at_ms = match context.scope {
             Scope::Query { evaluation_time_ms } => evaluation_time_ms,
-            Scope::Ingestion { window_end_ms, .. } => window_end_ms.saturating_add(
-                i64::try_from(read_window.ends_before_evaluation_ms).unwrap_or(i64::MAX),
-            ),
+            Scope::Ingestion { window_end_ms, .. } => window_end_ms
+                .saturating_add(i64::try_from(ends_before_evaluation_ms).unwrap_or(i64::MAX)),
         };
-        let time_range_ms = read_window.bounds_ms(at_ms);
+        let time_range_ms = match read_window {
+            Some(window) => window.bounds_ms(at_ms),
+            None => (i64::MIN, at_ms),
+        };
         // Read only as cover levels: at query time only the union of the
         // windows those covers take from it, one read per run of
         // consecutive windows (a wider level's middle, the narrowest
