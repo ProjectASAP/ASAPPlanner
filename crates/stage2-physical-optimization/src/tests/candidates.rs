@@ -774,3 +774,42 @@ fn only_a_state_over_unshifted_raw_rows_is_kept_without_a_window() {
     }
     assert!(any_across_evaluations(&offered(&physical, last_minute_max)));
 }
+
+/// A `Max` state over every raw row of `x` is kept without a window only
+/// when the deployment retains such states
+/// (`states_without_window_retained`, default false): by default its
+/// `AcrossEvaluations` alternatives are pruned, naming the capability.
+#[test]
+fn a_state_without_a_window_needs_the_deployment_to_retain_it() {
+    let mut memo = memo();
+    let scan = scan_group(&mut memo, "x", &[], vec![]);
+    let whole_stream_max = group(&mut memo, state(FieldDataType::exact(ExactKind::Max), scan));
+    query(&mut memo, whole_stream_max, None);
+    let [scan, whole_stream_max] = [scan, whole_stream_max].map(|group| candidate_id(group, 0));
+    let logical = logical(
+        memo,
+        vec![edge(scan, whole_stream_max, 0, true)],
+        vec![GRID_60S; 2],
+    );
+    let by_default = DeploymentCapabilities {
+        query_time_results_retained: true,
+        ..DeploymentCapabilities::default()
+    };
+    let physical = generate(&logical, &ingesting(None), &by_default);
+    assert!(!any_across_evaluations(&offered(
+        &physical,
+        whole_stream_max
+    )));
+    let pruned_across: Vec<String> = pruned(&physical, whole_stream_max)
+        .into_iter()
+        .filter(|(properties, _)| any_across_evaluations([properties]))
+        .map(|(_, reason)| match reason {
+            PruneReason::ExcludedByDeployment(source) => source.to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        pruned_across, ["states_without_window_not_retained"; 2],
+        "{pruned_across:?}"
+    );
+}

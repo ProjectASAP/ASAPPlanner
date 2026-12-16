@@ -589,21 +589,55 @@ async fn exact_aggregates_of_an_int64_column_are_built_at_ingestion_time() {
 
 /// `approx_distinct(service)` over the whole table every minute: the
 /// distinct count reads every row ever ingested, through no window, so a
-/// result computed from those rows cannot be kept across evaluations (a
-/// runtime refreshes a view from raw data only through a window, or by
-/// merging each ingested batch into a summary state). Planning once kept
-/// the count's projection as a view over an ingestion-time count of each
-/// batch, which installation refused ("materialized view 2 reads a source
-/// outside a raw-data window"); the plan now installs.
+/// result computed from those rows cannot be kept across evaluations
+/// except as a summary state over every row (a view without a window).
+/// Planning once kept the count's projection as a view over an
+/// ingestion-time count of each batch, which installation refused
+/// ("materialized view 2 reads a source outside a raw-data window"). A
+/// deployment that retains states without a window now gets an
+/// installable plan keeping one.
 #[tokio::test]
-async fn a_distinct_count_over_the_whole_table_installs() {
+async fn a_distinct_count_over_the_whole_table_installs_as_a_state_without_a_window() {
     let accuracy = r#"{"max_error": 0.05, "failure_probability": 0.3}"#;
+    let deployment = DeploymentCapabilities {
+        states_without_window_retained: true,
+        ..DeploymentCapabilities::default()
+    };
     let plan = plan_for(
         &["SELECT approx_distinct(service) FROM http"],
         accuracy,
         MINUTE_MS as u64,
-        &DeploymentCapabilities::default(),
+        &deployment,
     )
     .await;
     plan.validate().unwrap();
+    let views = plan.materialized_views().unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(plan.dag.refresh_window(views[0].node_id), None);
+}
+
+/// By default a deployment retains no state without a window, so the
+/// whole-table distinct count gets no plan, and planning says why up
+/// front, naming the capability, instead of failing at installation.
+#[tokio::test]
+async fn a_distinct_count_over_the_whole_table_needs_states_without_a_window() {
+    let catalog = SqlCatalog::new().with_table("http", http_schema());
+    let workload = workload(
+        &["SELECT approx_distinct(service) FROM http"],
+        r#"{"max_error": 0.05, "failure_probability": 0.3}"#,
+        MINUTE_MS as u64,
+    );
+    let refused = plan_installable(UserInput::new(
+        &workload,
+        FrontendInput::Sql { catalog: &catalog },
+        PlanningModels::builtin(),
+    ))
+    .await
+    .expect_err("no plan without states without a window");
+    assert!(
+        refused
+            .to_string()
+            .contains("states_without_window_not_retained"),
+        "{refused}"
+    );
 }

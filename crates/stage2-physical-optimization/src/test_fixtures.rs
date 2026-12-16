@@ -207,10 +207,11 @@ pub fn ingesting(max_out_of_order_ms: Option<u64>) -> DataWorkload {
     }
 }
 
-/// Raw data and query-time results retained.
+/// Raw data, query-time results and states without a window retained.
 pub fn retaining_everything() -> DeploymentCapabilities {
     DeploymentCapabilities {
         query_time_results_retained: true,
+        states_without_window_retained: true,
         ..DeploymentCapabilities::default()
     }
 }

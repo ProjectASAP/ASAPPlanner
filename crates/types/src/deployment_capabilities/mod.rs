@@ -106,6 +106,14 @@ pub struct DeploymentCapabilities {
     /// `false`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub final_query_results_cached: bool,
+    /// Whether the data plane keeps a summary state built over every raw
+    /// row, with no window, across evaluations (a view without a window:
+    /// `SUM`, `COUNT(*)` or `approx_distinct` over a whole table kept as a
+    /// `SummaryAgg` straight over the `Scan`). It must then refresh the
+    /// state over every row ingested so far, e.g. by merging each ingested
+    /// batch into it. Default `false`: no such view is offered.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub states_without_window_retained: bool,
     /// What the executor's counter functions do; default: they handle
     /// counter resets and extrapolate, as PromQL's do.
     pub counter_semantics: CounterSemanticsSupport,
@@ -128,6 +136,7 @@ impl Default for DeploymentCapabilities {
             raw_data_retained: true,
             query_time_results_retained: false,
             final_query_results_cached: false,
+            states_without_window_retained: false,
             counter_semantics: CounterSemanticsSupport::default(),
             state_not_mergeable_across_windows: Vec::new(),
             excluded_candidates: Vec::new(),
