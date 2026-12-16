@@ -503,59 +503,106 @@ async fn a_shifted_instant_selector_without_raw_data_is_refused_by_the_capabilit
     );
 }
 
-/// `sum by (job)` of `latency` over every row ever ingested, as Stage 3
-/// would build it kept across evaluations: a `SummaryAgg` straight over
-/// the `Scan`, built at ingestion and finalized at query time. A runtime
-/// refreshes it by merging each ingested batch into the state, so it is
-/// one view without a window, in a refresh group of its own, and no raw
-/// data is kept.
-#[test]
-fn a_whole_stream_summary_is_installed_as_one_view_without_a_window() {
-    use asap_types::ir::operator::Reduction;
-    use asap_types::ir::scalar::ColumnRef;
-    use asap_types::ir::schema::FieldDataType;
-    use asap_types::ir::{ASAPOp, Operator, OperatorNode, QueryRoot};
+/// The plan whose root query reads `root`, over a `Scan` of `latency`,
+/// with `view` kept across evaluations as Stage 3 would keep it: run at
+/// `timing`, with the nodes below it, retained 0 ms; and `view`'s node id.
+fn view_over_latency(
+    view: &Rc<asap_types::ir::OperatorNode>,
+    root: Rc<asap_types::ir::OperatorNode>,
+    timing: ExecutionTiming,
+) -> (PhysicalASAPDAG, PhysicalASAPNodeId) {
+    use asap_types::ir::QueryRoot;
     use asap_types::plan::physical_asap_dag::ViewCoverage;
     use asap_types::stages::{Lifetime, StorageMedium};
-    use asap_types::summary_type::{ExactKind, ExactParams, SummaryUpdate};
-    let node = |operator| OperatorNode::new_shared(operator).unwrap();
-    let scan = latency_scan();
-    let sum = node(Operator::ASAP(ASAPOp::SummaryAgg {
-        child: scan,
-        summary_type: FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum),
-        input: SummaryUpdate::column(ColumnRef::SampleValue),
-        reduction: Reduction::by(vec![0]),
-        filter: None,
-    }));
-    let root = node(Operator::ASAP(ASAPOp::FinalizeExactAccumulator {
-        child: sum.clone(),
-        counter_readout: None,
-    }));
     let (mut dag, nodes) =
         asap_types::test_support::forwarders::physical_asap_dag_at_query_time_with_node_ids(&[
             QueryRoot::Operator(root),
         ])
         .unwrap();
-    let sum_id = nodes.iter().position(|n| Rc::ptr_eq(n, &sum)).unwrap();
-    let scan_id = producer_of(&dag, sum_id);
+    let view_id = nodes.iter().position(|n| Rc::ptr_eq(n, view)).unwrap();
+    let mut below = vec![view_id];
+    let mut pending = vec![view_id];
+    while let Some(id) = pending.pop() {
+        for edge in dag.edges.iter().filter(|edge| edge.consumer == id) {
+            below.push(edge.producer);
+            pending.push(edge.producer);
+        }
+    }
     for node in &mut dag.nodes {
-        if node.id == sum_id {
+        if node.id == view_id {
             node.lifetime = Lifetime::AcrossEvaluations(StorageMedium::Memory);
             node.retention_ms = Some(0);
-            node.view_coverage = Some(ViewCoverage::new(
-                "sum of latency by job, every row".into(),
-                vec![],
-            ));
+            node.view_coverage = Some(ViewCoverage::new("latency".into(), vec![]));
         }
-        if node.id == sum_id || node.id == scan_id {
-            node.output_state.timing = ExecutionTiming::IngestionTime;
+        if below.contains(&node.id) {
+            node.output_state.timing = timing;
         }
     }
     for edge in &mut dag.edges {
-        if edge.producer == sum_id || edge.producer == scan_id {
-            edge.data_state_mut().timing = ExecutionTiming::IngestionTime;
+        if below.contains(&edge.producer) {
+            edge.data_state_mut().timing = timing;
         }
     }
+    (dag, view_id)
+}
+
+/// A `SummaryAgg` of `sum by (job)` over `input`.
+fn sum_by_job(input: Rc<asap_types::ir::OperatorNode>) -> Rc<asap_types::ir::OperatorNode> {
+    use asap_types::ir::operator::Reduction;
+    use asap_types::ir::scalar::ColumnRef;
+    use asap_types::ir::schema::FieldDataType;
+    use asap_types::ir::{ASAPOp, Operator, OperatorNode};
+    use asap_types::summary_type::{ExactKind, ExactParams, SummaryUpdate};
+    OperatorNode::new_shared(Operator::ASAP(ASAPOp::SummaryAgg {
+        child: input,
+        summary_type: FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum),
+        input: SummaryUpdate::column(ColumnRef::SampleValue),
+        reduction: Reduction::by(vec![0]),
+        filter: None,
+    }))
+    .unwrap()
+}
+
+/// `operator` as a node.
+fn shared(
+    operator: asap_types::ir::Operator<Rc<asap_types::ir::OperatorNode>>,
+) -> Rc<asap_types::ir::OperatorNode> {
+    asap_types::ir::OperatorNode::new_shared(operator).unwrap()
+}
+
+/// The finalized sums of `state`.
+fn finalized(state: Rc<asap_types::ir::OperatorNode>) -> Rc<asap_types::ir::OperatorNode> {
+    shared(asap_types::ir::Operator::ASAP(
+        asap_types::ir::ASAPOp::FinalizeExactAccumulator {
+            child: state,
+            counter_readout: None,
+        },
+    ))
+}
+
+/// `latency offset 30s`'s shift of the raw rows.
+fn shifted_latency() -> Rc<asap_types::ir::OperatorNode> {
+    shared(asap_types::ir::Operator::NonASAP(
+        asap_types::ir::NonASAPOp::TimeShift {
+            shift: asap_types::ir::operator::arguments::TimeShift {
+                offset_ms: 30_000,
+                at: None,
+            },
+            child: latency_scan(),
+        },
+    ))
+}
+
+/// `sum by (job)` of `latency` over every row ever ingested, as Stage 3
+/// would build it kept across evaluations: a `SummaryAgg` straight over
+/// the `Scan`, built at ingestion and finalized at query time. It is one
+/// view without a window, in a refresh group of its own, and no raw data
+/// is kept.
+#[test]
+fn a_whole_stream_summary_is_installed_as_one_view_without_a_window() {
+    let sum = sum_by_job(latency_scan());
+    let (dag, sum_id) =
+        view_over_latency(&sum, finalized(sum.clone()), ExecutionTiming::IngestionTime);
     let plan = installable_plan_of(dag, &[entry()]).unwrap();
     let views = plan.materialized_views().unwrap();
     assert_eq!(
@@ -566,4 +613,78 @@ fn a_whole_stream_summary_is_installed_as_one_view_without_a_window() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].refresh_window, None);
     assert!(plan.raw_data_retention().unwrap().is_empty());
+}
+
+/// Installation refuses, as Stage 2 never offers, a view whose rows are
+/// a `Scan`'s raw rows read through no window, or computed from them other
+/// than as a summary state of the raw rows themselves
+/// (`ViewReadsUnwindowedSource`): the shift of `latency offset 30s`, a
+/// `sum by (job)` state of the shifted rows, `count(*)` over every row and
+/// a projection of it, and the last minute of raw rows (`latency[1m]`,
+/// the raw data a runtime keeps for the `Scan` instead).
+#[test]
+fn views_of_raw_rows_read_through_no_window_are_refused() {
+    use asap_types::ir::operator::{AggIntent, Reduction};
+    use asap_types::ir::scalar::{ProjectItem, ScalarExpr};
+    use asap_types::ir::{NonASAPOp, Operator, Slot, TimeRangeKind};
+    let shift = shifted_latency();
+    let shift_read = shared(Operator::NonASAP(NonASAPOp::TimeRange {
+        range: Slot::Value(std::time::Duration::from_millis(100)),
+        kind: TimeRangeKind::Range,
+        child: shift.clone(),
+    }));
+    let shifted_sum = sum_by_job(shifted_latency());
+    let count = shared(Operator::NonASAP(NonASAPOp::Aggregate {
+        reduction: Slot::Value(Reduction::Reduce(Default::default())),
+        measures: vec![Slot::Value(AggIntent::Count)],
+        output_names: vec![String::new()],
+        filters: vec![],
+        having: None,
+        child: latency_scan(),
+    }));
+    let projected_count = shared(Operator::NonASAP(NonASAPOp::Project {
+        cols: vec![ProjectItem {
+            alias: Some("count".into()),
+            expr: ScalarExpr::Column(0),
+        }],
+        child: count.clone(),
+    }));
+    let last_minute = shared(Operator::NonASAP(NonASAPOp::TimeRange {
+        range: Slot::Value(std::time::Duration::from_secs(60)),
+        kind: TimeRangeKind::Range,
+        child: latency_scan(),
+    }));
+    let max_of_last_minute = shared(Operator::NonASAP(NonASAPOp::Aggregate {
+        reduction: Slot::Value(Reduction::Reduce(Default::default())),
+        measures: vec![Slot::Value(AggIntent::Max { col: None })],
+        output_names: vec![String::new()],
+        filters: vec![],
+        having: None,
+        child: last_minute.clone(),
+    }));
+    let at_ingestion = ExecutionTiming::IngestionTime;
+    for (name, (dag, view)) in [
+        ("shift", view_over_latency(&shift, shift_read, at_ingestion)),
+        (
+            "sum of shifted rows",
+            view_over_latency(&shifted_sum, finalized(shifted_sum.clone()), at_ingestion),
+        ),
+        (
+            "projected count",
+            view_over_latency(&projected_count, projected_count.clone(), at_ingestion),
+        ),
+        (
+            "last minute",
+            view_over_latency(&last_minute, max_of_last_minute, ExecutionTiming::QueryTime),
+        ),
+    ] {
+        assert!(
+            matches!(
+                dag.materialized_views(),
+                Err(InstallableDagError::ViewReadsUnwindowedSource { node_id }) if node_id == view
+            ),
+            "{name}: {:?}",
+            dag.materialized_views()
+        );
+    }
 }

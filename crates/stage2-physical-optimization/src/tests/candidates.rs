@@ -707,3 +707,66 @@ fn a_result_computed_from_every_raw_row_is_not_materialized_across_evaluations()
     }
     assert!(offered(&physical, scan).contains(&properties(IT_ACROSS)));
 }
+
+/// A `Max` state built over every raw row of `x` (a `SummaryAgg` straight
+/// over the scan) is offered `AcrossEvaluations` at ingestion time: a
+/// runtime keeps it as a view without a window. Over the shifted rows of
+/// `x offset 30s`, or over the last minute of raw rows itself kept, it is
+/// not: only a `Filter` or `Project` may stand between a kept state over
+/// every row and its scan, and a window of raw rows is kept as the scan's
+/// raw data, not as a view.
+#[test]
+fn only_a_state_over_unshifted_raw_rows_is_kept_without_a_window() {
+    let mut memo = memo();
+    let scan = scan_group(&mut memo, "x", &[], vec![]);
+    let whole_stream_max = group(&mut memo, state(FieldDataType::exact(ExactKind::Max), scan));
+    let shifted = group(&mut memo, shift(30_000, None, scan));
+    let shifted_max = group(
+        &mut memo,
+        state(FieldDataType::exact(ExactKind::Max), shifted),
+    );
+    let last_minute = group(&mut memo, range(60_000, scan));
+    let last_minute_max = group(
+        &mut memo,
+        state(FieldDataType::exact(ExactKind::Max), last_minute),
+    );
+    for root in [whole_stream_max, shifted_max, last_minute_max] {
+        query(&mut memo, root, None);
+    }
+    let [scan, whole_stream_max, shifted, shifted_max, last_minute, last_minute_max] = [
+        scan,
+        whole_stream_max,
+        shifted,
+        shifted_max,
+        last_minute,
+        last_minute_max,
+    ]
+    .map(|group| candidate_id(group, 0));
+    let evaluation_grid_of_group = vec![GRID_60S; memo.groups().len()];
+    let logical = logical(
+        memo,
+        vec![
+            edge(scan, whole_stream_max, 0, true),
+            edge(scan, shifted, 0, true),
+            edge(shifted, shifted_max, 0, true),
+            edge(scan, last_minute, 0, true),
+            edge(last_minute, last_minute_max, 0, true),
+        ],
+        evaluation_grid_of_group,
+    );
+    let physical = generate(&logical, &ingesting(None), &retaining_everything());
+    assert!(offered(&physical, whole_stream_max).contains(&properties(IT_ACROSS)));
+    for candidate in [shifted_max, last_minute] {
+        let alternatives = offered(&physical, candidate);
+        let pruned_alternatives = pruned(&physical, candidate);
+        assert!(
+            !any_across_evaluations(
+                alternatives
+                    .iter()
+                    .chain(pruned_alternatives.iter().map(|(properties, _)| properties))
+            ),
+            "{candidate:?}: {alternatives:?}"
+        );
+    }
+    assert!(any_across_evaluations(&offered(&physical, last_minute_max)));
+}
