@@ -3,6 +3,7 @@
 //! A node without a native lowering fails compilation; the deployment runtime
 //! must execute it.
 use crate::operators::{RowWeight, SummaryEvaluation};
+use crate::sources::ReadWindow;
 use crate::summary_kernels::exact::ExactEvaluation;
 use crate::{
     operators::{Expression, Operator, Reduction, SortKey},
@@ -211,7 +212,7 @@ fn compile_internal(
             // the window of data it summarizes, or whole when it summarizes
             // every row.
             let read_window = match node.payload.chain_tumbling_window_width_ms() {
-                Some(_) => window_read_above(id, &graph).map(Some),
+                Some(_) => window_read_above(id, &graph).map(ReadWindow::Window),
                 None => window_below(id, &graph),
             }
             .ok_or_else(|| invalid(format!("materialized view {id} is read unbounded")))?;

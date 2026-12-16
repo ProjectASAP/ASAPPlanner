@@ -13,6 +13,8 @@
 //! - [`maintained_population`] — maintained populations and their evaluations.
 //! - [`tumbling_window_chain`] — what a tumbling-window chain computes.
 //! - [`query`] — a query root: an operator result or a standalone scalar.
+//! - [`raw_data_outside_window`] — what a runtime can keep across
+//!   evaluations ([`RawDataOutsideWindow`]).
 pub mod agg_intent;
 pub mod arguments;
 pub mod asap;
@@ -22,6 +24,7 @@ pub mod maintained_population;
 pub mod node;
 pub mod non_asap;
 pub mod query;
+pub mod raw_data_outside_window;
 pub mod tumbling_window_chain;
 
 pub use agg_intent::{default_cardinality, default_quantile, AggIntent, MathFunc, TimeFunc};
@@ -32,3 +35,4 @@ pub use arguments::{
     WindowFrameUnits, WindowFuncKind,
 };
 pub use kind::OperatorKind;
+pub use raw_data_outside_window::RawDataOutsideWindow;

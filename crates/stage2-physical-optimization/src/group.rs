@@ -9,8 +9,8 @@
 use std::collections::{HashMap, HashSet};
 
 use asap_types::ir::operator::arguments::{AtModifier, TimeShift};
+use asap_types::ir::operator::RawDataOutsideWindow;
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator};
-use asap_types::plan::materialized_view::RawDataOutsideWindow;
 use asap_types::stages::{
     CandidateForMemoGroup, CandidateForMemoGroupId, LogicalASAPMemoCandidates, Memo, MemoGroupId,
 };
@@ -97,13 +97,14 @@ pub(super) fn across_evaluations_offered_per_group(
 
 /// Per group, by `MemoGroupId`: the raw data its rows depend on outside a
 /// window ([`RawDataOutsideWindow::of`] over its expression), each group
-/// after its inputs. A candidate is offered `AcrossEvaluations` only when
-/// a runtime can keep it ([`can_keep_across_evaluations`]).
+/// after its inputs. A candidate is offered `AcrossEvaluations` only when a
+/// runtime can keep it over its input groups' values
+/// ([`RawDataOutsideWindow::can_keep_across_evaluations`]).
 pub(super) fn raw_data_outside_window_per_group(memo: &Memo) -> Vec<RawDataOutsideWindow> {
     let groups = memo.groups();
     let order = memo
         .topological_order()
-        .unwrap_or_else(|| (0..groups.len() as u32).map(MemoGroupId).collect());
+        .expect("Pass 2 refuses a memo whose groups read each other in a cycle");
     let mut read = vec![RawDataOutsideWindow::NotRead; groups.len()];
     for group in order {
         let expression = &groups[group.0 as usize].expression;
@@ -113,29 +114,18 @@ pub(super) fn raw_data_outside_window_per_group(memo: &Memo) -> Vec<RawDataOutsi
     read
 }
 
-/// Whether a runtime can keep `operator`, a candidate over input groups
-/// whose raw data is `read` ([`raw_data_outside_window_per_group`]), across
-/// evaluations ([`RawDataOutsideWindow::can_keep_across_evaluations`]):
-/// not, e.g., the `TimeShift` of `m offset 30s`, or `count(*)` over every
-/// row of a table.
-pub(super) fn can_keep_across_evaluations(
-    operator: &Operator<MemoGroupId>,
-    read: &[RawDataOutsideWindow],
-) -> bool {
-    RawDataOutsideWindow::can_keep_across_evaluations(operator, inputs_read(operator, read))
-}
-
-/// The most raw data outside a window `operator`'s input groups read.
-fn inputs_read(
+/// The most raw data outside a window `operator`'s input groups read, by
+/// `read` ([`raw_data_outside_window_per_group`]).
+pub(super) fn inputs_read(
     operator: &Operator<MemoGroupId>,
     read: &[RawDataOutsideWindow],
 ) -> RawDataOutsideWindow {
-    operator
-        .children()
-        .into_iter()
-        .map(|input| read[input.0 as usize])
-        .max()
-        .unwrap_or(RawDataOutsideWindow::NotRead)
+    RawDataOutsideWindow::most_of(
+        operator
+            .children()
+            .into_iter()
+            .map(|input| read[input.0 as usize]),
+    )
 }
 
 /// Per group, by `MemoGroupId`: whether it is read under an absolute

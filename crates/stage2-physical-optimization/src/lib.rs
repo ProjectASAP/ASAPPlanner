@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use asap_types::deployment_capabilities::DeploymentExclusion;
+use asap_types::ir::operator::RawDataOutsideWindow;
 use asap_types::stages::{
     CandidateForMemoGroupId, LogicalASAPMemoCandidates, MemoGroupId, PhysicalASAPMemoCandidates,
     PhysicalCandidate, PhysicalCandidateId, PhysicalEdge, PrunedCandidate, SearchSpacePruning,
@@ -97,11 +98,13 @@ pub fn generate_physical_asap_memo_candidates(
                 memo,
                 logical_candidate_id,
                 ingestion_time_offered[group_index],
-                across_evaluations_offered[group_index]
-                    && group::can_keep_across_evaluations(
-                        &group.candidates[index_in_group].expression.operator,
-                        &raw_data_outside_window,
-                    ),
+                across_evaluations_offered[group_index] && {
+                    let operator = &group.candidates[index_in_group].expression.operator;
+                    RawDataOutsideWindow::can_keep_across_evaluations(
+                        operator,
+                        group::inputs_read(operator, &raw_data_outside_window),
+                    )
+                },
                 one_evaluation_offered
                     .as_ref()
                     .is_none_or(|offered| offered.contains(&logical_candidate_id)),

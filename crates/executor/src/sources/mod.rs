@@ -37,6 +37,19 @@ pub(crate) fn compile_scan_predicate(
     Ok(predicate)
 }
 
+/// What a read of a materialized view selects, back from the time a run
+/// reads it at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "test-support"), derive(serde::Serialize))]
+pub(crate) enum ReadWindow {
+    /// The rows of one window: for a chain, the windows the `TimeRange`s
+    /// above it select; for any other view, the data its state summarizes.
+    Window(TimeWindow),
+    /// Every row up to the time read at: a state over every row, as a
+    /// `SummaryAgg` straight over a `Scan`.
+    EveryRow,
+}
+
 /// What a `Scan` reads, and how.
 enum ScanInput {
     /// A raw data slot: re-applies its time range and predicates.
@@ -54,9 +67,8 @@ enum ScanInput {
     /// the store's.
     MaterializedView {
         view: MaterializedView,
-        /// The rows a read selects, back from the evaluation time; `None`
-        /// for a state over every row, read up to the evaluation time.
-        read_window: Option<TimeWindow>,
+        /// The rows a read selects.
+        read_window: ReadWindow,
         /// A chain read only as a level of `TimeRangeCover`s: a query run
         /// reads only the union of the windows they take from it.
         cover_reads: Option<Vec<CoverLevel>>,
@@ -101,7 +113,7 @@ impl Scan {
         store: Arc<dyn DataStore>,
         view: MaterializedView,
         output: SchemaRef,
-        read_window: Option<TimeWindow>,
+        read_window: ReadWindow,
         cover_reads: Option<Vec<CoverLevel>>,
     ) -> Self {
         Self {
@@ -187,23 +199,25 @@ impl Scan {
     fn start_materialized_view<'a>(
         &'a self,
         view: &'a MaterializedView,
-        read_window: Option<TimeWindow>,
+        read_window: ReadWindow,
         cover_reads: Option<&[CoverLevel]>,
         context: RunContext,
     ) -> Result<OutputStream<'a, Batch>, Error> {
         // A query run reads the window back from its evaluation time; an
         // ingestion run reads the window ending at its end, whatever the
         // offset. A state over every row is read up to that time.
-        let ends_before_evaluation_ms =
-            read_window.map_or(0, |window| window.ends_before_evaluation_ms);
+        let ends_before_evaluation_ms = match read_window {
+            ReadWindow::Window(window) => window.ends_before_evaluation_ms,
+            ReadWindow::EveryRow => 0,
+        };
         let at_ms = match context.scope {
             Scope::Query { evaluation_time_ms } => evaluation_time_ms,
             Scope::Ingestion { window_end_ms, .. } => window_end_ms
                 .saturating_add(i64::try_from(ends_before_evaluation_ms).unwrap_or(i64::MAX)),
         };
         let time_range_ms = match read_window {
-            Some(window) => window.bounds_ms(at_ms),
-            None => (i64::MIN, at_ms),
+            ReadWindow::Window(window) => window.bounds_ms(at_ms),
+            ReadWindow::EveryRow => (i64::MIN, at_ms),
         };
         // Read only as cover levels: at query time only the union of the
         // windows those covers take from it, one read per run of

@@ -1,6 +1,6 @@
 //! Reader-independent physical computation and checked deployment instantiation.
 use super::*;
-use crate::sources::{DataStore, Scan};
+use crate::sources::{DataStore, ReadWindow, Scan};
 use planner_types::plan::materialized_view::MaterializedView;
 use planner_types::stages::Lifetime;
 
@@ -27,9 +27,9 @@ pub(super) struct MaterializedViewSlot {
     pub(super) schema: SchemaRef,
     /// The rows a read selects, back from the evaluation time: for a
     /// chain, the windows the `TimeRange`s above it select; for any other
-    /// view, the data its state summarizes; `None` for a state over every
-    /// row, read up to the evaluation time.
-    pub(super) read_window: Option<TimeWindow>,
+    /// view, the data its state summarizes, or every row up to the
+    /// evaluation time.
+    pub(super) read_window: ReadWindow,
     /// A chain read only as a level of `TimeRangeCover`s, each read: a query
     /// run reads only the union of the windows they take from it.
     pub(super) cover_reads:

@@ -47,9 +47,14 @@
 //! not is refused
 //! ([`InstallableDagError::IngestionBuildReadsWindowsOfDifferentOffsets`]).
 //! A summary state built straight from raw rows read through no window
-//! (`count(*)` over every row of a table, a `SummaryAgg` over the `Scan`)
-//! is a view without a window: each ingestion run merges its batch into
-//! the state ([`RawDataOutsideWindow::can_keep_across_evaluations`]).
+//! (`count(*)` over every row of a table, a `SummaryAgg` over the `Scan`,
+//! [`RawDataOutsideWindow::can_keep_across_evaluations`](crate::ir::operator::RawDataOutsideWindow::can_keep_across_evaluations))
+//! is a view without a window ([`RefreshWindow`] `None`): its refresh
+//! reads every raw row the runtime binds at the `Scan`, and a query run
+//! reads its stored rows up to the evaluation time. The state over every
+//! row is the runtime's to keep: either it binds every raw row at each
+//! refresh, or it binds the run's batch and merges the result into the
+//! stored state.
 //! A query run binds the views it reaches from the roots without passing
 //! another view; a view only other views read is read through them.
 //!
@@ -302,7 +307,7 @@ pub enum InstallableDagError {
     /// Unsatisfiable request: view `node_id`'s refresh reads a source
     /// `Scan` other than through a raw-data `TimeRange`, and the view is
     /// not a summary state built from the raw rows
-    /// ([`RawDataOutsideWindow::can_keep_across_evaluations`]), e.g. a
+    /// ([`RawDataOutsideWindow::can_keep_across_evaluations`](crate::ir::operator::RawDataOutsideWindow::can_keep_across_evaluations)), e.g. a
     /// count over a whole SQL table or a `TimeShift` of raw rows, which a
     /// runtime cannot feed it.
     #[error("materialized view {node_id} reads a source outside a raw-data window")]
@@ -353,5 +358,4 @@ mod raw_data;
 mod view_state_key;
 mod views;
 
-pub use raw_data::RawDataOutsideWindow;
 pub use view_state_key::{ViewStateKey, ViewWindow};

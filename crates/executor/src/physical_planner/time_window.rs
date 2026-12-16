@@ -249,14 +249,15 @@ pub(super) fn window_read_above(id: NodeId, graph: &CompileGraph<'_>) -> Option<
 
 /// The window back from the evaluation time of the data `id`'s state
 /// summarizes: the smallest window holding every window below it
-/// ([`windows_computed_from`]), `Some(None)` when none is below it (a
+/// ([`windows_computed_from`]), or every row when none is below it (a
 /// state over every row, as a `SummaryAgg` straight over a `Scan`). `None`
 /// when one is read through an `@` anchor or a negative offset.
-pub(super) fn window_below(id: NodeId, graph: &CompileGraph<'_>) -> Option<Option<TimeWindow>> {
+pub(super) fn window_below(id: NodeId, graph: &CompileGraph<'_>) -> Option<ReadWindow> {
     Some(
         windows_computed_from(graph, id)?
             .into_iter()
-            .reduce(TimeWindow::union),
+            .reduce(TimeWindow::union)
+            .map_or(ReadWindow::EveryRow, ReadWindow::Window),
     )
 }
 

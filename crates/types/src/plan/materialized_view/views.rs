@@ -8,11 +8,12 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     IngestionRefreshGroup, InstallableDagError, MaterializedView, MaterializedViewInputs,
-    MaterializedViewRefresh, RawDataOutsideWindow, RefreshWindow, ViewStateKey,
+    MaterializedViewRefresh, RefreshWindow, ViewStateKey,
 };
 use crate::ir::operator::asap::ASAPOp;
 use crate::ir::operator::node::Operator;
 use crate::ir::operator::non_asap::NonASAPOp;
+use crate::ir::operator::RawDataOutsideWindow;
 use crate::ir::properties::execution_data_state::ExecutionTiming;
 use crate::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPDAGNode, PhysicalASAPNodeId};
 use crate::plan::time_window::{self, InputRows, TimeIndexedPlan, TimeWindow};
@@ -139,7 +140,8 @@ impl PhysicalASAPDAG {
     }
 }
 
-/// The nodes of a DAG by id, each node's inputs in edge order, and two facts every raw-data window check reads, computed in one
+/// The nodes of a DAG by id, each node's inputs in edge order, and the
+/// facts every raw-data window and view check reads, computed in one
 /// pass each over the DAG (O(nodes + edges)); it walks down from each
 /// window to check its shape.
 pub(super) struct ViewIndex<'a> {
@@ -149,14 +151,15 @@ pub(super) struct ViewIndex<'a> {
     /// Every node after its inputs, from the DAG's node order.
     pub(super) children_first: Vec<PhysicalASAPNodeId>,
     /// The nodes whose rows come from raw data: a `Scan` is reachable below
-    /// them without passing a `TimeRange` or `SummaryTumblingWindowChain`.
+    /// them without passing a `TimeRange` or `SummaryTumblingWindowChain`
+    /// (their inputs' [`RawDataOutsideWindow`] is not `NotRead`).
     pub(super) reading_raw_data: HashSet<PhysicalASAPNodeId>,
     /// The nodes with a `TimeShift`, `TimeRange` or `PromqlSubquery` above
     /// them, which evaluates them at other times than the evaluation time.
     pub(super) re_timed_from_above: HashSet<PhysicalASAPNodeId>,
-    /// Per node, the raw data its readers read from it outside a window: a
-    /// view's readers read its stored state, so `NotRead`.
-    raw_data_read_from: HashMap<PhysicalASAPNodeId, RawDataOutsideWindow>,
+    /// Per node, the raw data its rows depend on outside a window, as Stage
+    /// 2 computes it per memo group.
+    raw_data_outside_window: HashMap<PhysicalASAPNodeId, RawDataOutsideWindow>,
 }
 
 /// Whether `operator` evaluates its input at other times than its own.
@@ -195,36 +198,19 @@ impl<'a> ViewIndex<'a> {
             }
         }
         let payload = |id: &PhysicalASAPNodeId| nodes.get(id).map(|node| &node.payload);
+        // Each node's raw data outside a window, and from it the nodes
+        // reading raw data: a node whose inputs read some.
+        let mut raw_data_outside_window = HashMap::new();
         let mut reading_raw_data = HashSet::new();
         for id in &children_first {
-            let reads = inputs
-                .get(id)
-                .into_iter()
-                .flatten()
-                .any(|input| match payload(input) {
-                    Some(Operator::NonASAP(NonASAPOp::Scan { .. })) => true,
-                    // A window (`TimeRange`, chain) between it and the raw
-                    // data: it reads the window's output, not raw rows.
-                    Some(operator) if operator.covered_window_ms().is_some() => false,
-                    // Any other operator passes on whether its input reads
-                    // raw data.
-                    Some(_) | None => reading_raw_data.contains(input),
-                });
-            if reads {
+            let inputs_read = inputs_read(&inputs, &raw_data_outside_window, *id);
+            if inputs_read != RawDataOutsideWindow::NotRead {
                 reading_raw_data.insert(*id);
             }
-        }
-        let mut raw_data_read_from = HashMap::new();
-        for id in &children_first {
-            let Some(node) = nodes.get(id) else { continue };
-            let read = match node.is_view() {
-                true => RawDataOutsideWindow::NotRead,
-                false => RawDataOutsideWindow::of(
-                    &node.payload,
-                    inputs_read(&inputs, &raw_data_read_from, *id),
-                ),
-            };
-            raw_data_read_from.insert(*id, read);
+            if let Some(operator) = payload(id) {
+                raw_data_outside_window
+                    .insert(*id, RawDataOutsideWindow::of(operator, inputs_read));
+            }
         }
         let mut re_timed_from_above = HashSet::new();
         for id in children_first.iter().rev() {
@@ -239,7 +225,7 @@ impl<'a> ViewIndex<'a> {
             children_first,
             reading_raw_data,
             re_timed_from_above,
-            raw_data_read_from,
+            raw_data_outside_window,
         }
     }
 
@@ -387,7 +373,7 @@ impl<'a> ViewIndex<'a> {
         node: PhysicalASAPNodeId,
         views: &HashSet<PhysicalASAPNodeId>,
     ) -> Result<MaterializedViewInputs, InstallableDagError> {
-        let inputs_read = inputs_read(&self.inputs, &self.raw_data_read_from, node);
+        let inputs_read = inputs_read(&self.inputs, &self.raw_data_outside_window, node);
         if !RawDataOutsideWindow::can_keep_across_evaluations(
             &self.nodes[&node].payload,
             inputs_read,
@@ -442,18 +428,18 @@ impl<'a> ViewIndex<'a> {
     }
 }
 
-/// The most raw data outside a window `node`'s inputs pass it, by
-/// `read_from` (`NotRead` for no input).
+/// The most raw data outside a window `node`'s inputs read, by
+/// `raw_data_outside_window` ([`RawDataOutsideWindow::most_of`]).
 fn inputs_read(
     inputs: &HashMap<PhysicalASAPNodeId, Vec<PhysicalASAPNodeId>>,
-    read_from: &HashMap<PhysicalASAPNodeId, RawDataOutsideWindow>,
+    raw_data_outside_window: &HashMap<PhysicalASAPNodeId, RawDataOutsideWindow>,
     node: PhysicalASAPNodeId,
 ) -> RawDataOutsideWindow {
-    inputs
-        .get(&node)
-        .into_iter()
-        .flatten()
-        .filter_map(|input| read_from.get(input).copied())
-        .max()
-        .unwrap_or(RawDataOutsideWindow::NotRead)
+    RawDataOutsideWindow::most_of(
+        inputs
+            .get(&node)
+            .into_iter()
+            .flatten()
+            .filter_map(|input| raw_data_outside_window.get(input).copied()),
+    )
 }

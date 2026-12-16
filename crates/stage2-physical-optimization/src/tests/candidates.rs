@@ -31,7 +31,8 @@ use crate::test_fixtures::{
 /// Query A over ingesting data, everything retained. Time-dependent
 /// candidates (the last minute, the build over it, the merge, the windows,
 /// the readout) run only at query time; on the 60 s grid they may be
-/// materialized across evaluations. The scan and the chain are
+/// materialized across evaluations, except the last minute of raw rows,
+/// kept as the scan's raw data instead. The scan and the chain are
 /// time-independent, so ingestion time is offered too, and so is
 /// `AcrossEvaluations` without a grid: kept up to date at ingestion time,
 /// their result is final at any time (`PhysicalASAPMemoCandidates::delivers_on`). A
@@ -43,8 +44,11 @@ fn offers_each_candidate_its_timings_and_lifetimes() {
     let example = example();
     let physical = generate(&example.logical, &ingesting(None), &retaining_everything());
     let query_time = physical_properties_list(&[QT_NONE, QT_ONE, QT_ACROSS]);
+    assert_eq!(
+        offered(&physical, example.last_minute),
+        physical_properties_list(&[QT_NONE, QT_ONE])
+    );
     for candidate in [
-        example.last_minute,
         example.build,
         example.merge,
         example.windows,

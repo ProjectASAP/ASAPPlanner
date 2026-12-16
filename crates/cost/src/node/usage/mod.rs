@@ -583,8 +583,8 @@ pub fn output_interval_ms<C>(payload: &Operator<C>, window_ms: Option<u64>) -> u
 /// most offset + range its consumers read ([`read_back_ms`](crate::read_back_ms) without a span;
 /// `None`: it reads what it retains). A materialized node keeps what its
 /// `retention_ms` ($h_v$) covers: a tumbling-window chain its windows in
-/// it, a query-time `Scan` and raw rows materialized at ingestion time (a
-/// `Scan`, or a `TimeShift` by an offset over one) their raw rows in it,
+/// it, a query-time `Scan` and a `Scan` materialized at ingestion time
+/// their raw rows in it,
 /// any other view materialized at ingestion time one output per refresh in
 /// it (one second of rows when it maintains no window). The formulas' CPU is scaled by
 /// `settings.frozen_calibration_factor` (1 when unset).
