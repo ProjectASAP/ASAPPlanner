@@ -177,21 +177,14 @@ impl PhysicalASAPDAGNode {
     }
 
     /// Whether it keeps raw rows stored at ingestion time across
-    /// evaluations: a `Scan`, or a `TimeShift` without `@` whose input
-    /// (`input`, its first producer's operator) is a `Scan`. Its readers
+    /// evaluations: a `Scan` (no other node keeps raw rows,
+    /// [`RawDataOutsideWindow::can_keep_across_evaluations`]). Its readers
     /// read the rows it retains; an ingestion-time reader reads one batch
     /// of them (`asap_cost::reads_one_batch_of`).
-    pub fn keeps_raw_rows_at_ingestion<C>(&self, input: Option<&Operator<C>>) -> bool {
+    pub fn keeps_raw_rows_at_ingestion(&self) -> bool {
         self.output_state.timing == ExecutionTiming::IngestionTime
             && matches!(self.lifetime, Lifetime::AcrossEvaluations(_))
-            && match &self.payload {
-                Operator::NonASAP(NonASAPOp::Scan { .. }) => true,
-                Operator::NonASAP(NonASAPOp::TimeShift { shift, .. }) => {
-                    shift.at.is_none()
-                        && matches!(input, Some(Operator::NonASAP(NonASAPOp::Scan { .. })))
-                }
-                _ => false,
-            }
+            && matches!(self.payload, Operator::NonASAP(NonASAPOp::Scan { .. }))
     }
 }
 
