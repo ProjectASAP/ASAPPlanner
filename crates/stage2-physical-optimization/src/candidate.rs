@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use asap_types::deployment_capabilities::{CandidateDescription, DeploymentExclusion};
 use asap_types::ir::operator::arguments::Source;
+use asap_types::ir::operator::RawDataOutsideWindow;
 use asap_types::ir::properties::ExecutionTiming;
 use asap_types::ir::schema::FieldDataType;
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator};
@@ -33,6 +34,18 @@ const LIFETIMES: [Lifetime; 3] = [
     Lifetime::AcrossEvaluations(StorageMedium::Memory),
 ];
 
+/// The values of levels 3 and 4 a candidate is offered before the prune
+/// rules (see [`offered_physical_properties`]).
+pub(super) struct OfferedValues {
+    /// `IngestionTime`: its group is time-independent or an input of one.
+    pub(super) ingestion_time: bool,
+    /// `AcrossEvaluations`: its group may be kept and a runtime can keep it
+    /// (`RawDataOutsideWindow::can_keep_across_evaluations`).
+    pub(super) across_evaluations: bool,
+    /// `OneEvaluation`: two readers may read it in one evaluation.
+    pub(super) one_evaluation: bool,
+}
+
 /// One $(\tau, \ell)$ offered to a logical candidate, with the reason a
 /// prune rule removes it.
 pub(super) struct OfferedPhysicalProperties {
@@ -45,11 +58,11 @@ pub(super) struct OfferedPhysicalProperties {
 /// [`LIFETIMES`] order, each with the reason a prune rule removes it.
 /// Offered are:
 ///
-/// - `IngestionTime` only when `ingestion_time_offered_for_group` (the
+/// - `IngestionTime` only when `offer.ingestion_time` (the
 ///   candidate's group is time-independent or an input of one) and, for a
 ///   counter state, when its rows arrive in timestamp order or within a
 ///   known bound ([`ingestion_row_order`] is not `Unordered`);
-/// - `AcrossEvaluations` only when `across_evaluations_offered` (a chain,
+/// - `AcrossEvaluations` only when `offer.across_evaluations` (a chain,
 ///   a group on a known grid or a time-independent group, not read under
 ///   an absolute `@ T`, and a candidate a runtime can keep across
 ///   evaluations, `RawDataOutsideWindow::can_keep_across_evaluations`);
@@ -58,7 +71,7 @@ pub(super) struct OfferedPhysicalProperties {
 ///   between batches, so it is materialized;
 /// - for a `SummaryMergeWindows`, only (IngestionTime, AcrossEvaluations):
 ///   it is a chain built from a narrower chain as each window ends;
-/// - `OneEvaluation` only when `one_evaluation_offered` (two readers may
+/// - `OneEvaluation` only when `offer.one_evaluation` (two readers may
 ///   read the candidate in one evaluation,
 ///   `SearchSpacePruning::one_evaluation_by_readers`).
 ///
@@ -66,13 +79,14 @@ pub(super) struct OfferedPhysicalProperties {
 /// (IngestionTime, OneEvaluation). The prune rules, in order: a Count-Min
 /// build whose weights are not proven non-negative, ingestion-time work
 /// without an ingestion pipeline, then the first of the deployment's
-/// `exclusions` (`DeploymentCapabilities::exclusions`) that matches it.
+/// `exclusions` (`DeploymentCapabilities::exclusions`) that matches it,
+/// matched with the raw data the candidate's inputs read outside a window
+/// (`inputs_raw_data_outside_window`).
 pub(super) fn offered_physical_properties(
     memo: &Memo,
     candidate: CandidateForMemoGroupId,
-    ingestion_time_offered_for_group: bool,
-    across_evaluations_offered: bool,
-    one_evaluation_offered: bool,
+    offer: OfferedValues,
+    inputs_raw_data_outside_window: RawDataOutsideWindow,
     data: &DataWorkload,
     exclusions: &[DeploymentExclusion],
 ) -> Vec<OfferedPhysicalProperties> {
@@ -88,7 +102,7 @@ pub(super) fn offered_physical_properties(
         _ => None,
     };
     let build = summary_build(operator);
-    let ingestion_time_offered = ingestion_time_offered_for_group
+    let ingestion_time_offered = offer.ingestion_time
         && build.is_none_or(|(summary_type, child)| {
             let scanned_sources = &memo.groups()[child.0 as usize]
                 .group_properties
@@ -114,10 +128,10 @@ pub(super) fn offered_physical_properties(
         }
         for lifetime in LIFETIMES {
             let across_evaluations = matches!(lifetime, Lifetime::AcrossEvaluations(_));
-            if across_evaluations && !across_evaluations_offered {
+            if across_evaluations && !offer.across_evaluations {
                 continue;
             }
-            if matches!(lifetime, Lifetime::OneEvaluation(_)) && !one_evaluation_offered {
+            if matches!(lifetime, Lifetime::OneEvaluation(_)) && !offer.one_evaluation {
                 continue;
             }
             if builds_summary
@@ -136,6 +150,7 @@ pub(super) fn offered_physical_properties(
                 operator,
                 parameters: logical_candidate.logical_properties.parameters(),
                 physical_properties,
+                inputs_raw_data_outside_window,
                 read_summary_type,
             };
             let prune_reason = if count_min_weights_not_proven_non_negative {

@@ -16,7 +16,7 @@ use asap_planner_cli::planning_stages::{lower_promql_roots, run_stages_until, Ru
 use asap_types::deployment_capabilities::CandidateDescription;
 use asap_types::ir::flat::NodeId;
 use asap_types::ir::operator::arguments::Reduction;
-use asap_types::ir::operator::AggIntent;
+use asap_types::ir::operator::{AggIntent, RawDataOutsideWindow};
 use asap_types::ir::properties::ExecutionTiming::{self, IngestionTime, QueryTime};
 use asap_types::ir::schema::FieldDataType;
 use asap_types::ir::Slot;
@@ -202,6 +202,7 @@ fn description_of_plan_node<'a>(
         parameters: node.parameters.as_ref(),
         physical_properties: PhysicalProperties::new(node.output_state.timing, node.lifetime)
             .expect("a plan node's timing and lifetime go together"),
+        inputs_raw_data_outside_window: RawDataOutsideWindow::NotRead,
         read_summary_type,
     }
 }

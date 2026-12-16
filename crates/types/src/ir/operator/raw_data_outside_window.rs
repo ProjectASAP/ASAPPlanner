@@ -55,15 +55,26 @@ impl RawDataOutsideWindow {
     /// E.g. not the `TimeShift` of `m offset 30s`: keeping the `Scan` and
     /// shifting at query time, which is free, serves the same rows.
     pub fn can_keep_across_evaluations<C>(operator: &Operator<C>, inputs: Self) -> bool {
-        match operator {
-            Operator::NonASAP(NonASAPOp::Scan { .. }) => true,
-            Operator::ASAP(ASAPOp::SummaryAgg { .. } | ASAPOp::MaintainPopulation { .. }) => {
-                inputs != Self::ComputedFromRawRows
+        Self::kept_without_window(operator, inputs)
+            || match operator {
+                Operator::NonASAP(NonASAPOp::Scan { .. }) => true,
+                Operator::NonASAP(
+                    NonASAPOp::TimeRange { .. } | NonASAPOp::TimeRangeCover { .. },
+                ) => inputs == Self::NotRead,
+                _ => Self::of(operator, inputs) == Self::NotRead,
             }
-            Operator::NonASAP(NonASAPOp::TimeRange { .. } | NonASAPOp::TimeRangeCover { .. }) => {
-                inputs == Self::NotRead
-            }
-            _ => Self::of(operator, inputs) == Self::NotRead,
-        }
+    }
+
+    /// Whether `operator`, kept across evaluations, is a view without a
+    /// window: a summary state (`SummaryAgg`, `MaintainPopulation`) built
+    /// straight from raw rows (`inputs` is `RawRows`), e.g. `COUNT(*)` over
+    /// a whole table. A deployment keeps one only when it retains states
+    /// without a window (`DeploymentCapabilities::states_without_window_retained`).
+    pub fn kept_without_window<C>(operator: &Operator<C>, inputs: Self) -> bool {
+        inputs == Self::RawRows
+            && matches!(
+                operator,
+                Operator::ASAP(ASAPOp::SummaryAgg { .. } | ASAPOp::MaintainPopulation { .. })
+            )
     }
 }

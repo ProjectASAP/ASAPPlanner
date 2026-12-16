@@ -617,23 +617,35 @@ async fn a_distinct_count_over_the_whole_table_installs_as_a_state_without_a_win
 }
 
 /// By default a deployment retains no state without a window, so the
-/// whole-table distinct count gets no plan, and planning says why up
-/// front, naming the capability, instead of failing at installation.
+/// whole-table distinct count is answered at query time from the raw rows
+/// held, with no view. A deployment that keeps no raw data either gets no
+/// plan, and planning says why up front, naming the capability, instead
+/// of failing at installation.
 #[tokio::test]
 async fn a_distinct_count_over_the_whole_table_needs_states_without_a_window() {
-    let catalog = SqlCatalog::new().with_table("http", http_schema());
-    let workload = workload(
-        &["SELECT approx_distinct(service) FROM http"],
-        r#"{"max_error": 0.05, "failure_probability": 0.3}"#,
+    let query = "SELECT approx_distinct(service) FROM http";
+    let accuracy = r#"{"max_error": 0.05, "failure_probability": 0.3}"#;
+    let by_default = plan_for(
+        &[query],
+        accuracy,
         MINUTE_MS as u64,
-    );
+        &DeploymentCapabilities::default(),
+    )
+    .await;
+    assert!(by_default.materialized_views().unwrap().is_empty());
+    let catalog = SqlCatalog::new().with_table("http", http_schema());
+    let workload = workload(&[query], accuracy, MINUTE_MS as u64);
+    let without_raw_data = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
     let refused = plan_installable(UserInput::new(
         &workload,
         FrontendInput::Sql { catalog: &catalog },
-        PlanningModels::builtin(),
+        PlanningModels::builtin().with_deployment_capabilities(&without_raw_data),
     ))
     .await
-    .expect_err("no plan without states without a window");
+    .expect_err("no plan without raw data or states without a window");
     assert!(
         refused
             .to_string()
