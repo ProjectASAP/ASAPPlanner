@@ -96,7 +96,7 @@ impl ParsedWorkload {
     }
 
     /// The roots, in entry order, each operator root replaced by `f` of it.
-    pub fn roots_mapped<E>(
+    pub fn map_roots<E>(
         &self,
         mut f: impl FnMut(&Rc<OperatorNode>) -> Result<Rc<OperatorNode>, E>,
     ) -> Result<Vec<QueryRoot>, E> {

@@ -311,7 +311,7 @@ impl OptimizationPass for Stage1ToStage3Pass {
         // series `{"__name__":"requests_total","instance":"a","job":"j1"}`
         // one identity. Table rows have no such identity.
         let series_identity = workload.query_workload().language.reads_time_series();
-        let roots = workload.roots_mapped(|node| match series_identity {
+        let roots = workload.map_roots(|node| match series_identity {
             true => promql_root(node, with_promql_series_identity(node)),
             false => Ok(Rc::clone(node)),
         })?;
