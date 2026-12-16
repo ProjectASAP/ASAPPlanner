@@ -4847,3 +4847,44 @@ fn a_negating_projection_drops_the_non_negative_fact() {
     assert_eq!(negated.rows_per_state(), Some(300));
     assert!(projected(ScalarExpr::Column(0)).non_negative);
 }
+
+/// A `Scan` of `m` (1,000 series sampled every second) kept at ingestion
+/// time for 390 s scans the 1,000 rows arriving each second, as the same
+/// `Scan` not kept does, and its detail says so; its readers read the
+/// 390,000 rows it keeps.
+#[test]
+fn a_scan_kept_at_ingestion_time_describes_the_rows_it_scans() {
+    use asap_types::workload::DurationMs;
+    let settings = CostInputs::default();
+    let mut data = DataWorkload::sampled_every(["m".to_string()], DurationMs(1_000));
+    for facts in data.sources.values_mut() {
+        facts.series_count = Some(1_000);
+    }
+    let usage = |lifetime: Lifetime, retention_ms: Option<u64>| {
+        let scan = PhysicalASAPDAGNode {
+            output_state: ExecutionDataState::INGESTION_ROWS,
+            lifetime,
+            retention_ms,
+            ..node(metric_scan("m"))
+        };
+        let usage =
+            node_resource_usage_and_cost(&scan, &[], (1, 1.0), None, None, &data, &settings)
+                .unwrap();
+        (
+            usage.cost.detail,
+            usage.cpu_ops_per_second,
+            usage.output_facts.statistics.rows,
+        )
+    };
+    let (kept_detail, kept_cpu_ops_per_second, kept_rows_read) = usage(
+        Lifetime::AcrossEvaluations(StorageMedium::Memory),
+        Some(390_000),
+    );
+    let (_, arriving_cpu_ops_per_second, _) = usage(Lifetime::None, None);
+    assert!(
+        kept_detail.starts_with("scan 1000 samples"),
+        "{kept_detail}"
+    );
+    assert_eq!(kept_cpu_ops_per_second, arriving_cpu_ops_per_second);
+    assert_eq!(kept_rows_read, 390_000);
+}
