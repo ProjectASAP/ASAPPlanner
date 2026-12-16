@@ -5,6 +5,7 @@
 //! in `logical_edge`) and per query
 //! ([`ErrorMetricsOfMemo::exact_only_groups_of_query`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use asap_types::accuracy::{AccuracyMetric, AccuracyTarget};
@@ -111,26 +112,29 @@ impl ErrorMetricsOfMemo {
     /// for: `statistic`, and, when it reads a level of a quantile-level
     /// choice an aggregate above it reads, every level of that choice. Pass
     /// 1 sizes `Quantile { q: Hole }` by the choice's largest level, and
-    /// the build must serve every alternative alone.
+    /// the build must serve every alternative alone. Without such a choice
+    /// (the common case) it borrows `statistic`, allocating nothing.
     ///
     /// Example: below `approx_percentile_cont(bytes, {0.5, 0.99})`, the
     /// readout of the 0.99 quantile holds for the 0.99 and the 0.5
     /// quantile; a readout of the 0.9 quantile, for the 0.9 quantile only.
-    pub(crate) fn statistics_held_for(
+    pub(crate) fn statistics_held_for<'a>(
         &self,
         group: MemoGroupId,
-        statistic: &SketchStatistic,
-    ) -> Vec<SketchStatistic> {
+        statistic: &'a SketchStatistic,
+    ) -> Cow<'a, [SketchStatistic]> {
         let levels = self
             .quantile_levels_of_choices_above
             .get(group.0 as usize)
             .map_or(&[][..], Vec::as_slice);
         match statistic {
-            SketchStatistic::Quantile { q } if levels.contains(q) => levels
-                .iter()
-                .map(|&q| SketchStatistic::Quantile { q })
-                .collect(),
-            _ => vec![statistic.clone()],
+            SketchStatistic::Quantile { q } if levels.contains(q) => Cow::Owned(
+                levels
+                    .iter()
+                    .map(|&q| SketchStatistic::Quantile { q })
+                    .collect(),
+            ),
+            _ => Cow::Borrowed(std::slice::from_ref(statistic)),
         }
     }
 

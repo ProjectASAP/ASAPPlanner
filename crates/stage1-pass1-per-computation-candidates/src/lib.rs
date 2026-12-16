@@ -97,10 +97,12 @@ pub fn pass1_memo(
 /// DDSketch's relative error) do not depend on it, and Pass 2 checks a
 /// measured guarantee at every level of the choice
 /// (`ErrorMetricsOfMemo::statistics_held_for`). `None` for a measure that
-/// is a hole; the other `None` paths (a hole the memo does not declare, or
-/// one that is not a choice of that slot's values) cannot happen: a memo
-/// made with `Memo::with_holes` refuses a group that reads such a hole
-/// (`MemoGroupError::UndeclaredHole`, `HoleKindMismatch`).
+/// is a hole; for a validated hole table (`QueryWorkload` validation:
+/// every choice has an alternative) the other `None` paths cannot happen:
+/// a memo made with `Memo::with_holes` refuses a group that reads an
+/// undeclared hole or one that is not a choice of that slot's values
+/// (`MemoGroupError::UndeclaredHole`, `HoleKindMismatch`), and only an
+/// empty choice has no largest value.
 ///
 /// Example: `TopK { k: Hole("q7.c0") }` with `q7.c0` a choice of 3 and 50
 /// rows is sized as `TopK { k: 50 }`.

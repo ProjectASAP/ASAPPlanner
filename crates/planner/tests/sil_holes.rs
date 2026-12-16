@@ -1549,12 +1549,23 @@ fn sized(
     data: &DataWorkload,
     evidence: &dyn AccuracyEvidence,
 ) -> LogicalASAPMemoCandidates {
+    let targets = vec![target; lowered.queries.len()];
+    sized_with_targets(lowered, &targets, data, evidence)
+}
+
+/// [`sized`] with one target per query of `lowered`, in its order.
+fn sized_with_targets(
+    lowered: &IntentsWithHoles,
+    targets: &[AccuracyTarget],
+    data: &DataWorkload,
+    evidence: &dyn AccuracyEvidence,
+) -> LogicalASAPMemoCandidates {
     let roots: Vec<QueryRoot> = lowered
         .queries
         .iter()
         .map(|q| QueryRoot::Operator(q.root.clone()))
         .collect();
-    let targets = vec![Some(target); roots.len()];
+    let targets: Vec<Option<AccuracyTarget>> = targets.iter().cloned().map(Some).collect();
     let memo = memo_of_queries(&roots, &targets, data, &lowered.holes).expect("a valid memo");
     let memo = pass1_memo(memo, &[]).expect("Pass 1 runs");
     let entry = QueryWorkloadEntry::from(&RepeatingEntry {
@@ -1765,4 +1776,52 @@ async fn measured_accuracy_is_checked_at_every_level_of_a_quantile_level_hole() 
     let p = with_holes("w", &quantile_choice("ERROR rank <= 0.01 DELTA 0.05")).await;
     let kept = kept_parameters(&sized(&p, rank, &data(), &evidence));
     assert_eq!(kll_ks(&kept), vec![269, 1404, 2863], "{kept:?}");
+}
+
+/// T68. A readout two queries share, each reading a quantile-level choice
+/// with its own target, gets two required levels, and Pass 2 drops a level
+/// only when the builds meeting it are those meeting the stricter one, at
+/// every level of the choice. q6 asks rank 0.009 and q8 rank 0.005 (δ
+/// 0.05), both over `{0.5, 0.99}`. The deployment measured KLL k = 547 at
+/// rank error 0.004 for the 0.99 quantile and 0.008 for the 0.5 quantile
+/// (δ 0.01): it meets 0.009 at both levels, and 0.005 only at 0.99.
+/// Checked at 0.99 alone, the builds meeting 0.009 and 0.005 would both
+/// be k 547, 1404 and 2863, the 0.009 level would be dropped, and k 547
+/// pruned at 0.005; checked at both levels they differ, so k 547 (for q6),
+/// 1404 and 2863 (0.0020 in theory) are kept, and k 269 (0.0100) is not.
+#[tokio::test]
+async fn a_level_is_dropped_only_when_its_builds_match_a_stricter_one_at_every_level() {
+    let measured_at = |q: f64, error: f64| MeasuredAccuracyEntry {
+        sketch: SketchParams::Kll { k: 547 },
+        statistic: SketchStatistic::Quantile { q },
+        accuracy_metric: AccuracyMetric::Rank,
+        trials: 1_000,
+        error_at: vec![ErrorAtFailureProbability {
+            failure_probability: 0.01,
+            error,
+        }],
+    };
+    let evidence = MeasuredSketchAccuracy {
+        entries: vec![measured_at(0.99, 0.004), measured_at(0.5, 0.008)],
+    };
+    let rank = |max_error: f64| {
+        AccuracyTarget::max_error(max_error)
+            .failure_probability(0.05)
+            .accuracy_metric(AccuracyMetric::Rank)
+    };
+    let p = with_holes(
+        "w",
+        "q6 EVERY 10s: SELECT approx_percentile_cont(bytes, {0.5: 0.3, 0.99: 0.7}) AS p
+            FROM flows REQUIRE ERROR rank <= 0.009 DELTA 0.05;
+         q8 EVERY 10s: SELECT approx_percentile_cont(bytes, {0.5: 0.5, 0.99: 0.5}) AS p
+            FROM flows REQUIRE ERROR rank <= 0.005 DELTA 0.05;",
+    )
+    .await;
+    let kept = kept_parameters(&sized_with_targets(
+        &p,
+        &[rank(0.009), rank(0.005)],
+        &data(),
+        &evidence,
+    ));
+    assert_eq!(kll_ks(&kept), vec![547, 1404, 2863], "{kept:?}");
 }
