@@ -586,3 +586,24 @@ async fn exact_aggregates_of_an_int64_column_are_built_at_ingestion_time() {
         expected(|ids| *ids.iter().max().unwrap())
     );
 }
+
+/// `approx_distinct(service)` over the whole table every minute: the
+/// distinct count reads every row ever ingested, through no window, so a
+/// result computed from those rows cannot be kept across evaluations (a
+/// runtime refreshes a view from raw data only through a window, or by
+/// merging each ingested batch into a summary state). Planning once kept
+/// the count's projection as a view over an ingestion-time count of each
+/// batch, which installation refused ("materialized view 2 reads a source
+/// outside a raw-data window"); the plan now installs.
+#[tokio::test]
+async fn a_distinct_count_over_the_whole_table_installs() {
+    let accuracy = r#"{"max_error": 0.05, "failure_probability": 0.3}"#;
+    let plan = plan_for(
+        &["SELECT approx_distinct(service) FROM http"],
+        accuracy,
+        MINUTE_MS as u64,
+        &DeploymentCapabilities::default(),
+    )
+    .await;
+    plan.validate().unwrap();
+}

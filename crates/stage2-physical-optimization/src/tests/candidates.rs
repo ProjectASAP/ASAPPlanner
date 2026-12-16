@@ -6,7 +6,7 @@ use asap_types::deployment_capabilities::{
     CandidateExclusion, DeploymentCapabilities, ExclusionSource, SupportedSummary,
 };
 use asap_types::ir::operator::arguments::{AtModifier, Reduction, Source};
-use asap_types::ir::operator::OperatorKind;
+use asap_types::ir::operator::{AggIntent, OperatorKind};
 use asap_types::ir::properties::ExecutionTiming::QueryTime;
 use asap_types::ir::scalar::ColumnRef;
 use asap_types::ir::schema::FieldDataType;
@@ -16,7 +16,7 @@ use asap_types::summary_type::{
     EntityIdentity, ExactKind, SketchAlgorithm, StatisticKind, SummaryInputExpr, SummaryUpdate,
 };
 use asap_types::test_support::memo_builders::{group, query, scan_group};
-use asap_types::test_support::memo_fixtures::{range, shift, state};
+use asap_types::test_support::memo_fixtures::{aggregate, range, shift, state};
 use asap_types::workload::{DataArrival, DataWorkload, SourceFacts};
 
 use super::{
@@ -658,4 +658,52 @@ fn a_shift_of_raw_rows_is_not_materialized_across_evaluations() {
         offered(&physical, scan),
         physical_properties_list(&[QT_NONE, QT_ONE, QT_ACROSS, IT_ACROSS])
     );
+}
+
+/// `count(*)` over every row of a table: the count is computed from raw
+/// rows read through no window, so neither it nor a projection of it is
+/// materialized across evaluations (a runtime keeps a result over every
+/// row only as a summary state each ingested batch is merged into). The
+/// scan still is.
+#[test]
+fn a_result_computed_from_every_raw_row_is_not_materialized_across_evaluations() {
+    let mut memo = memo();
+    let scan = scan_group(&mut memo, "x", &[], vec![]);
+    let count = group(
+        &mut memo,
+        aggregate(
+            Reduction::Reduce(Default::default()),
+            AggIntent::Count,
+            scan,
+        ),
+    );
+    let projected = group(
+        &mut memo,
+        Operator::NonASAP(NonASAPOp::Project {
+            cols: vec![],
+            child: count,
+        }),
+    );
+    query(&mut memo, projected, None);
+    let [scan, count, projected] = [scan, count, projected].map(|group| candidate_id(group, 0));
+    let evaluation_grid_of_group = vec![GRID_60S; memo.groups().len()];
+    let logical = logical(
+        memo,
+        vec![edge(scan, count, 0, true), edge(count, projected, 0, true)],
+        evaluation_grid_of_group,
+    );
+    let physical = generate(&logical, &ingesting(None), &retaining_everything());
+    for candidate in [count, projected] {
+        let alternatives = offered(&physical, candidate);
+        let pruned_alternatives = pruned(&physical, candidate);
+        assert!(
+            !any_across_evaluations(
+                alternatives
+                    .iter()
+                    .chain(pruned_alternatives.iter().map(|(properties, _)| properties))
+            ),
+            "{candidate:?}: {alternatives:?}"
+        );
+    }
+    assert!(offered(&physical, scan).contains(&properties(IT_ACROSS)));
 }

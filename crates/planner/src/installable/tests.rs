@@ -493,3 +493,82 @@ async fn a_shifted_instant_selector_without_raw_data_is_refused_by_the_capabilit
         "{refused}"
     );
 }
+
+/// `sum by (job)` of `latency` over every row ever ingested, as Stage 3
+/// would build it kept across evaluations: a `SummaryAgg` straight over
+/// the `Scan`, built at ingestion and finalized at query time. A runtime
+/// refreshes it by merging each ingested batch into the state, so it is
+/// one view without a window, in a refresh group of its own, and no raw
+/// data is kept.
+#[test]
+fn a_whole_stream_summary_is_installed_as_one_view_without_a_window() {
+    use asap_types::ir::operator::{Reduction, Source};
+    use asap_types::ir::scalar::ColumnRef;
+    use asap_types::ir::schema::{DataType, Field, FieldDataType, Schema};
+    use asap_types::ir::{ASAPOp, NonASAPOp, Operator, OperatorNode, QueryRoot};
+    use asap_types::plan::physical_asap_dag::ViewCoverage;
+    use asap_types::stages::{Lifetime, StorageMedium};
+    use asap_types::summary_type::{ExactKind, ExactParams, SummaryUpdate};
+    let node = |operator| OperatorNode::new_shared(operator).unwrap();
+    let scan = node(Operator::NonASAP(NonASAPOp::Scan {
+        source: Source::TimeSeries {
+            metric: "latency".into(),
+        },
+        predicates: vec![],
+        schema: Schema::with_time_index(
+            vec![
+                Field::plain("job", DataType::Utf8, false),
+                Field::plain("ts", DataType::Timestamp, false),
+                Field::plain("value", DataType::Float64, false),
+            ],
+            1,
+            vec![],
+        ),
+    }));
+    let sum = node(Operator::ASAP(ASAPOp::SummaryAgg {
+        child: scan,
+        summary_type: FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum),
+        input: SummaryUpdate::column(ColumnRef::SampleValue),
+        reduction: Reduction::by(vec![0]),
+        filter: None,
+    }));
+    let root = node(Operator::ASAP(ASAPOp::FinalizeExactAccumulator {
+        child: sum.clone(),
+        counter_readout: None,
+    }));
+    let (mut dag, nodes) =
+        asap_types::test_support::forwarders::physical_asap_dag_at_query_time_with_node_ids(&[
+            QueryRoot::Operator(root),
+        ])
+        .unwrap();
+    let sum_id = nodes.iter().position(|n| Rc::ptr_eq(n, &sum)).unwrap();
+    let scan_id = producer_of(&dag, sum_id);
+    for node in &mut dag.nodes {
+        if node.id == sum_id {
+            node.lifetime = Lifetime::AcrossEvaluations(StorageMedium::Memory);
+            node.retention_ms = Some(0);
+            node.view_coverage = Some(ViewCoverage::new(
+                "sum of latency by job, every row".into(),
+                vec![],
+            ));
+        }
+        if node.id == sum_id || node.id == scan_id {
+            node.output_state.timing = ExecutionTiming::IngestionTime;
+        }
+    }
+    for edge in &mut dag.edges {
+        if edge.producer == sum_id || edge.producer == scan_id {
+            edge.data_state_mut().timing = ExecutionTiming::IngestionTime;
+        }
+    }
+    let plan = installable_plan_of(dag, &[entry()]).unwrap();
+    let views = plan.materialized_views().unwrap();
+    assert_eq!(
+        views.iter().map(|view| view.node_id).collect::<Vec<_>>(),
+        [sum_id]
+    );
+    let groups = plan.ingestion_refresh_groups().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].refresh_window, None);
+    assert!(plan.raw_data_retention().unwrap().is_empty());
+}
