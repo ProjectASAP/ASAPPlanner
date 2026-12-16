@@ -1213,6 +1213,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         source_read_bytes: out.bytes,
                     },
                 );
+                let detail = format!("scan {} samples", out.rows);
                 // Raw data materialized at ingestion time: its consumers
                 // read the rows it retains, not one second of them.
                 let out = match raw_rows_materialized_at_ingestion {
@@ -1245,7 +1246,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         .map(|rows_per_ms| (out.rows as f64 / rows_per_ms).round() as u64)
                         .or(lookback),
                 };
-                (out, estimate, format!("scan {} samples", out.rows))
+                (out, estimate, detail)
             }
             NonASAPOp::Aggregate {
                 reduction,
