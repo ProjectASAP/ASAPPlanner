@@ -91,11 +91,16 @@ pub fn pass1_memo(
 
 /// `measure` as Pass 1 sizes its summaries: a value as it is, and a
 /// top-k's `k` or a quantile's `q` that is a hole replaced by the largest
-/// value of the hole's choice, so a summary built for it serves every
-/// value the hole can take (a heap of at least the largest `k`; KLL's rank
-/// and DDSketch's relative error do not depend on `q`). `None` for a
-/// measure that is a hole, or a hole the memo does not declare as a choice
-/// of that slot's values.
+/// value of the hole's choice. For `k` the size is what matters: a heap of
+/// at least the largest `k` serves every `k`. For `q` the level only
+/// names the readout: the theoretical guarantees (KLL's rank error,
+/// DDSketch's relative error) do not depend on it, and Pass 2 checks a
+/// measured guarantee at every level of the choice
+/// (`ErrorMetricsOfMemo::statistics_held_for`). `None` for a measure that
+/// is a hole; the other `None` paths (a hole the memo does not declare, or
+/// one that is not a choice of that slot's values) cannot happen: a memo
+/// made with `Memo::with_holes` refuses a group that reads such a hole
+/// (`MemoGroupError::UndeclaredHole`, `HoleKindMismatch`).
 ///
 /// Example: `TopK { k: Hole("q7.c0") }` with `q7.c0` a choice of 3 and 50
 /// rows is sized as `TopK { k: 50 }`.
