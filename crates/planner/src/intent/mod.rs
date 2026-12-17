@@ -259,8 +259,8 @@ struct BinderFacts {
     column_type: FieldDataType,
     requested_fraction: f64,
     /// Whether it keeps the top k by count (a count-ranked `ORDER BY …
-    /// DESC LIMIT k`, lowered to a `TopK`, [`top_k_parts`]): its values are
-    /// the heaviest of their column.
+    /// DESC LIMIT k`, [`ranks_by_count`]): its values are the heaviest of
+    /// their column.
     binds_heaviest_values: bool,
 }
 
@@ -311,8 +311,9 @@ pub async fn lower_intents(
     // readers of one variable share its placeholders.
     let mut first_placeholder: BTreeMap<(usize, String), u64> = BTreeMap::new();
     let mut placeholder_count = 0u64;
-    // The first placeholder of each binding of the heaviest values.
-    let mut heaviest_value_placeholders = Vec::new();
+    // The first placeholder of each binding of the heaviest values, after
+    // those the caller lists.
+    let mut heaviest_value_placeholders = data.heaviest_value_placeholders.clone();
     for (intent_index, intent) in intents.iter().enumerate() {
         // Each variable's binder, by variable name.
         let mut binders: BTreeMap<String, BinderFacts> = BTreeMap::new();
@@ -497,7 +498,7 @@ pub async fn lower_intents(
                             output_position,
                             column_type: fields[output_position].dtype.clone(),
                             requested_fraction,
-                            binds_heaviest_values: top_k_parts(&root).is_some(),
+                            binds_heaviest_values: ranks_by_count(&root),
                         },
                     );
                 }
@@ -627,6 +628,19 @@ fn top_k_parts(root: &OperatorNode) -> Option<(usize, &OperatorNode)> {
         )),
         _ => None,
     }
+}
+
+/// Whether `root` is a top-k ranked by its groups' row counts
+/// (`ORDER BY count(*) DESC LIMIT k`): its keys are their column's heaviest
+/// values. A top-k ranked by a sum (`ORDER BY sum(bytes) DESC`) is not.
+fn ranks_by_count(root: &OperatorNode) -> bool {
+    top_k_parts(root).is_some_and(|(_, ranked)| {
+        matches!(
+            ranked.non_asap(),
+            Some(NonASAPOp::Aggregate { measures, .. })
+                if matches!(measures.as_slice(), [Slot::Value(AggIntent::Count)])
+        )
+    })
 }
 
 /// The one column of `root`'s result named `name`; `None` when none or

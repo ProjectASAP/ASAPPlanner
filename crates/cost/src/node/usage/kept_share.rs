@@ -12,6 +12,7 @@ use asap_types::ir::properties::selection::{constraint_of, Constraint};
 use asap_types::ir::scalar::ScalarValue;
 use asap_types::ir::schema::Schema;
 use asap_types::ir::ScalarExpr;
+use asap_types::workload::bounds::value_share;
 
 /// What the sources declare about one column's values.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -110,7 +111,7 @@ fn share_of_rows_of_values(kept: u64, values: u64, zipf_exponent: Option<f64>) -
             generalized_harmonic(kept, exponent) / generalized_harmonic(values, exponent)
         }
         Some(_) => 1.0,
-        None => kept as f64 / values.max(1) as f64,
+        None => value_share(kept, values),
     }
 }
 

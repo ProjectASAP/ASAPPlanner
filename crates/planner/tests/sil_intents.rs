@@ -1617,6 +1617,25 @@ async fn a_count_ranked_binding_marks_its_placeholders_heaviest() {
         .is_empty());
 }
 
+/// A binding ranked by a sum (`ORDER BY sum(bytes) DESC LIMIT 10`) holds
+/// the hosts with the most bytes, not the hosts with the most rows: its
+/// placeholders are not listed heaviest, so `host IN $Y` keeps k/N of the
+/// rows under a declared skew, not H_k/H_N.
+#[tokio::test]
+async fn a_sum_ranked_binding_marks_no_placeholder_heaviest() {
+    let by_bytes = lowered(&format!(
+        "q1: ($Y, _) := SELECT host, sum(bytes) AS b FROM flows WHERE ts > $now - INTERVAL '1 hour' GROUP BY host ORDER BY b DESC LIMIT 10 REQUIRE EXACT;\n{Q2_USERS_OF_Y}"
+    ))
+    .await;
+    assert!(by_bytes
+        .workload
+        .data_workload
+        .as_ref()
+        .unwrap()
+        .heaviest_value_placeholders
+        .is_empty());
+}
+
 /// A count-ranked `LIMIT 1` read by `host = $Y` binds the heaviest host
 /// as an `IN`-list of one does: its placeholder is listed heaviest, so the
 /// equality keeps the top host's share under a declared skew (H_1/H_N,
