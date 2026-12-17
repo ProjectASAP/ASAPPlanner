@@ -52,7 +52,7 @@ pub(super) struct OfferedPhysicalProperties {
 /// - `AcrossEvaluations` only when `across_evaluations_offered` (a chain,
 ///   a group on a known grid or a time-independent group, not read under
 ///   an absolute `@ T`, and a candidate a runtime can keep across
-///   evaluations, `RawDataOutsideWindow::can_keep_across_evaluations`);
+///   evaluations, `group::can_keep_across_evaluations`);
 /// - (IngestionTime, None) not for a summary build (`SummaryAgg`, a chain,
 ///   `MaintainPopulation`): fed at ingestion time, it keeps its state
 ///   between batches, so it is materialized;

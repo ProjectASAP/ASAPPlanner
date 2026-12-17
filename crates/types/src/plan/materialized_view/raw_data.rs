@@ -125,10 +125,10 @@ impl PhysicalASAPDAGNode {
     }
 
     /// Whether it keeps raw rows stored at ingestion time across
-    /// evaluations: a `Scan` (no other node keeps raw rows,
-    /// [`RawDataOutsideWindow::can_keep_across_evaluations`](crate::ir::operator::RawDataOutsideWindow::can_keep_across_evaluations)). Its readers
-    /// read the rows it retains; an ingestion-time reader reads one batch
-    /// of them (`asap_cost::reads_one_batch_of`).
+    /// evaluations: a `Scan` (installation refuses any other node keeping
+    /// raw rows as a view, [`InstallableDagError::ViewReadsUnwindowedSource`]).
+    /// Its readers read the rows it retains; an ingestion-time reader reads
+    /// one batch of them (`asap_cost::reads_one_batch_of`).
     pub fn keeps_raw_rows_at_ingestion(&self) -> bool {
         self.output_state.timing == ExecutionTiming::IngestionTime
             && matches!(self.lifetime, Lifetime::AcrossEvaluations(_))

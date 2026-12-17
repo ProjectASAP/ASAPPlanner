@@ -25,7 +25,6 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use asap_types::deployment_capabilities::DeploymentExclusion;
-use asap_types::ir::operator::RawDataOutsideWindow;
 use asap_types::stages::{
     CandidateForMemoGroupId, LogicalASAPMemoCandidates, MemoGroupId, PhysicalASAPMemoCandidates,
     PhysicalCandidate, PhysicalCandidateId, PhysicalEdge, PrunedCandidate, SearchSpacePruning,
@@ -49,7 +48,7 @@ use candidate::{offered_physical_properties, OfferedPhysicalProperties};
 /// dimension's declared value set (`AcrossEvaluations` on a candidate of a
 /// time-dependent group with no known grid, or on a candidate a runtime
 /// cannot keep, as the `TimeShift` of `m offset 30s`,
-/// `RawDataOutsideWindow::can_keep_across_evaluations`), and, under
+/// `group::can_keep_across_evaluations`), and, under
 /// `search_space_pruning`'s `one_evaluation_by_readers` (rule 5),
 /// `OneEvaluation` on a candidate at most one reader reads in an
 /// evaluation. Costs nothing, and cannot fail on Pass 2's output, whose
@@ -75,7 +74,7 @@ pub fn generate_physical_asap_memo_candidates(
     let ingestion_time_offered = group::ingestion_time_offered_per_group(logical, &eliminated);
     let across_evaluations_offered =
         group::across_evaluations_offered_per_group(logical, &eliminated);
-    let raw_data_outside_window = group::raw_data_outside_window_per_group(memo);
+    let reads_raw_data_outside_window = group::reads_raw_data_outside_window_per_group(memo);
     let mut pruned_candidates = Vec::new();
     // Levels 3 and 4: the offered alternatives, before pruning, and the
     // alternatives of each logical candidate (a range of `alternatives`).
@@ -101,10 +100,7 @@ pub fn generate_physical_asap_memo_candidates(
                 logical_candidate_id,
                 ingestion_time_offered[group_index],
                 across_evaluations_offered[group_index]
-                    && RawDataOutsideWindow::can_keep_across_evaluations(
-                        operator,
-                        group::inputs_read(operator, &raw_data_outside_window),
-                    ),
+                    && group::can_keep_across_evaluations(operator, &reads_raw_data_outside_window),
                 one_evaluation_offered
                     .as_ref()
                     .is_none_or(|offered| offered.contains(&logical_candidate_id)),

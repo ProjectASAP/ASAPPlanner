@@ -9,7 +9,6 @@
 use std::collections::{HashMap, HashSet};
 
 use asap_types::ir::operator::arguments::{AtModifier, TimeShift};
-use asap_types::ir::operator::RawDataOutsideWindow;
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator};
 use asap_types::stages::{
     CandidateForMemoGroup, CandidateForMemoGroupId, LogicalASAPMemoCandidates, Memo, MemoGroupId,
@@ -95,37 +94,54 @@ pub(super) fn across_evaluations_offered_per_group(
         .collect()
 }
 
-/// Per group, by `MemoGroupId`: the raw data its rows depend on outside a
-/// window ([`RawDataOutsideWindow::of`] over its expression), each group
-/// after its inputs. A candidate is offered `AcrossEvaluations` only when a
-/// runtime can keep it over its input groups' values
-/// ([`RawDataOutsideWindow::can_keep_across_evaluations`]).
-pub(super) fn raw_data_outside_window_per_group(memo: &Memo) -> Vec<RawDataOutsideWindow> {
+/// Per group, by `MemoGroupId`: whether its rows depend on raw data read
+/// outside a window: a `Scan`, or a group with no `TimeRange`,
+/// `TimeRangeCover` or chain ([`Operator::covered_window_ms`]) between it
+/// and a `Scan`, by its expression, each group after its inputs.
+pub(super) fn reads_raw_data_outside_window_per_group(memo: &Memo) -> Vec<bool> {
     let groups = memo.groups();
     let order = memo
         .topological_order()
         .expect("Pass 2 refuses a memo whose groups read each other in a cycle");
-    let mut read = vec![RawDataOutsideWindow::NotRead; groups.len()];
+    let mut reads = vec![false; groups.len()];
     for group in order {
         let expression = &groups[group.0 as usize].expression;
-        read[group.0 as usize] =
-            RawDataOutsideWindow::of(expression, inputs_read(expression, &read));
+        reads[group.0 as usize] = matches!(expression, Operator::NonASAP(NonASAPOp::Scan { .. }))
+            || (expression.covered_window_ms().is_none() && inputs_read(expression, &reads));
     }
-    read
+    reads
 }
 
-/// The most raw data outside a window `operator`'s input groups read, by
-/// `read` ([`raw_data_outside_window_per_group`]).
-pub(super) fn inputs_read(
+/// Whether a runtime can keep `operator`, a candidate over input groups
+/// that read raw data outside a window by `reads`
+/// ([`reads_raw_data_outside_window_per_group`]), across evaluations, as
+/// installation accepts a view: a `Scan`, as its source's raw data; a
+/// `TimeRange` or `TimeRangeCover` only over no raw data (a window of raw
+/// rows is kept as the `Scan`'s raw data); any other operator only when it
+/// covers a window or reads no raw data outside one. E.g. not the
+/// `TimeShift` of `m offset 30s`, whose rows the kept `Scan` serves with a
+/// free query-time shift, nor `COUNT(*)` over every row of a table.
+pub(super) fn can_keep_across_evaluations(
     operator: &Operator<MemoGroupId>,
-    read: &[RawDataOutsideWindow],
-) -> RawDataOutsideWindow {
-    RawDataOutsideWindow::most_of(
-        operator
-            .children()
-            .into_iter()
-            .map(|input| read[input.0 as usize]),
-    )
+    reads: &[bool],
+) -> bool {
+    let inputs_read = inputs_read(operator, reads);
+    match operator {
+        Operator::NonASAP(NonASAPOp::Scan { .. }) => true,
+        Operator::NonASAP(NonASAPOp::TimeRange { .. } | NonASAPOp::TimeRangeCover { .. }) => {
+            !inputs_read
+        }
+        _ => operator.covered_window_ms().is_some() || !inputs_read,
+    }
+}
+
+/// Whether some input group of `operator` reads raw data outside a window,
+/// by `reads`.
+fn inputs_read(operator: &Operator<MemoGroupId>, reads: &[bool]) -> bool {
+    operator
+        .children()
+        .into_iter()
+        .any(|input| reads[input.0 as usize])
 }
 
 /// Per group, by `MemoGroupId`: whether it is read under an absolute

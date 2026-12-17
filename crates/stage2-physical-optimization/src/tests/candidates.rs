@@ -477,7 +477,7 @@ fn a_counter_state_runs_at_ingestion_time_over_ordered_rows() {
 /// weighted by the sample value: pruned in every alternative unless the
 /// data declares `m`'s values non-negative, and then offered. Built over
 /// every raw row, through no window, it runs at query time only
-/// (`RawDataOutsideWindow::can_keep_across_evaluations`).
+/// (`group::can_keep_across_evaluations`).
 #[test]
 fn a_count_min_build_needs_weights_proven_non_negative() {
     let heap = |column_signs: BTreeMap<String, ValueSign>| {
