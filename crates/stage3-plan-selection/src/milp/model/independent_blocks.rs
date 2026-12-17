@@ -175,13 +175,7 @@ fn independent_blocks(milp: &Milp) -> Vec<MilpBlock> {
     let column_count = milp.columns.len();
     // Union-find over the columns: every row joins its columns.
     let mut parent: Vec<usize> = (0..column_count).collect();
-    fn root(parent: &mut [usize], mut column: usize) -> usize {
-        while parent[column] != column {
-            parent[column] = parent[parent[column]];
-            column = parent[column];
-        }
-        column
-    }
+    use crate::milp::dominance::union_find_root as root;
     for row in &milp.rows {
         if let Some(&(first, _)) = row.entries.first() {
             for &(column, _) in &row.entries[1..] {
@@ -258,8 +252,9 @@ pub(super) struct SolvedMilp {
     pub(super) objective: f64,
 }
 
-/// Why a [`Milp`] has no solution: the status of the first block (in
-/// block order) without one, or HiGHS's failure.
+/// Why a [`Milp`] has no solution: `Infeasible` or
+/// `UnboundedOrInfeasible` when a block is, else the status of the first
+/// block (in block order) without one, or HiGHS's failure.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum MilpSolveError {
     Status(HighsModelStatus),
@@ -313,11 +308,28 @@ pub(super) fn solve_by_blocks(
             solved[block] = Some(result);
         }
     }
+    let solved: Vec<BlockResult> = solved
+        .into_iter()
+        .map(|result| result.expect("every block solved"))
+        .collect();
+    // An infeasible block makes the whole MILP infeasible, whatever another
+    // block ended with; otherwise the first failing block's error.
+    let infeasible = solved.iter().find_map(|result| match result {
+        Err(
+            error @ MilpSolveError::Status(
+                HighsModelStatus::Infeasible | HighsModelStatus::UnboundedOrInfeasible,
+            ),
+        ) => Some(error.clone()),
+        _ => None,
+    });
+    if let Some(error) = infeasible {
+        return Err(error);
+    }
     let mut column_values = vec![0.0; milp.columns.len()];
     let mut objective = 0.0;
     // Assembled in block order, whichever thread solved a block.
     for (block, result) in blocks.iter().zip(solved) {
-        let (values, block_objective) = result.expect("every block solved")?;
+        let (values, block_objective) = result?;
         for (&column, value) in block.columns.iter().zip(values) {
             column_values[column] = value;
         }
@@ -378,16 +390,10 @@ fn solve_block(milp: &Milp, block: &MilpBlock, settings: HighsSettings) -> Block
     let mut model = problem
         .try_optimise(highs::Sense::Minimise)
         .map_err(|status| MilpSolveError::Solver(format!("{status:?}")))?;
-    model.set_option("mip_rel_gap", 0.0);
-    model.set_option("mip_abs_gap", 0.0);
-    model.set_option("output_flag", false);
-    model.set_option("threads", 1);
+    super::set_selection_solve_options(&mut model, 0.0, false, settings.relaxation);
     if let Some(tolerance) = settings.feasibility_tolerance {
         model.set_option("primal_feasibility_tolerance", tolerance);
         model.set_option("mip_feasibility_tolerance", tolerance);
-    }
-    if settings.relaxation {
-        model.set_option("solve_relaxation", true);
     }
     let solved = model
         .try_solve()

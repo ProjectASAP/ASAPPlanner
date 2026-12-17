@@ -488,6 +488,25 @@ pub(super) fn column_of(problem: &ProblemVariables) -> HashMap<Variable, usize> 
         .collect()
 }
 
+/// The HiGHS options every selection solve sets: `relative_gap` as
+/// `mip_rel_gap`, no absolute gap, one thread, HiGHS's log only when `log`,
+/// and only the LP relaxation when `relaxation`.
+pub(super) fn set_selection_solve_options(
+    model: &mut highs::Model,
+    relative_gap: f64,
+    log: bool,
+    relaxation: bool,
+) {
+    model.set_option("mip_rel_gap", relative_gap);
+    model.set_option("mip_abs_gap", 0.0);
+    model.set_option("output_flag", log);
+    model.set_option("log_to_console", log);
+    model.set_option("threads", 1);
+    if relaxation {
+        model.set_option("solve_relaxation", true);
+    }
+}
+
 /// The column values of a solved MILP (or block) of `variable_count`
 /// variables: all 0 for an empty model (no column), and the solution of
 /// a feasible plan at an optimum or at a node limit; otherwise HiGHS's
