@@ -1391,3 +1391,68 @@ fn raw_data_kept_in_memory_is_charged_as_memory_at_its_bytes_per_row() {
     assert_equal("raw in memory", costs);
     assert!(!scans_raw_data(&selected), "{selected:#?}");
 }
+
+/// `SELECT user, count(*) … over the last 10 minutes GROUP BY user`,
+/// exactly, every 10 s, over `flows` (1,000 rows a second, 20,000 users).
+/// Its plan reads a 10 s chain of counts by user through a 10 min cover,
+/// merged by user and finalized. The chain's two candidates (built at
+/// ingestion time, built at query time) count the same groups per window,
+/// so the merge above the cover is costed the same in the MILP and in
+/// `plan_cost` (the MILP charged 17.53/s for a plan `plan_cost` charged
+/// 11.62/s: the merge and finalize at the query-time chain's 20,000 groups
+/// instead of one window's).
+#[test]
+fn the_objective_is_the_plan_cost_on_a_chain_read_through_a_cover() {
+    let w: PlanningWorkload = serde_json::from_value(serde_json::json!({
+        "query_workload": {
+            "language": {"sql": "datafusion_sql"},
+            "repeating_queries": [{
+                "query": "SELECT user, count(*) AS c FROM flows \
+                          WHERE ts > now() - INTERVAL '10 minutes' GROUP BY user",
+                "demand": {"fixed_interval_at": {"interval": 10000, "evaluation_phase": 0}},
+                "requirements": {"accuracy": {"max_error": 0.0, "failure_probability": 0.0}},
+                "predictability": {"predictable": {"known_at": null}},
+            }],
+        },
+        "data_workload": {
+            "arrival": {"ingesting": {"rows_per_second": 1000.0}},
+            "sources": {"flows": {"distinct_values_per_label": {"user": 20000}, "rows_held": 100_000_000}},
+        },
+    }))
+    .unwrap();
+    let catalog = asap_frontend_sql::SqlCatalog::new().with_table(
+        "flows",
+        asap_types::ir::schema::Schema::with_time_index(
+            vec![
+                asap_types::ir::schema::Field::plain(
+                    "ts",
+                    asap_types::ir::schema::DataType::Timestamp,
+                    false,
+                ),
+                asap_types::ir::schema::Field::plain(
+                    "user",
+                    asap_types::ir::schema::DataType::Utf8,
+                    false,
+                ),
+            ],
+            0,
+            vec![],
+        ),
+    );
+    let entries: Vec<_> = w.query_workload.entries().collect();
+    let data = w.data_workload.clone().unwrap();
+    let roots = asap_planner_cli::planning_stages::lower_sql_roots(&w, &catalog).unwrap();
+    let run = run_planning_stages_over(roots, &entries, &data, PlanningModels::builtin()).unwrap();
+    let (plan, selection) = run.run.selection.as_ref().expect("a plan is selected");
+    let (cost, _) =
+        asap_cost::plan_cost(plan, &entries, &data, &CostInputs::default(), &[]).unwrap();
+    assert_equal(
+        "chain read through a cover",
+        (
+            selection
+                .selected_plan_cost_per_second
+                .expect("cost model 1"),
+            cost.cost_per_second.expect("cost model 1"),
+        ),
+    );
+}
