@@ -3010,6 +3010,18 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             let merged_input_rows = StateInputRows::merged(producers.iter().map(|producer| {
                 let rows = producer.output_facts.statistics.rows as f64;
                 let windows = producer.output_facts.tumbling_windows;
+                // Windows of states merged by their own keys: their states
+                // per group, not rounded.
+                let exact = producer
+                    .output_facts
+                    .window_states
+                    .filter(|windows| windows.groups().round() as u64 == group_count);
+                if let Some(exact) = exact {
+                    return producer
+                        .output_facts
+                        .state_input_rows
+                        .map(|input_rows| (input_rows, exact.states / exact.groups()));
+                }
                 let keeps_window_groups = group_by
                     .as_ref()
                     .is_none_or(|keys| keys_are_input_keys(keys, producer.output_schema));
@@ -3168,15 +3180,16 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // reads, otherwise the rows of its (first) input. (At ingestion time
     // a scan's entry counts the rows it passes on.)
     let units = match &node.payload {
-        // Kept rows are the arriving ones, once each, where reading them has its
-        // price; without it, as before, every kept row each second.
+        // The rows it reads: at ingestion time every arriving row, whatever
+        // its predicates pass on. Raw rows it keeps there are the arriving
+        // ones, once each, where reading them has its price; without it,
+        // every kept row each second.
         Payload::NonASAP(NonASAPOp::Scan { .. })
-            if !ingestion
-                || (raw_rows_materialized_at_ingestion && reading_kept_rows_is_measured) =>
+            if raw_rows_materialized_at_ingestion && !reading_kept_rows_is_measured =>
         {
-            scan_rows_read.unwrap_or(out.rows)
+            out.rows
         }
-        Payload::NonASAP(NonASAPOp::Scan { .. }) => out.rows,
+        Payload::NonASAP(NonASAPOp::Scan { .. }) => scan_rows_read.unwrap_or(out.rows),
         Payload::ASAP(ASAPOp::SummaryMerge { .. }) => merged_states(producers)?,
         // The narrower states it merges in one execution (one second at
         // ingestion time).
