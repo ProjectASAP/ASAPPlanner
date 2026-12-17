@@ -34,10 +34,10 @@ use asap_types::workload::{
 use futures::{executor::block_on, TryStreamExt};
 
 use super::holes_lift::triage;
+use super::sil_holes::Lowered;
 use super::sil_holes::{
     data, passes_1_and_2_serving, table_schema, with_holes, TRIAGE_Q1, TRIAGE_Q2,
 };
-use asap_planner::intent::IntentsWithHoles;
 
 // ── Fixtures ────────────────────────────────────────────────────────────
 
@@ -83,7 +83,7 @@ fn alternatives_of(
 /// `lowered`'s queries as one workload, every query every 10 s, query `i`
 /// under `targets[i]`, its hole table declared.
 fn workload_of(
-    lowered: &IntentsWithHoles,
+    lowered: &Lowered,
     targets: &[AccuracyTarget],
     data: &DataWorkload,
 ) -> ParsedWorkload {
@@ -109,7 +109,6 @@ fn workload_of(
             query_batch: None,
             repeating_queries: Some(targets.iter().map(entry).collect()),
             group_latency_bounds: Vec::new(),
-            optional_query_count: 0,
             holes: lowered.holes.clone(),
         },
         data_workload: Some(data.clone()),
@@ -125,7 +124,7 @@ fn workload_of(
 /// The selected plan of `lowered`, query `i` under `targets[i]`, over
 /// `data`, with `models`.
 fn plan_of(
-    lowered: &IntentsWithHoles,
+    lowered: &Lowered,
     targets: &[AccuracyTarget],
     data: &DataWorkload,
     models: PlanningModels<'_>,
@@ -425,7 +424,7 @@ async fn a_count_ranked_upstream_binds_the_heaviest_values() {
             .holes
             .iter()
             .find(|hole| hole.id.0 == "triage.Y")
-            .unwrap_or_else(|| panic!("{binder}: {:?}", lowered.unsupported));
+            .unwrap_or_else(|| panic!("{binder}: $Y not declared"));
         let HoleDomain::Relation {
             holds_heaviest_values,
             ..
@@ -528,4 +527,324 @@ async fn the_executor_runs_a_per_binding_readout() {
         other => panic!("a count: {other:?}"),
     };
     assert!((4.0..=4.0 + 0.01 * 12.0).contains(&count), "{count}");
+}
+
+// ── 7b: the deleted placeholder guard, scan pushdown, answers ───────────
+
+/// T96. `CandidateExclusion` has no `reads_constant` (the placeholder
+/// guard): Stage 2 reads each group's binding time instead.
+#[test]
+fn candidate_exclusion_has_no_reads_constant() {
+    let parsed = serde_json::from_str::<CandidateExclusion>(r#"{"reads_constant": {"Utf8": "a"}}"#);
+    assert!(parsed.is_err(), "{parsed:?}");
+}
+
+/// The cost per second of each plan node of operator `kind`, in node order.
+fn node_costs(
+    report: &asap_planner::SelectedPlanReport,
+    kind: asap_planner::OperatorKind,
+) -> Vec<f64> {
+    report
+        .predicted_usage
+        .per_node
+        .iter()
+        .filter(|node| node.operator == kind)
+        .map(|node| node.cost_per_second.expect("cost model 1"))
+        .collect()
+}
+
+/// `auth` (and `flows`) 10,000 rows a second, 20 hosts and 50 users.
+fn twenty_hosts() -> DataWorkload {
+    serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 10_000.0}},
+        "sources": {
+            "flows": {"distinct_values_per_label": {"host": 20, "user": 50}, "rows_held": 100_000_000},
+            "auth": {"distinct_values_per_label": {"host": 20, "user": 50}, "rows_held": 100_000_000},
+        },
+    }))
+    .unwrap()
+}
+
+const TOP_5: &str = "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows
+    WHERE ts > $now - INTERVAL '10 minutes' GROUP BY host ORDER BY c DESC LIMIT 5 REQUIRE EXACT;";
+
+/// T103. A `Scan` whose rows a hole semi-join selects (through its window)
+/// is charged for the rows the join keeps, as a scan of the written-out
+/// IN-list is: q2 alone over `auth` (6,000,000 rows in 10 minutes, `$Y`
+/// 5 of 20 hosts, uniform) charges the scan and its window for 1,500,000
+/// rows, the same as `host IN ('h1', …, 'h5')`; the semi-join adds no
+/// per-row work on top.
+#[tokio::test]
+async fn a_scan_selected_by_a_hole_is_charged_for_the_rows_it_keeps() {
+    use asap_planner::intent::{plan_intents, IntentPlanningMode, IntentPlanningOptions};
+    use asap_planner::OperatorKind;
+    let q2 = "q2: SELECT user, count(*) AS c FROM auth
+        WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user REQUIRE EXACT;";
+    let intents =
+        asap_frontend_sil::parse_intents(&format!("INTENT triage EVERY 10s;\n{TOP_5}\n{q2}"))
+            .unwrap();
+    let (_, with_hole) = plan_intents(
+        &intents,
+        &super::sil_holes::catalog(),
+        &twenty_hosts(),
+        PlanningModels::builtin(),
+        &IntentPlanningOptions {
+            mode: IntentPlanningMode::QueryAtATime,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the intent plans");
+    let written_out = asap_frontend_sil::parse_intents(&format!(
+        "INTENT triage EVERY 10s;\n{}",
+        q2.replace("$Y", "('h1', 'h2', 'h3', 'h4', 'h5')")
+    ))
+    .unwrap();
+    let (_, literal) = plan_intents(
+        &written_out,
+        &super::sil_holes::catalog(),
+        &twenty_hosts(),
+        PlanningModels::builtin(),
+        &IntentPlanningOptions {
+            mode: IntentPlanningMode::QueryAtATime,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the written-out query plans");
+    // q2's scan of `auth` is the plan's only `auth` scan; q1 scans `flows`
+    // at ingestion time.
+    let auth_scan = |report: &asap_planner::SelectedPlanReport| -> f64 {
+        report
+            .predicted_usage
+            .per_node
+            .iter()
+            .filter(|node| {
+                node.operator == OperatorKind::Scan && node.timing == ExecutionTiming::QueryTime
+            })
+            .map(|node| node.cost_per_second.unwrap())
+            .sum()
+    };
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs());
+    assert!(
+        close(auth_scan(&with_hole), auth_scan(&literal)),
+        "scan {} vs {}",
+        auth_scan(&with_hole),
+        auth_scan(&literal)
+    );
+    let range = |report| {
+        node_costs(report, OperatorKind::TimeRange)
+            .iter()
+            .sum::<f64>()
+    };
+    assert!(close(range(&with_hole), range(&literal)));
+    let join: f64 = node_costs(&with_hole, OperatorKind::Join).iter().sum();
+    assert!(
+        join <= 1e-3 * auth_scan(&with_hole),
+        "join {join} vs scan {}",
+        auth_scan(&with_hole)
+    );
+}
+
+/// The rows of `query_id` of `queries` (statements of intent `triage`)
+/// planned at rest under `serving`, run with `$Y` bound to `hosts`.
+async fn answers(
+    queries: &str,
+    query_id: &str,
+    serving: HoleServing,
+    hosts: &[&str],
+) -> Vec<Vec<Value>> {
+    let lowered = with_holes("triage", queries).await;
+    let index = lowered
+        .queries
+        .iter()
+        .position(|query| query.query_id == query_id)
+        .unwrap();
+    let targets = vec![AccuracyTarget::exact(); lowered.queries.len()];
+    let dag = plan_of(
+        &lowered,
+        &targets,
+        &data_at_rest(),
+        PlanningModels::builtin().with_hole_serving(serving),
+    );
+    let bound: Vec<(&str, &[&str])> = match hosts.is_empty() && !queries.contains("$Y") {
+        true => Vec::new(),
+        false => vec![("triage.Y", hosts)],
+    };
+    run_query(&dag, index, &bound).expect("the query runs")
+}
+
+/// T107. A plan reading a hole answers as the query with the bound values
+/// written out: q2 (users of `$Y`'s hosts) with `$Y` = {h0, h2}, under
+/// both hole servings, and `NOT IN`, equal the rows of the same query
+/// with `('h0', 'h2')` in place of `$Y`, on the same 12 rows.
+#[tokio::test]
+async fn hole_plans_answer_as_the_written_out_query() {
+    let q2 = "q2: SELECT user, count(*) AS c FROM auth WHERE host IN $Y
+        AND ts > $now - INTERVAL '10 minutes' GROUP BY user REQUIRE EXACT;";
+    for reader in [q2.to_string(), q2.replace("host IN $Y", "host NOT IN $Y")] {
+        let written_out = reader.replace("$Y", "('h0', 'h2')");
+        let expected = answers(&written_out, "q2", HoleServing::QueryTimeOnly, &[]).await;
+        assert!(!expected.is_empty(), "{written_out}");
+        for serving in [HoleServing::QueryTimeOnly, HoleServing::StaticStates] {
+            let got = answers(
+                &format!("{TRIAGE_Q1}\n{reader}"),
+                "q2",
+                serving,
+                &["h0", "h2"],
+            )
+            .await;
+            assert_eq!(got, expected, "{serving:?}: {reader}");
+        }
+    }
+}
+
+/// Whether query `query_id` of `plan` reads a state kept at ingestion time
+/// whose keys include `host` and `user`.
+fn reads_host_user_state(plan: &asap_planner::intent::IntentPlan, query_id: &str) -> bool {
+    let dag = &plan.plan.dag;
+    let query = plan
+        .intent_rounds
+        .iter()
+        .flat_map(|round| &round.queries)
+        .find(|q| q.query_id == query_id)
+        .unwrap();
+    let mut pending = vec![dag.roots[query.query_index]];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let node = dag.nodes.iter().find(|n| n.id == id).unwrap();
+        let names: Vec<&str> = node
+            .output_schema
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        if node.output_state.timing == ExecutionTiming::IngestionTime
+            && names.contains(&"host")
+            && names.contains(&"user")
+        {
+            return true;
+        }
+        pending.extend(node.producers());
+    }
+    false
+}
+
+/// T108. Under `REQUIRE EXACT`, the triage q2 reads a kept (host, user)
+/// count through key selection and a merge by user (C1) when that is
+/// cheaper, and counts the bound rows at query time (C13) when it is not:
+/// (a) 20 hosts and 50 users, q2 every round: C1, cheaper than the plan
+/// without kept states for the hole (on-demand holes); (b) 300 hosts and
+/// 1,000,000 users, q2 in 1% of the rounds: C13, at the on-demand plan's
+/// cost.
+#[tokio::test]
+async fn triage_q2_under_require_exact_picks_c1_or_c13_by_cost() {
+    use asap_planner::intent::{plan_intents, IntentPlanningMode, IntentPlanningOptions};
+    let q2 = "q2: SELECT user, count(*) AS c FROM auth
+        WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user REQUIRE EXACT;";
+    let big: DataWorkload = serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 10_000.0}},
+        "sources": {
+            "flows": {"distinct_values_per_label": {"host": 300, "user": 1_000_000}, "rows_held": 100_000_000},
+            "auth": {"distinct_values_per_label": {"host": 300, "user": 1_000_000}, "rows_held": 100_000_000},
+        },
+    }))
+    .unwrap();
+    for (data, reader, kept) in [
+        (twenty_hosts(), q2.to_string(), true),
+        (
+            big,
+            q2.replace("q2: SELECT", "q2: WITH RATE 0.01 SELECT"),
+            false,
+        ),
+    ] {
+        let intents = asap_frontend_sil::parse_intents(&format!(
+            "INTENT triage EVERY 10s;\n{TOP_5}\n{reader}"
+        ))
+        .unwrap();
+        let plan = |mode| {
+            let intents = intents.clone();
+            let data = data.clone();
+            async move {
+                plan_intents(
+                    &intents,
+                    &super::sil_holes::catalog(),
+                    &data,
+                    PlanningModels::builtin(),
+                    &IntentPlanningOptions {
+                        mode,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("the intent plans")
+            }
+        };
+        let (full, full_report) = plan(IntentPlanningMode::IntentFull).await;
+        let (_, on_demand_report) = plan(IntentPlanningMode::IntentOnDemandHoles).await;
+        let full_cost = full_report.cost_per_second.unwrap();
+        let on_demand_cost = on_demand_report.cost_per_second.unwrap();
+        assert_eq!(reads_host_user_state(&full, "q2"), kept, "{reader}");
+        match kept {
+            true => assert!(
+                full_cost < on_demand_cost,
+                "{full_cost} vs {on_demand_cost}"
+            ),
+            false => assert!(
+                (full_cost - on_demand_cost).abs() <= 1e-9 * on_demand_cost,
+                "{full_cost} vs {on_demand_cost}"
+            ),
+        }
+    }
+}
+
+/// T111. A binding of more than 10,000 rows plans: `$U` (the users of a
+/// `GROUP BY user` over 20,000 declared users) holds at most 20,000 rows.
+#[tokio::test]
+async fn a_binding_of_more_than_ten_thousand_rows_plans() {
+    use asap_planner::intent::{lower_intents_with_holes, plan_intents, IntentPlanningOptions};
+    let data: DataWorkload = serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 1_000.0}},
+        "sources": {
+            "flows": {"distinct_values_per_label": {"host": 300, "user": 20_000}, "rows_held": 100_000_000},
+            "auth": {"distinct_values_per_label": {"host": 300, "user": 20_000}, "rows_held": 100_000_000},
+        },
+    }))
+    .unwrap();
+    let intents = asap_frontend_sil::parse_intents(
+        "INTENT big EVERY 10s;
+         q1: ($U, _) := SELECT user, count(*) AS c FROM flows
+             WHERE ts > $now - INTERVAL '10 minutes' GROUP BY user REQUIRE EXACT;
+         q2: SELECT count(*) AS n FROM auth
+             WHERE user IN $U AND ts > $now - INTERVAL '10 minutes' REQUIRE EXACT;",
+    )
+    .unwrap();
+    let catalog = super::sil_holes::catalog();
+    let lowered =
+        lower_intents_with_holes(&intents, &catalog, &data, &IntentPlanningOptions::default())
+            .await
+            .expect("a binding of 20,000 rows lowers");
+    let hole = &lowered.workload.query_workload.holes[0];
+    assert!(
+        matches!(
+            hole.domain,
+            HoleDomain::Relation {
+                max_rows: 20_000,
+                ..
+            }
+        ),
+        "{hole:?}"
+    );
+    plan_intents(
+        &intents,
+        &catalog,
+        &data,
+        PlanningModels::builtin(),
+        &IntentPlanningOptions::default(),
+    )
+    .await
+    .expect("a binding of 20,000 rows plans");
 }
