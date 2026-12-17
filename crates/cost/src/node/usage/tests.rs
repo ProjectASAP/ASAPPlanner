@@ -7601,7 +7601,9 @@ fn kept_by_hole_join(
     }
     let mut left = produced_rows(&rows, 6_000, 24, &["auth"], StateFamily::None);
     if let Some(kept) = kept_hosts {
-        left.output_facts.kept_values_per_column.insert("host", kept);
+        left.output_facts
+            .kept_values_per_column
+            .insert("host", kept);
     }
     let hole = host_hole_of_10(false);
     let inputs = [
