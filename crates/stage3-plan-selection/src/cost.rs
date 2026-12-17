@@ -126,9 +126,9 @@ pub(crate) struct ExecutionCosts {
     /// keeps the most, as `plan_cost` charges it ($r_s$).
     pub(crate) raw_data_source: HashMap<PhysicalCandidateId, Source>,
     /// The cost per second of the raw data a query-time `Scan` without
-    /// $h_v$ keeps on disk, retaining everything.
-    pub(crate) unbounded_raw_data_on_disk_cost_per_second: HashMap<PhysicalCandidateId, f64>,
-    /// Each read of a query-time `Scan` whose raw data on disk is not
+    /// $h_v$ keeps, retaining everything.
+    pub(crate) unbounded_raw_data_kept_cost_per_second: HashMap<PhysicalCandidateId, f64>,
+    /// Each read of a query-time `Scan` whose raw data kept is not
     /// linear in its retention, with what that read alone keeps: such a
     /// scan keeps `min(rows per second × retention, rows the source holds)`
     /// (`asap_cost`), so its $\pi_v$ is 0 and its raw data is charged per
@@ -193,7 +193,7 @@ impl ExecutionCosts {
     }
 }
 
-/// A read of a query-time `Scan` whose raw data on disk is not linear in
+/// A read of a query-time `Scan` whose raw data kept is not linear in
 /// its retention ([`ExecutionCosts::raw_data_reads`]).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RawDataRead {
@@ -211,7 +211,7 @@ pub(crate) struct RawDataRead {
 
 /// A candidate costed at a rate (`execution_quantities`'s `cost_reading`;
 /// its `at_rate` per execution): its own quantity and a query-time scan's
-/// raw data on disk apart ([`quantity_of`]), the executions per second it
+/// raw data kept apart ([`quantity_of`]), the executions per second it
 /// was costed at, and the bytes of results it keeps and of its output,
 /// which the result and answer caches hold.
 struct QuantityAtRate {
@@ -595,7 +595,7 @@ pub(crate) fn execution_quantities(
     // what one more Δ ms of retention (one more output; a retention is a
     // whole number of outputs) costs, per second retained, at its
     // retention's largest; its whole own cost when it is materialized, its
-    // raw data on disk for a query-time scan (each of its runs reads what
+    // raw data kept for a query-time scan (each of its runs reads what
     // it reads at that retention, ρ_κ c_{κ,v}).
     let mut retention_cost_per_retained_second = HashMap::new();
     for (&v, &most_read_ms) in &most_read_ms {
@@ -635,9 +635,9 @@ pub(crate) fn execution_quantities(
         }
     }
     // Each query-time scan's source and, without $h_v$, the raw data it
-    // keeps on disk retaining everything.
+    // keeps, retaining everything.
     let mut raw_data_source = HashMap::new();
-    let mut unbounded_raw_data_on_disk_cost_per_second = HashMap::new();
+    let mut unbounded_raw_data_kept_cost_per_second = HashMap::new();
     for v in (0..count)
         .filter(|&v| query_time_scan[v])
         .map(PhysicalCandidateId)
@@ -654,7 +654,7 @@ pub(crate) fn execution_quantities(
                 .as_ref()
                 .map(|inputs| cost(v, &nodes[v.0], inputs, 1.0))
             {
-                unbounded_raw_data_on_disk_cost_per_second.insert(v, at_rate.raw_data);
+                unbounded_raw_data_kept_cost_per_second.insert(v, at_rate.raw_data);
             }
         }
     }
@@ -841,7 +841,7 @@ pub(crate) fn execution_quantities(
         newest_output_retention_ms,
         least_retention_ms_per_execution: Vec::new(),
         raw_data_source,
-        unbounded_raw_data_on_disk_cost_per_second,
+        unbounded_raw_data_kept_cost_per_second,
         raw_data_reads,
         short_of_source_rows,
         resident_reads: Vec::new(),
@@ -1244,7 +1244,7 @@ fn ingestion_window_ms(
 }
 
 /// A candidate's `quantity` from its usage: its own, and a query-time
-/// scan's raw data on disk apart ([`cost_per_second`]).
+/// scan's raw data kept apart ([`cost_per_second`]).
 fn quantity_of(
     quantity: Quantity,
     usage: &NodeResourceUsageAndCost<'_>,
