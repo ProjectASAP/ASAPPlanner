@@ -56,6 +56,12 @@ pub enum DataFactAssumption {
     /// is costed as keeping every row of its input rather than the bound
     /// keys' share. Cost only.
     HoleKeyDistinctValues { columns: Vec<String> },
+    /// The sources declare no skew for `column`
+    /// (`SourceFacts::zipf_exponent_per_label`), so an IN-list keeping k of
+    /// its N declared values is costed as keeping k/N of the rows. A
+    /// binding chosen by a top-k selects heavy values, which hold more.
+    /// Cost only.
+    UniformRowsPerValue { column: String },
 }
 
 impl AssumedDataFact {
@@ -67,6 +73,7 @@ impl AssumedDataFact {
             DataFactAssumption::DDSketchValueMagnitudeRange { .. } => false,
             DataFactAssumption::InOrderArrival => true,
             DataFactAssumption::HoleKeyDistinctValues { .. } => false,
+            DataFactAssumption::UniformRowsPerValue { .. } => false,
         }
     }
 }
@@ -117,6 +124,10 @@ impl fmt::Display for AssumedDataFact {
                 "{sources} declares no distinct_values_per_label for {}, so a semi-join with a \
                  hole relation on it is costed as keeping every row",
                 columns.join(", ")
+            DataFactAssumption::UniformRowsPerValue { column } => write!(
+                f,
+                "{sources} declares no zipf_exponent_per_label for {column}, so an IN-list \
+                 keeping k of its N values is costed as keeping k/N of the rows"
             )?,
         }
         if self.accuracy_target_depends_on_it() {
@@ -204,6 +215,29 @@ mod tests {
             "assumed data fact: a DDSketch state folds values computed from the data workload, \
              whose magnitudes no source declares, so it is costed for magnitudes in \
              [1, 1000000000]; this affects cost only, the accuracy guarantee does not depend on it"
+        );
+    }
+
+    /// The uniform rows-per-value assumption names the column and affects
+    /// cost only.
+    #[test]
+    fn the_uniform_rows_per_value_warning_names_the_column() {
+        let uniform = AssumedDataFact {
+            sources: vec!["auth".into()],
+            assumption: DataFactAssumption::UniformRowsPerValue {
+                column: "host".into(),
+            },
+        };
+        assert!(!uniform.accuracy_target_depends_on_it());
+        assert_eq!(
+            uniform.to_string(),
+            "assumed data fact: source auth declares no zipf_exponent_per_label for host, so \
+             an IN-list keeping k of its N values is costed as keeping k/N of the rows; this \
+             affects cost only, the accuracy guarantee does not depend on it"
+        );
+        assert_eq!(
+            serde_json::to_value(&uniform.assumption).unwrap(),
+            serde_json::json!({"uniform_rows_per_value": {"column": "host"}})
         );
     }
 }

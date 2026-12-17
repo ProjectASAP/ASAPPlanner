@@ -213,6 +213,24 @@ pub(super) fn aggregate_coverage<'m>(
         }) if operator.output_kind() == OperatorResultKind::State => {
             of_key_selection(kind, pred, left, right)
         }
+        // Key-selecting filter over a chain's windows: their coverage, its
+        // selection narrowed by the predicate's constraints.
+        Operator::NonASAP(NonASAPOp::Filter { pred, child })
+            if operator.output_kind() == OperatorResultKind::State
+                && matches!(
+                    child.operator(),
+                    Operator::NonASAP(
+                        NonASAPOp::TimeRange { .. }
+                            | NonASAPOp::TimeShift { .. }
+                            | NonASAPOp::TimeRangeCover { .. }
+                    )
+                ) =>
+        {
+            let coverage = stored_coverage(child)
+                .cloned()
+                .ok_or(CoverageError::NoCoverage)?;
+            narrowed_by(coverage, pred, &child.group_properties().column_lineage)
+        }
         Operator::NonASAP(_) => match selected_build(operator)? {
             Some(build) => of_summary_agg(&build),
             None => Err(CoverageError::NoCoverage),
@@ -343,6 +361,29 @@ fn of_key_selection<'m>(
             right: Some(right.group_id),
         }),
     );
+    Ok(coverage)
+}
+
+/// `coverage` with each box narrowed by `pred`'s conjuncts, each a
+/// constraint on a source column of the states' rows (`lineage`); no
+/// coverage when a conjunct is not one or a box would select nothing it
+/// can state. Example: `host IN (h0, h1)` over the windows of a (host,
+/// user) count adds `host IN (h0, h1)` to the windows' selection.
+fn narrowed_by<C>(
+    mut coverage: AggregateCoverage,
+    pred: &Predicate<C>,
+    lineage: &[ColumnLineage],
+) -> Result<AggregateCoverage, CoverageError> {
+    let lineage: Vec<Option<ColumnLineage>> = lineage.iter().cloned().map(Some).collect();
+    for conjunct in pred.0.conjuncts() {
+        let (column, constraint) = constraint_of(conjunct).ok_or(CoverageError::NoCoverage)?;
+        let column = source_column(&lineage, column).ok_or(CoverageError::NoCoverage)?;
+        for selection in &mut coverage.selection {
+            let combined = combined_with(selection.columns.get(&column), constraint.clone())
+                .ok_or(CoverageError::NoCoverage)?;
+            selection.columns.insert(column.clone(), combined);
+        }
+    }
     Ok(coverage)
 }
 
@@ -491,12 +532,17 @@ fn regrouped(
     let state = first.group_properties();
     let rows = build_input(first).ok_or(CoverageError::NoCoverage)?;
     let rows_lineage = &rows.group_properties().column_lineage;
+    // A chain's windows carry `window_end` (column 0) before the build's
+    // columns: a key's position in the build is one less, and `window_end`
+    // is no key.
+    let window_columns = usize::from(state.schema.time_index == Some(0));
     // The build's input column each key of the state names: the column of
     // the key's lineage (a computed key only the column of the same group
     // and column).
     let mapped = keys
         .iter()
         .map(|&key| {
+<<<<<<< HEAD
             // The group key of the same lineage: a state's keys in their
             // order, after a chain's `window_end`.
             let column = match reduction {
@@ -504,8 +550,15 @@ fn regrouped(
                     state.column_lineage.get(key).is_some()
                         && state.column_lineage.get(key) == rows_lineage.get(c)
                 }),
+=======
+            let built_key = key.checked_sub(window_columns);
+            let column = match reduction {
+                Reduction::Reduce(by) if !by.is_without() => {
+                    built_key.and_then(|built_key| by.keys().get(built_key).copied())
+                }
+>>>>>>> 0bbc12f15 (feat(cost): IN-list selectivity for SIL bindings and a deployment's measured cost calibration)
                 // A per-series state keeps its input's columns in place.
-                Reduction::PerEntity => Some(key),
+                Reduction::PerEntity => built_key,
                 Reduction::Reduce(_) => None,
             };
             column

@@ -258,6 +258,10 @@ struct BinderFacts {
     output_position: usize,
     column_type: FieldDataType,
     requested_fraction: f64,
+    /// Whether it keeps the top k by count (a count-ranked `ORDER BY …
+    /// DESC LIMIT k`, lowered to a `TopK`, [`top_k_parts`]): its values are
+    /// the heaviest of their column.
+    binds_heaviest_values: bool,
 }
 
 /// Lower `intents` over `catalog`'s tables and `data`'s facts: each query
@@ -307,6 +311,8 @@ pub async fn lower_intents(
     // readers of one variable share its placeholders.
     let mut first_placeholder: BTreeMap<(usize, String), u64> = BTreeMap::new();
     let mut placeholder_count = 0u64;
+    // The first placeholder of each binding of the heaviest values.
+    let mut heaviest_value_placeholders = Vec::new();
     for (intent_index, intent) in intents.iter().enumerate() {
         // Each variable's binder, by variable name.
         let mut binders: BTreeMap<String, BinderFacts> = BTreeMap::new();
@@ -427,6 +433,13 @@ pub async fn lower_intents(
                         hole_exclusions.push(timing_or_kept);
                     }
                 }
+                // An `IN $Y` or a `= $Y` of a top-1 reads them as an
+                // `IN`-list; another comparison reads no value set.
+                if binder.binds_heaviest_values
+                    && !heaviest_value_placeholders.contains(&placeholder_values[0])
+                {
+                    heaviest_value_placeholders.push(placeholder_values[0].clone());
+                }
                 placeholder_texts.insert(hole.variable.clone(), texts);
                 if !bind_slots
                     .iter()
@@ -484,6 +497,7 @@ pub async fn lower_intents(
                             output_position,
                             column_type: fields[output_position].dtype.clone(),
                             requested_fraction,
+                            binds_heaviest_values: top_k_parts(&root).is_some(),
                         },
                     );
                 }
@@ -582,7 +596,10 @@ pub async fn lower_intents(
                 optional_query_count: 0,
                 holes: Vec::new(),
             },
-            data_workload: Some(data.clone()),
+            data_workload: Some(DataWorkload {
+                heaviest_value_placeholders,
+                ..data.clone()
+            }),
         },
         lightcone_query_indices,
         intent_rounds,
@@ -861,8 +878,7 @@ pub async fn plan_intents(
             capabilities
                 .excluded_candidates
                 .extend(lowered.hole_exclusions.iter().cloned());
-            let planned =
-                plan_query_at_a_time(&lowered, catalog, data, models, &capabilities).await?;
+            let planned = plan_query_at_a_time(&lowered, catalog, models, &capabilities).await?;
             (lowered, planned)
         }
         IntentPlanningMode::IntentOnDemandHoles => {
@@ -973,11 +989,16 @@ fn better(
 async fn plan_query_at_a_time(
     lowered: &LoweredIntents,
     catalog: &SqlCatalog,
-    data: &DataWorkload,
     models: PlanningModels<'_>,
     capabilities: &asap_types::deployment_capabilities::DeploymentCapabilities,
 ) -> Result<(InstallablePlan, SelectedPlanReport), IntentError> {
     let capabilities = executor_summaries_when_unrestricted(capabilities);
+    // The lowered data: the caller's with the heaviest-value bindings.
+    let data = lowered
+        .workload
+        .data_workload
+        .as_ref()
+        .expect("lowering sets the data workload");
     let entries: Vec<RepeatingEntry> = lowered
         .workload
         .query_workload
