@@ -551,7 +551,7 @@ async fn no_placeholder_reaches_the_ir_with_holes() {
 async fn no_sentinel_or_query_parameter_reaches_any_plan() {
     // `max(host)` (q0 of `H_Q0`) has no update the in-repo executor runs
     // over Utf8, so that fixture does not install; its holes plan as
-    // `THR_GT`'s do.
+    // `THR_GT`'s do (#1622).
     for (name, text) in lowering_fixtures()
         .into_iter()
         .filter(|(_, text)| !text.contains("max(host)"))
