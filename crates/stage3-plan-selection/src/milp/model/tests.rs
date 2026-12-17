@@ -654,6 +654,141 @@ fn equivalent_contexts_stay_shared_with_their_queries_streamed_copies() {
     );
 }
 
+/// The 20 s context of
+/// `equivalent_contexts_stay_shared_with_their_queries_streamed_copies`
+/// listing its queries the other way round (`m[10m]`, then `m[5m]`): its
+/// copies are ordered by what each query reads, not by query number, so it
+/// still shares the 10 s context's variables, each query with the one
+/// reading the same range.
+#[test]
+fn equivalent_contexts_listing_their_queries_in_another_order_stay_shared() {
+    let mut memo = empty_memo();
+    let m = scan(&mut memo);
+    let last_5m = range(&mut memo, 300, m);
+    let last_10m = range(&mut memo, 600, m);
+    for root in [last_5m, last_10m, last_10m, last_5m] {
+        query(&mut memo, root, None);
+    }
+    let physical = physical(
+        memo,
+        &[
+            (own_candidate(m), NONE),
+            (own_candidate(m), ONE_EVALUATION),
+            (own_candidate(last_5m), NONE),
+            (own_candidate(last_10m), NONE),
+        ],
+    );
+    let entries = vec![every(10_000), every(10_000), every(20_000), every(20_000)];
+    let (selectable, costs) =
+        selection_inputs(&physical, &entries, &[1.0, 2.0, 1.0, 1.0], &[], &[]);
+    assert_eq!(selectable.executions().len(), 12);
+    let inputs = SelectionInputs {
+        physical: &physical,
+        entries: &entries,
+        selectable: &selectable,
+        costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
+    };
+    let shared = copies_in_equivalent_contexts(&inputs, &[true; 12], None);
+    let copies = shared
+        .original_of_execution
+        .iter()
+        .enumerate()
+        .filter(|(index, original)| index != *original)
+        .count();
+    assert_eq!(copies, 6);
+    assert_eq!(
+        shared.original_of_query,
+        vec![QueryId(0), QueryId(1), QueryId(1), QueryId(0)]
+    );
+}
+
+/// `m` itself and `m[5m]`, both every 10 s: the first query's output is
+/// the scan. Each query may stream its own copy of the scan's `None`
+/// candidate, the first as its answer, so the optimum streams twice (cost
+/// 1 each) rather than hold the `OneEvaluation` candidate (cost 10).
+#[test]
+fn a_query_answered_by_the_scan_itself_may_stream_its_own_copy() {
+    let mut memo = empty_memo();
+    let m = scan(&mut memo);
+    let last_5m = range(&mut memo, 300, m);
+    query(&mut memo, m, None);
+    query(&mut memo, last_5m, None);
+    let physical = physical(
+        memo,
+        &[
+            (own_candidate(m), NONE),
+            (own_candidate(last_5m), NONE),
+            (own_candidate(m), ONE_EVALUATION),
+        ],
+    );
+    let (solved, selectable) = solve(&physical, &every_10s(2), &[1.0, 1.0, 10.0], &[], &[]);
+    let solved = solved.unwrap();
+    assert_eq!(self::candidates(&solved), vec![0, 0, 1]);
+    let answer = solved.outputs[0];
+    assert_eq!(answer.candidate, PhysicalCandidateId(0));
+    assert!(solved
+        .executions
+        .iter()
+        .any(|execution| execution.candidate == PhysicalCandidateId(0)
+            && selectable.streamed_for_query(execution.context).is_some()));
+}
+
+/// One query reading the scan through two consumers,
+/// `{job="a"} or {job="b"}`: the scan has one reading query, so no copy is
+/// offered, and the scan's `None` candidate can feed only one of them. The
+/// optimum holds the `OneEvaluation` candidate (cost 10) for both; without
+/// it no plan exists.
+#[test]
+fn one_query_reading_a_scan_twice_gets_no_copy() {
+    let mut memo = empty_memo();
+    let m = scan(&mut memo);
+    let job = |value: &str| {
+        memo_fixtures::compare(
+            2,
+            CompareOpKind::Eq,
+            ScalarValue::Utf8(value.into()),
+            ExprSemantics::Promql,
+        )
+    };
+    let job_a = group(&mut memo, memo_fixtures::filter(job("a"), m));
+    let job_b = group(&mut memo, memo_fixtures::filter(job("b"), m));
+    let either = group(
+        &mut memo,
+        memo_fixtures::set_operator(PromQLVectorSetOpKind::Or, job_a, job_b),
+    );
+    query(&mut memo, either, None);
+    let candidates = [
+        (own_candidate(m), NONE),
+        (own_candidate(job_a), NONE),
+        (own_candidate(job_b), NONE),
+        (own_candidate(either), NONE),
+        (own_candidate(m), ONE_EVALUATION),
+    ];
+    let physical_of = |candidates: &[_]| physical(memo.clone(), candidates);
+    let (solved, selectable) = solve(
+        &physical_of(&candidates),
+        &every_10s(1),
+        &[1.0, 1.0, 1.0, 1.0, 10.0],
+        &[],
+        &[],
+    );
+    assert_eq!(self::candidates(&solved.unwrap()), vec![1, 2, 3, 4]);
+    assert!(selectable
+        .executions()
+        .iter()
+        .all(|execution| selectable.streamed_for_query(execution.context).is_none()));
+    let (solved, _) = solve(
+        &physical_of(&candidates[..4]),
+        &every_10s(1),
+        &[1.0, 1.0, 1.0, 1.0],
+        &[],
+        &[],
+    );
+    assert_eq!(solved.unwrap_err(), SelectionMilpError::Infeasible);
+}
+
 /// The same two queries every 10 s and every 15 s: two contexts, each
 /// running the scan that is not materialized once for its own query
 /// (cost 1 each), cheaper than one `OneEvaluation` run (cost 10), which

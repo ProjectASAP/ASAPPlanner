@@ -271,14 +271,22 @@ impl SelectableExecutions {
             answering.push((query, executions));
         }
         let mut edges = BTreeSet::new();
-        // Copies are offered to the readers of query-time scans and to
-        // alternatives of an exclusive choice: a workload with neither keeps
-        // its executions (and the MILP's symmetry reduction over equivalent
-        // contexts) unchanged.
+        // Copies are offered only where some may run: a query-time scan
+        // read by two or more queries of one evaluation context, or an
+        // alternative of an exclusive choice. Any other workload keeps its
+        // executions (and the MILP's symmetry reduction over equivalent
+        // contexts) unchanged, and skips looking for each consumer's one
+        // reader.
         let offers_copies = (0..entries.len())
             .any(|query| exclusive_choice_of(entries, QueryId(query)).is_some())
-            || (0..physical.physical_candidates.len())
-                .any(|v| physical.is_query_time_scan(PhysicalCandidateId(v)));
+            || (0..physical.physical_candidates.len()).any(|v| {
+                let v = PhysicalCandidateId(v);
+                physical.is_query_time_scan(v)
+                    && selectable.is_read_by_two_queries_of_one_context(
+                        entries,
+                        physical.physical_candidates[v.0].logical_candidate_id.group,
+                    )
+            });
         while let Some(consumer) = pending.pop() {
             let c = consumer.candidate;
             let context = selectable.input_context(physical, entries, consumer);
@@ -386,6 +394,25 @@ impl SelectableExecutions {
             self.readers_of(group, |anchor| anchor.is_none()),
             entries,
         )
+    }
+
+    /// Whether two or more queries on one evaluation grid read `group` in
+    /// their evaluation context (`Self::readers_of`, no request anchor).
+    ///
+    /// Example: `m[1h]` and `m[1m]` every 10 s reading the scan of `m`:
+    /// true; the same two every 10 s and every 20 s: false.
+    fn is_read_by_two_queries_of_one_context(
+        &self,
+        entries: &[QueryWorkloadEntry],
+        group: MemoGroupId,
+    ) -> bool {
+        let grids: Vec<EvaluationGrid> = self
+            .readers_of(group, |anchor| anchor.is_none())
+            .into_iter()
+            .filter_map(|query| entries.get(query))
+            .map(QueryWorkloadEntry::evaluation_grid)
+            .collect();
+        grids.iter().collect::<HashSet<_>>().len() < grids.len()
     }
 
     /// The one query reading `consumer`, an execution in a root evaluation
