@@ -8,9 +8,10 @@
 //! reading a variable runs in its upstreams' rounds, when their results
 //! bind non-empty sets (its `WITH RATE p` estimates how often, for
 //! planning). [`parse_intents`] parses and checks a program; the planner
-//! facade (`asap_planner::intent`) lowers each query to its text with
-//! placeholder literals ([`IntentQuery::text_with_placeholders`]) and plans
-//! the result as an ordinary `PlanningWorkload`.
+//! facade (`asap_planner::intent`) lowers each query's text with query
+//! parameters ([`IntentQuery::text_with_query_parameters`]), turns each
+//! parameter into a hole of the IR, and plans the result as a
+//! `PlanningWorkload` with holes.
 //!
 //! A query written `PROMQL <text>` is PromQL; a program's queries are all
 //! SQL or all PromQL. A PromQL query reads a variable only as a label
@@ -69,8 +70,6 @@
 //! window range, grouping keys over a declared set); one written twice
 //! with the same text (the grouping keys in SELECT and GROUP BY) is one
 //! variable.
-
-use std::collections::BTreeMap;
 
 mod lex;
 mod parse;
@@ -275,26 +274,6 @@ pub fn sql_without_order_by_and_limit(sql: &str) -> String {
 }
 
 impl IntentQuery {
-    /// The query's text with `$now` as `now()`, each `IN $x` hole as
-    /// `IN (v, …)` and each comparison hole as its one value, the values
-    /// being SQL literal texts from `placeholders[x]`. In PromQL, a label
-    /// value set `"$x"` is the regex `"v|…"` of the values as they are,
-    /// unescaped: for the planner's sentinel values only (`__sil_H_0`, no
-    /// regex metacharacter), until the planner plans the holes themselves
-    /// (#1610).
-    pub fn text_with_placeholders(&self, placeholders: &BTreeMap<String, Vec<String>>) -> String {
-        parse::substitute(&self.text_template, &self.holes, |hole| {
-            let values = placeholders
-                .get(&hole.variable)
-                .unwrap_or_else(|| panic!("no placeholders for ${}", hole.variable));
-            match (&self.language, hole.position) {
-                (QueryLanguage::PromQL, _) => format!("\"{}\"", values.join("|")),
-                (_, HolePosition::InList) => format!("({})", values.join(", ")),
-                (_, HolePosition::Comparison) => values[0].clone(),
-            }
-        })
-    }
-
     /// The query's text with `$now` as `now()` and each hole as a query
     /// parameter, numbered from 1 in text order, as in a prepared
     /// statement: `col IN $x` as `col IN ($n)`, a comparison hole as `$n`,
@@ -314,17 +293,6 @@ impl IntentQuery {
             }
         });
         (query_text, variables)
-    }
-
-    /// The query's lightcone (`col IN $x` dropped, `col` added to the keys,
-    /// HAVING/ORDER BY/LIMIT dropped), or `None` when it does not have
-    /// exactly one IN-list hole on a plain column or is not SQL; see the
-    /// planner's `IntentPlanningMode::IntentFull`.
-    pub fn lightcone_sql(&self) -> Option<String> {
-        if self.language == QueryLanguage::PromQL {
-            return None;
-        }
-        parse::lightcone(&self.text_template, &self.holes)
     }
 
     /// The output name of each result column, by select-list position:
