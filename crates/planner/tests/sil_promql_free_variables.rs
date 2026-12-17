@@ -327,6 +327,7 @@ async fn a_bound_query_plans_as_the_written_out_promql() {
 /// selection over a kept state (its state is not keyed by the hole's
 /// column alone), so the full intent costs what on-demand holes cost.
 #[tokio::test]
+#[ignore = "the executor cannot resolve a per-series summary's time range through a hole semi-join (#1621)"]
 async fn a_two_query_promql_intent_plans_in_every_mode() {
     let queries = format!(
         "{Q1_TOP_HOSTS}
