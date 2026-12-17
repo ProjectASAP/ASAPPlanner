@@ -541,12 +541,7 @@ pub fn kept_series_share(
     sources: &BTreeSet<&str>,
     data: &DataWorkload,
 ) -> f64 {
-    let periodic = !sources.is_empty()
-        && sources.iter().all(|source| {
-            data.sources
-                .get(*source)
-                .is_some_and(|facts| facts.sample_interval.is_some())
-        });
+    let periodic = samples_each_series_periodically(sources, data);
     kept_values_per_column
         .iter()
         .filter_map(|(label, kept)| {
@@ -557,6 +552,18 @@ pub fn kept_series_share(
             })
         })
         .product()
+}
+
+/// Whether every one of `sources` samples each series at its
+/// `sample_interval`: each series then emits the same rows, so a value's
+/// share of the rows is its share of the series.
+pub fn samples_each_series_periodically(sources: &BTreeSet<&str>, data: &DataWorkload) -> bool {
+    !sources.is_empty()
+        && sources.iter().all(|source| {
+            data.sources
+                .get(*source)
+                .is_some_and(|facts| facts.sample_interval.is_some())
+        })
 }
 
 /// `count` kept at `share` (in [0, 1]), rounded: none of none, else at
@@ -590,11 +597,14 @@ pub fn scaled_at_least_one(count: u64, share: f64) -> u64 {
 /// - `rows_read`, the rows the grouping reads per evaluation: each row is
 ///   in at most one group.
 ///
-/// `kept_values_per_column` holds the distinct values left of each column
-/// IN-lists below the grouping restrict: a restricted key counts its kept
-/// share of its declared values (`GROUP BY host` under `host IN (10 of
-/// 10,000)` is 10 groups), and the declared series keep the product of
-/// the restricted columns' shares (each series has one value per label).
+/// `kept_values_per_column` holds what IN-lists below the grouping leave
+/// of each column they restrict. Keys that are all restricted columns
+/// count their kept values (`GROUP BY host` under `host IN (10 of
+/// 10,000)` is 10 groups). Keys with a label beyond them over periodic
+/// sources count the series those values keep ([`kept_series_share`]: the
+/// heaviest 10 hosts under Zipf(1) keep 0.299 of `(host, user)`'s
+/// combinations, not 10/10,000 of them); over other sources their values'
+/// share. The declared series keep [`kept_series_share`].
 pub fn group_count_bound(
     keys: &GroupKeys,
     input: Option<&Schema>,
@@ -619,12 +629,24 @@ pub fn group_count_bound(
             .zip(label_count(label))
             .map_or(1.0, |(kept, declared)| value_share(kept.values, declared))
     };
+    // The keys' share of their declared combinations: with a key beyond
+    // the restricted columns, over periodic sources, the series kept (each
+    // combination one series' labels); else their values' share.
+    let keys_share = |labels: &[&str]| -> f64 {
+        let beyond_restricted = labels
+            .iter()
+            .any(|label| !kept_values_per_column.contains_key(label));
+        match beyond_restricted && samples_each_series_periodically(sources, data) {
+            true => kept_series_share(kept_values_per_column, sources, data),
+            false => labels.iter().map(|label| kept_share(label)).product(),
+        }
+    };
     let declared = || -> Option<u64> {
         if keys.is_without() || sources.is_empty() {
             return None;
         }
         let labels = labels()?;
-        let keys_share: f64 = labels.iter().map(|label| kept_share(label)).product();
+        let keys_share = keys_share(&labels);
         // Keys that are one source row's unchanged labels: the source's
         // declared label sets bound their combinations.
         if let (1, Some(source)) = (sources.len(), sources.first()) {
@@ -900,6 +922,39 @@ mod tests {
             bound(&[1], &auth(Some(100_000), None), 1_000_000, &[("host", 10)]),
             100
         );
+    }
+
+    /// `GROUP BY host, user` with the set `(host, user)` declared at
+    /// 100,000 over 100,000 series sampled every 10 s, under the heaviest
+    /// 10 hosts holding 0.299 of the rows: each combination is one series'
+    /// labels, so the kept series bound it, 29,925, not 10/10,000 of the
+    /// set (100). Without a sample interval it counts the hosts' share.
+    #[test]
+    fn heaviest_values_of_periodic_series_bound_a_label_set_by_their_series() {
+        let heaviest = [("host", 10, 0.299_25)];
+        let bound_of = |sampled: bool| {
+            let mut data = auth(Some(100_000), Some(100_000));
+            if sampled {
+                for facts in data.sources.values_mut() {
+                    facts.sample_interval = Some(DurationMs(10_000));
+                }
+            }
+            let schema = auth_columns();
+            group_count_bound(
+                &GroupKeys::by(vec![0, 1]),
+                Some(&schema),
+                &BTreeSet::from(["auth"]),
+                &BTreeSet::from(["host", "user", "value"]),
+                &data,
+                10_000_000,
+                &heaviest
+                    .iter()
+                    .map(|&(column, values, row_share)| (column, KeptValues { values, row_share }))
+                    .collect(),
+            )
+        };
+        assert_eq!(bound_of(true), 29_925);
+        assert_eq!(bound_of(false), 100);
     }
 
     /// With no kept values the bound is unchanged: the smallest

@@ -63,8 +63,9 @@ use asap_types::summary_type::{
 };
 use asap_types::workload::bounds::{
     declared_distinct_values, declared_non_negative, declared_series,
-    declared_value_magnitude_range, group_count_bound, kept_series_share, scaled_at_least_one,
-    source_name, source_rows_per_ms, unchanged_source_columns, KeptValues,
+    declared_value_magnitude_range, group_count_bound, kept_series_share,
+    samples_each_series_periodically, scaled_at_least_one, source_name, source_rows_per_ms,
+    unchanged_source_columns, KeptValues,
 };
 use asap_types::workload::{
     AssumedDataFact, DataArrival, DataFactAssumption, DataWorkload, ONE_SECOND_MS,
@@ -427,35 +428,102 @@ pub struct OutputFacts<'a> {
 
 /// `kept` (what IN-lists leave of each restricted column, as in
 /// [`OutputFacts::kept_values_per_column`]) narrowed to the columns `other`
-/// restricts too: what is known of an output that is either one (one memo
-/// group's candidates) or built from both (a node's inputs). Each column
-/// keeps the most values and row share either keeps, or, for the rows of
-/// both together (`union`: a union or `Concat` of its inputs, PromQL
-/// `or`), their sum, the row share at most 1 (the values are capped at
-/// the declared ones where those are known). Example: `{host: 10, user:
-/// 5}` and `{host: 20}` give `{host: 20}`; `m{host=~"a|b"} or
-/// m{host=~"c|d"}` gives `{host: 4}`.
+/// restricts too, each at the most values and row share either keeps:
+/// what is known of an output that is either one (one memo group's
+/// candidates) or built from rows of each (a merge of windows filtered by
+/// the same IN-list). Example: `{host: 10, user: 5}` and `{host: 20}`
+/// give `{host: 20}`.
 pub fn keep_columns_restricted_in(
     kept: &mut BTreeMap<&str, KeptValues>,
     other: &BTreeMap<&str, KeptValues>,
-    union: bool,
 ) {
     kept.retain(|column, values| match other.get(column) {
         Some(other_values) => {
-            *values = match union {
-                true => KeptValues {
-                    values: values.values.saturating_add(other_values.values),
-                    row_share: (values.row_share + other_values.row_share).min(1.0),
-                },
-                false => KeptValues {
-                    values: values.values.max(other_values.values),
-                    row_share: values.row_share.max(other_values.row_share),
-                },
+            *values = KeptValues {
+                values: values.values.max(other_values.values),
+                row_share: values.row_share.max(other_values.row_share),
             };
             true
         }
         None => false,
     });
+}
+
+/// One input of a node passing on the rows of all its inputs
+/// ([`kept_values_of_union`]): what IN-lists leave of its columns, its
+/// sources, and the rows per ms they receive (`None`: unknown).
+pub(crate) struct UnionInput<'k, 'a> {
+    pub(crate) kept_values_per_column: &'k BTreeMap<&'a str, KeptValues>,
+    pub(crate) sources: &'k BTreeSet<&'a str>,
+    pub(crate) source_rows_per_ms: Option<f64>,
+}
+
+/// What IN-lists leave of each column restricted in every one of
+/// `inputs` when a node passes on the rows of all of them (a union,
+/// `Concat` or PromQL `or`): their values summed (a reader caps them at
+/// the declared ones); their row shares summed, at most 1, over inputs of
+/// the same sources, else each weighted by its sources' rows (equally
+/// when a rate is unknown). Example: `m{host=~"a|b"} or m{host=~"c|d"}`
+/// keeps 4 hosts and 0.0004 of `m`'s rows; `a{host IN $Y} or b{host IN
+/// $Y}`, each 0.299 of its own rows, keeps 0.299 of their rows together.
+pub(crate) fn kept_values_of_union<'a>(
+    inputs: &[UnionInput<'_, 'a>],
+) -> BTreeMap<&'a str, KeptValues> {
+    let Some((first, rest)) = inputs.split_first() else {
+        return BTreeMap::new();
+    };
+    let same_sources = rest.iter().all(|input| input.sources == first.sources);
+    let weights: Vec<f64> = match inputs
+        .iter()
+        .map(|input| input.source_rows_per_ms)
+        .collect()
+    {
+        Some(rates) if !same_sources => rates,
+        _ => vec![1.0; inputs.len()],
+    };
+    let total_weight: f64 = weights.iter().sum();
+    first
+        .kept_values_per_column
+        .keys()
+        .filter_map(|&column| {
+            let kept: Vec<KeptValues> = inputs
+                .iter()
+                .map(|input| input.kept_values_per_column.get(column).copied())
+                .collect::<Option<_>>()?;
+            let values = kept
+                .iter()
+                .fold(0_u64, |total, kept| total.saturating_add(kept.values));
+            let row_share = match same_sources {
+                true => kept.iter().map(|kept| kept.row_share).sum::<f64>().min(1.0),
+                false => {
+                    kept.iter()
+                        .zip(&weights)
+                        .map(|(kept, weight)| kept.row_share * weight)
+                        .sum::<f64>()
+                        / total_weight.max(f64::MIN_POSITIVE)
+                }
+            };
+            Some((column, KeptValues { values, row_share }))
+        })
+        .collect()
+}
+
+/// Whether `payload` passes on the rows of all its inputs: a union, a
+/// `Concat` or a PromQL `or`.
+pub(crate) fn passes_on_every_inputs_rows(payload: &Payload) -> bool {
+    match payload {
+        Payload::NonASAP(
+            NonASAPOp::SetOp {
+                kind: RelationalSetOpKind::Union,
+                ..
+            }
+            | NonASAPOp::Concat { .. },
+        ) => true,
+        Payload::NonASAP(NonASAPOp::BinaryOp { operator, .. }) => {
+            operator.kind == BinaryOpKind::Set(PromQLVectorSetOpKind::Or)
+        }
+        Payload::NonASAP(_) | Payload::ASAP(_) => false,
+    }
 }
 
 /// How the rows of one window spread over a chain's groups, which sets
@@ -727,8 +795,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // select any.
     let mut raw_rows_in_window: Option<u64> = None;
     // The rows a measured `Scan` entry is charged per in one computation:
-    // every arriving row at ingestion time, the selected ones at query
-    // time, and the rows it retains when it keeps raw data at ingestion.
+    // every arriving row at ingestion time and the selected ones at query
+    // time. A scan that keeps raw data at ingestion is charged, as on main,
+    // per row it retains: the query-time readers of those rows charge no
+    // scan of them, so this charge stands for that scan, once per
+    // execution of the scan (one second at ingestion time, so it counts
+    // retention / 1 s scans where the readers make one per evaluation).
     let mut scan_rows_read = 0_u64;
     // What each summary state it outputs folds, when it builds or merges
     // states (else passed on below).
@@ -894,30 +966,26 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             .collect::<Vec<_>>(),
     );
     // What IN-lists below it leave of a column restricted in every input:
-    // the most over its inputs, or their sum when it passes on the rows of
-    // all of them ([`keep_columns_restricted_in`]).
-    let unions_its_inputs = match &node.payload {
-        Payload::NonASAP(
-            NonASAPOp::SetOp {
-                kind: RelationalSetOpKind::Union,
-                ..
-            }
-            | NonASAPOp::Concat { .. },
-        ) => true,
-        Payload::NonASAP(NonASAPOp::BinaryOp { operator, .. }) => {
-            operator.kind == BinaryOpKind::Set(PromQLVectorSetOpKind::Or)
-        }
-        Payload::NonASAP(_) | Payload::ASAP(_) => false,
-    };
+    // the most over its inputs, or, when it passes on the rows of all of
+    // them, their union ([`kept_values_of_union`]).
     let input_kept_values: BTreeMap<&'a str, KeptValues> = match producers {
         [] => BTreeMap::new(),
+        _ if passes_on_every_inputs_rows(&node.payload) => kept_values_of_union(
+            &producers
+                .iter()
+                .map(|producer| UnionInput {
+                    kept_values_per_column: &producer.output_facts.kept_values_per_column,
+                    sources: &producer.output_facts.sources,
+                    source_rows_per_ms: source_rows_per_ms(&producer.output_facts.sources, data),
+                })
+                .collect::<Vec<_>>(),
+        ),
         [first, rest @ ..] => {
             let mut kept = first.output_facts.kept_values_per_column.clone();
             for producer in rest {
                 keep_columns_restricted_in(
                     &mut kept,
                     &producer.output_facts.kept_values_per_column,
-                    unions_its_inputs,
                 );
             }
             kept
@@ -1069,12 +1137,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // Whether every source samples each series at its `sample_interval`:
     // each series then emits the same rows, so a value's row share is its
     // share of the series.
-    let periodic_sources = !sources.is_empty()
-        && sources.iter().all(|source| {
-            data.sources
-                .get(*source)
-                .is_some_and(|facts| facts.sample_interval.is_some())
-        });
+    let periodic_sources = samples_each_series_periodically(&sources, data);
     let window_reach = || -> GroupReach {
         let skewed_key = node.output_schema.fields.iter().find_map(|field| {
             let declared = declared_values(field.name.as_str())?;
@@ -1925,14 +1988,36 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         (estimate, terms)
                     }
                 });
-                // Over states (one per key and window) of periodic series it
-                // keeps its rows' share of them (each series emits the same
-                // rows, so its rows' share is its series'), else its values'
-                // share of them, however many rows each folds; over rows,
-                // its rows' share.
+                // Over states (one per key and window) of periodic series
+                // keyed beyond the restricted columns it keeps its rows'
+                // share of them (each series emits the same rows, so its
+                // rows' share is its series'), else its values' share of
+                // them, however many rows each folds; over rows, its rows'
+                // share.
                 let output_share = match outputs_states(&node.output_schema) {
                     true => {
-                        let value_share = match periodic_sources {
+                        // States keyed by a label beyond the restricted
+                        // columns (one per series of a key, as (host, user)
+                        // under `host IN …`) of periodic series: as many as
+                        // the series kept, its rows' share. Keyed by the
+                        // restricted columns alone (one per host): its
+                        // values' share.
+                        let restricted = kept_by_predicate
+                            .as_ref()
+                            .map(|kept| &kept.kept_values_per_column);
+                        let keyed_beyond_restricted = node
+                            .output_schema
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .filter(|&(column, field)| {
+                                field.is_plain() && node.output_schema.time_index != Some(column)
+                            })
+                            .any(|(_, field)| {
+                                restricted
+                                    .is_none_or(|kept| !kept.contains_key(field.name.as_str()))
+                            });
+                        let value_share = match periodic_sources && keyed_beyond_restricted {
                             true => share_kept,
                             false => kept_by_predicate
                                 .as_ref()

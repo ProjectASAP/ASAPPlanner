@@ -89,7 +89,6 @@ pub(super) fn share_of_rows_kept<'a, C>(
         let after = (distinct.len() as u64).min(before);
         // The heaviest values only when every value listed stands for one.
         let heaviest = !distinct.is_empty()
-            && distinct.len() <= heaviest_value_placeholders.len()
             && distinct
                 .iter()
                 .all(|value| heaviest_value_placeholders.contains(value));
