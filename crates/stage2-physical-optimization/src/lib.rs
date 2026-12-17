@@ -33,7 +33,7 @@ use asap_types::stages::{
 use asap_types::workload::DataWorkload;
 
 pub use candidate::assumed_in_order_arrival;
-use candidate::{offered_physical_properties, OfferedPhysicalProperties, OfferedValues};
+use candidate::{offered_physical_properties, OfferedPhysicalProperties};
 
 /// Stage 2: expand every logical candidate of `logical` that survived Pass 2
 /// into its physical alternatives (decision-tree levels 3–4: timing and
@@ -92,26 +92,21 @@ pub fn generate_physical_asap_memo_candidates(
             }
             let first = alternatives.len();
             let operator = &group.candidates[index_in_group].expression.operator;
-            let inputs_raw_data_outside_window =
-                group::inputs_read(operator, &raw_data_outside_window);
             for OfferedPhysicalProperties {
                 physical_properties,
                 prune_reason,
             } in offered_physical_properties(
                 memo,
                 logical_candidate_id,
-                OfferedValues {
-                    ingestion_time: ingestion_time_offered[group_index],
-                    across_evaluations: across_evaluations_offered[group_index]
-                        && RawDataOutsideWindow::can_keep_across_evaluations(
-                            operator,
-                            inputs_raw_data_outside_window,
-                        ),
-                    one_evaluation: one_evaluation_offered
-                        .as_ref()
-                        .is_none_or(|offered| offered.contains(&logical_candidate_id)),
-                },
-                inputs_raw_data_outside_window,
+                ingestion_time_offered[group_index],
+                across_evaluations_offered[group_index]
+                    && RawDataOutsideWindow::can_keep_across_evaluations(
+                        operator,
+                        group::inputs_read(operator, &raw_data_outside_window),
+                    ),
+                one_evaluation_offered
+                    .as_ref()
+                    .is_none_or(|offered| offered.contains(&logical_candidate_id)),
                 data,
                 exclusions,
             ) {

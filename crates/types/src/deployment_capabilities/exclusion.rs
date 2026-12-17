@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::operator::arguments::Reduction;
 use crate::ir::operator::asap::summary_type_of_operator;
-use crate::ir::operator::{AggIntent, OperatorKind, RawDataOutsideWindow};
+use crate::ir::operator::{AggIntent, OperatorKind};
 use crate::ir::properties::ExecutionTiming;
 use crate::ir::scalar::expr_ir::ScalarValue;
 use crate::ir::schema::FieldDataType;
@@ -40,12 +40,6 @@ pub struct CandidateExclusion {
     /// output is not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kept_across_evaluations: Option<bool>,
-    /// `Some(true)` matches a candidate kept across evaluations as a view
-    /// without a window: a summary state built straight from raw rows
-    /// ([`RawDataOutsideWindow::kept_without_window`]), e.g. `COUNT(*)`
-    /// over a whole table; `Some(false)` any other candidate.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kept_without_window: Option<bool>,
     /// Matches a candidate whose operator is of this kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator: Option<OperatorKind>,
@@ -103,9 +97,6 @@ pub struct CandidateDescription<'a, C> {
     /// θ: the candidate's `LogicalProperties::parameters`.
     pub parameters: Option<&'a SketchParams>,
     pub physical_properties: PhysicalProperties,
-    /// The most raw data outside a window its inputs read
-    /// ([`RawDataOutsideWindow::most_of`]); `NotRead` where not known.
-    pub inputs_raw_data_outside_window: RawDataOutsideWindow,
     /// For a `SummaryEstimate`: the summary type of the state it reads.
     /// `None` otherwise.
     pub read_summary_type: Option<&'a FieldDataType>,
@@ -139,14 +130,6 @@ impl CandidateExclusion {
                 self.kept_across_evaluations
                     .map(|kept| properties.is_across_evaluations() == kept),
             )
-            && passes(self.kept_without_window.map(|kept| {
-                (properties.is_across_evaluations()
-                    && RawDataOutsideWindow::kept_without_window(
-                        operator,
-                        candidate.inputs_raw_data_outside_window,
-                    ))
-                    == kept
-            }))
             && passes(self.operator.map(|kind| OperatorKind::of(operator) == kind))
             && passes(self.per_entity_reduction.map(|per_entity| {
                 reduction_of(operator)

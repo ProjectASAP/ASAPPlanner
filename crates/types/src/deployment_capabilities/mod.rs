@@ -106,14 +106,6 @@ pub struct DeploymentCapabilities {
     /// `false`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub final_query_results_cached: bool,
-    /// Whether the data plane keeps a summary state built over every raw
-    /// row, with no window, across evaluations (a view without a window:
-    /// `SUM`, `COUNT(*)` or `approx_distinct` over a whole table kept as a
-    /// `SummaryAgg` straight over the `Scan`). It must then refresh the
-    /// state over every row ingested so far, e.g. by merging each ingested
-    /// batch into it. Default `false`: no such view is offered.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub states_without_window_retained: bool,
     /// What the executor's counter functions do; default: they handle
     /// counter resets and extrapolate, as PromQL's do.
     pub counter_semantics: CounterSemanticsSupport,
@@ -136,7 +128,6 @@ impl Default for DeploymentCapabilities {
             raw_data_retained: true,
             query_time_results_retained: false,
             final_query_results_cached: false,
-            states_without_window_retained: false,
             counter_semantics: CounterSemanticsSupport::default(),
             state_not_mergeable_across_windows: Vec::new(),
             excluded_candidates: Vec::new(),
@@ -200,9 +191,6 @@ pub enum ExclusionSource {
     /// `query_time_results_retained` is false: no query-time result kept
     /// across evaluations.
     QueryTimeResultsNotRetained,
-    /// `states_without_window_retained` is false: no summary state over
-    /// every raw row kept across evaluations.
-    StatesWithoutWindowNotRetained,
     /// `counter_semantics.reset_handling` is false.
     CounterResetsNotHandled,
     /// `counter_semantics.extrapolation` is false.
@@ -214,15 +202,12 @@ pub enum ExclusionSource {
 }
 
 impl ExclusionSource {
-    /// Whether a rejection names this source: every source but
-    /// `QueryTimeResultsNotRetained`, the one default exclusion that is
-    /// planning as it is without deployment inputs. The default deployment
-    /// ([`DeploymentCapabilities::default`]) also has
-    /// `StatesWithoutWindowNotRetained`, which a rejection names: it leaves
-    /// a whole-table `COUNT(*)` without a plan until a runtime retains
-    /// states without a window.
-    pub fn named_in_rejection(self) -> bool {
-        !matches!(self, Self::QueryTimeResultsNotRetained)
+    /// Whether the default deployment ([`DeploymentCapabilities::default`])
+    /// has this source too: only `QueryTimeResultsNotRetained`, which is
+    /// planning as it is without deployment inputs. A rejection blames the
+    /// deployment only for the other sources.
+    pub fn in_default_deployment(self) -> bool {
+        matches!(self, Self::QueryTimeResultsNotRetained)
     }
 }
 
@@ -233,7 +218,6 @@ impl fmt::Display for ExclusionSource {
             Self::ReadoutNotSupported => "readout_not_supported",
             Self::RawDataNotRetained => "raw_data_not_retained",
             Self::QueryTimeResultsNotRetained => "query_time_results_not_retained",
-            Self::StatesWithoutWindowNotRetained => "states_without_window_not_retained",
             Self::CounterResetsNotHandled => "counter_resets_not_handled",
             Self::CounterNotExtrapolated => "counter_not_extrapolated",
             Self::StateNotMergeableAcrossWindows => "state_not_mergeable_across_windows",
@@ -267,10 +251,9 @@ impl DeploymentCapabilities {
     /// The exclusions these capabilities expand into, the caller's
     /// `excluded_candidates` last (in their order): the one list Pass 1 and
     /// Stage 2 read. A capability the deployment has expands into nothing,
-    /// so the default's exclusions are `{timing: query_time,
+    /// so the default's only exclusion is `{timing: query_time,
     /// kept_across_evaluations: true}` from `query_time_results_retained:
-    /// false` and `{kept_without_window: true}` from
-    /// `states_without_window_retained: false`. E.g. `raw_data_retained: false` expands into `{timing:
+    /// false`. E.g. `raw_data_retained: false` expands into `{timing:
     /// query_time, operator: Scan}` and `{operator: Scan,
     /// kept_across_evaluations: true}`, and `counter_semantics.extrapolation:
     /// false` into one exclusion each for the measures `rate`, `increase` and
@@ -329,15 +312,6 @@ impl DeploymentCapabilities {
                 CandidateExclusion {
                     operator: Some(OperatorKind::Scan),
                     kept_across_evaluations: Some(true),
-                    ..Default::default()
-                },
-            );
-        }
-        if !self.states_without_window_retained {
-            exclude(
-                ExclusionSource::StatesWithoutWindowNotRetained,
-                CandidateExclusion {
-                    kept_without_window: Some(true),
                     ..Default::default()
                 },
             );

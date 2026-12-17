@@ -475,7 +475,9 @@ fn a_counter_state_runs_at_ingestion_time_over_ordered_rows() {
 
 /// `topk(5, count by (job) (m))` as a Count-Min heap keyed by `job` and
 /// weighted by the sample value: pruned in every alternative unless the
-/// data declares `m`'s values non-negative, and then offered.
+/// data declares `m`'s values non-negative, and then offered. Built over
+/// every raw row, through no window, it runs at query time only
+/// (`RawDataOutsideWindow::can_keep_across_evaluations`).
 #[test]
 fn a_count_min_build_needs_weights_proven_non_negative() {
     let heap = |column_signs: BTreeMap<String, ValueSign>| {
@@ -525,7 +527,7 @@ fn a_count_min_build_needs_weights_proven_non_negative() {
     assert_eq!(
         unproven,
         pruned_with(
-            &[QT_NONE, QT_ONE, QT_ACROSS, IT_ACROSS],
+            &[QT_NONE, QT_ONE],
             PruneReason::CountMinWeightsNotProvenNonNegative
         )
     );
@@ -533,10 +535,7 @@ fn a_count_min_build_needs_weights_proven_non_negative() {
         "value".to_string(),
         ValueSign::NonNegative,
     )]));
-    assert_eq!(
-        kept,
-        physical_properties_list(&[QT_NONE, QT_ONE, QT_ACROSS, IT_ACROSS])
-    );
+    assert_eq!(kept, physical_properties_list(&[QT_NONE, QT_ONE]));
     assert_eq!(unproven, vec![]);
 }
 
@@ -666,9 +665,8 @@ fn a_shift_of_raw_rows_is_not_materialized_across_evaluations() {
 
 /// `count(*)` over every row of a table: the count is computed from raw
 /// rows read through no window, so neither it nor a projection of it is
-/// materialized across evaluations (a runtime keeps a result over every
-/// row only as a summary state each ingested batch is merged into). The
-/// scan still is.
+/// materialized across evaluations: no runtime refreshes a result over
+/// every row. The scan still is.
 #[test]
 fn a_result_computed_from_every_raw_row_is_not_materialized_across_evaluations() {
     let mut memo = memo();
@@ -712,15 +710,14 @@ fn a_result_computed_from_every_raw_row_is_not_materialized_across_evaluations()
     assert!(offered(&physical, scan).contains(&properties(IT_ACROSS)));
 }
 
-/// A `Max` state built over every raw row of `x` (a `SummaryAgg` straight
-/// over the scan) is offered `AcrossEvaluations` at ingestion time: a
-/// runtime keeps it as a view without a window. Over the shifted rows of
-/// `x offset 30s`, or over the last minute of raw rows itself kept, it is
-/// not: only a `Filter` or `Project` may stand between a kept state over
-/// every row and its scan, and a window of raw rows is kept as the scan's
-/// raw data, not as a view.
+/// A `Max` state over every raw row of `x` (a `SummaryAgg` straight over
+/// the scan), over the shifted rows of `x offset 30s`, or the last minute
+/// of raw rows itself, is not offered `AcrossEvaluations`: a summary state
+/// over every row has no window a runtime refreshes it by, and a window of
+/// raw rows is kept as the scan's raw data, not as a view. A `Max` state
+/// over the last minute is.
 #[test]
-fn only_a_state_over_unshifted_raw_rows_is_kept_without_a_window() {
+fn no_state_over_raw_rows_read_through_no_window_is_kept() {
     let mut memo = memo();
     let scan = scan_group(&mut memo, "x", &[], vec![]);
     let whole_stream_max = group(&mut memo, state(FieldDataType::exact(ExactKind::Max), scan));
@@ -759,8 +756,7 @@ fn only_a_state_over_unshifted_raw_rows_is_kept_without_a_window() {
         evaluation_grid_of_group,
     );
     let physical = generate(&logical, &ingesting(None), &retaining_everything());
-    assert!(offered(&physical, whole_stream_max).contains(&properties(IT_ACROSS)));
-    for candidate in [shifted_max, last_minute] {
+    for candidate in [whole_stream_max, shifted_max, last_minute] {
         let alternatives = offered(&physical, candidate);
         let pruned_alternatives = pruned(&physical, candidate);
         assert!(
@@ -773,43 +769,4 @@ fn only_a_state_over_unshifted_raw_rows_is_kept_without_a_window() {
         );
     }
     assert!(any_across_evaluations(&offered(&physical, last_minute_max)));
-}
-
-/// A `Max` state over every raw row of `x` is kept without a window only
-/// when the deployment retains such states
-/// (`states_without_window_retained`, default false): by default its
-/// `AcrossEvaluations` alternatives are pruned, naming the capability.
-#[test]
-fn a_state_without_a_window_needs_the_deployment_to_retain_it() {
-    let mut memo = memo();
-    let scan = scan_group(&mut memo, "x", &[], vec![]);
-    let whole_stream_max = group(&mut memo, state(FieldDataType::exact(ExactKind::Max), scan));
-    query(&mut memo, whole_stream_max, None);
-    let [scan, whole_stream_max] = [scan, whole_stream_max].map(|group| candidate_id(group, 0));
-    let logical = logical(
-        memo,
-        vec![edge(scan, whole_stream_max, 0, true)],
-        vec![GRID_60S; 2],
-    );
-    let by_default = DeploymentCapabilities {
-        query_time_results_retained: true,
-        ..DeploymentCapabilities::default()
-    };
-    let physical = generate(&logical, &ingesting(None), &by_default);
-    assert!(!any_across_evaluations(&offered(
-        &physical,
-        whole_stream_max
-    )));
-    let pruned_across: Vec<String> = pruned(&physical, whole_stream_max)
-        .into_iter()
-        .filter(|(properties, _)| any_across_evaluations([properties]))
-        .map(|(_, reason)| match reason {
-            PruneReason::ExcludedByDeployment(source) => source.to_string(),
-            other => format!("{other:?}"),
-        })
-        .collect();
-    assert_eq!(
-        pruned_across, ["states_without_window_not_retained"; 2],
-        "{pruned_across:?}"
-    );
 }

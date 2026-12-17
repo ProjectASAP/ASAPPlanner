@@ -4,7 +4,7 @@
 use super::*;
 use crate::ir::operator::arguments::{Reduction, Source};
 use crate::ir::operator::AggIntent;
-use crate::ir::operator::{OperatorKind, RawDataOutsideWindow};
+use crate::ir::operator::OperatorKind;
 use crate::ir::properties::ExecutionTiming::{self, IngestionTime, QueryTime};
 use crate::ir::scalar::ColumnRef;
 use crate::ir::schema::{FieldDataType, Schema};
@@ -129,7 +129,6 @@ fn described<'a>(
         operator,
         parameters,
         physical_properties,
-        inputs_raw_data_outside_window: RawDataOutsideWindow::NotRead,
         read_summary_type: None,
     }
 }
@@ -356,7 +355,6 @@ fn a_family_not_mergeable_across_windows_expands_into_its_chains_and_kept_builds
     let not_mergeable = DeploymentCapabilities {
         state_not_mergeable_across_windows: vec![SummaryFamily::Exact(ExactKind::Counter)],
         query_time_results_retained: true,
-        states_without_window_retained: true,
         ..Default::default()
     };
     let rate = Some(SummaryFamily::Exact(ExactKind::Counter));
@@ -416,7 +414,6 @@ fn counter_semantics_left_out_expand_into_the_functions_and_states_that_need_the
             extrapolation,
         },
         query_time_results_retained: true,
-        states_without_window_retained: true,
         ..Default::default()
     };
     let measure = |source, name: &str| DeploymentExclusion {
@@ -515,17 +512,6 @@ fn readout_matches_an_estimate_by_statistic_and_the_state_it_reads() {
 // ---------------------------------------------------------------------------
 // Expansion.
 
-/// `states_without_window_retained: false`'s one exclusion.
-fn states_without_window_exclusion() -> DeploymentExclusion {
-    DeploymentExclusion {
-        source: ExclusionSource::StatesWithoutWindowNotRetained,
-        exclusion: CandidateExclusion {
-            kept_without_window: Some(true),
-            ..Default::default()
-        },
-    }
-}
-
 /// The query-time-results exclusion of the default, the one Stage 2 applies
 /// today as `QueryTimeResultsNotRetained`.
 fn query_time_results_exclusion() -> DeploymentExclusion {
@@ -539,21 +525,17 @@ fn query_time_results_exclusion() -> DeploymentExclusion {
     }
 }
 
-/// The default allows everything the planner builds but two kinds of
-/// views: the query-time results kept across evaluations and the states
-/// without a window it does not retain.
+/// The default allows everything the planner builds: its only exclusion is
+/// the query-time results kept across evaluations it does not retain, so
+/// planning with the defaults prunes what it prunes today.
 #[test]
-fn default_capabilities_expand_into_the_query_time_results_and_states_without_window_exclusions() {
+fn default_capabilities_expand_into_the_query_time_results_exclusion_only() {
     assert_eq!(
         DeploymentCapabilities::default().exclusions(),
-        vec![
-            states_without_window_exclusion(),
-            query_time_results_exclusion()
-        ]
+        vec![query_time_results_exclusion()]
     );
     let retaining_everything = DeploymentCapabilities {
         query_time_results_retained: true,
-        states_without_window_retained: true,
         ..Default::default()
     };
     assert_eq!(retaining_everything.exclusions(), vec![]);
@@ -588,7 +570,6 @@ fn each_capability_left_out_expands_into_its_exclusions() {
     let mut expected_sources = vec![
         ExclusionSource::RawDataNotRetained,
         ExclusionSource::RawDataNotRetained,
-        ExclusionSource::StatesWithoutWindowNotRetained,
         ExclusionSource::QueryTimeResultsNotRetained,
     ];
     expected_sources.extend([ExclusionSource::CounterResetsNotHandled; 6]);
@@ -597,13 +578,13 @@ fn each_capability_left_out_expands_into_its_exclusions() {
     expected_sources.push(ExclusionSource::ExcludedCandidate { index: 0 });
     assert_eq!(sources, expected_sources);
     let exclusions = capabilities.exclusions();
-    let first_four_and_last: Vec<DeploymentExclusion> = exclusions[..4]
+    let first_three_and_last: Vec<DeploymentExclusion> = exclusions[..3]
         .iter()
         .chain(exclusions.last())
         .cloned()
         .collect();
     assert_eq!(
-        first_four_and_last,
+        first_three_and_last,
         vec![
             exclusion(
                 ExclusionSource::RawDataNotRetained,
@@ -621,7 +602,6 @@ fn each_capability_left_out_expands_into_its_exclusions() {
                     ..Default::default()
                 }
             ),
-            states_without_window_exclusion(),
             query_time_results_exclusion(),
             exclusion(ExclusionSource::ExcludedCandidate { index: 0 }, stored_only),
         ]
@@ -640,7 +620,6 @@ fn supported_summaries_expand_into_family_and_readout_exclusions() {
             readouts: vec![StatisticKind::Quantile],
         }]),
         query_time_results_retained: true,
-        states_without_window_retained: true,
         ..Default::default()
     };
     let exclusions = capabilities.exclusions();
@@ -1033,9 +1012,9 @@ fn default_capabilities_and_json_fill_the_rest() {
 }
 
 /// A source prints as the capabilities' JSON names it, the caller's own
-/// exclusion by its index; the default deployment has two sources (no
-/// query-time result and no state without a window kept across
-/// evaluations), and a rejection names every source but the first.
+/// exclusion by its index; only the default deployment's own source (no
+/// query-time result kept across evaluations) is in the default
+/// deployment.
 #[test]
 fn exclusion_sources_print_as_their_json_names() {
     let every_source = [
@@ -1043,7 +1022,6 @@ fn exclusion_sources_print_as_their_json_names() {
         ExclusionSource::ReadoutNotSupported,
         ExclusionSource::RawDataNotRetained,
         ExclusionSource::QueryTimeResultsNotRetained,
-        ExclusionSource::StatesWithoutWindowNotRetained,
         ExclusionSource::CounterResetsNotHandled,
         ExclusionSource::CounterNotExtrapolated,
         ExclusionSource::StateNotMergeableAcrossWindows,
@@ -1067,17 +1045,10 @@ fn exclusion_sources_print_as_their_json_names() {
         .iter()
         .map(|e| e.source)
         .collect();
-    assert_eq!(
-        default_sources,
-        [
-            ExclusionSource::StatesWithoutWindowNotRetained,
-            ExclusionSource::QueryTimeResultsNotRetained,
-        ]
-    );
     for source in every_source {
         assert_eq!(
-            source.named_in_rejection(),
-            source != ExclusionSource::QueryTimeResultsNotRetained,
+            source.in_default_deployment(),
+            default_sources.contains(&source),
             "{source}"
         );
     }

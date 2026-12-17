@@ -402,10 +402,10 @@ pub(crate) fn excluded_by_deployment(
         let PruneReason::ExcludedByDeployment(source) = pruned.reason else {
             continue;
         };
-        // Query-time results not kept across evaluations is planning as
-        // it always was, so it neither causes this rejection nor appears in
-        // it.
-        if !source.named_in_rejection() {
+        // The default deployment's own exclusions (query-time results not
+        // kept across evaluations) are planning as it always was, so they
+        // neither cause this rejection nor appear in it.
+        if source.in_default_deployment() {
             continue;
         }
         match pruned_per_source

@@ -15,7 +15,7 @@ use asap_frontend_sql::lower_sql;
 use asap_stage0_memo::memo_of_queries;
 use asap_types::accuracy::AccuracyTarget;
 use asap_types::deployment_capabilities::{CandidateDescription, CandidateExclusion};
-use asap_types::ir::operator::{AggIntent, RawDataOutsideWindow};
+use asap_types::ir::operator::AggIntent;
 use asap_types::ir::properties::ExecutionTiming;
 use asap_types::ir::scalar::expr_ir::ScalarValue;
 use asap_types::ir::schema::{DataType, FieldDataType};
@@ -1063,7 +1063,6 @@ fn nodes_holding(
             operator: &node.payload,
             parameters: node.parameters.as_ref(),
             physical_properties: properties,
-            inputs_raw_data_outside_window: RawDataOutsideWindow::NotRead,
             read_summary_type: None,
         };
         let holds = values.iter().any(|value| {

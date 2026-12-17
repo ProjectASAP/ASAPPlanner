@@ -588,41 +588,15 @@ async fn exact_aggregates_of_an_int64_column_are_built_at_ingestion_time() {
 }
 
 /// `approx_distinct(service)` over the whole table every minute: the
-/// distinct count reads every row ever ingested, through no window, so a
-/// result computed from those rows cannot be kept across evaluations
-/// except as a summary state over every row (a view without a window).
-/// Planning once kept the count's projection as a view over an
-/// ingestion-time count of each batch, which installation refused
-/// ("materialized view 2 reads a source outside a raw-data window"). A
-/// deployment that retains states without a window now gets an
-/// installable plan keeping one.
+/// distinct count reads every row ever ingested, through no window, so no
+/// result computed from those rows is kept across evaluations. Planning
+/// once kept the count's projection as a view over an ingestion-time count
+/// of each batch, which installation refused ("materialized view 2 reads a
+/// source outside a raw-data window"). Now the count is answered at query
+/// time from the raw rows held, with no view; a deployment that keeps no
+/// raw data gets no plan, and planning says why up front.
 #[tokio::test]
-async fn a_distinct_count_over_the_whole_table_installs_as_a_state_without_a_window() {
-    let accuracy = r#"{"max_error": 0.05, "failure_probability": 0.3}"#;
-    let deployment = DeploymentCapabilities {
-        states_without_window_retained: true,
-        ..DeploymentCapabilities::default()
-    };
-    let plan = plan_for(
-        &["SELECT approx_distinct(service) FROM http"],
-        accuracy,
-        MINUTE_MS as u64,
-        &deployment,
-    )
-    .await;
-    plan.validate().unwrap();
-    let views = plan.materialized_views().unwrap();
-    assert_eq!(views.len(), 1);
-    assert_eq!(plan.dag.refresh_window(views[0].node_id), None);
-}
-
-/// By default a deployment retains no state without a window, so the
-/// whole-table distinct count is answered at query time from the raw rows
-/// held, with no view. A deployment that keeps no raw data either gets no
-/// plan, and planning says why up front, naming the capability, instead
-/// of failing at installation.
-#[tokio::test]
-async fn a_distinct_count_over_the_whole_table_needs_states_without_a_window() {
+async fn a_distinct_count_over_the_whole_table_is_answered_from_the_raw_rows_held() {
     let query = "SELECT approx_distinct(service) FROM http";
     let accuracy = r#"{"max_error": 0.05, "failure_probability": 0.3}"#;
     let by_default = plan_for(
@@ -645,11 +619,9 @@ async fn a_distinct_count_over_the_whole_table_needs_states_without_a_window() {
         PlanningModels::builtin().with_deployment_capabilities(&without_raw_data),
     ))
     .await
-    .expect_err("no plan without raw data or states without a window");
+    .expect_err("no plan without raw data");
     assert!(
-        refused
-            .to_string()
-            .contains("states_without_window_not_retained"),
+        refused.to_string().contains("raw_data_not_retained"),
         "{refused}"
     );
 }

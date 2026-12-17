@@ -1,8 +1,10 @@
 //! How an operator's rows depend on raw data read outside a window
-//! ([`RawDataOutsideWindow`]), and the one rule for what a runtime can keep
-//! across evaluations, which Stage 2 offers by and installation checks.
+//! ([`RawDataOutsideWindow`]), and the rule for what a runtime can keep
+//! across evaluations, which Stage 2 offers `AcrossEvaluations` by.
+//! Installation refuses the same views: a view whose refresh reaches a
+//! `Scan` other than through a raw-data window
+//! (`InstallableDagError::ViewReadsUnwindowedSource`).
 
-use super::asap::ASAPOp;
 use super::node::Operator;
 use super::non_asap::NonASAPOp;
 
@@ -44,37 +46,22 @@ impl RawDataOutsideWindow {
     /// given `inputs`, the most of its inputs' ([`Self::most_of`]):
     ///
     /// - a `Scan`, as its source's raw data;
-    /// - a summary state built from raw rows (`SummaryAgg`,
-    ///   `MaintainPopulation` over a `Scan`, through `Filter`s and
-    ///   `Project`s only), as a view without a window;
     /// - a `TimeRange` or `TimeRangeCover` only over no raw data: a window
     ///   of raw rows is kept as the `Scan`'s raw data;
     /// - any other operator only when it reads no raw data outside a
     ///   window.
     ///
     /// E.g. not the `TimeShift` of `m offset 30s`: keeping the `Scan` and
-    /// shifting at query time, which is free, serves the same rows.
+    /// shifting at query time, which is free, serves the same rows. Nor a
+    /// summary state over every row of a table (`COUNT(*)` as a `SummaryAgg`
+    /// straight over the `Scan`), which no runtime refreshes yet.
     pub fn can_keep_across_evaluations<C>(operator: &Operator<C>, inputs: Self) -> bool {
-        Self::kept_without_window(operator, inputs)
-            || match operator {
-                Operator::NonASAP(NonASAPOp::Scan { .. }) => true,
-                Operator::NonASAP(
-                    NonASAPOp::TimeRange { .. } | NonASAPOp::TimeRangeCover { .. },
-                ) => inputs == Self::NotRead,
-                _ => Self::of(operator, inputs) == Self::NotRead,
+        match operator {
+            Operator::NonASAP(NonASAPOp::Scan { .. }) => true,
+            Operator::NonASAP(NonASAPOp::TimeRange { .. } | NonASAPOp::TimeRangeCover { .. }) => {
+                inputs == Self::NotRead
             }
-    }
-
-    /// Whether `operator`, kept across evaluations, is a view without a
-    /// window: a summary state (`SummaryAgg`, `MaintainPopulation`) built
-    /// straight from raw rows (`inputs` is `RawRows`), e.g. `COUNT(*)` over
-    /// a whole table. A deployment keeps one only when it retains states
-    /// without a window (`DeploymentCapabilities::states_without_window_retained`).
-    pub fn kept_without_window<C>(operator: &Operator<C>, inputs: Self) -> bool {
-        inputs == Self::RawRows
-            && matches!(
-                operator,
-                Operator::ASAP(ASAPOp::SummaryAgg { .. } | ASAPOp::MaintainPopulation { .. })
-            )
+            _ => Self::of(operator, inputs) == Self::NotRead,
+        }
     }
 }

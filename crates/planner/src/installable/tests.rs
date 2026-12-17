@@ -593,35 +593,12 @@ fn shifted_latency() -> Rc<asap_types::ir::OperatorNode> {
     ))
 }
 
-/// `sum by (job)` of `latency` over every row ever ingested, as Stage 3
-/// would build it kept across evaluations: a `SummaryAgg` straight over
-/// the `Scan`, built at ingestion and finalized at query time. It is one
-/// view without a window, in a refresh group of its own, and no raw data
-/// is kept.
-#[test]
-fn a_whole_stream_summary_is_installed_as_one_view_without_a_window() {
-    let sum = sum_by_job(latency_scan());
-    let (dag, sum_id) =
-        view_over_latency(&sum, finalized(sum.clone()), ExecutionTiming::IngestionTime);
-    let plan = installable_plan_of(dag, &[entry()]).unwrap();
-    let views = plan.materialized_views().unwrap();
-    assert_eq!(
-        views.iter().map(|view| view.node_id).collect::<Vec<_>>(),
-        [sum_id]
-    );
-    let groups = plan.ingestion_refresh_groups().unwrap();
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].refresh_window, None);
-    assert!(plan.raw_data_retention().unwrap().is_empty());
-}
-
 /// Installation refuses, as Stage 2 never offers, a view whose rows are
-/// a `Scan`'s raw rows read through no window, or computed from them other
-/// than as a summary state of the raw rows themselves
+/// a `Scan`'s raw rows read through no window, or computed from them
 /// (`ViewReadsUnwindowedSource`): the shift of `latency offset 30s`, a
-/// `sum by (job)` state of the shifted rows, `count(*)` over every row and
-/// a projection of it, and the last minute of raw rows (`latency[1m]`,
-/// the raw data a runtime keeps for the `Scan` instead).
+/// `sum by (job)` state of every row and of the shifted rows, a projection
+/// of `count(*)` over every row, and the last minute of raw rows
+/// (`latency[1m]`, the raw data a runtime keeps for the `Scan` instead).
 #[test]
 fn views_of_raw_rows_read_through_no_window_are_refused() {
     use asap_types::ir::operator::{AggIntent, Reduction};
@@ -633,6 +610,7 @@ fn views_of_raw_rows_read_through_no_window_are_refused() {
         kind: TimeRangeKind::Range,
         child: shift.clone(),
     }));
+    let whole_stream_sum = sum_by_job(latency_scan());
     let shifted_sum = sum_by_job(shifted_latency());
     let count = shared(Operator::NonASAP(NonASAPOp::Aggregate {
         reduction: Slot::Value(Reduction::Reduce(Default::default())),
@@ -665,6 +643,14 @@ fn views_of_raw_rows_read_through_no_window_are_refused() {
     let at_ingestion = ExecutionTiming::IngestionTime;
     for (name, (dag, view)) in [
         ("shift", view_over_latency(&shift, shift_read, at_ingestion)),
+        (
+            "sum of every row",
+            view_over_latency(
+                &whole_stream_sum,
+                finalized(whole_stream_sum.clone()),
+                at_ingestion,
+            ),
+        ),
         (
             "sum of shifted rows",
             view_over_latency(&shifted_sum, finalized(shifted_sum.clone()), at_ingestion),
