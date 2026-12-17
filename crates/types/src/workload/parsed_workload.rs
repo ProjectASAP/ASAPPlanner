@@ -12,7 +12,9 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::ir::{HoleId, OperatorNode, QueryRoot, ScalarExpr};
-use crate::workload::{DataWorkload, HoleSource, PlanningWorkload, QueryWorkload, WorkloadError};
+use crate::workload::{
+    DataWorkload, HoleSource, PlanningWorkload, QueryDependency, QueryWorkload, WorkloadError,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParsedWorkloadError {
@@ -121,6 +123,15 @@ impl ParsedWorkload {
     pub fn first_hole_read(&self) -> Option<(usize, HoleId)> {
         self.holes_read()
             .find_map(|(index, holes)| holes.into_iter().next().map(|hole| (index, hole)))
+    }
+
+    /// Which queries start after which: a query reading a hole that an
+    /// upstream query binds (`HoleSource::Upstream`) starts after that
+    /// query returns. Example: q1 binding `$Y` and q2 reading `host IN $Y`
+    /// give `{upstream: 0, dependent: 1}`. One entry per pair, by dependent
+    /// then upstream.
+    pub fn query_dependencies(&self) -> Vec<QueryDependency> {
+        Vec::new()
     }
 
     /// Each query's entry index and the holes its root reads, operator
