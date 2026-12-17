@@ -953,12 +953,13 @@ the KLL kept for each row's host (`partition_keys: [(0, host)]`) at its
 `thresh` (`parameter: 1`). Its error is one bound row's readout's: the
 guarantee does not depend on the bound value.
 
-The binding rows are distinct by construction: a relation hole holds distinct
-rows (the binder dedupes them), and the per-binding readout reads `Dedup(Y)`
-anyway, so a sum over its rows counts each bound key once, as the semi-join it
-replaces does. A threshold without equal columns is read only from a one-row
-hole; per host, the readout reads `min(thresh)` by host, since a row above any
-of a host's thresholds counts once.
+Each bound key is read once by construction, as the semi-join it replaces
+counts a row once. A relation hole holds distinct rows (the binder dedupes
+them), but a `$Y` of `(host, user)` binding `host` may still hold a host twice,
+so the readout's binding rows are `$Y` deduplicated by the bound key (an item),
+or the lowest threshold by key (`min(thresh)` by host, since a row above any of
+a host's thresholds counts once). A threshold without equal columns is read
+only from a one-row hole.
 
 ## 6. Key code interfaces
 

@@ -68,12 +68,13 @@ Implemented:
   row's item, or `Rank`, the count of values above the row's threshold (a
   KLL's exact count minus its rank at it). Output: the binding row's columns,
   then the count. Example: `count(*) … WHERE host IN $Y` is the sum of
-  `SummaryJoin { inner: Count-Min over host, outer: Dedup(Y),
+  `SummaryJoin { inner: Count-Min over host, outer: Dedup(Y by host),
   partition_keys: [], query: ItemFrequency, parameter: 0 }`. A relation
   hole holds distinct rows (the binder dedupes them, as SQL's `IN` reads a
-  set); the readout reads a `Dedup` of it anyway, since its sum would count
-  a repeated row twice where the semi-join counts it once. A threshold is
-  read from a one-row hole only, or per value of the equal columns at the
+  set), but a `$Y` of `(host, user)` may still bind a host twice: the
+  readout reads `$Y` deduplicated by the bound key, so its sum counts each
+  bound key once, as the semi-join counts a row once. A threshold is read
+  from a one-row hole only, or per value of the equal columns at the
   lowest threshold (`min(thresh)` by host).
 
 Reserved (migrated but unimplemented; schema derivation rejects them with

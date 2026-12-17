@@ -494,9 +494,9 @@ fn split_join_predicate<C>(
 /// The group's keys must be among the hole's equal columns (R7: the
 /// readout lists only the bound rows' keys). Example: `count(*) … WHERE
 /// host IN $Y` is `sum(count)` over `SummaryJoin { inner: Count-Min over
-/// host, outer: Y, partition_keys: [], query: ItemFrequency, parameter: 0
-/// }`, read as `coalesce(sum, 0)`: a global sum is NULL over no bound row,
-/// where `count(*)` is 0.
+/// host, outer: Dedup(Y by host), partition_keys: [], query: ItemFrequency,
+/// parameter: 0 }`, read as `coalesce(sum, 0)`: a global sum is NULL over
+/// no bound row, where `count(*)` is 0.
 pub(crate) fn add_per_binding_readout_candidates(memo: &mut Memo) -> Result<(), Pass2RuleError> {
     for index in 0..memo.groups().len() {
         let group = MemoGroupId(index as u32);
@@ -615,10 +615,10 @@ pub(crate) fn add_per_binding_readout_candidates(memo: &mut Memo) -> Result<(), 
             continue;
         };
         // The binding rows the readout reads, one count per row:
-        // - an item per distinct row of `$Y` (`Dedup`): a relation hole
-        //   holds distinct rows, but the readout is correct whatever the
-        //   binder sends, as the semi-join counts a row once however many
-        //   rows of `$Y` match it;
+        // - each bound item once (`Dedup` by the item's column): a relation
+        //   hole holds distinct rows, but a `$Y` of `(host, user)` binding
+        //   `host` may hold a host twice, and the semi-join counts a row
+        //   once however many rows of `$Y` match it;
         // - a single threshold only from a one-row `$T` (the count above
         //   one threshold; over several, a row counts once for the lowest);
         // - per value of the equal columns, the lowest threshold
@@ -628,13 +628,14 @@ pub(crate) fn add_per_binding_readout_candidates(memo: &mut Memo) -> Result<(), 
             .schema
             .fields
             .len();
+        let identity: Vec<ColumnId> = (0..relation_width).collect();
         let (outer_operator, outer_of_relation, partition_keys, parameter) = match join.threshold {
             None => (
-                Operator::NonASAP(NonASAPOp::Dedup {
-                    cols: (0..relation_width).collect(),
+                Some(Operator::NonASAP(NonASAPOp::Dedup {
+                    cols: vec![parameter],
                     child: join.relation,
-                }),
-                (0..relation_width).collect::<Vec<ColumnId>>(),
+                })),
+                identity,
                 Vec::new(),
                 parameter,
             ),
@@ -646,15 +647,7 @@ pub(crate) fn add_per_binding_readout_candidates(memo: &mut Memo) -> Result<(), 
                 if !one_row {
                     continue;
                 }
-                (
-                    Operator::NonASAP(NonASAPOp::Dedup {
-                        cols: (0..relation_width).collect(),
-                        child: join.relation,
-                    }),
-                    (0..relation_width).collect(),
-                    Vec::new(),
-                    parameter,
-                )
+                (None, identity, Vec::new(), parameter)
             }
             Some(_) => {
                 // Outer row: the equal columns in pair order, then the
@@ -675,7 +668,7 @@ pub(crate) fn add_per_binding_readout_candidates(memo: &mut Memo) -> Result<(), 
                     })
                     .collect();
                 (
-                    Operator::NonASAP(NonASAPOp::Aggregate {
+                    Some(Operator::NonASAP(NonASAPOp::Aggregate {
                         child: join.relation,
                         reduction: Slot::Value(Reduction::by(keys.clone())),
                         measures: vec![Slot::Value(AggIntent::Min {
@@ -684,15 +677,19 @@ pub(crate) fn add_per_binding_readout_candidates(memo: &mut Memo) -> Result<(), 
                         output_names: vec![column_names(memo, join.relation)[parameter].clone()],
                         filters: Vec::new(),
                         having: None,
-                    }),
+                    })),
                     outer_of_relation,
                     partition_keys,
                     keys.len(),
                 )
             }
         };
-        let outer =
-            add_group_computing_itself(memo, outer_operator, OriginOfCandidateForMemoGroup::Lift)?;
+        let outer = match outer_operator {
+            Some(operator) => {
+                add_group_computing_itself(memo, operator, OriginOfCandidateForMemoGroup::Lift)?
+            }
+            None => join.relation,
+        };
         let outer_keys: Vec<ColumnId> = outer_keys
             .iter()
             .map(|&right| outer_of_relation[right])

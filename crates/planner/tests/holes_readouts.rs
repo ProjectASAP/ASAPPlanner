@@ -14,6 +14,7 @@ use asap_types::accuracy::{AccuracyMetric, AccuracyTarget};
 use asap_types::ir::operator::arguments::JoinKind;
 use asap_types::ir::operator::{AggIntent, Reduction};
 use asap_types::ir::scalar::expr_ir::CompareOpKind;
+use asap_types::ir::scalar::ScalarValue;
 use asap_types::ir::schema::{DataType, Field, FieldDataType, Schema};
 use asap_types::ir::{
     ASAPOp, NonASAPOp, Operator, OperatorNode, QueryRoot, ScalarExpr, Slot, TimeRangeKind,
@@ -24,6 +25,7 @@ use asap_types::stages::{
 };
 use asap_types::summary_type::{SketchAlgorithm, SketchParams, StatisticKind};
 use asap_types::test_support::holes::hole_relation;
+use asap_types::workload::{Hole, HoleDomain};
 
 use super::holes_lift::{
     exact_count, expression, fine_state, key_selections, names, pruned, reads_holes, triage,
@@ -432,12 +434,71 @@ fn a_threshold_over_several_rows_is_refused() {
         "{:#?}",
         per_binding_readouts(&logical.memo)
     );
+    // Its twin: from a one-row `$T`, the count above `$T` is read.
+    let one_row = Hole {
+        domain: HoleDomain::Relation {
+            schema: thresholds.clone(),
+            max_rows: 1,
+            expected_rows: None,
+        },
+        ..relation_hole("t.T", &thresholds)
+    };
+    let root = global_count_over(
+        compare(column(BYTES), CompareOpKind::Gt, column(WIDTH)),
+        hole_relation("t.T", &thresholds),
+    );
+    let logical = passes_1_and_2(
+        &[QueryRoot::Operator(root)],
+        &[Some(absolute(0.01))],
+        &[one_row],
+        &data(),
+        &NoMeasuredGuarantees,
+    );
+    assert!(per_binding_readouts(&logical.memo)
+        .iter()
+        .any(|readout| readout.query == StatisticKind::Rank));
+}
+
+/// T88. With `$Y` of `(host, user)` and `host = Y.host`, a host bound
+/// with two users is one bound key: the readout reads `$Y`'s distinct
+/// hosts (`Dedup` by the host column alone), so its count is summed once.
+#[test]
+fn a_binding_is_deduplicated_by_its_bound_key() {
+    let pairs = Schema::new(vec![
+        Field::plain("host", DataType::Utf8, false),
+        Field::plain("user", DataType::Utf8, false),
+    ]);
+    let root = global_count_over(
+        compare(column(HOST), CompareOpKind::Eq, column(WIDTH)),
+        hole_relation("t.Y", &pairs),
+    );
+    let logical = passes_1_and_2(
+        &[QueryRoot::Operator(root)],
+        &[Some(absolute(0.01))],
+        &[relation_hole("t.Y", &pairs)],
+        &data(),
+        &NoMeasuredGuarantees,
+    );
+    let memo = &logical.memo;
+    let readout = per_binding_readouts(memo)
+        .into_iter()
+        .find(|readout| readout.query == StatisticKind::ItemFrequency)
+        .expect("a per-binding readout");
+    assert_eq!(readout.parameter, 0, "the item is Y.host");
+    assert!(
+        matches!(
+            expression(memo, readout.outer),
+            Operator::NonASAP(NonASAPOp::Dedup { cols, .. }) if cols == &vec![0]
+        ),
+        "{:?}",
+        expression(memo, readout.outer)
+    );
 }
 
 /// T86. A binder whose bound column repeats (q1's top 3 `(host, user)`
 /// pairs binding `host`) may bind a host twice; the per-binding readout
-/// reads the distinct rows of `$Y` (`Dedup`), so each host's count is
-/// summed once, as the semi-join counts each row once.
+/// reads `$Y`'s distinct hosts (`Dedup` by the bound key), so each host's
+/// count is summed once, as the semi-join counts each row once.
 #[tokio::test]
 async fn a_repeated_binding_is_counted_once() {
     let lowered = with_holes(
@@ -466,7 +527,7 @@ async fn a_repeated_binding_is_counted_once() {
             expression(memo, *child),
             Operator::NonASAP(NonASAPOp::HoleRelation { .. })
         ));
-        assert_eq!(cols.len(), names(memo, *child).len(), "dedupes whole rows");
+        assert_eq!(cols, &vec![readout.parameter], "dedupes by the bound key");
     }
 }
 
@@ -503,10 +564,18 @@ async fn a_per_binding_readout_lists_only_the_bound_keys() {
         })
         .collect();
     assert_eq!(filters.len(), 1, "{filters:?}");
+    let count = names(memo, readout.candidate.group).len() - 1;
+    let Operator::NonASAP(NonASAPOp::Filter { pred, .. }) = filters[0] else {
+        unreachable!()
+    };
     assert!(
-        format!("{:?}", filters[0]).contains("Gt"),
-        "{:?}",
-        filters[0]
+        matches!(
+            &pred.0,
+            ScalarExpr::Compare { left, op: CompareOpKind::Gt, right, .. }
+                if matches!(left.as_ref(), ScalarExpr::Column(c) if *c == count)
+                    && matches!(right.as_ref(), ScalarExpr::Literal(ScalarValue::Int64(0)))
+        ),
+        "{pred:?}"
     );
     assert!(count_reads_readout(memo, readout.candidate.group));
     let logical = triage(&grouped("user"), absolute(0.01)).await;

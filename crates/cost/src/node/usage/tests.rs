@@ -5360,6 +5360,7 @@ fn a_per_binding_readout_reads_one_estimate_per_binding_row() {
         None,
         &data,
         &settings,
+        &[],
     )
     .unwrap();
     assert_eq!(usage.output_facts.statistics.rows, 3);
