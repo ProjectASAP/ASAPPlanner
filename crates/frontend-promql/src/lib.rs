@@ -148,6 +148,7 @@ mod tests {
                 }]),
                 repeating_queries: None,
                 group_latency_bounds: Vec::new(),
+                query_dependencies: Vec::new(),
                 optional_query_count: 0,
                 holes: Vec::new(),
             },
@@ -159,6 +160,7 @@ mod tests {
                 ]
                 .into(),
                 heaviest_value_placeholders: Vec::new(),
+                expected_binding_sizes: Vec::new(),
             }),
         }
     }
@@ -314,6 +316,7 @@ mod tests {
             ]
             .into(),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         };
         let warnings = |query: &str| metric_type_warnings(query, &data).unwrap();
         assert_eq!(
@@ -355,6 +358,7 @@ mod tests {
             ]
             .into(),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         };
         let warnings = |query: &str| metric_type_warnings(query, &data).unwrap();
         assert_eq!(
