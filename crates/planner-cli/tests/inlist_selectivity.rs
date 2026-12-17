@@ -690,7 +690,7 @@ fn the_heaviest_bound_values_keep_their_zipf_share() {
 /// all windows folds per state (Stage 3 checks candidates of one group
 /// fold the same rows), so the forced lightcone plans.
 #[test]
-fn a_single_bound_host_merges_its_windows_exactly() {
+fn a_single_bound_host_plans_on_the_lightcone_through_one_filter() {
     let planned = full(1, &[no_query_time_scan()]);
     assert!(planned.cost_per_second.is_finite());
     assert_eq!(planned.reached_of(1, "Filter").len(), 1);

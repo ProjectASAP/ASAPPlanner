@@ -491,6 +491,12 @@ pub fn unchanged_source_columns<'a>(
     }
 }
 
+/// The share of a column's distinct values that `kept` of its `declared`
+/// values are, at most 1: 10 of 10,000 hosts are 0.001 of them.
+pub fn value_share(kept: u64, declared: u64) -> f64 {
+    (kept as f64 / declared.max(1) as f64).min(1.0)
+}
+
 /// The groups (or partitions) a `by (keys)` over rows of schema `input`
 /// from `sources` is priced at, from declared or derivable facts only: the
 /// smallest of
@@ -547,9 +553,7 @@ pub fn group_count_bound(
         kept_values_per_column
             .get(label)
             .zip(label_count(label))
-            .map_or(1.0, |(&kept, declared)| {
-                (kept as f64 / declared.max(1) as f64).min(1.0)
-            })
+            .map_or(1.0, |(&kept, declared)| value_share(kept, declared))
     };
     let scaled = |count: u64, share: f64| ((count as f64 * share).round() as u64).max(1);
     let declared = || -> Option<u64> {
