@@ -24,8 +24,8 @@ use asap_types::stages::{
 use asap_types::summary_type::{ExactKind, SketchAlgorithm};
 
 use super::sil_holes::{
-    column, compare, data, join, passes_1_and_2, relation_hole, scan, sized, with_holes, BYTES,
-    DST, HAVING_T, HOST, THR_Q1, TRIAGE_Q1, TRIAGE_Q2, WIDTH,
+    column, compare, data, join, passes_1_and_2, relation_hole, scan, sized, window_hole,
+    with_holes, BYTES, DST, HAVING_T, HOST, THR_Q1, TRIAGE_Q1, TRIAGE_Q2, WIDTH,
 };
 
 // ── Fixtures ────────────────────────────────────────────────────────────
@@ -243,10 +243,26 @@ fn describe(memo: &Memo) -> String {
 /// `count(*) BY user` (column 2) over `TimeRange(10m, auth ⋉ Y)`, with
 /// the semi-join predicate `pred` against `relation`, as SIL lowers it.
 fn count_by_user_over(pred: ScalarExpr, relation: Rc<OperatorNode>) -> Rc<OperatorNode> {
+    measure_by_user_over(
+        AggIntent::Count,
+        Slot::Value(Duration::from_secs(600)),
+        pred,
+        relation,
+    )
+}
+
+/// `measure` by `user` (column 2) over `TimeRange(range, auth ⋉ relation
+/// on pred)`.
+fn measure_by_user_over(
+    measure: AggIntent,
+    range: Slot<Duration>,
+    pred: ScalarExpr,
+    relation: Rc<OperatorNode>,
+) -> Rc<OperatorNode> {
     let semi = join(JoinKind::Semi, pred, scan("auth"), relation);
     let window = Rc::new(
         OperatorNode::new(Operator::NonASAP(NonASAPOp::TimeRange {
-            range: Slot::Value(Duration::from_secs(600)),
+            range,
             kind: TimeRangeKind::Range,
             child: semi,
         }))
@@ -255,13 +271,13 @@ fn count_by_user_over(pred: ScalarExpr, relation: Rc<OperatorNode>) -> Rc<Operat
     Rc::new(
         OperatorNode::new(Operator::NonASAP(NonASAPOp::Aggregate {
             reduction: Slot::Value(Reduction::by(vec![2])),
-            measures: vec![Slot::Value(AggIntent::Count)],
+            measures: vec![Slot::Value(measure)],
             output_names: vec!["c".into()],
             filters: vec![],
             having: None,
             child: window,
         }))
-        .expect("a count by user"),
+        .expect("a measure by user"),
     )
 }
 
@@ -751,4 +767,27 @@ async fn every_candidate_of_the_triage_example_has_the_legality_its_table_gives(
             "{fine:?}"
         );
     }
+}
+
+/// T85. A cut whose static rows would read a hole is refused: a
+/// window-range hole (`TimeRange { range: Hole }`) above `auth ⋉ Y` keeps
+/// `w` in any state below it, so no key selection is added.
+#[test]
+fn a_cut_whose_static_rows_read_a_hole_is_refused() {
+    let hosts = Schema::new(vec![Field::plain("host", DataType::Utf8, false)]);
+    let root = measure_by_user_over(
+        AggIntent::Count,
+        Slot::Hole(HoleId::new("t.w")),
+        compare(column(HOST), CompareOpKind::Eq, column(WIDTH)),
+        asap_types::test_support::holes::hole_relation("t.Y", &hosts),
+    );
+    let logical = passes_1_and_2(
+        &[QueryRoot::Operator(root)],
+        &[Some(AccuracyTarget::exact())],
+        &[relation_hole("t.Y", &hosts), window_hole("t.w")],
+        &data(),
+        &NoMeasuredGuarantees,
+    );
+    let memo = &logical.memo;
+    assert!(key_selections(memo).is_empty(), "{}", describe(memo));
 }

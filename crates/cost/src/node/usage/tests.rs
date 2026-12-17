@@ -4890,7 +4890,8 @@ fn a_scan_kept_at_ingestion_time_describes_the_rows_it_scans() {
 }
 
 /// What one producer outputs, for the key-selection test below: `rows`
-/// rows of `bytes_per_row` bytes each, read from `sources`, of `family`.
+/// rows of `bytes_per_row` bytes each, read from `sources`, of `family`,
+/// passing its plain columns on unchanged from those sources.
 fn produced_rows<'a>(
     node: &'a PhysicalASAPDAGNode,
     rows: u64,
@@ -4908,7 +4909,13 @@ fn produced_rows<'a>(
             },
             sources: sources.iter().copied().collect(),
             family,
-            unchanged_columns: BTreeSet::new(),
+            unchanged_columns: node
+                .output_schema
+                .fields
+                .iter()
+                .filter(|field| field.is_plain())
+                .map(|field| field.name.as_str())
+                .collect(),
             tumbling_windows: 1.0,
             chain_tumbling_window_width_ms: None,
             raw_rows_span_ms: None,
@@ -4964,6 +4971,20 @@ fn a_key_selection_merge_is_costed_per_selected_partition_and_pane() {
             schema: Schema::new(vec![Field::plain("host", DataType::Utf8, false)]),
         }))
     };
+    // `$Y`'s rows, from its declaration: q1's top 3 hosts.
+    let bound_rows = hole_relation_rows(&asap_types::workload::Hole {
+        id: HoleId::new("triage.Y"),
+        domain: asap_types::workload::HoleDomain::Relation {
+            schema: Schema::new(vec![Field::plain("host", DataType::Utf8, false)]),
+            max_rows: 3,
+            expected_rows: None,
+        },
+        bound_by: asap_types::workload::HoleSource::Upstream {
+            query_index: 0,
+            output_positions: vec![1],
+        },
+    })
+    .expect("a relation hole has rows");
     let semi = PhysicalASAPDAGNode {
         output_schema: states.output_schema.clone(),
         ..node(Payload::NonASAP(NonASAPOp::Join {
@@ -4988,7 +5009,7 @@ fn a_key_selection_merge_is_costed_per_selected_partition_and_pane() {
                 &["auth"],
                 StateFamily::Sketch(&hll_params),
             ),
-            produced_rows(&binding, 3, 16, &[], StateFamily::None),
+            produced_rows(&binding, bound_rows, 16, &[], StateFamily::None),
         ],
         (1, 1.0),
         None,

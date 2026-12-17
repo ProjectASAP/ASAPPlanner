@@ -52,7 +52,11 @@ Implemented:
   schemas (same family, parameters and grouping) into the state of their
   union; its coverage check rejects inputs whose selections overlap. With
   `group_by` (a rollup) the output is keyed by those input group columns, and
-  each output state merges the input states of its key. Over a `TimeRange`
+  each output state merges the input states of its key. With `group_by: []`
+  over states built from a relation (a SQL global aggregate), it returns one
+  row even over no input state: the empty state, read as SQL's global
+  aggregate over no row (a count of 0), as when a key selection selects no
+  state. Over a `TimeRange`
   over a tumbling-window chain it merges the windows that range selects. The timing pass does
   not place it yet (`ExecutionDataStateError::UnimplementedOperator`).
 

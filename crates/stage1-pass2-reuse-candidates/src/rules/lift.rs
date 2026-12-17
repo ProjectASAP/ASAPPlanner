@@ -387,6 +387,9 @@ fn lifted_rows(memo: &Memo, rows: MemoGroupId) -> Option<LiftedRows> {
     while !reads_no_hole(memo, current) {
         let expression = &memo.groups()[current.0 as usize].expression;
         match expression {
+            // A layer that reads a hole itself (a window-range hole) would
+            // keep it in the static rows: no cut.
+            _ if !expression.own_holes().is_empty() => return None,
             Operator::NonASAP(
                 NonASAPOp::TimeRange { child, .. } | NonASAPOp::TimeShift { child, .. },
             ) => {

@@ -52,8 +52,9 @@ pub enum DataFactAssumption {
     InOrderArrival,
     /// The sources declare no `distinct_values_per_label` for `columns`,
     /// the key columns a semi- or anti-join with a hole relation selects
-    /// by, so it is costed as keeping every row of its input rather than
-    /// the bound keys' share. Cost only.
+    /// by (or the rows do not pass them on unchanged from a source), so it
+    /// is costed as keeping every row of its input rather than the bound
+    /// keys' share. Cost only.
     HoleKeyDistinctValues { columns: Vec<String> },
 }
 

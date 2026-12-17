@@ -1251,7 +1251,7 @@ fn different_holes_with_equal_domains_are_different_groups() {
     assert_eq!(groups_of_kind(&memo, "Scan").len(), 1);
 }
 
-fn window_hole(hole: &str) -> Hole {
+pub(super) fn window_hole(hole: &str) -> Hole {
     choice(
         hole,
         vec![

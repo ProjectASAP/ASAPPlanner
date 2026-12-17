@@ -66,6 +66,7 @@ use asap_types::workload::bounds::{
 use asap_types::workload::{
     AssumedDataFact, DataArrival, DataFactAssumption, DataWorkload, ONE_SECOND_MS,
 };
+use asap_types::workload::{Hole, HoleDomain};
 
 /// One node's cost per second of wall time, with how it was measured. A
 /// node is one operator node of the candidate's physical plan DAG
@@ -264,6 +265,21 @@ fn state_family<'a>(
             | ASAPOp::Extension { .. },
         ) => StateFamily::None,
     })
+}
+
+/// The rows a hole relation returns per evaluation, from its declaration
+/// `hole`: its expected rows, else its row bound (`HoleDomain::Relation`);
+/// `None` for a choice. No producer feeds the leaf, so its cost reads them
+/// from the hole table. Example: `$Y`, q1's top 3 hosts, returns 3.
+pub fn hole_relation_rows(hole: &Hole) -> Option<u64> {
+    match &hole.domain {
+        HoleDomain::Relation {
+            max_rows,
+            expected_rows,
+            ..
+        } => Some(expected_rows.unwrap_or(*max_rows)),
+        HoleDomain::Choice { .. } => None,
+    }
 }
 
 /// The family of the states merge `node` outputs: its θ for a sketch, else
@@ -1686,8 +1702,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                             .filter(|&column| column < left_fields.len())
                             .map(|column| left_fields[column].name.as_str())
                             .collect();
+                        // A key's declared distinct values hold only for a
+                        // source column the rows pass on unchanged.
+                        let unchanged = &left.output_facts.unchanged_columns;
                         let distinct = key_columns.iter().try_fold(1_u64, |product, column| {
-                            Some(product.saturating_mul(declared_distinct_values(Some(column))?))
+                            let column = unchanged.contains(*column).then_some(*column);
+                            Some(product.saturating_mul(declared_distinct_values(column)?))
                         });
                         match distinct.filter(|&distinct| distinct > 0) {
                             Some(distinct) => {

@@ -77,7 +77,11 @@ pub enum ASAPOp<C = Rc<OperatorNode>> {
         /// merged states are keyed by, in output order. Every input state
         /// whose values in these columns match goes into one output state,
         /// so states keyed by `(region, job)` merge into one per `job`.
-        /// `None` keeps the input's groups.
+        /// `None` keeps the input's groups. `Some([])` over states built
+        /// from a relation (a SQL global aggregate) returns one row even
+        /// over no input state: the empty state, read as SQL's global
+        /// aggregate over no row (a count of 0), e.g. when a key selection
+        /// selects no state.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group_by: Option<Vec<ColumnId>>,
     },
