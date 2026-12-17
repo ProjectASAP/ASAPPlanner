@@ -2002,10 +2002,16 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         .max(1);
                     let range_ms = u64::try_from(range.as_millis()).unwrap_or(u64::MAX);
                     // Exact, rounded once where read (`rows_per_state`): the
-                    // range's rows over the states per group it outputs (its
-                    // mean windows, exact: `out.rows` rounds them), so a merge
-                    // multiplying by the same windows sums the range's rows.
-                    let states_per_group = tumbling_windows.max(1.0);
+                    // range's rows over the states per group it outputs (the
+                    // windows' states, not rounded, where they are known;
+                    // else its mean windows: `out.rows` rounds them), so a
+                    // merge reading it sums the range's rows.
+                    let states_per_group = match built_window_states {
+                        Some(windows) => (windows.states
+                            / narrowest.output_facts.statistics.rows.max(1) as f64)
+                            .max(1.0),
+                        None => tumbling_windows.max(1.0),
+                    };
                     rows.folded_rows_per_state = rows.folded_rows_per_state.map(|per_window| {
                         per_window * (range_ms as f64 / narrowest_width_ms as f64)
                             / states_per_group
@@ -2745,6 +2751,18 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             let merged_input_rows = StateInputRows::merged(producers.iter().map(|producer| {
                 let rows = producer.output_facts.statistics.rows as f64;
                 let windows = producer.output_facts.tumbling_windows;
+                // Windows of states merged by their own keys: their states
+                // per group, not rounded.
+                let exact = producer
+                    .output_facts
+                    .window_states
+                    .filter(|windows| windows.groups().round() as u64 == group_count);
+                if let Some(exact) = exact {
+                    return producer
+                        .output_facts
+                        .state_input_rows
+                        .map(|input_rows| (input_rows, exact.states / exact.groups()));
+                }
                 let keeps_window_groups = group_by
                     .as_ref()
                     .is_none_or(|keys| keys_are_input_keys(keys, producer.output_schema));
@@ -2902,15 +2920,16 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // reads, otherwise the rows of its (first) input. (At ingestion time
     // a scan's entry counts the rows it passes on.)
     let units = match &node.payload {
-        // Kept rows are the arriving ones, once each, where reading them has its
-        // price; without it, as before, every kept row each second.
+        // The rows it reads: at ingestion time every arriving row, whatever
+        // its predicates pass on. Raw rows it keeps there are the arriving
+        // ones, once each, where reading them has its price; without it,
+        // every kept row each second.
         Payload::NonASAP(NonASAPOp::Scan { .. })
-            if !ingestion
-                || (raw_rows_materialized_at_ingestion && reading_kept_rows_is_measured) =>
+            if raw_rows_materialized_at_ingestion && !reading_kept_rows_is_measured =>
         {
-            scan_rows_read.unwrap_or(out.rows)
+            out.rows
         }
-        Payload::NonASAP(NonASAPOp::Scan { .. }) => out.rows,
+        Payload::NonASAP(NonASAPOp::Scan { .. }) => scan_rows_read.unwrap_or(out.rows),
         Payload::ASAP(ASAPOp::SummaryMerge { .. }) => merged_states(producers)?,
         // The narrower states it merges in one execution (one second at
         // ingestion time).
