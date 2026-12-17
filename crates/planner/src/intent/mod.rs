@@ -172,7 +172,11 @@ pub struct BindSlot {
 /// plan node ids.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoweredIntents {
+    /// The queries, and `data` as its data workload.
     pub workload: PlanningWorkload,
+    /// The data the queries are planned with: the caller's, with the
+    /// heaviest-value placeholders the lowering adds.
+    pub data: DataWorkload,
     pub lightcone_query_indices: Vec<usize>,
     pub intent_rounds: Vec<IntentRound>,
     /// The hole guard: for each bind slot, no candidate holding its first
@@ -259,7 +263,7 @@ struct BinderFacts {
     column_type: FieldDataType,
     requested_fraction: f64,
     /// Whether it keeps the top k by count (a count-ranked `ORDER BY …
-    /// DESC LIMIT k`, [`ranks_by_count`]): its values are the heaviest of
+    /// DESC LIMIT k`, [`binds_heaviest_values`]): its values are the heaviest of
     /// their column.
     binds_heaviest_values: bool,
 }
@@ -311,8 +315,8 @@ pub async fn lower_intents(
     // readers of one variable share its placeholders.
     let mut first_placeholder: BTreeMap<(usize, String), u64> = BTreeMap::new();
     let mut placeholder_count = 0u64;
-    // The first placeholder of each binding of the heaviest values, after
-    // those the caller lists.
+    // Every placeholder of each binding of the heaviest values, after those
+    // the caller lists.
     let mut heaviest_value_placeholders = data.heaviest_value_placeholders.clone();
     for (intent_index, intent) in intents.iter().enumerate() {
         // Each variable's binder, by variable name.
@@ -436,10 +440,12 @@ pub async fn lower_intents(
                 }
                 // An `IN $Y` or a `= $Y` of a top-1 reads them as an
                 // `IN`-list; another comparison reads no value set.
-                if binder.is_some_and(|binder| binder.binds_heaviest_values)
-                    && !heaviest_value_placeholders.contains(&placeholder_values[0])
-                {
-                    heaviest_value_placeholders.push(placeholder_values[0].clone());
+                if binder.is_some_and(|binder| binder.binds_heaviest_values) {
+                    for placeholder in &placeholder_values {
+                        if !heaviest_value_placeholders.contains(placeholder) {
+                            heaviest_value_placeholders.push(placeholder.clone());
+                        }
+                    }
                 }
                 placeholder_texts.insert(hole.variable.clone(), texts);
                 if !bind_slots
@@ -498,7 +504,7 @@ pub async fn lower_intents(
                             output_position,
                             column_type: fields[output_position].dtype.clone(),
                             requested_fraction,
-                            binds_heaviest_values: ranks_by_count(&root),
+                            binds_heaviest_values: binds_heaviest_values(&root, output_position),
                         },
                     );
                 }
@@ -587,6 +593,10 @@ pub async fn lower_intents(
     }
     let lightcone_query_indices = (entries.len()..entries.len() + lightcones.len()).collect();
     entries.extend(lightcones);
+    let lowered_data = DataWorkload {
+        heaviest_value_placeholders,
+        ..data.clone()
+    };
     Ok(LoweredIntents {
         workload: PlanningWorkload {
             query_workload: QueryWorkload {
@@ -597,11 +607,9 @@ pub async fn lower_intents(
                 optional_query_count: 0,
                 holes: Vec::new(),
             },
-            data_workload: Some(DataWorkload {
-                heaviest_value_placeholders,
-                ..data.clone()
-            }),
+            data_workload: Some(lowered_data.clone()),
         },
+        data: lowered_data,
         lightcone_query_indices,
         intent_rounds,
         hole_exclusions,
@@ -630,17 +638,52 @@ fn top_k_parts(root: &OperatorNode) -> Option<(usize, &OperatorNode)> {
     }
 }
 
-/// Whether `root` is a top-k ranked by its groups' row counts
-/// (`ORDER BY count(*) DESC LIMIT k`): its keys are their column's heaviest
-/// values. A top-k ranked by a sum (`ORDER BY sum(bytes) DESC`) is not.
-fn ranks_by_count(root: &OperatorNode) -> bool {
-    top_k_parts(root).is_some_and(|(_, ranked)| {
-        matches!(
-            ranked.non_asap(),
-            Some(NonASAPOp::Aggregate { measures, .. })
-                if matches!(measures.as_slice(), [Slot::Value(AggIntent::Count)])
-        )
-    })
+/// Whether the result column at `output_position` of `root` holds its
+/// column's heaviest values: `root` is a top-k without a partition, ranked
+/// by the row count of an aggregate grouped by that one column, over every
+/// row of its source in the window (no filter but a time range). Example:
+/// `SELECT host, count(*) AS c FROM flows WHERE ts > … GROUP BY host ORDER
+/// BY c DESC LIMIT 10` binding `host`. A ranking by a sum, by several keys
+/// (`GROUP BY host, user`) or over filtered rows (`WHERE dst = 'db'`) is
+/// not.
+fn binds_heaviest_values(root: &OperatorNode, output_position: usize) -> bool {
+    let Some((0, ranked)) = top_k_parts(root) else {
+        return false;
+    };
+    let Some(NonASAPOp::Aggregate {
+        reduction,
+        measures,
+        child,
+        ..
+    }) = ranked.non_asap()
+    else {
+        return false;
+    };
+    let one_key = reduction
+        .expect_value()
+        .group_keys()
+        .is_some_and(|keys| keys.keys().len() == 1);
+    // The top-k's columns: the ranked value, then the inner aggregate's key.
+    let binds_the_key = output_position == 1;
+    one_key
+        && binds_the_key
+        && matches!(measures.as_slice(), [Slot::Value(AggIntent::Count)])
+        && reads_every_row(child)
+}
+
+/// Whether `node` passes on every row of its source within a time range:
+/// a scan without predicates under time ranges, shifts and projections
+/// only.
+fn reads_every_row(node: &OperatorNode) -> bool {
+    match node.non_asap() {
+        Some(NonASAPOp::Scan { predicates, .. }) => predicates.is_empty(),
+        Some(
+            NonASAPOp::TimeRange { child, .. }
+            | NonASAPOp::TimeShift { child, .. }
+            | NonASAPOp::Project { child, .. },
+        ) => reads_every_row(child),
+        _ => false,
+    }
 }
 
 /// The one column of `root`'s result named `name`; `None` when none or
@@ -1007,12 +1050,6 @@ async fn plan_query_at_a_time(
     capabilities: &asap_types::deployment_capabilities::DeploymentCapabilities,
 ) -> Result<(InstallablePlan, SelectedPlanReport), IntentError> {
     let capabilities = executor_summaries_when_unrestricted(capabilities);
-    // The lowered data: the caller's with the heaviest-value bindings.
-    let data = lowered
-        .workload
-        .data_workload
-        .as_ref()
-        .expect("lowering sets the data workload");
     let entries: Vec<RepeatingEntry> = lowered
         .workload
         .query_workload
@@ -1030,7 +1067,7 @@ async fn plan_query_at_a_time(
                 optional_query_count: 0,
                 holes: Vec::new(),
             },
-            data_workload: Some(data.clone()),
+            data_workload: Some(lowered.data.clone()),
         };
         let output = e2e_plan(UserInput::new(
             &workload,
@@ -1049,7 +1086,7 @@ async fn plan_query_at_a_time(
     Ok(installable_with_report(
         concatenated(dags),
         &all,
-        data,
+        &lowered.data,
         models.cost_inputs,
     )?)
 }

@@ -497,6 +497,57 @@ pub fn value_share(kept: u64, declared: u64) -> f64 {
     (kept as f64 / declared.max(1) as f64).min(1.0)
 }
 
+/// The distinct values `sources` declare for `label`
+/// (`distinct_values_per_label`), summed over them; `None` when there is
+/// no source or one does not declare it.
+pub fn declared_distinct_values(
+    sources: &BTreeSet<&str>,
+    data: &DataWorkload,
+    label: &str,
+) -> Option<u64> {
+    if sources.is_empty() {
+        return None;
+    }
+    sources.iter().try_fold(0u64, |total, source| {
+        let count = data
+            .sources
+            .get(*source)?
+            .distinct_values_per_label
+            .get(label)?;
+        Some(total.saturating_add(*count))
+    })
+}
+
+/// The share of `sources`' declared series that columns restricted to
+/// `kept_values_per_column` values keep: each series has one value per
+/// label, so a label kept to k of its N declared values keeps k/N of them
+/// (a column without declared values keeps all). Example: `host IN (10 of
+/// 10,000)` keeps 0.001 of the series.
+pub fn kept_series_share(
+    kept_values_per_column: &BTreeMap<&str, u64>,
+    sources: &BTreeSet<&str>,
+    data: &DataWorkload,
+) -> f64 {
+    kept_values_per_column
+        .iter()
+        .filter_map(|(label, &kept)| {
+            declared_distinct_values(sources, data, label)
+                .map(|declared| value_share(kept, declared))
+        })
+        .product()
+}
+
+/// `count` kept at `share` (in [0, 1]), rounded: none of none, else at
+/// least one and at most `count`. Example: 100,000 series at 0.001 keep
+/// 100; 10 rows at 0.001 keep 1.
+pub fn scaled_at_least_one(count: u64, share: f64) -> u64 {
+    if count == 0 {
+        0
+    } else {
+        ((count as f64 * share).round() as u64).clamp(1, count)
+    }
+}
+
 /// The groups (or partitions) a `by (keys)` over rows of schema `input`
 /// from `sources` is priced at, from declared or derivable facts only: the
 /// smallest of
@@ -537,16 +588,7 @@ pub fn group_count_bound(
             .map(|key| Some(input?.fields.get(*key)?.name.as_str()))
             .collect()
     };
-    let label_count = |label: &str| -> Option<u64> {
-        sources.iter().try_fold(0u64, |total, source| {
-            let count = data
-                .sources
-                .get(*source)?
-                .distinct_values_per_label
-                .get(label)?;
-            Some(total.saturating_add(*count))
-        })
-    };
+    let label_count = |label: &str| declared_distinct_values(sources, data, label);
     // A restricted column's share of its declared values, 1 when
     // unrestricted or undeclared.
     let kept_share = |label: &str| -> f64 {
@@ -555,7 +597,6 @@ pub fn group_count_bound(
             .zip(label_count(label))
             .map_or(1.0, |(&kept, declared)| value_share(kept, declared))
     };
-    let scaled = |count: u64, share: f64| ((count as f64 * share).round() as u64).max(1);
     let declared = || -> Option<u64> {
         if keys.is_without() || sources.is_empty() {
             return None;
@@ -573,7 +614,7 @@ pub fn group_count_bound(
                     .sources
                     .get(*source)?
                     .declared_distinct_combinations(&labels)
-                    .map(|combinations| scaled(combinations, keys_share));
+                    .map(|combinations| scaled_at_least_one(combinations, keys_share));
             }
         }
         labels
@@ -581,7 +622,7 @@ pub fn group_count_bound(
             .try_fold(1u64, |product, label| {
                 Some(product.saturating_mul(label_count(label)?))
             })
-            .map(|product| scaled(product, keys_share))
+            .map(|product| scaled_at_least_one(product, keys_share))
     };
     // Over several sources a group combines one series (or group of rows)
     // of each at most, as a join does; a union's groups are fewer.
@@ -594,11 +635,10 @@ pub fn group_count_bound(
                 Some(product.saturating_mul(data.sources.get(*source)?.series_count?))
             })
             .map(|series| {
-                let share: f64 = kept_values_per_column
-                    .keys()
-                    .map(|label| kept_share(label))
-                    .product();
-                scaled(series, share)
+                scaled_at_least_one(
+                    series,
+                    kept_series_share(kept_values_per_column, sources, data),
+                )
             })
     };
     [declared(), declared_series, Some(rows_read)]

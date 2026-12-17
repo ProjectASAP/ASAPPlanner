@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::ir::scalar::expr_ir::ScalarValue;
 use crate::stages::ValueSign;
 use serde::{Deserialize, Serialize};
 
@@ -115,13 +116,14 @@ pub struct DataWorkload {
     #[serde(default)]
     pub sources: BTreeMap<String, SourceFacts>,
     /// Values a query is planned with before they are known that stand for
-    /// the heaviest values of their column (default: none): the first
-    /// placeholder of each SIL binding filled by an upstream `ORDER BY …
-    /// DESC LIMIT k`, which the intent lowering adds. An IN-list holding one
-    /// keeps the top-k share of the rows under the column's declared
-    /// `zipf_exponent_per_label`. Omitted from JSON when empty.
+    /// the heaviest values of their column (default: none): every
+    /// placeholder of each SIL binding filled by an upstream count-ranked
+    /// `ORDER BY count(*) DESC LIMIT k`, which the intent lowering adds. An
+    /// IN-list of k of them alone keeps the top-k share of the rows under
+    /// the column's declared `zipf_exponent_per_label`. Omitted from JSON
+    /// when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub heaviest_value_placeholders: Vec<crate::ir::scalar::expr_ir::ScalarValue>,
+    pub heaviest_value_placeholders: Vec<ScalarValue>,
 }
 
 /// What is known about one source (a PromQL metric or a SQL table). Every

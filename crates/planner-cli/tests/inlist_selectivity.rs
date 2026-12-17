@@ -671,8 +671,9 @@ fn the_heaviest_bound_values_keep_their_zipf_share() {
         workload["data_workload"]["sources"]["auth"]["zipf_exponent_per_label"] =
             json!({"host": 1.0});
         if values == Values::Placeholders {
-            workload["data_workload"]["heaviest_value_placeholders"] =
-                json!([{"Utf8": values.value(0)}]);
+            workload["data_workload"]["heaviest_value_placeholders"] = json!((0..10)
+                .map(|i| json!({"Utf8": values.value(i)}))
+                .collect::<Vec<_>>());
         }
         plan(&workload, &capabilities(values, true, &[]))
     };
@@ -704,8 +705,9 @@ fn a_single_bound_host_plans_on_the_lightcone_through_one_filter() {
 fn a_skewed_binding_keeps_its_values_share_of_the_lightcone_states() {
     let mut workload = workload(10, Values::Placeholders, true, true);
     workload["data_workload"]["sources"]["auth"]["zipf_exponent_per_label"] = json!({"host": 1.0});
-    workload["data_workload"]["heaviest_value_placeholders"] =
-        json!([{"Utf8": Values::Placeholders.value(0)}]);
+    workload["data_workload"]["heaviest_value_placeholders"] = json!((0..10)
+        .map(|i| json!({"Utf8": Values::Placeholders.value(i)}))
+        .collect::<Vec<_>>());
     let planned = plan(
         &workload,
         &capabilities(Values::Placeholders, true, &[no_query_time_scan()]),

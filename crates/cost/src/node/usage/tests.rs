@@ -5866,6 +5866,68 @@ fn a_chain_emits_and_keeps_states_only_for_the_groups_its_windows_reach() {
     );
 }
 
+/// A stored window's file bytes count only the states its rows reach,
+/// as its decoded bytes do: the chain above, kept on disk with a measured
+/// 8 file bytes per state, stores 63,212 × 8 bytes per window, so its
+/// stored-to-decoded ratio is 8 bytes per state over the decoded bytes per
+/// state, whatever share of the groups a window reaches.
+#[test]
+fn a_stored_window_counts_the_file_bytes_of_the_groups_it_reaches() {
+    let data = auth_data_unsampled();
+    let disk_bytes = |stored_bytes_per_state: Option<f64>| {
+        let mut settings = CostInputs::default();
+        settings
+            .measured_operation_costs
+            .operators
+            .push(crate::OperatorCost {
+                operator: OperatorKind::SummaryTumblingWindowChain,
+                phase: Some(ExecutionTiming::IngestionTime),
+                sketch: None,
+                exact: Some(ExactKind::Count),
+                measure: None,
+                ns_per_unit: 10.0,
+                ns_per_series: 0.0,
+                ns_per_invocation: 0.0,
+                memory_bytes_per_state: None,
+                stored_bytes_per_state,
+                ns_per_state_emitted: 0.0,
+                measured_series_count: None,
+                measures: Vec::new(),
+            });
+        let scan = auth_scan(vec![], ExecutionTiming::IngestionTime);
+        let scan_usage =
+            node_resource_usage_and_cost(&scan, &[], (1, 1.0), None, None, &data, &settings)
+                .unwrap();
+        let chain = PhysicalASAPDAGNode {
+            lifetime: Lifetime::AcrossEvaluations(StorageMedium::Disk),
+            ..auth_count_chain(vec![HOST, USER])
+        };
+        let usage = node_resource_usage_and_cost(
+            &chain,
+            &[produced(&scan, &scan_usage)],
+            (1, 1.0),
+            Some(10_000),
+            None,
+            &data,
+            &settings,
+        )
+        .unwrap();
+        (
+            usage.cost.memory_and_disk.disk_bytes as f64,
+            usage.output_facts.statistics,
+        )
+    };
+    let (decoded, statistics) = disk_bytes(None);
+    let (stored, _) = disk_bytes(Some(8.0));
+    let decoded_bytes_per_state = statistics.bytes as f64 / statistics.rows as f64;
+    assert_close(
+        stored / decoded,
+        8.0 / decoded_bytes_per_state,
+        1e-3,
+        "stored over decoded bytes",
+    );
+}
+
 /// Periodic series: `auth`'s 100,000 series each sampled every 10 s
 /// put exactly one row of every series in a 10 s window, so the window
 /// holds all 100,000 states (random draws would say 63,212); 10,000 series
@@ -5907,6 +5969,36 @@ fn a_chain_over_periodic_series_reaches_rows_over_groups_of_them() {
         "{}",
         emitted(&sparse)
     );
+}
+
+/// A declared skew does not change what periodic series reach: each of
+/// `auth`'s 100,000 series still samples once per 10 s window, so with
+/// `host` declared Zipf(1) the window still holds all 100,000 (host, user)
+/// states; the skew decides reach only for a source without a sample
+/// interval.
+#[test]
+fn periodic_series_reach_every_group_whatever_skew_is_declared() {
+    let settings = CostInputs::default();
+    let mut data = auth_data(true);
+    for facts in data.sources.values_mut() {
+        facts.zipf_exponent_per_label.insert("host".into(), 1.0);
+    }
+    let scan = auth_scan(vec![], ExecutionTiming::IngestionTime);
+    let scan_usage =
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), None, None, &data, &settings).unwrap();
+    let detail = node_resource_usage_and_cost(
+        &auth_count_chain(vec![HOST, USER]),
+        &[produced(&scan, &scan_usage)],
+        (1, 1.0),
+        Some(10_000),
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap()
+    .cost
+    .detail;
+    assert!(detail.contains("10000.0 states emitted"), "{detail}");
 }
 
 /// A dense chain is unchanged: 1,000 series at 1 Hz put 10,000 rows in
@@ -5972,6 +6064,34 @@ fn a_measured_scan_visits_only_the_series_its_predicates_select() {
     .unwrap();
     assert_eq!(usage.output_facts.statistics.rows, 6_000);
     assert_close(usage.work_ms_per_execution, 1.116, 1e-9, "100 series");
+}
+
+/// An ingestion-time scan sees every arriving row whatever its predicates
+/// select, so a measured entry charges each of them: one second of `auth`
+/// (10,000 rows) under `host IN (10 of 10,000)` at 150 ns per row is
+/// 1.5 ms, not the 0.0015 ms of the 10 rows it passes on.
+#[test]
+fn a_measured_ingestion_time_scan_charges_every_arriving_row() {
+    let scan = auth_scan(vec![in_list(HOST, "h", 10)], ExecutionTiming::IngestionTime);
+    let mut settings = measured_scan(150.0, 0.0);
+    settings.measured_operation_costs.operators[0].phase = Some(ExecutionTiming::IngestionTime);
+    let usage = node_resource_usage_and_cost(
+        &scan,
+        &[],
+        (1, 1.0),
+        None,
+        None,
+        &auth_data(true),
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(usage.output_facts.statistics.rows, 10);
+    assert_close(
+        usage.work_ms_per_execution,
+        1.5,
+        1e-9,
+        "10,000 arriving rows",
+    );
 }
 
 /// The groups a window reaches under a declared skew

@@ -61,7 +61,7 @@ pub(super) fn share_of_rows_kept<'a, C>(
     let mut share = 1.0;
     let mut value_share = 1.0;
     let mut assumed_uniform_columns = Vec::new();
-    for conjunct in conjuncts.iter().flat_map(|c| flattened(c)) {
+    for conjunct in conjuncts.iter().flat_map(|c| c.conjuncts()) {
         let Some((column, Constraint::In(values))) = constraint_of(conjunct) else {
             continue;
         };
@@ -76,10 +76,20 @@ pub(super) fn share_of_rows_kept<'a, C>(
             continue;
         };
         let before = kept.get(name).copied().unwrap_or(declared.distinct).max(1);
-        let after = (values.len() as u64).min(before);
-        let heaviest = values
+        // Its distinct values, keyed by their text (`ScalarValue` has no
+        // hash or order), so a long list costs one pass.
+        let mut seen = std::collections::HashSet::with_capacity(values.len());
+        let distinct: Vec<&ScalarValue> = values
             .iter()
-            .any(|value| heaviest_value_placeholders.contains(value));
+            .filter(|value| seen.insert(format!("{value:?}")))
+            .collect();
+        let after = (distinct.len() as u64).min(before);
+        // The heaviest values only when every value listed stands for one.
+        let heaviest = !distinct.is_empty()
+            && distinct.len() <= heaviest_value_placeholders.len()
+            && distinct
+                .iter()
+                .all(|value| heaviest_value_placeholders.contains(value));
         let zipf_exponent = declared.zipf_exponent.filter(|_| heaviest);
         share *= share_of_rows_of_values(after, before, zipf_exponent);
         value_share *= share_of_rows_of_values(after, before, None);
@@ -140,24 +150,6 @@ pub(super) fn generalized_harmonic(n: u64, exponent: f64) -> f64 {
     exact + integral + ends + first_derivatives + third_derivatives
 }
 
-/// The conjuncts of `expr`: the items of nested `AND`s, else `expr`.
-fn flattened<C>(expr: &ScalarExpr<C>) -> Vec<&ScalarExpr<C>> {
-    if let ScalarExpr::BoolAnd(items) = expr {
-        items.iter().flat_map(flattened).collect()
-    } else {
-        vec![expr]
-    }
-}
-
-/// `rows` kept at `share`: none of none, else at least one.
-pub(super) fn rows_kept(rows: u64, share: f64) -> u64 {
-    if rows == 0 {
-        0
-    } else {
-        ((rows as f64 * share).round() as u64).clamp(1, rows)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +163,55 @@ mod tests {
         assert!((share - 0.299_253).abs() < 1e-5, "{share}");
         assert_eq!(share_of_rows_of_values(10, 10_000, None), 0.001);
         assert_eq!(share_of_rows_of_values(10_000, 10_000, Some(1.0)), 1.0);
+    }
+
+    /// `host IN (…)` over a one-column `host` schema declaring 10,000
+    /// hosts under Zipf(1), with `__sil_Y_0` and `__sil_Y_1` the heaviest
+    /// values' placeholders: the share it keeps.
+    fn share_of(values: &[&str]) -> f64 {
+        use asap_types::ir::schema::{DataType, Field};
+        let schema = Schema::new(vec![Field::plain("host", DataType::Utf8, false)]);
+        let in_list: ScalarExpr<usize> = ScalarExpr::InList {
+            expr: Box::new(ScalarExpr::Column(0)),
+            list: values
+                .iter()
+                .map(|value| ScalarExpr::Literal(ScalarValue::Utf8((*value).into())))
+                .collect(),
+            negated: false,
+        };
+        share_of_rows_kept(
+            &[&in_list],
+            &schema,
+            &BTreeSet::from(["host"]),
+            &BTreeMap::new(),
+            |_| {
+                Some(DeclaredValues {
+                    distinct: 10_000,
+                    zipf_exponent: Some(1.0),
+                })
+            },
+            &[
+                ScalarValue::Utf8("__sil_Y_0".into()),
+                ScalarValue::Utf8("__sil_Y_1".into()),
+            ],
+        )
+        .share
+    }
+
+    /// A value listed twice counts once: `host IN ('a', 'a')` keeps one
+    /// host's rows, 1/10,000.
+    #[test]
+    fn a_repeated_in_list_value_counts_once() {
+        assert_eq!(share_of(&["a", "a"]), 0.0001);
+    }
+
+    /// Only a list made of the heaviest values' placeholders alone keeps
+    /// their Zipf share (H_2/H_10000 = 0.1533); one placeholder beside a
+    /// literal host is two arbitrary hosts, 2/10,000.
+    #[test]
+    fn a_placeholder_beside_a_literal_is_not_the_heaviest_values() {
+        assert!((share_of(&["__sil_Y_0", "__sil_Y_1"]) - 0.153_3).abs() < 1e-4);
+        assert_eq!(share_of(&["__sil_Y_0", "h7"]), 0.0002);
     }
 
     /// The tail approximation matches the exact sum past its exact terms.

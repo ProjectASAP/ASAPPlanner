@@ -426,11 +426,11 @@ pub fn plan_cost(
                 node.detail += &format!("; keeps {bytes:.0} bytes of raw data in memory");
             }
         }
-        if let (Some(cost), Some(disk_cost)) = (
+        if let (Some(cost), Some(raw_data_cost)) = (
             &mut node.cost_per_second,
             raw_data_cost_per_second(bytes, settings),
         ) {
-            *cost += disk_cost;
+            *cost += raw_data_cost;
         }
     }
     // With k ingest workers, each of the k − 1 beyond the first builds its
