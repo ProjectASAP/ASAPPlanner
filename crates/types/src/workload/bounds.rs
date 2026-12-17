@@ -518,14 +518,15 @@ pub fn declared_distinct_values(
     })
 }
 
-/// What IN-lists leave of one source column: its distinct values left and
-/// the share of the rows they hold (k/N for k of its N declared values;
-/// H_k/H_N for the heaviest k under a declared Zipf skew). Example: `host IN
-/// (the top 10 of 10,000)` under Zipf(1) leaves `{ values: 10, row_share:
-/// 0.299 }`; 10 arbitrary hosts leave `{ values: 10, row_share: 0.001 }`.
+/// What IN-lists leave of one source column: how many of its distinct
+/// values are left and the share of the rows they hold (k/N for k of its
+/// N declared values; H_k/H_N for the heaviest k under a declared Zipf
+/// skew). Example: `host IN (the top 10 of 10,000)` under Zipf(1) leaves
+/// `{ distinct_value_count: 10, row_share: 0.299 }`; 10 arbitrary hosts
+/// leave `{ distinct_value_count: 10, row_share: 0.001 }`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KeptValues {
-    pub values: u64,
+    pub distinct_value_count: u64,
     pub row_share: f64,
 }
 
@@ -548,7 +549,7 @@ pub fn kept_series_share(
             let declared = declared_distinct_values(sources, data, label)?;
             Some(match periodic {
                 true => kept.row_share,
-                false => value_share(kept.values, declared),
+                false => value_share(kept.distinct_value_count, declared),
             })
         })
         .product()
@@ -627,7 +628,9 @@ pub fn group_count_bound(
         kept_values_per_column
             .get(label)
             .zip(label_count(label))
-            .map_or(1.0, |(kept, declared)| value_share(kept.values, declared))
+            .map_or(1.0, |(kept, declared)| {
+                value_share(kept.distinct_value_count, declared)
+            })
     };
     // The keys' share of their declared combinations: with a key beyond
     // the restricted columns, over periodic sources, the series kept (each
@@ -878,7 +881,7 @@ mod tests {
                     (
                         column,
                         KeptValues {
-                            values,
+                            distinct_value_count: values,
                             row_share: values as f64 / 10_000.0,
                         },
                     )
@@ -949,7 +952,15 @@ mod tests {
                 10_000_000,
                 &heaviest
                     .iter()
-                    .map(|&(column, values, row_share)| (column, KeptValues { values, row_share }))
+                    .map(|&(column, values, row_share)| {
+                        (
+                            column,
+                            KeptValues {
+                                distinct_value_count: values,
+                                row_share,
+                            },
+                        )
+                    })
                     .collect(),
             )
         };
