@@ -57,8 +57,9 @@ use asap_cost::plan::execution_demand::{
     context_executions_per_second, executions_per_second as rate_of_materialized,
 };
 use asap_cost::{
-    node_resource_usage_and_cost, output_interval_ms, raw_data_cost_per_second, AnswerCache,
-    CachedViewWindows, CostInputs, NodeResourceUsageAndCost, ProducerOutput, RawRowsShortOfRange,
+    keep_columns_restricted_in, node_resource_usage_and_cost, output_interval_ms,
+    raw_data_cost_per_second, AnswerCache, CachedViewWindows, CostInputs, NodeResourceUsageAndCost,
+    ProducerOutput, RawRowsShortOfRange,
 };
 use asap_types::ir::operator::Source;
 use asap_types::ir::properties::ExecutionTiming;
@@ -1181,9 +1182,10 @@ fn logical_output<'a: 'b, 'b, 'c>(
             .retain(|column| usage.output_facts.unchanged_columns.contains(column));
         // A column restricted by every candidate, at the most values any
         // keeps: the baseline is the most any outputs.
-        known
-            .output_facts
-            .keep_columns_restricted_in(&usage.output_facts);
+        keep_columns_restricted_in(
+            &mut known.output_facts.kept_values_per_column,
+            &usage.output_facts.kept_values_per_column,
+        );
     }
     output
 }

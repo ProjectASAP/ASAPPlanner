@@ -321,7 +321,7 @@ pub(super) type RawDataRow = (Variable, f64, Variable);
 /// each retention cost ($\pi_v h_v$, over [`RetentionShare::share`]) of a
 /// candidate that is not a query-time
 /// scan, and the rows ($r_s$, coefficient, variable) that keep each
-/// source's raw data kept once, for the selected scan that keeps the
+/// source's raw data once, for the selected scan that keeps the
 /// most: $r_s \ge \pi_v h_v$ for each query-time `Scan` $v$ of source $s$
 /// with $h_v$ (and $\pi_v > 0$), $r_s \ge d_v x_{\kappa,v}$ for each kept
 /// execution of one without, $d_v$ its cost per second of the raw data it

@@ -1421,7 +1421,7 @@ fn top_k_hosts_then_their_users(k: usize) -> String {
 /// With the hole read at query time (on-demand holes), q2 reads the
 /// rows of the |$Y| bound hosts: binding 50 of 1,000 hosts costs it more
 /// than binding 5, and its time range over the rows read costs 10x as
-/// much (the scan's raw data kept on disk, the per-request cost and the
+/// much (the scan's raw data kept, the per-request cost and the
 /// aggregate's per-group work do not scale with |$Y|).
 #[tokio::test]
 async fn dependent_query_cost_grows_with_the_binding_size() {
@@ -1589,7 +1589,7 @@ async fn full_intent_drops_the_lightcone_for_a_small_binding() {
 }
 
 /// A count-ranked `ORDER BY … DESC LIMIT k` binds the heaviest hosts: the
-/// lowering lists its binding's first placeholder in the data workload's
+/// lowering lists its binding's placeholders in the data workload's
 /// `heaviest_value_placeholders`, which the cost model reads with a
 /// declared skew; a `GROUP BY` without a ranking binds no heaviest values.
 #[tokio::test]
@@ -1602,7 +1602,9 @@ async fn a_count_ranked_binding_marks_its_placeholders_heaviest() {
             .as_ref()
             .unwrap()
             .heaviest_value_placeholders,
-        [ScalarValue::Utf8("__sil_Y_0".into())]
+        (0..10)
+            .map(|i| ScalarValue::Utf8(format!("__sil_Y_{i}")))
+            .collect::<Vec<_>>()
     );
     let all = lowered(&format!(
         "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows WHERE ts > $now - INTERVAL '1 hour' GROUP BY host REQUIRE EXACT;\n{Q2_USERS_OF_Y}"
@@ -1634,6 +1636,31 @@ async fn a_sum_ranked_binding_marks_no_placeholder_heaviest() {
         .unwrap()
         .heaviest_value_placeholders
         .is_empty());
+}
+
+/// The top 10 (host, user) pairs by count do not hold the 10 heaviest
+/// hosts (one heavy host may fill several of them), and the top 10 hosts
+/// among the rows with `dst = 'db'` are the heaviest of those rows, not of
+/// the column: neither binding marks its placeholders heaviest, so
+/// `host IN $Y` keeps k/N of the rows.
+#[tokio::test]
+async fn a_binding_ranked_over_several_keys_or_filtered_rows_marks_no_placeholder_heaviest() {
+    for binder in [
+        "q1: ($Y, _, _) := SELECT host, user, count(*) AS c FROM flows WHERE ts > $now - INTERVAL '1 hour' GROUP BY host, user ORDER BY c DESC LIMIT 10 REQUIRE EXACT;",
+        "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows WHERE dst = 'db' AND ts > $now - INTERVAL '1 hour' GROUP BY host ORDER BY c DESC LIMIT 10 REQUIRE EXACT;",
+    ] {
+        let lowered = lowered(&format!("{binder}\n{Q2_USERS_OF_Y}")).await;
+        assert!(
+            lowered
+                .workload
+                .data_workload
+                .as_ref()
+                .unwrap()
+                .heaviest_value_placeholders
+                .is_empty(),
+            "{binder}"
+        );
+    }
 }
 
 /// A count-ranked `LIMIT 1` read by `host = $Y` binds the heaviest host

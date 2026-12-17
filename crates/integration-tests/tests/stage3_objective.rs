@@ -196,7 +196,7 @@ fn an_ingestion_time_scan_feeding_chains_of_two_widths_is_charged_once_per_secon
 }
 
 /// The same objective as `plan_cost` with per-request overhead and disk
-/// charged: a raw-data source two query-time scans read is kept on disk
+/// charged: a raw-data source two query-time scans read is kept
 /// once, at the larger read, and each query request pays its overhead.
 #[test]
 fn the_objective_includes_request_overhead_and_charges_raw_data_kept_once_per_source() {
