@@ -323,7 +323,7 @@ async fn the_named_choice_intent_plans_in_every_mode() {
             assert_eq!(choice.choice_variable.as_deref(), Some("W"), "{mode:?}");
             assert_eq!(choice.alternative_index, index, "{mode:?}");
             let hole = HoleId::new(format!("ddos.U#{index}"));
-            assert_eq!(q3.holes, [hole.clone()], "{mode:?}");
+            assert_eq!(q3.holes, std::slice::from_ref(&hole), "{mode:?}");
             let q1 = queries
                 .iter()
                 .find(|q| q.query_id == format!("q1#{index}"))
