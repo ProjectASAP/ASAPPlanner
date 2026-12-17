@@ -83,7 +83,7 @@ pub fn generate_physical_asap_memo_candidates(
     let mut alternatives_of_logical_candidate: HashMap<CandidateForMemoGroupId, Range<usize>> =
         HashMap::new();
     for (group_index, group) in memo.groups().iter().enumerate() {
-        for index_in_group in 0..group.candidates.len() {
+        for (index_in_group, candidate) in group.candidates.iter().enumerate() {
             let logical_candidate_id = CandidateForMemoGroupId {
                 group: MemoGroupId(group_index as u32),
                 index_in_group,
@@ -92,7 +92,7 @@ pub fn generate_physical_asap_memo_candidates(
                 continue;
             }
             let first = alternatives.len();
-            let operator = &group.candidates[index_in_group].expression.operator;
+            let operator = &candidate.expression.operator;
             for OfferedPhysicalProperties {
                 physical_properties,
                 prune_reason,
