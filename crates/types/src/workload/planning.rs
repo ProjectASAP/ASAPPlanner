@@ -142,6 +142,11 @@ pub enum WorkloadError {
     /// relation's columns).
     #[error("hole {hole}: {reason}")]
     InvalidHoleDomain { hole: String, reason: String },
+    /// Bad input: a query dependency naming a position past the workload's
+    /// queries or a query depending on itself, or dependencies forming a
+    /// cycle.
+    #[error("query dependencies: {0}")]
+    InvalidQueryDependencies(String),
     /// Bad input: `optional_query_count` is larger than the query count.
     #[error("{optional_query_count} optional queries, but the workload has {query_count} queries")]
     TooManyOptionalQueries {
@@ -212,6 +217,12 @@ pub enum WorkloadError {
     /// Bad input: a source's `rows_held` of zero.
     #[error("a source's rows_held must be greater than zero")]
     ZeroRowsHeld,
+    /// Bad input: a source's `distinct_series_in_window` that cannot be.
+    #[error("the distinct_series_in_window of source {source_name}: {reason}")]
+    ImpossibleDistinctSeries {
+        source_name: String,
+        reason: &'static str,
+    },
     /// Bad input: a source declares a `series_count` of zero. A source
     /// with no series has nothing to plan for, and `absent(m)` over it
     /// still returns one row.
@@ -250,6 +261,7 @@ mod tests {
                     range_evaluation: None,
                 }]),
                 group_latency_bounds: Vec::new(),
+                query_dependencies: Vec::new(),
                 optional_query_count: 0,
                 holes: Vec::new(),
             },
@@ -290,9 +302,11 @@ mod tests {
                         }],
                         rows_held: Some(1_000_000),
                         zipf_exponent_per_label: BTreeMap::new(),
+                        distinct_series_in_window: None,
                     },
                 )]),
                 heaviest_value_placeholders: Vec::new(),
+                expected_binding_sizes: Vec::new(),
             }),
         };
 
