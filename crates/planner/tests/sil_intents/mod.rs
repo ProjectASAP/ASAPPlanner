@@ -16,7 +16,7 @@ use asap_planner::intent::{
     IntentPlanningOptions, IntentsWithHoles,
 };
 use asap_planner::InstalledHole;
-use asap_planner::{plan_installable, FrontendInput, PlanningModels, SqlCatalog, UserInput};
+use asap_planner::{PlanningModels, SqlCatalog};
 use asap_types::accuracy::{AccuracyMetric, AccuracyTarget};
 use asap_types::ir::operator::arguments::JoinKind;
 use asap_types::ir::properties::ExecutionTiming;
@@ -1341,6 +1341,7 @@ async fn intent_full_plans_once_under_every_cost_model() {
     for cost_model in [CostInputs::default().cost_model, cluster] {
         let cost_inputs = CostInputs {
             cost_model: cost_model.clone(),
+            latency_calibration: asap_cost::LatencyCalibration::UncalibratedForTesting,
             ..CostInputs::default()
         };
         let models = PlanningModels::builtin().with_cost_inputs(&cost_inputs);
@@ -1472,9 +1473,10 @@ fn top_k_hosts_then_their_users(k: usize) -> String {
 
 /// With the hole read at query time (on-demand holes), q2 reads the
 /// rows of the |$Y| bound hosts: binding 50 of 1,000 hosts costs it more
-/// than binding 5, and its time range over the rows read costs 10x as
-/// much (the scan's raw data kept, the per-request cost and the
-/// aggregate's per-group work do not scale with |$Y|).
+/// than binding 5, and the semi-join with the hole keeps 10x as many rows,
+/// so the aggregate over them costs more. (The scan and its window are
+/// charged for the rows the join keeps once T103's scan pushdown is
+/// costed; until then they read every row whatever |$Y|.)
 #[tokio::test]
 async fn dependent_query_cost_grows_with_the_binding_size() {
     let data = data(1_000, 1_000, 10_000.0);
@@ -1498,20 +1500,20 @@ async fn dependent_query_cost_grows_with_the_binding_size() {
     };
     let total =
         |costs: &[(asap_planner::OperatorKind, f64)]| costs.iter().map(|(_, c)| c).sum::<f64>();
-    let range = |costs: &[(asap_planner::OperatorKind, f64)]| {
+    let of = |costs: &[(asap_planner::OperatorKind, f64)], kind| {
         costs
             .iter()
-            .filter(|(operator, _)| *operator == asap_planner::OperatorKind::TimeRange)
+            .filter(|(operator, _)| *operator == kind)
             .map(|(_, c)| c)
             .sum::<f64>()
     };
     let five = q2_costs(5).await;
     let fifty = q2_costs(50).await;
     assert!(total(&fifty) > total(&five), "{fifty:?} vs {five:?}");
-    let ratio = range(&fifty) / range(&five);
+    let aggregate = asap_planner::OperatorKind::Aggregate;
     assert!(
-        (ratio - 10.0).abs() < 0.1,
-        "time range {ratio}x: {fifty:?} vs {five:?}"
+        of(&fifty, aggregate) > of(&five, aggregate),
+        "{fifty:?} vs {five:?}"
     );
 }
 

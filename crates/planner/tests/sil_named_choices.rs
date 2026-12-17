@@ -19,9 +19,7 @@ use asap_planner::{PlanningModels, SqlCatalog};
 use asap_stage0_memo::memo_of_queries;
 use asap_types::ir::{HoleId, NonASAPOp, Operator, OperatorNode, QueryRoot, Slot};
 use asap_types::stages::Memo;
-use asap_types::workload::{
-    DataWorkload, Hole, HoleDomain, HoleSource, HoleValue, RepeatedDemand, WeightedValue,
-};
+use asap_types::workload::{DataWorkload, Hole, HoleDomain, HoleSource, RepeatedDemand};
 use serde_json::json;
 
 use super::sil_holes::{catalog, data, join_parts, joins_over, nodes, query, with_holes, Lowered};

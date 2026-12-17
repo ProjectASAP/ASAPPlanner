@@ -282,10 +282,13 @@ async fn a_bound_query_plans_as_the_written_out_promql() {
         .iter()
         .find(|q| q.query_id == "q2#0")
         .expect("the 5-minute alternative");
-    let bound = five_minutes.text_with_placeholders(&std::collections::BTreeMap::from([(
-        "H".to_string(),
-        vec!["web-1".to_string(), "web-2".to_string()],
-    )]));
+    let (with_parameter, variables) = five_minutes.text_with_query_parameters();
+    assert_eq!(
+        with_parameter,
+        "sum by (user) (rate(logins_total{host=~\"$1\"}[5m]))"
+    );
+    assert_eq!(variables, ["H"]);
+    let bound = with_parameter.replace("$1", "web-1|web-2");
     let written_out = "sum by (user) (rate(logins_total{host=~\"web-1|web-2\"}[5m]))";
     assert_eq!(bound, written_out);
 
