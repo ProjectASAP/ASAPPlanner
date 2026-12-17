@@ -7707,3 +7707,191 @@ fn a_hole_join_on_a_comparison_other_than_equality_keeps_every_row() {
         assert_eq!(assumed, vec![]);
     }
 }
+
+/// `auth` arriving at 1,000 rows per second at random (no sample
+/// interval) over its 100,000 users.
+fn auth_data_at_1000_rows_per_second() -> DataWorkload {
+    let mut data = auth_data_unsampled();
+    data.arrival = asap_types::workload::DataArrival::Ingesting {
+        rows_per_second: 1_000.0,
+        max_out_of_order_ms: None,
+    };
+    data
+}
+
+/// `rows` raw rows of `auth` over `span_ms` arriving at 1 row per ms, as
+/// `producer` (of [`auth_schema`]) outputs them.
+fn auth_rows_at_one_per_ms(
+    producer: &PhysicalASAPDAGNode,
+    rows: u64,
+    span_ms: u64,
+) -> ProducerOutput<'_> {
+    let mut output = raw_rows(producer, "auth", rows, span_ms);
+    output.output_facts.unchanged_columns = ["host", "user", "value"].into();
+    output.output_facts.raw_rows_per_ms = Some(1.0);
+    output
+}
+
+/// [`auth_count_chain`] by `user`, built at `timing`.
+fn auth_count_chain_by_user(timing: ExecutionTiming) -> PhysicalASAPDAGNode {
+    let mut chain = auth_count_chain(vec![USER]);
+    chain.output_schema.fields.remove(1);
+    if timing == ExecutionTiming::QueryTime {
+        chain.output_state = ExecutionDataState {
+            timing,
+            primitive: asap_types::ir::properties::DataPrimitive::SummaryState,
+        };
+        chain.lifetime = Lifetime::None;
+        chain.retention_ms = None;
+    }
+    chain
+}
+
+/// A chain's groups per window are bounded by one window's rows whichever
+/// timing builds it: a 10 s count chain by user over `auth` at 1,000 rows
+/// a second (100,000 users) holds 10,000 groups per window built at
+/// ingestion time and built at query time over 10 min of rows (which it
+/// counted as the 100,000 users those 10 min reach), each state folding
+/// one row.
+#[test]
+fn a_chain_counts_one_window_s_groups_at_either_timing() {
+    let settings = CostInputs::default();
+    let data = auth_data_at_1000_rows_per_second();
+    let ingestion_scan = auth_scan(vec![], ExecutionTiming::IngestionTime);
+    let query_scan = auth_scan(vec![], ExecutionTiming::QueryTime);
+    let ingestion_chain = auth_count_chain_by_user(ExecutionTiming::IngestionTime);
+    let query_chain = auth_count_chain_by_user(ExecutionTiming::QueryTime);
+    let built = |chain, input, window_ms| {
+        node_resource_usage_and_cost(
+            chain,
+            &[input],
+            (1, 1.0),
+            window_ms,
+            None,
+            &data,
+            &settings,
+            &[],
+        )
+        .unwrap()
+    };
+    let at_ingestion = built(
+        &ingestion_chain,
+        auth_rows_at_one_per_ms(&ingestion_scan, 1_000, 1_000),
+        Some(10_000),
+    );
+    let at_query_time = built(
+        &query_chain,
+        auth_rows_at_one_per_ms(&query_scan, 600_000, 600_000),
+        None,
+    );
+    for usage in [&at_ingestion, &at_query_time] {
+        assert_eq!(usage.output_facts.statistics.rows, 10_000);
+        assert_eq!(
+            usage
+                .output_facts
+                .state_input_rows
+                .and_then(|rows| rows.rows_per_state()),
+            Some(1)
+        );
+    }
+}
+
+/// A merge of windows outputs the groups all their rows reach, as a
+/// grouping over the same rows counts them: 60 windows of the 10 s chain
+/// by user above (10,000 groups each) hold 600,000 rows, which reach all
+/// 100,000 users, as a query-time count by user over those 10 min does;
+/// each output state folds the same 6 rows. The 10 s windows merged into
+/// 60 s ones reach 60,000 users per wider window (one per row).
+#[test]
+fn a_merge_of_windows_counts_the_groups_all_their_rows_reach() {
+    let settings = CostInputs::default();
+    let data = auth_data_at_1000_rows_per_second();
+    let scan = auth_scan(vec![], ExecutionTiming::IngestionTime);
+    let chain = auth_count_chain_by_user(ExecutionTiming::IngestionTime);
+    let chain_usage = node_resource_usage_and_cost(
+        &chain,
+        &[auth_rows_at_one_per_ms(&scan, 1_000, 1_000)],
+        (1, 1.0),
+        Some(10_000),
+        None,
+        &data,
+        &settings,
+        &[],
+    )
+    .unwrap();
+    let range = PhysicalASAPDAGNode {
+        output_schema: chain.output_schema.clone(),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+            range: Slot::Value(Duration::from_secs(600)),
+            kind: TimeRangeKind::Range,
+            child: 0,
+        }))
+    };
+    fn at_query_time<'a>(
+        node: &'a PhysicalASAPDAGNode,
+        input: ProducerOutput<'a>,
+        data: &DataWorkload,
+        settings: &'a CostInputs,
+    ) -> NodeResourceUsageAndCost<'a> {
+        node_resource_usage_and_cost(node, &[input], (1, 0.1), None, None, data, settings, &[])
+            .unwrap()
+    }
+    let range_usage = at_query_time(&range, produced(&chain, &chain_usage), &data, &settings);
+    let merge = PhysicalASAPDAGNode {
+        output_schema: chain.output_schema.clone(),
+        ..node(Payload::ASAP(ASAPOp::SummaryMerge {
+            children: vec![0],
+            group_by: None,
+        }))
+    };
+    let merged = at_query_time(&merge, produced(&range, &range_usage), &data, &settings);
+    let query_scan = auth_scan(vec![], ExecutionTiming::QueryTime);
+    let count = PhysicalASAPDAGNode {
+        output_schema: chain.output_schema.clone(),
+        ..node(Payload::ASAP(ASAPOp::SummaryAgg {
+            child: 0,
+            summary_type: FieldDataType::ExactAggregate(ExactKind::Count, ExactParams::Count),
+            input: SummaryUpdate::column(ColumnRef::Wildcard),
+            reduction: Reduction::by(vec![USER]),
+            filter: None,
+        }))
+    };
+    let counted = at_query_time(
+        &count,
+        auth_rows_at_one_per_ms(&query_scan, 600_000, 600_000),
+        &data,
+        &settings,
+    );
+    let rows_per_state = |usage: &NodeResourceUsageAndCost<'_>| {
+        usage
+            .output_facts
+            .state_input_rows
+            .and_then(|rows| rows.rows_per_state())
+    };
+    assert_eq!(merged.output_facts.statistics.rows, 100_000);
+    assert_eq!(counted.output_facts.statistics.rows, 100_000);
+    assert_eq!(rows_per_state(&merged), Some(6));
+    assert_eq!(rows_per_state(&merged), rows_per_state(&counted));
+    let wider = PhysicalASAPDAGNode {
+        output_state: ExecutionDataState::INGESTION_SUMMARY,
+        lifetime: Lifetime::AcrossEvaluations(StorageMedium::Memory),
+        retention_ms: Some(600_000),
+        output_schema: chain.output_schema.clone(),
+        ..node(Payload::ASAP(ASAPOp::SummaryMergeWindows {
+            child: 0,
+            tumbling_window_width_ms: 60_000,
+        }))
+    };
+    let wider_usage = node_resource_usage_and_cost(
+        &wider,
+        &[produced(&chain, &chain_usage)],
+        (1, 1.0),
+        Some(60_000),
+        None,
+        &data,
+        &settings,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(wider_usage.output_facts.statistics.rows, 60_000);
+}
