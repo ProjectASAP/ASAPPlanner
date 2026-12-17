@@ -123,6 +123,7 @@ pub fn generate_logical_asap_memo_candidates(
         &candidates_of(&before_chains),
         &edges_before_chains,
     )?;
+    rules::filter_below_window_merge::add_filters_below_window_merges(&mut memo)?;
     let order = topological_order(&memo)?;
     let evaluation_grid_of_group =
         evaluation_grids(&evaluation_period_ms_per_query(&memo, entries));
