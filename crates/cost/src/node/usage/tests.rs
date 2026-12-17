@@ -7566,3 +7566,142 @@ fn the_heaviest_hosts_of_a_hole_over_periodic_series_keep_their_row_share_of_the
         .unwrap_or_else(|| panic!("no group count in {detail}"));
     assert!(groups.abs_diff(29_925) <= 1, "{groups}");
 }
+
+/// What a `kind` join of 6,000 `auth` rows (`host` declared over 10,000
+/// values in `data`, `kept_hosts` the values IN-lists or holes below left
+/// of it) with `$Y` ([`host_hole_of_10`], not the heaviest) compared by
+/// `op` keeps: its output rows and the assumptions it records.
+fn kept_by_hole_join(
+    kind: asap_types::ir::operator::arguments::JoinKind,
+    op: asap_types::ir::scalar::expr_ir::CompareOpKind,
+    kept_hosts: Option<KeptValues>,
+    data: &DataWorkload,
+) -> (u64, Vec<AssumedDataFact>) {
+    use asap_types::ir::schema::DataType;
+    use asap_types::ir::{Predicate, ScalarExpr};
+    let rows = PhysicalASAPDAGNode {
+        output_schema: Schema::new(vec![
+            Field::plain("ts", DataType::Timestamp, false),
+            Field::plain("host", DataType::Utf8, false),
+        ]),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+            range: Slot::Value(Duration::from_secs(600)),
+            kind: TimeRangeKind::Range,
+            child: 0,
+        }))
+    };
+    let (binding, mut join) = joined_with_host_hole(kind, &rows.output_schema, 1);
+    if let Payload::NonASAP(NonASAPOp::Join { pred, .. }) = &mut join.payload {
+        *pred = Predicate(ScalarExpr::Compare {
+            left: Box::new(ScalarExpr::Column(1)),
+            op,
+            right: Box::new(ScalarExpr::Column(2)),
+            semantics: asap_types::ir::ExprSemantics::Sql,
+        });
+    }
+    let mut left = produced_rows(&rows, 6_000, 24, &["auth"], StateFamily::None);
+    if let Some(kept) = kept_hosts {
+        left.output_facts.kept_values_per_column.insert("host", kept);
+    }
+    let hole = host_hole_of_10(false);
+    let inputs = [
+        left,
+        produced_rows(&binding, 10, 16, &[], StateFamily::None),
+    ];
+    let settings = CostInputs::default();
+    let usage = node_resource_usage_and_cost(
+        &join,
+        &inputs,
+        (1, 1.0),
+        None,
+        None,
+        data,
+        &settings,
+        std::slice::from_ref(&hole),
+    )
+    .unwrap();
+    (
+        usage.output_facts.statistics.rows,
+        usage.cost.assumed_data_facts,
+    )
+}
+
+/// `auth` declaring 10,000 hosts, without a skew.
+fn auth_of_10_000_hosts() -> DataWorkload {
+    serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 10000.0}},
+        "sources": {"auth": {"distinct_values_per_label": {"host": 10000},
+                             "rows_held": 100_000_000}},
+    }))
+    .unwrap()
+}
+
+/// A hole semi-join narrows a column from the values already left, as an
+/// IN-list does: `host IN ('h1', …, 'h10') AND host IN $Y` over 6,000 rows
+/// of those 10 hosts keeps 10 of the 10 left, all 6,000 rows, not 10 of
+/// the declared 10,000 (6). Without anything left above, `host IN $Y`
+/// keeps 10/10,000 and records the uniform-rows assumption, as an
+/// IN-list does when no skew is declared.
+#[test]
+fn a_hole_semi_join_narrows_from_the_values_left() {
+    use asap_types::ir::operator::arguments::JoinKind;
+    use asap_types::ir::scalar::expr_ir::CompareOpKind;
+    let data = auth_of_10_000_hosts();
+    let ten_hosts = KeptValues {
+        distinct_value_count: 10,
+        row_share: 0.001,
+    };
+    let (rows, _) = kept_by_hole_join(JoinKind::Semi, CompareOpKind::Eq, Some(ten_hosts), &data);
+    assert_eq!(rows, 6_000);
+    let (rows, assumed) = kept_by_hole_join(JoinKind::Semi, CompareOpKind::Eq, None, &data);
+    assert_eq!(rows, 6);
+    assert_eq!(
+        assumed,
+        vec![AssumedDataFact {
+            sources: vec!["auth".into()],
+            assumption: DataFactAssumption::UniformRowsPerValue {
+                column: "host".into(),
+            },
+        }]
+    );
+}
+
+/// `host IN $Y AND host NOT IN $Z`: over the 6,000 rows of `$Y`'s 10
+/// hosts, the anti-join with 10 hosts of the 10,000 keeps the rows of
+/// the hosts `$Z` does not hold, 1 - 10/10,000 of them (5,994), not the
+/// 10 bound keys' complement of the declared values only.
+#[test]
+fn a_hole_anti_join_after_a_semi_join_keeps_the_values_left_it_does_not_bind() {
+    use asap_types::ir::operator::arguments::JoinKind;
+    use asap_types::ir::scalar::expr_ir::CompareOpKind;
+    let ten_hosts = KeptValues {
+        distinct_value_count: 10,
+        row_share: 0.001,
+    };
+    let (rows, _) = kept_by_hole_join(
+        JoinKind::Anti,
+        CompareOpKind::Eq,
+        Some(ten_hosts),
+        &auth_of_10_000_hosts(),
+    );
+    assert_eq!(rows, 5_994);
+}
+
+/// Only an equality with a hole's column selects keys: `host >= $Y`
+/// keeps every row and records no assumption (it is not `host IN $Y`),
+/// whether or not the column declares its distinct values.
+#[test]
+fn a_hole_join_on_a_comparison_other_than_equality_keeps_every_row() {
+    use asap_types::ir::operator::arguments::JoinKind;
+    use asap_types::ir::scalar::expr_ir::CompareOpKind;
+    let undeclared: DataWorkload = serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 10000.0}},
+        "sources": {"auth": {"rows_held": 100_000_000}},
+    }))
+    .unwrap();
+    for data in [auth_of_10_000_hosts(), undeclared] {
+        let (rows, assumed) = kept_by_hole_join(JoinKind::Semi, CompareOpKind::Ge, None, &data);
+        assert_eq!(rows, 6_000);
+        assert_eq!(assumed, vec![]);
+    }
+}
