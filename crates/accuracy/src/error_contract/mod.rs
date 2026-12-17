@@ -2,7 +2,7 @@
 //! output error from its inputs' errors (concepts doc, section 4).
 
 use asap_types::accuracy::AccuracyMetric;
-use asap_types::ir::operator::arguments::{BinaryOpKind, PromQLVectorSetOpKind};
+use asap_types::ir::operator::arguments::{BinaryOpKind, JoinKind, PromQLVectorSetOpKind};
 use asap_types::ir::operator::{AggIntent, Reduction};
 use asap_types::ir::scalar::expr_ir::ArithmeticOpKind;
 use asap_types::ir::scalar::{resolve_column_ref, ColumnRef, ScalarValue};
@@ -65,6 +65,9 @@ fn rows_bounded_by_a_hole_relation(memo: &Memo, group: MemoGroupId) -> Option<f6
 ///   literal (`q * 2`, `q / 1000`);
 /// - a `Filter` whose predicate reads only columns copied from a source
 ///   (lineage `SourceColumn`, labels and keys): $\beta = 1$ in any metric;
+/// - a semi- or anti-join with a hole relation whose predicate reads only
+///   such columns of its left input (a key selection, `host IN $Y`):
+///   $\beta = 1$ in any metric;
 /// - an `Aggregate` (or exact accumulator build) of counts ($\beta = 0$),
 ///   min and max (absolute or relative, $\beta = 1$), avg (absolute,
 ///   $\beta = 1$) and sum and avg of values of one sign (relative,
@@ -119,6 +122,35 @@ pub(crate) fn error_contract(
             NonASAPOp::Filter { pred, child } => (pred.0.operator_refs().is_empty()
                 && copied_from_a_source(memo, *child, pred.0.columns_referenced()))
             .then(|| uniform(1.0)),
+            // A key selection: a semi- or anti-join with a hole relation
+            // comparing only left columns copied from a source keeps or
+            // drops whole rows, as a key filter does.
+            NonASAPOp::Join {
+                kind: JoinKind::Semi | JoinKind::Anti,
+                pred,
+                left,
+                right,
+            } if matches!(
+                memo.groups()[right.0 as usize].expression,
+                Operator::NonASAP(NonASAPOp::HoleRelation { .. })
+            ) =>
+            {
+                let width = memo.groups()[left.0 as usize]
+                    .group_properties
+                    .schema
+                    .fields
+                    .len();
+                (pred.0.operator_refs().is_empty()
+                    && copied_from_a_source(
+                        memo,
+                        *left,
+                        pred.0
+                            .columns_referenced()
+                            .into_iter()
+                            .filter(|&column| column < width),
+                    ))
+                .then(|| uniform(1.0))
+            }
             NonASAPOp::Aggregate {
                 measures,
                 filters,
