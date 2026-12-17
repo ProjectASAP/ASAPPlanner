@@ -773,7 +773,14 @@ async fn three_modes_give_different_plans() {
         assert!(ingestion_states_read(planned, "q3").is_empty());
     }
 
-    assert_eq!(ingestion_states_read(&full, "q2"), [host()]);
+    // q2 reads a kept state through key selection: its own per-host
+    // count, or q3's per-(host, user) count merged by host when sharing it
+    // is cheaper.
+    let q2_states = ingestion_states_read(&full, "q2");
+    assert!(
+        q2_states == [host()] || q2_states == [host_user()],
+        "{q2_states:?}"
+    );
     assert_eq!(ingestion_states_read(&full, "q3"), [host_user()]);
     assert!(reads_a_hole_semi_join(&full, "q2"));
     assert!(reads_a_hole_semi_join(&full, "q3"));
