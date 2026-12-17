@@ -47,8 +47,8 @@ use candidate::{offered_physical_properties, OfferedPhysicalProperties};
 /// can read ([`pruning`]). Not offered and not recorded: a value outside a
 /// dimension's declared value set (`AcrossEvaluations` on a candidate of a
 /// time-dependent group with no known grid, or on a candidate a runtime
-/// cannot keep, as the `TimeShift` of `m offset 30s`,
-/// `group::can_keep_across_evaluations`), and, under
+/// cannot keep, as the `TimeShift` of `m offset 30s` or `COUNT(*)` over
+/// every row of a table), and, under
 /// `search_space_pruning`'s `one_evaluation_by_readers` (rule 5),
 /// `OneEvaluation` on a candidate at most one reader reads in an
 /// evaluation. Costs nothing, and cannot fail on Pass 2's output, whose

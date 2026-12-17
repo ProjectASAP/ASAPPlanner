@@ -114,8 +114,8 @@ pub(super) fn reads_raw_data_outside_window_per_group(memo: &Memo) -> Vec<bool> 
 
 /// Whether a runtime can keep `operator`, a candidate over input groups
 /// that read raw data outside a window by `reads`
-/// ([`reads_raw_data_outside_window_per_group`]), across evaluations, as
-/// installation accepts a view: a `Scan`, as its source's raw data; a
+/// ([`reads_raw_data_outside_window_per_group`]), across evaluations, a
+/// subset of the views installation accepts: a `Scan`, as its source's raw data; a
 /// `TimeRange` or `TimeRangeCover` only over no raw data (a window of raw
 /// rows is kept as the `Scan`'s raw data); any other operator only when it
 /// covers a window or reads no raw data outside one. E.g. not the
