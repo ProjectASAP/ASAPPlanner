@@ -247,6 +247,11 @@ pub enum IntentError {
         "query {query_id} is a standalone scalar query, which a query-at-a-time plan cannot hold"
     )]
     ScalarQueryAtATime { query_id: String },
+    /// Unsupported: a program whose queries are not all of one language
+    /// (SQL or PromQL): it plans as one workload of one language. Names the
+    /// first query of a language other than the first query's.
+    #[error("query {query_id} is not in the language of the program's first query; a program plans one language")]
+    MixedQueryLanguages { query_id: String },
     /// Internal bug: a placeholder is read before query time.
     #[error("internal: plan node {node} reads a placeholder of ${variable} before query time")]
     HoleReadBeforeQueryTime {

@@ -51,6 +51,7 @@ mod lex;
 mod parse;
 
 use asap_types::accuracy::AccuracyTarget;
+use asap_types::workload::{QueryLanguage, SqlDialect};
 use serde::{Deserialize, Serialize};
 
 /// One intent: its queries in round order and its group latency bounds.
@@ -81,6 +82,9 @@ pub struct IntentQuery {
     /// The variable each result column binds, by position; `None` for `_`.
     /// Empty when the query binds nothing.
     pub output_variables: Vec<Option<String>>,
+    /// The language of its text: SQL, or PromQL when written
+    /// `PROMQL <text>`.
+    pub language: QueryLanguage,
     /// The SQL text as written, holes (`$Y`, `$now`) included.
     pub sql_template: String,
     /// Each hole reading a variable, in text order (`$now` is not one).
