@@ -933,6 +933,7 @@ fn repeating_entry(
             evaluation_phase: TimestampMs(0),
             requested_fraction,
             exclusive_choice,
+            alternative_index: None,
         },
         requirements,
         predictability: Predictability::Predictable { known_at: None },
