@@ -29,8 +29,9 @@ pub(crate) struct SharedVariables {
     pub(crate) original_of_query: Vec<QueryId>,
 }
 
-/// An execution as a root evaluation context sees it: its own, by position
-/// among the context's executions, or one outside every evaluation context
+/// An execution as a root evaluation context sees it: its own (or a copy
+/// streamed for one of its queries), by position among the context's
+/// executions, or one outside every evaluation context
 /// (`Materialized(v)` or an ingestion pipeline), by position in
 /// `SelectableExecutions::executions`, which every context reading it
 /// shares.
@@ -88,7 +89,9 @@ struct QuerySignature<'a> {
 /// Which executions, edges and queries share variables
 /// ([`SharedVariables`]): a root evaluation context (no request anchor)
 /// equivalent to an earlier one is a copy of it, and so are its
-/// executions, edges and queries. Two such contexts are equivalent when
+/// executions, edges and queries. A root context's executions include
+/// those of the contexts streaming copies for its queries
+/// (`SelectableExecutions::streamed_for_query`). Two such contexts are equivalent when
 /// they have the same [`ContextKey`] (the same candidates, kept alike, the
 /// same memo edges from producers that correspond, in the context or the
 /// same execution outside every evaluation context, and queries that pair
@@ -132,16 +135,53 @@ pub(crate) fn copies_in_equivalent_contexts<'a>(
         original_of_edge: (0..edges.len()).collect(),
         original_of_query: (0..inputs.entries.len()).map(QueryId).collect(),
     };
-    // Each root evaluation context's executions, ascending (so by
-    // candidate), and each execution's position among them.
-    let mut executions_of: BTreeMap<ExecutionContextId, Vec<usize>> = BTreeMap::new();
-    let mut position_in_context: Vec<Option<usize>> = vec![None; executions.len()];
-    for (index, execution) in executions.iter().enumerate() {
-        if selectable.is_root_evaluation_context(execution.context) {
-            let own = executions_of.entry(execution.context).or_default();
-            position_in_context[index] = Some(own.len());
-            own.push(index);
+    // Each evaluation context's queries; a query without an output has
+    // none.
+    let mut queries_of: BTreeMap<ExecutionContextId, Vec<QueryId>> = BTreeMap::new();
+    for query in (0..inputs.entries.len()).map(QueryId) {
+        if let Some(context) = selectable.evaluation_context(query) {
+            queries_of.entry(context).or_default().push(query);
         }
+    }
+    // Each root evaluation context's executions with those of the contexts
+    // streaming copies for its queries
+    // (`SelectableExecutions::streamed_for_query`): its own first, then
+    // each copy context's by its query's position among the context's
+    // queries, each by candidate; the root context of each execution there
+    // and its position among them.
+    let mut members_of: BTreeMap<ExecutionContextId, Vec<(usize, PhysicalCandidateId, usize)>> =
+        BTreeMap::new();
+    for (index, execution) in executions.iter().enumerate() {
+        let context = execution.context;
+        let root_and_rank = if selectable.is_root_evaluation_context(context) {
+            Some((context, 0))
+        } else {
+            selectable.streamed_for_query(context).and_then(|query| {
+                let root = selectable.evaluation_context(query)?;
+                let rank = queries_of.get(&root)?.iter().position(|&q| q == query)?;
+                Some((root, rank + 1))
+            })
+        };
+        if let Some((root, rank)) = root_and_rank {
+            members_of
+                .entry(root)
+                .or_default()
+                .push((rank, execution.candidate, index));
+        }
+    }
+    let mut executions_of: BTreeMap<ExecutionContextId, Vec<usize>> = BTreeMap::new();
+    let mut root_context_of: Vec<Option<ExecutionContextId>> = vec![None; executions.len()];
+    let mut position_in_context: Vec<Option<usize>> = vec![None; executions.len()];
+    for (root, mut members) in members_of {
+        members.sort_unstable();
+        for (position, &(_, _, index)) in members.iter().enumerate() {
+            root_context_of[index] = Some(root);
+            position_in_context[index] = Some(position);
+        }
+        executions_of.insert(
+            root,
+            members.into_iter().map(|(_, _, index)| index).collect(),
+        );
     }
     // Per query, each output's answering executions and its root limits.
     let mut outputs_of: BTreeMap<QueryId, Vec<_>> = BTreeMap::new();
@@ -152,23 +192,15 @@ pub(crate) fn copies_in_equivalent_contexts<'a>(
             .or_default()
             .push((answering, limits));
     }
-    // Each evaluation context's queries; a query without an output has
-    // none.
-    let mut queries_of: BTreeMap<ExecutionContextId, Vec<QueryId>> = BTreeMap::new();
-    for query in (0..inputs.entries.len()).map(QueryId) {
-        if let Some(context) = selectable.evaluation_context(query) {
-            queries_of.entry(context).or_default().push(query);
-        }
-    }
-    // `index` as `context` sees it; `None` for one in another evaluation
-    // context (a request context), which no copy shares.
+    // `index` as root context `context` sees it; `None` for one in another
+    // evaluation context (a request context, or another root context or its
+    // copy contexts), which no copy shares.
     let in_context = |context: ExecutionContextId, index: usize| {
-        let execution_context = executions[index].context;
-        if execution_context == context {
+        if root_context_of[index] == Some(context) {
             position_in_context[index].map(ExecutionInContext::Own)
         } else {
             selectable
-                .context(execution_context)
+                .context(executions[index].context)
                 .is_outside_evaluations()
                 .then_some(ExecutionInContext::Shared(index))
         }

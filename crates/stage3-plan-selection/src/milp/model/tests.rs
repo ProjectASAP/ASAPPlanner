@@ -492,7 +492,7 @@ fn each_reader_of_a_query_time_scan_may_stream_its_own_copy_at_its_rate() {
             (selectable.streamed_for_query(execution.context), rate)
         })
         .collect();
-    scan_rates.sort_by(|a, b| a.0.cmp(&b.0));
+    scan_rates.sort_by_key(|rate| rate.0);
     assert_eq!(scan_rates.len(), 2);
     assert_eq!(scan_rates[0].0, Some(QueryId(0)));
     assert!((scan_rates[0].1 - 0.01).abs() < 1e-12, "{scan_rates:?}");
@@ -601,6 +601,57 @@ fn without_alternatives_no_copy_is_offered_and_equivalent_contexts_stay_shared()
         .filter(|(index, original)| index != *original)
         .count();
     assert_eq!(copies, 5);
+}
+
+/// `m[5m]` and `m[10m]` every 10 s and the same two every 20 s, the scan
+/// offered `None` and `OneEvaluation`: each query may stream its own copy
+/// of the scan (four copies), and the 20 s context, with its queries'
+/// copies, still shares the 10 s one's variables: all six of its
+/// executions are copies.
+#[test]
+fn equivalent_contexts_stay_shared_with_their_queries_streamed_copies() {
+    let mut memo = empty_memo();
+    let m = scan(&mut memo);
+    let last_5m = range(&mut memo, 300, m);
+    let last_10m = range(&mut memo, 600, m);
+    for _ in 0..2 {
+        query(&mut memo, last_5m, None);
+        query(&mut memo, last_10m, None);
+    }
+    let physical = physical(
+        memo,
+        &[
+            (own_candidate(m), NONE),
+            (own_candidate(m), ONE_EVALUATION),
+            (own_candidate(last_5m), NONE),
+            (own_candidate(last_10m), NONE),
+        ],
+    );
+    let entries = vec![every(10_000), every(10_000), every(20_000), every(20_000)];
+    let (selectable, costs) =
+        selection_inputs(&physical, &entries, &[1.0, 2.0, 1.0, 1.0], &[], &[]);
+    // Per context its four candidates and a scan copy per query.
+    assert_eq!(selectable.executions().len(), 12);
+    let inputs = SelectionInputs {
+        physical: &physical,
+        entries: &entries,
+        selectable: &selectable,
+        costs: &costs,
+        kept_query_time_results: None,
+        answer_cache: None,
+    };
+    let shared = copies_in_equivalent_contexts(&inputs, &[true; 12], None);
+    let copies = shared
+        .original_of_execution
+        .iter()
+        .enumerate()
+        .filter(|(index, original)| index != *original)
+        .count();
+    assert_eq!(copies, 6);
+    assert_eq!(
+        shared.original_of_query,
+        vec![QueryId(0), QueryId(1), QueryId(0), QueryId(1)]
+    );
 }
 
 /// The same two queries every 10 s and every 15 s: two contexts, each
@@ -2902,44 +2953,3 @@ fn a_per_value_failure_probability_below_the_solver_precision_is_an_error() {
 }
 
 mod union_bound_oracle;
-
-#[test]
-fn tmp_scan_copies_symmetry() {
-    let mut memo = empty_memo();
-    let m = scan(&mut memo);
-    let last_5m = range(&mut memo, 300, m);
-    let last_10m = range(&mut memo, 600, m);
-    for _ in 0..2 {
-        query(&mut memo, last_5m, None);
-        query(&mut memo, last_10m, None);
-    }
-    let physical = physical(
-        memo,
-        &[
-            (own_candidate(m), NONE),
-            (own_candidate(m), ONE_EVALUATION),
-            (own_candidate(last_5m), NONE),
-            (own_candidate(last_10m), NONE),
-        ],
-    );
-    let entries = vec![every(10_000), every(10_000), every(20_000), every(20_000)];
-    let (selectable, costs) =
-        selection_inputs(&physical, &entries, &[1.0, 2.0, 1.0, 1.0], &[], &[]);
-    let n = selectable.executions().len();
-    let inputs = SelectionInputs {
-        physical: &physical,
-        entries: &entries,
-        selectable: &selectable,
-        costs: &costs,
-        kept_query_time_results: None,
-        answer_cache: None,
-    };
-    let shared = copies_in_equivalent_contexts(&inputs, &vec![true; n], None);
-    let copies = shared
-        .original_of_execution
-        .iter()
-        .enumerate()
-        .filter(|(index, original)| index != *original)
-        .count();
-    panic!("executions {n} copies {copies}");
-}
