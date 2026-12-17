@@ -129,7 +129,25 @@ impl ParsedWorkload {
     /// give `{upstream: 0, dependent: 1}`. One entry per pair, by dependent
     /// then upstream.
     pub fn query_dependencies(&self) -> Vec<QueryDependency> {
-        Vec::new()
+        let holes = &self.workload.query_workload.holes;
+        let mut dependencies: Vec<QueryDependency> = self
+            .holes_read()
+            .flat_map(|(dependent, read)| {
+                holes
+                    .iter()
+                    .filter(move |hole| read.contains(&hole.id))
+                    .filter_map(move |hole| match hole.bound_by {
+                        HoleSource::Upstream { query_index, .. } => Some(QueryDependency {
+                            upstream: query_index,
+                            dependent,
+                        }),
+                        HoleSource::Asker => None,
+                    })
+            })
+            .collect();
+        dependencies.sort_by_key(|dependency| (dependency.dependent, dependency.upstream));
+        dependencies.dedup();
+        dependencies
     }
     /// Each query's entry index and the holes its root reads, operator
     /// roots first, then scalar roots.

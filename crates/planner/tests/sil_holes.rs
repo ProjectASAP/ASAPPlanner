@@ -512,9 +512,9 @@ async fn an_in_list_hole_lowers_to_a_semi_join() {
 }
 
 /// A binding's expected size is its binder's `KEYS ~n`, declared as the
-/// hole's `expected_rows`; without `KEYS`, or with `KEYS` above the
-/// planner's bound on the binder's rows, it is unset and the cost model
-/// reads `max_rows`. `max_rows` stays the planner's bound in every case.
+/// hole's `expected_rows`, at most the bound on the binder's rows; without
+/// `KEYS` it is unset and the cost model reads `max_rows`. `max_rows` stays
+/// the bound in every case.
 #[tokio::test]
 async fn a_holes_expected_rows_is_its_binders_keys_else_unset() {
     let (bound, unset) = y_rows_with_keys("").await;
@@ -523,7 +523,7 @@ async fn a_holes_expected_rows_is_its_binders_keys_else_unset() {
     assert_eq!(y_rows_with_keys("KEYS ~50 ").await, (bound, Some(50)));
     assert_eq!(
         y_rows_with_keys(&format!("KEYS ~{} ", bound + 1)).await,
-        (bound, None)
+        (bound, Some(bound))
     );
 }
 
