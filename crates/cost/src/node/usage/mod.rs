@@ -60,7 +60,7 @@ use asap_types::summary_type::{
 };
 use asap_types::workload::bounds::{
     declared_non_negative, declared_series, declared_value_magnitude_range, group_count_bound,
-    source_name, source_rows_per_ms, unchanged_source_columns,
+    source_name, source_rows_per_ms, unchanged_source_columns, value_share,
 };
 use asap_types::workload::{
     AssumedDataFact, DataArrival, DataFactAssumption, DataWorkload, ONE_SECOND_MS,
@@ -1021,8 +1021,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         kept_values_per_column
             .iter()
             .filter_map(|(&column, &values)| {
-                declared_distinct_values(Some(column))
-                    .map(|declared| (values as f64 / declared.max(1) as f64).min(1.0))
+                declared_distinct_values(Some(column)).map(|declared| value_share(values, declared))
             })
             .product()
     };

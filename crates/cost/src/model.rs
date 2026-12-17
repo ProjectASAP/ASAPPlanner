@@ -391,7 +391,8 @@ impl DataPlaneExecution {
         *self == Self::default()
     }
 
-    /// Bad input: a thread count of 0, or a utilisation outside (0, 1].
+    /// Bad input: a thread count of 0, a utilisation outside (0, 1], or a
+    /// `raw_data_bytes_per_row` that is not finite and positive.
     fn validate(&self) -> Result<(), AnalyticalCostError> {
         if let Some(bytes) = self.raw_data_bytes_per_row {
             if !(bytes.is_finite() && bytes > 0.0) {
