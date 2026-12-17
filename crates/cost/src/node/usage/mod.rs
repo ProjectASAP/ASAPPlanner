@@ -1482,9 +1482,11 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             Ok(((rows_per_ms * window_ms as f64).round() as u64).max(1))
         }
     };
-    let estimated_groups = |keys: &GroupKeys| {
-        let rows_read = rows_read()?;
-        Ok(group_count_bound(
+    // The groups `source_rows` source rows reach under `keys`
+    // ([`group_count_bound`]): what a grouping over them, a window of a
+    // chain or a merge of windows outputs, whichever builds it.
+    let groups_reached_by = |keys: &GroupKeys, source_rows: u64| {
+        group_count_bound(
             keys,
             input_schema,
             &sources,
@@ -1492,9 +1494,32 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 &producer.output_facts.unchanged_columns
             }),
             data,
-            rows_read,
+            source_rows,
             &input_kept_values,
-        ))
+        )
+    };
+    let estimated_groups =
+        |keys: &GroupKeys| -> Result<u64, AnalyticalCostError> { Ok(groups_reached_by(keys, rows_read()?)) };
+    // The groups a merge of windows of states keyed by its input's plain
+    // columns outputs: those the `source_rows` its states fold together
+    // reach ([`groups_reached_by`], as a grouping over the same rows
+    // counts them), at least the `groups_per_window` one window holds and
+    // at most one per state merged. Example: 10 s windows of 10,000 rows
+    // over 20,000 users hold 10,000 groups each; 60 of them merged reach
+    // all 20,000.
+    let groups_of_windows = |source_rows: f64, groups_per_window: u64, states: u64| -> u64 {
+        let keys: Vec<ColumnId> = input_schema.map_or_else(Vec::new, |schema| {
+            schema
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(column, field)| field.is_plain() && schema.time_index != Some(*column))
+                .map(|(column, _)| column)
+                .collect()
+        });
+        groups_reached_by(&GroupKeys::by(keys), (source_rows.round() as u64).max(1))
+            .min(states)
+            .max(groups_per_window)
     };
     let groups = |reduction: &Reduction| match reduction {
         Reduction::Reduce(keys) if keys.keys().is_empty() && !keys.is_without() => Ok(1),
@@ -1908,17 +1933,14 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             ),
             NonASAPOp::TimeRangeCover { range, .. } => {
                 // Each level's mean windows per evaluation, its states per
-                // window each: wider levels' states are fewer and larger.
-                // Every level holds one state per group per window: the
-                // groups times the windows selected, in rows; the bytes by
-                // each level's states.
+                // window each: wider levels' states are fewer and larger,
+                // and their windows reach more groups. Every level holds
+                // one state per group per window: its groups times the
+                // windows selected, in rows; the bytes by each level's
+                // states.
                 let per_level = cover_windows.clone().unwrap_or_default();
-                let group_count = producers
-                    .iter()
-                    .map(|p| p.output_facts.statistics.rows)
-                    .max()
-                    .unwrap_or(1);
                 let mut bytes = 0_u64;
+                let mut states = 0.0;
                 for (producer, windows) in producers.iter().zip(&per_level) {
                     bytes = bytes
                         .checked_add(
@@ -1926,13 +1948,14 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                                 as u64,
                         )
                         .ok_or(AnalyticalCostError::Overflow)?;
+                    states += producer.output_facts.statistics.rows as f64 * windows;
                 }
                 let out = EdgeStatistics {
-                    rows: ((group_count as f64 * tumbling_windows).round() as u64).max(1),
+                    rows: (states.round() as u64).max(1),
                     bytes,
                 };
                 // What each selected state folds on average: the range's
-                // rows of one group over the windows selected.
+                // rows over the states selected.
                 built_state_input_rows = producers.last().and_then(|narrowest| {
                     let mut rows = narrowest.output_facts.state_input_rows?;
                     let narrowest_width_ms = narrowest
@@ -1941,13 +1964,15 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         .max(1);
                     let range_ms = u64::try_from(range.as_millis()).unwrap_or(u64::MAX);
                     // Exact, rounded once where read (`rows_per_state`): the
-                    // range's rows over the states per group it outputs (its
-                    // mean windows, exact: `out.rows` rounds them), so a merge
-                    // multiplying by the same windows sums the range's rows.
-                    let states_per_group = tumbling_windows.max(1.0);
+                    // range's rows over the states it outputs (`out.rows`),
+                    // so a merge multiplying by its states per group sums
+                    // the range's rows.
+                    let narrowest_groups = narrowest.output_facts.statistics.rows as f64;
                     rows.folded_rows_per_state = rows.folded_rows_per_state.map(|per_window| {
-                        per_window * (range_ms as f64 / narrowest_width_ms as f64)
-                            / states_per_group
+                        per_window
+                            * narrowest_groups
+                            * (range_ms as f64 / narrowest_width_ms as f64)
+                            / out.rows as f64
                     });
                     Some(rows)
                 });
@@ -2330,14 +2355,21 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         }) => {
             // One window's states: each input row updates the window its
             // time falls in ([`source_rows_in_window`], the same rows
-            // whether the chain is built at ingestion or at query time).
-            let group_count = groups(reduction)?;
+            // whether the chain is built at ingestion or at query time),
+            // so its groups are those one window's rows reach, at either
+            // timing (at query time not those of every row it reads).
             let rows_per_tumbling_window = source_rows_in_window(
                 source_rows_input,
                 *tumbling_window_width_ms,
                 ingestion,
                 retained_output_count,
             );
+            let window_rows = (rows_per_tumbling_window.round() as u64).max(1);
+            let group_count = match reduction {
+                Reduction::Reduce(keys) if keys.keys().is_empty() && !keys.is_without() => 1,
+                Reduction::Reduce(keys) => groups_reached_by(keys, window_rows),
+                Reduction::PerEntity => series.map_or(window_rows, kept_series),
+            };
             // At query time its windows hold rows only over the time its
             // input spans.
             built_state_data_span_ms = (!ingestion).then_some(input_raw_rows_span_ms).flatten();
@@ -2453,37 +2485,50 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 .max(1);
             let width_ms = (*tumbling_window_width_ms).max(1);
             let windows_per_window = (width_ms / narrower_width_ms).max(1);
-            // Every group, and the narrower windows' states: the groups one
-            // narrower window reaches.
-            let group_count = narrower.output_facts.statistics.rows.max(1);
+            // The narrower windows' groups, each a state per window.
+            let narrower_groups = narrower.output_facts.statistics.rows.max(1);
             // Stage 2 offers it at ingestion time only.
             if !ingestion {
                 return Err(AnalyticalCostError::UnsupportedCandidate);
             }
-            // A narrower window reaches the groups its rows reach, a wider
-            // one those of its `windows_per_window` narrower windows' rows.
+            // The source rows of one narrower window.
             let narrower_rows = narrower
                 .output_facts
                 .state_input_rows
                 .and_then(|rows| rows.folded_rows_per_state)
-                .map(|per_state| per_state * group_count as f64);
+                .map(|per_state| per_state * narrower_groups as f64);
+            // Every group: those the rows of its `windows_per_window`
+            // narrower windows reach ([`groups_of_windows`]).
+            let group_count = narrower_rows.map_or(narrower_groups, |rows| {
+                groups_of_windows(
+                    rows * windows_per_window as f64,
+                    narrower_groups,
+                    narrower_groups.saturating_mul(windows_per_window),
+                )
+            });
+            // A narrower window reaches the groups its rows reach, a wider
+            // one those of its `windows_per_window` narrower windows' rows.
             let reach = window_reach();
             let narrower_share =
-                narrower_rows.map_or(1.0, |rows| groups_reached_share(rows, group_count, reach));
+                narrower_rows.map_or(1.0, |rows| groups_reached_share(rows, narrower_groups, reach));
+            let narrower_window_groups = narrower_groups as f64 * narrower_share;
             window_group_share = narrower_rows
                 .map_or(1.0, |rows| {
                     groups_reached_share(rows * windows_per_window as f64, group_count, reach)
                 })
-                .max(narrower_share);
-            let merged = group_count as f64 * narrower_share * ONE_SECOND_MS as f64
-                / narrower_width_ms as f64;
+                .max(narrower_window_groups / group_count as f64);
+            let merged = narrower_window_groups * ONE_SECOND_MS as f64 / narrower_width_ms as f64;
             let emitted =
                 group_count as f64 * window_group_share * ONE_SECOND_MS as f64 / width_ms as f64;
             narrower_states_merged_per_execution = merged.round() as u64;
+            // Each wider state folds its narrower windows' rows over the
+            // groups they reach together.
             let merged_input_rows = narrower.output_facts.state_input_rows.map(|mut rows| {
-                rows.folded_rows_per_state = rows
-                    .folded_rows_per_state
-                    .map(|per_window| per_window * (width_ms as f64 / narrower_width_ms as f64));
+                rows.folded_rows_per_state = rows.folded_rows_per_state.map(|per_window| {
+                    per_window * (width_ms as f64 / narrower_width_ms as f64)
+                        * narrower_groups as f64
+                        / group_count as f64
+                });
                 rows
             });
             built_state_input_rows = merged_input_rows;
@@ -2501,7 +2546,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 input_state_bytes,
                 merged_state_bytes,
                 narrower.output_facts.state_input_rows,
-                windows_per_window,
+                narrower_groups
+                    .saturating_mul(windows_per_window)
+                    .div_ceil(group_count),
             )
             .times(merged)
             .plus_terms(
@@ -2539,12 +2586,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             // its states unless it selects a chain's windows). A
             // rollup's groups are those of its keys, at most its input
             // groups.
-            let mut group_count = 0;
-            for producer in producers {
-                // A cover's windows are a mean: its rows over that mean,
-                // rounded (its rows are the groups times the mean, rounded).
+            // An input's groups per window: a cover's windows are a mean,
+            // its rows over that mean, rounded (its rows are the groups
+            // times the mean, rounded).
+            let groups_per_window = |producer: &ProducerOutput<'_>| {
                 let windows = producer.output_facts.tumbling_windows.max(1.0);
-                group_count = group_count.max(match windows.fract() == 0.0 {
+                match windows.fract() == 0.0 {
                     true => producer
                         .output_facts
                         .statistics
@@ -2553,6 +2600,24 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     false => {
                         (producer.output_facts.statistics.rows as f64 / windows).round() as u64
                     }
+                }
+            };
+            // Over several windows, the groups all their rows reach
+            // ([`groups_of_windows`]).
+            let mut group_count = 0;
+            for producer in producers {
+                let per_window = groups_per_window(producer);
+                let rows = producer.output_facts.statistics.rows;
+                let source_rows = producer
+                    .output_facts
+                    .state_input_rows
+                    .and_then(|input_rows| input_rows.folded_rows_per_state)
+                    .map(|per_state| per_state * rows as f64);
+                group_count = group_count.max(match source_rows {
+                    Some(source_rows) if producer.output_facts.tumbling_windows > 1.0 => {
+                        groups_of_windows(source_rows, per_window, rows)
+                    }
+                    _ => per_window,
                 });
             }
             let states = merged_states(producers)?;
@@ -2577,16 +2642,20 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             // Each input's states per group, every one folding its rows.
             // A merge that keeps its input windows' groups (no `group_by`,
             // or all of their keys, as above a key filter over a chain's
-            // windows) merges one state per window into each group: its
-            // input's windows, exact (its rows round them, and a filter
-            // rounds the states it keeps).
+            // windows) and whose every window holds every group merges one
+            // state per window into each: its input's whole windows, exact
+            // (a filter rounds the states it keeps). Otherwise (a cover's
+            // mean windows; windows that each hold some of the groups) its
+            // states over its groups.
             let merged_input_rows = StateInputRows::merged(producers.iter().map(|producer| {
                 let rows = producer.output_facts.statistics.rows as f64;
                 let windows = producer.output_facts.tumbling_windows;
                 let keeps_window_groups = group_by
                     .as_ref()
                     .is_none_or(|keys| keys_are_input_keys(keys, producer.output_schema));
-                let states_per_group = match keeps_window_groups {
+                let one_window_holds_every_group = windows.fract() == 0.0
+                    && groups_per_window(producer) >= group_count;
+                let states_per_group = match keeps_window_groups && one_window_holds_every_group {
                     true => windows.max(1.0),
                     false => rows / group_count.max(1) as f64,
                 };
