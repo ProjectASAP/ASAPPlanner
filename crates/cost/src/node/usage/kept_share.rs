@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asap_types::ir::properties::selection::{constraint_of, Constraint};
+use asap_types::ir::scalar::ScalarValue;
 use asap_types::ir::schema::Schema;
 use asap_types::ir::ScalarExpr;
 use asap_types::workload::bounds::{value_share, KeptValues};
@@ -207,10 +208,13 @@ mod tests {
                     zipf_exponent: Some(1.0),
                 })
             },
-            &[
-                ScalarValue::Utf8("__sil_Y_0".into()),
-                ScalarValue::Utf8("__sil_Y_1".into()),
-            ],
+            &DataWorkload {
+                heaviest_value_placeholders: vec![
+                    ScalarValue::Utf8("__sil_Y_0".into()),
+                    ScalarValue::Utf8("__sil_Y_1".into()),
+                ],
+                ..DataWorkload::default()
+            },
         )
         .share
     }
