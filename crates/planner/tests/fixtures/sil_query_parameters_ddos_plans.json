@@ -1,6 +1,6 @@
 {
   "intent_full": {
-    "cost_per_second": "3.35302256748e2",
+    "cost_per_second": "3.35170158983e2",
     "nodes": [
       [
         "Scan",
@@ -72,10 +72,6 @@
       ],
       [
         "TimeRangeCover",
-        "QueryTime"
-      ],
-      [
-        "SummaryMerge",
         "QueryTime"
       ],
       [

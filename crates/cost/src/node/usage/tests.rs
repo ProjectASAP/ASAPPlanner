@@ -6922,6 +6922,19 @@ fn a_semi_join_on_the_heaviest_values_keeps_their_zipf_share() {
     assert_eq!(kept(true), 1_795_517);
 }
 
+/// `auth` with its hosts under a declared Zipf(1) skew: sampled every 10 s
+/// per series when `periodic`, else rows arriving at random.
+fn skewed_auth(periodic: bool) -> DataWorkload {
+    let mut data = match periodic {
+        true => auth_data(true),
+        false => auth_data_unsampled(),
+    };
+    for facts in data.sources.values_mut() {
+        facts.zipf_exponent_per_label.insert("host".into(), 1.0);
+    }
+    data
+}
+
 /// `$Y` (`triage.Y`), a one-column `host` relation of 10 rows bound by an
 /// upstream query, holding the heaviest hosts when `holds_heaviest_values`.
 fn host_hole_of_10(holds_heaviest_values: bool) -> asap_types::workload::Hole {

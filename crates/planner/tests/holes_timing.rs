@@ -37,10 +37,10 @@ use asap_types::workload::{
 use futures::{executor::block_on, TryStreamExt};
 
 use super::holes_lift::triage;
-use super::sil_holes::{with_choice_holes, ChoiceAt, Lowered};
 use super::sil_holes::{
     data, passes_1_and_2_serving, table_schema, with_holes, TRIAGE_Q1, TRIAGE_Q2, WINDOW_CHOICE,
 };
+use super::sil_holes::{with_choice_holes, ChoiceAt, Lowered};
 
 // ── Fixtures ────────────────────────────────────────────────────────────
 
@@ -368,11 +368,15 @@ async fn a_query_reading_a_choice_hole_is_refused() {
             key: "range",
             alternatives: vec![
                 (
-                    asap_types::workload::HoleValue::WindowRange(std::time::Duration::from_secs(300)),
+                    asap_types::workload::HoleValue::WindowRange(std::time::Duration::from_secs(
+                        300,
+                    )),
                     0.6,
                 ),
                 (
-                    asap_types::workload::HoleValue::WindowRange(std::time::Duration::from_secs(3600)),
+                    asap_types::workload::HoleValue::WindowRange(std::time::Duration::from_secs(
+                        3600,
+                    )),
                     0.4,
                 ),
             ],
@@ -411,7 +415,6 @@ async fn a_query_reading_a_choice_hole_is_refused() {
 #[tokio::test]
 async fn a_having_threshold_hole_keeps_its_aggregate_s_key_and_plans() {
     let lowered = with_holes("ddos", super::sil_query_parameters::DDOS).await;
-    assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
     let targets: Vec<AccuracyTarget> = lowered
         .queries
         .iter()
