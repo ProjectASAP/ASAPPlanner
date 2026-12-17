@@ -173,11 +173,9 @@ pub struct BindSlot {
 /// plan node ids.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoweredIntents {
-    /// The queries, and `data` as its data workload.
+    /// The queries, and the data they are planned with: the caller's, with
+    /// the heaviest-value placeholders the lowering adds.
     pub workload: PlanningWorkload,
-    /// The data the queries are planned with: the caller's, with the
-    /// heaviest-value placeholders the lowering adds.
-    pub data: DataWorkload,
     /// What the lowering assumes of the data (cost only), each once: a
     /// binding of the heaviest values ranked over another source than the
     /// query reading it.
@@ -639,9 +637,8 @@ pub async fn lower_intents(
                 optional_query_count: 0,
                 holes: Vec::new(),
             },
-            data_workload: Some(lowered_data.clone()),
+            data_workload: Some(lowered_data),
         },
-        data: lowered_data,
         assumed_data_facts,
         lightcone_query_indices,
         intent_rounds,
@@ -718,16 +715,21 @@ fn sources_read(node: &OperatorNode) -> BTreeSet<String> {
 }
 
 /// Whether `node` passes on every row of its source within a time range:
-/// a scan without predicates under time ranges, shifts and projections
-/// only.
+/// a scan without predicates under time ranges, shifts and projections of
+/// plain columns only.
 fn reads_every_row(node: &OperatorNode) -> bool {
     match node.non_asap() {
         Some(NonASAPOp::Scan { predicates, .. }) => predicates.is_empty(),
-        Some(
-            NonASAPOp::TimeRange { child, .. }
-            | NonASAPOp::TimeShift { child, .. }
-            | NonASAPOp::Project { child, .. },
-        ) => reads_every_row(child),
+        Some(NonASAPOp::TimeRange { child, .. } | NonASAPOp::TimeShift { child, .. }) => {
+            reads_every_row(child)
+        }
+        // A projection of plain columns only: a computed column may stand
+        // for another than the one ranked.
+        Some(NonASAPOp::Project { cols, child }) => {
+            cols.iter()
+                .all(|col| matches!(col.expr, ScalarExpr::Column(_)))
+                && reads_every_row(child)
+        }
         _ => false,
     }
 }
@@ -975,7 +977,7 @@ pub async fn plan_intents(
             .await
         }
     };
-    let (lowered, (plan, report)) = match options.mode {
+    let (lowered, (plan, mut report)) = match options.mode {
         IntentPlanningMode::QueryAtATime => {
             let mut capabilities = models.deployment_capabilities.clone();
             capabilities
@@ -1022,7 +1024,6 @@ pub async fn plan_intents(
             }
         }
     };
-    let mut report = report;
     for fact in &lowered.assumed_data_facts {
         if !report.assumed_data_facts.contains(fact) {
             report.assumed_data_facts.push(fact.clone());
@@ -1102,6 +1103,8 @@ async fn plan_query_at_a_time(
     capabilities: &asap_types::deployment_capabilities::DeploymentCapabilities,
 ) -> Result<(InstallablePlan, SelectedPlanReport), IntentError> {
     let capabilities = executor_summaries_when_unrestricted(capabilities);
+    // The lowered data: the caller's with the heaviest-value bindings.
+    let data = lowered.workload.data_workload.clone().unwrap_or_default();
     let entries: Vec<RepeatingEntry> = lowered
         .workload
         .query_workload
@@ -1119,7 +1122,7 @@ async fn plan_query_at_a_time(
                 optional_query_count: 0,
                 holes: Vec::new(),
             },
-            data_workload: Some(lowered.data.clone()),
+            data_workload: Some(data.clone()),
         };
         let output = e2e_plan(UserInput::new(
             &workload,
@@ -1139,7 +1142,7 @@ async fn plan_query_at_a_time(
     Ok(installable_with_report(
         concatenated(dags),
         &all,
-        &lowered.data,
+        &data,
         models.cost_inputs,
         &[],
     )?)
