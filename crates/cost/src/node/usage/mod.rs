@@ -1215,7 +1215,6 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 &unchanged_columns,
                 &BTreeMap::new(),
                 declared_values,
-                &data.heaviest_value_placeholders,
             ));
         }
         Payload::NonASAP(NonASAPOp::Filter { pred, .. }) => {
@@ -1226,7 +1225,6 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     &producer.output_facts.unchanged_columns,
                     &input_kept_values,
                     declared_values,
-                    &data.heaviest_value_placeholders,
                 ));
             }
         }

@@ -38,10 +38,14 @@ use asap_types::plan::physical_asap_dag::{
     PhysicalASAPNodeId,
 };
 
-use asap_types::workload::{AssumedDataFact, DataWorkload, QueryWorkloadEntry};
+use asap_types::ir::HoleId;
+use asap_types::workload::parsed_workload::ParsedWorkload;
+use asap_types::workload::{AssumedDataFact, DataWorkload, Hole, HoleSource, QueryWorkloadEntry};
 use serde::{Deserialize, Serialize};
 
-use crate::{e2e_plan, PlanError, UserInput};
+use crate::{
+    optimize, OptimizationInput, PlanError, PlanningModels, Stage1ToStage3Pass, UserInput,
+};
 
 /// The version of the plan-file format [`InstallablePlan`] serializes to;
 /// defined in the types crate and re-exported here under its old path.
@@ -61,6 +65,43 @@ pub struct InstallablePlan {
     /// One per workload query, in `QueryWorkload::entries()` order, as the
     /// workload gave it: query `i` is answered by `dag.roots[i]`.
     pub query_texts: Vec<String>,
+    /// The holes the queries read, in the workload's hole table order:
+    /// who binds each and the plan nodes that read it. Empty (and left
+    /// out of the JSON) for a workload without holes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<InstalledHole>,
+}
+
+/// A hole of the installed plan: who binds it, and the query-time nodes
+/// that read it. A runtime binds the hole's rows before each run of a
+/// query reading it, as the input of these nodes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstalledHole {
+    pub id: HoleId,
+    pub bound_by: HoleSource,
+    /// The nodes whose own expression reads the hole (its `HoleRelation`
+    /// leaves); each runs at query time and is not kept across
+    /// evaluations.
+    pub reader_node_ids: Vec<PhysicalASAPNodeId>,
+}
+
+/// The installed holes of `dag` for hole table `holes`: each hole with the
+/// nodes whose own expression reads it, in table order.
+fn installed_holes(dag: &PhysicalASAPDAG, holes: &[Hole]) -> Vec<InstalledHole> {
+    holes
+        .iter()
+        .map(|hole| InstalledHole {
+            id: hole.id.clone(),
+            bound_by: hole.bound_by.clone(),
+            reader_node_ids: dag
+                .nodes
+                .iter()
+                .filter(|node| node.payload.own_holes().contains(&hole.id))
+                .map(|node| node.id)
+                .collect(),
+        })
+        .collect()
 }
 
 /// The selected plan's cost (`asap_cost::plan_cost` of the plan), for
@@ -290,49 +331,51 @@ impl From<InstallableDagError> for InstallablePlanError {
 /// installation compiles the selected plan, and one the executor cannot run
 /// returns `PlanError::Installable` with
 /// [`InstallablePlanError::MaterializedViewNotExecutable`] or
-/// [`InstallablePlanError::QueryRunNotExecutable`]. The workload's optional
-/// queries (`QueryWorkload::optional_query_count`, the last ones) are not
-/// answered: the plan, its query texts and its report cover the others.
+/// [`InstallablePlanError::QueryRunNotExecutable`].
 pub async fn plan_installable(
     input: UserInput<'_>,
 ) -> Result<(InstallablePlan, SelectedPlanReport), PlanError> {
-    let capabilities = executor_summaries_when_unrestricted(input.models.deployment_capabilities);
-    // The plan answers the queries but the optional ones, which come last.
-    let query_workload = &input.workload.query_workload;
-    let entries: Vec<_> = query_workload
-        .entries()
-        .take(query_workload.answered_query_count())
-        .collect();
-    let models = input.models.with_deployment_capabilities(&capabilities);
-    let input = UserInput {
-        workload: input.workload,
-        frontend_specific: input.frontend_specific,
-        models,
-    };
-    let data = input.workload.data_workload.clone().unwrap_or_default();
-    let cost_inputs = input.models.cost_inputs;
-    let output = e2e_plan(input).await?;
+    input.validate()?;
+    let roots = crate::lower(&input).await?;
+    let parsed = ParsedWorkload::from_roots(input.workload.clone(), roots)?;
+    plan_parsed(&parsed, input.models)
+}
+
+/// [`plan_installable`] of a workload already lowered to IR (`parsed`):
+/// Stages 1-3, then the installable plan and its report. An intent's
+/// queries are planned so, as the lowering with holes built them.
+pub(crate) fn plan_parsed(
+    parsed: &ParsedWorkload,
+    models: PlanningModels<'_>,
+) -> Result<(InstallablePlan, SelectedPlanReport), PlanError> {
+    let capabilities = executor_summaries_when_unrestricted(models.deployment_capabilities);
+    let models = models.with_deployment_capabilities(&capabilities);
+    let output = optimize(&Stage1ToStage3Pass, OptimizationInput::new(parsed, models))
+        .map_err(PlanError::Optimize)?;
+    let entries: Vec<_> = parsed.query_workload().entries().collect();
+    let data = parsed.data_workload().cloned().unwrap_or_default();
     let (installable, mut report) = installable_with_report(
         output.plan,
         &entries,
         &data,
-        cost_inputs,
-        &query_workload.holes,
+        models.cost_inputs,
+        &parsed.query_workload().holes,
     )?;
     report.optimality_gap = output.optimality_gap;
     Ok((installable, report))
 }
 
 /// `plan` (the selected DAG of a workload whose entries are `entries`)
-/// installable, with its cost report under `cost_inputs`: the last step of
-/// [`plan_installable`], also run on a DAG built from several planner runs
-/// (intent planning's query-at-a-time mode).
+/// installable, with its cost report under `cost_inputs` and its installed
+/// holes from hole table `holes`: the last step of [`plan_installable`],
+/// also run on a DAG built from several planner runs (intent planning's
+/// query-at-a-time mode).
 pub(crate) fn installable_with_report(
     plan: PhysicalASAPDAG,
     entries: &[QueryWorkloadEntry],
     data: &DataWorkload,
     cost_inputs: &asap_cost::CostInputs,
-    holes: &[asap_types::workload::Hole],
+    holes: &[Hole],
 ) -> Result<(InstallablePlan, SelectedPlanReport), PlanError> {
     let (cost, _) = asap_cost::plan_cost(&plan, entries, data, cost_inputs, holes).map_err(
         |(node_id, error)| {
@@ -343,7 +386,8 @@ pub(crate) fn installable_with_report(
         },
     )?;
     let assumed_data_facts = assumed_data_facts(&plan, &cost, data);
-    let installable = installable_plan_of(plan, entries).map_err(PlanError::Installable)?;
+    let mut installable = installable_plan_of(plan, entries).map_err(PlanError::Installable)?;
+    installable.holes = installed_holes(&installable.dag, holes);
     Ok((installable, selected_plan_report(&cost, assumed_data_facts)))
 }
 
@@ -473,6 +517,7 @@ impl InstallablePlan {
             wire_version: INSTALLABLE_PLAN_WIRE_VERSION,
             dag,
             query_texts,
+            holes: Vec::new(),
         };
         plan.validate()?;
         Ok(plan)
@@ -498,7 +543,7 @@ impl InstallablePlan {
 
 /// `declared` with `supported_summaries` set to the executor's families
 /// when the caller left them unrestricted (`None`).
-pub(crate) fn executor_summaries_when_unrestricted(
+fn executor_summaries_when_unrestricted(
     declared: &DeploymentCapabilities,
 ) -> DeploymentCapabilities {
     let mut capabilities = declared.clone();

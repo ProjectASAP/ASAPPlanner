@@ -231,9 +231,7 @@ fn ingestion_nodes(report: &SelectedPlanReport) -> usize {
 }
 
 /// Whether the full-intent plan keeps state for its dependent queries that
-/// the on-demand plan reads at query time: more ingestion-time nodes. This
-/// holds whether the planner reports the kept state as lightcone queries or
-/// has the dependents read it directly (`lightcone_query_indices` empty).
+/// the on-demand plan reads at query time: more ingestion-time nodes.
 fn keeps_state_for_dependents(full: &SelectedPlanReport, on_demand: &SelectedPlanReport) -> bool {
     ingestion_nodes(full) > ingestion_nodes(on_demand)
 }

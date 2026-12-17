@@ -54,8 +54,8 @@ pub mod intent;
 mod installable;
 pub use installable::{
     assumed_data_facts, installable_plan_of, plan_installable, selected_plan_report,
-    InstallablePlan, InstallablePlanError, PredictedNodeUsage, PredictedQueryUsage, PredictedUsage,
-    SelectedPlanReport, INSTALLABLE_PLAN_WIRE_VERSION,
+    InstallablePlan, InstallablePlanError, InstalledHole, PredictedNodeUsage, PredictedQueryUsage,
+    PredictedUsage, SelectedPlanReport, INSTALLABLE_PLAN_WIRE_VERSION,
 };
 
 // What a deployment runtime needs to build a `UserInput` and read an
@@ -226,7 +226,9 @@ pub async fn e2e_plan(input: UserInput<'_>) -> Result<PlanOutput, PlanError> {
 /// One expression per normalized entry, in `QueryWorkload::entries()` order.
 ///
 /// The SQL frontend lowers one entry at a time.
-async fn lower(input: &UserInput<'_>) -> Result<Vec<asap_types::ir::QueryRoot>, PlanError> {
+pub(crate) async fn lower(
+    input: &UserInput<'_>,
+) -> Result<Vec<asap_types::ir::QueryRoot>, PlanError> {
     match &input.frontend_specific {
         FrontendInput::Sql { catalog } => lower_sql_workload(input.workload, catalog)
             .await
