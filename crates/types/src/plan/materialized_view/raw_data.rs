@@ -6,7 +6,7 @@
 
 use super::views::ViewIndex;
 use super::{InstallableDagError, RawDataRetention};
-use crate::ir::operator::arguments::Source;
+use crate::ir::operator::arguments::{JoinKind, Source};
 use crate::ir::operator::node::Operator;
 use crate::ir::operator::non_asap::NonASAPOp;
 use crate::ir::properties::execution_data_state::ExecutionTiming;
@@ -170,7 +170,9 @@ impl ViewIndex<'_> {
     /// Checks that `time_range` (a `TimeRange`, or a
     /// `SummaryTumblingWindowChain`'s tumbling window) reads the `Scan`
     /// below it through `TimeShift`s without `@` summing to a non-negative
-    /// offset, or says why its shape is unsupported. A `TimeRange` run at
+    /// offset, and semi- or anti-joins with a hole relation (each keeps
+    /// some of its left input's rows as they are, with their times: the
+    /// window is its left input's), or says why its shape is unsupported. A `TimeRange` run at
     /// ingestion time may have no `TimeShift` or subquery above it; a query
     /// run evaluates one, and a chain's windows are selected by the
     /// `TimeRange`s above it.
@@ -192,10 +194,33 @@ impl ViewIndex<'_> {
         let mut end_offset_ms = 0i64;
         let mut current = time_range;
         loop {
-            current = self.only_input(current).ok_or(unsupported(
+            let below = match self.relational(current) {
+                Some(NonASAPOp::Join {
+                    kind: JoinKind::Semi | JoinKind::Anti,
+                    left,
+                    right,
+                    ..
+                }) if matches!(
+                    self.relational(*right),
+                    Some(NonASAPOp::HoleRelation { .. })
+                ) =>
+                {
+                    Some(*left)
+                }
+                _ => self.only_input(current),
+            };
+            current = below.ok_or(unsupported(
                 "an operator with several inputs below the range",
             ))?;
             match self.relational(current) {
+                Some(NonASAPOp::Join {
+                    kind: JoinKind::Semi | JoinKind::Anti,
+                    right,
+                    ..
+                }) if matches!(
+                    self.relational(*right),
+                    Some(NonASAPOp::HoleRelation { .. })
+                ) => {}
                 Some(NonASAPOp::TimeShift { shift, .. }) if shift.at.is_some() => {
                     return Err(unsupported("an @ anchor below the range"))
                 }
