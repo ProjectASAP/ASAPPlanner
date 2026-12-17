@@ -12,7 +12,7 @@ use asap_types::ir::properties::selection::{constraint_of, Constraint};
 use asap_types::ir::scalar::ScalarValue;
 use asap_types::ir::schema::Schema;
 use asap_types::ir::ScalarExpr;
-use asap_types::workload::bounds::value_share;
+use asap_types::workload::bounds::{value_share, KeptValues};
 
 /// What the sources declare about one column's values.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,7 +35,7 @@ pub(super) struct KeptShare<'a> {
     pub(super) value_share: f64,
     /// Each restricted column's distinct values left: the input's entries
     /// with the predicate's IN-lists applied.
-    pub(super) kept_values_per_column: BTreeMap<&'a str, u64>,
+    pub(super) kept_values_per_column: BTreeMap<&'a str, KeptValues>,
     /// The columns this predicate narrows at k/N because their sources
     /// declare no skew (the `UniformRowsPerValue` assumption).
     pub(super) assumed_uniform_columns: Vec<&'a str>,
@@ -53,7 +53,7 @@ pub(super) fn share_of_rows_kept<'a, C>(
     conjuncts: &[&ScalarExpr<C>],
     input_schema: &'a Schema,
     unchanged_columns: &BTreeSet<&str>,
-    kept_values_per_column: &BTreeMap<&'a str, u64>,
+    kept_values_per_column: &BTreeMap<&'a str, KeptValues>,
     declared_values: impl Fn(&str) -> Option<DeclaredValues>,
     heaviest_value_placeholders: &[ScalarValue],
 ) -> KeptShare<'a> {
@@ -75,7 +75,10 @@ pub(super) fn share_of_rows_kept<'a, C>(
         let Some(declared) = declared_values(name) else {
             continue;
         };
-        let before = kept.get(name).copied().unwrap_or(declared.distinct).max(1);
+        let (before, row_share_before) = kept.get(name).map_or((declared.distinct, 1.0), |kept| {
+            (kept.values.min(declared.distinct), kept.row_share)
+        });
+        let before = before.max(1);
         // Its distinct values, keyed by their text (`ScalarValue` has no
         // hash or order), so a long list costs one pass.
         let mut seen = std::collections::HashSet::with_capacity(values.len());
@@ -91,9 +94,16 @@ pub(super) fn share_of_rows_kept<'a, C>(
                 .iter()
                 .all(|value| heaviest_value_placeholders.contains(value));
         let zipf_exponent = declared.zipf_exponent.filter(|_| heaviest);
-        share *= share_of_rows_of_values(after, before, zipf_exponent);
+        let rows_kept_share = share_of_rows_of_values(after, before, zipf_exponent);
+        share *= rows_kept_share;
         value_share *= share_of_rows_of_values(after, before, None);
-        kept.insert(name, after);
+        kept.insert(
+            name,
+            KeptValues {
+                values: after,
+                row_share: row_share_before * rows_kept_share,
+            },
+        );
         if after < before
             && declared.zipf_exponent.is_none()
             && !assumed_uniform_columns.contains(&name)

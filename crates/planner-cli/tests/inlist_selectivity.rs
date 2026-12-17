@@ -697,12 +697,13 @@ fn a_single_bound_host_plans_on_the_lightcone_through_one_filter() {
     assert_eq!(planned.reached_of(1, "Filter").len(), 1);
 }
 
-/// The heaviest 10 hosts hold 0.2993 of `auth`'s
-/// rows but only 10 of its 10,000 hosts' (host, user) states, one per key
-/// and window: forced onto the lightcone, the compensation filter keeps
-/// 10/10,000 of the windows' states (its values' share), not 0.2993.
+/// The heaviest 10 hosts hold 0.2993 of `auth`'s rows, and, each of its
+/// series sampled every 10 s, 0.2993 of its series and so of its (host,
+/// user) states, one per series and window: forced onto the lightcone, the
+/// compensation filter keeps 0.2993 of the windows' states, not the
+/// 10/10,000 of them uniform hosts would.
 #[test]
-fn a_skewed_binding_keeps_its_values_share_of_the_lightcone_states() {
+fn a_skewed_binding_of_periodic_series_keeps_its_rows_share_of_the_lightcone_states() {
     let mut workload = workload(10, Values::Placeholders, true, true);
     workload["data_workload"]["sources"]["auth"]["zipf_exponent_per_label"] = json!({"host": 1.0});
     workload["data_workload"]["heaviest_value_placeholders"] = json!((0..10)
@@ -719,5 +720,5 @@ fn a_skewed_binding_keeps_its_values_share_of_the_lightcone_states() {
         number_after(detail, "filter: keep "),
         number_after(detail, " of "),
     );
-    assert_eq!(kept, (read as f64 / 1_000.0).round() as u64, "{detail}");
+    assert_eq!(kept, (read as f64 * 0.299_253).round() as u64, "{detail}");
 }

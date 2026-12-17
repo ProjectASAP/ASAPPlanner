@@ -56,6 +56,15 @@ pub enum DataFactAssumption {
     /// binding chosen by a top-k selects heavy values, which hold more.
     /// Cost only.
     UniformRowsPerValue { column: String },
+    /// A SIL binding `$variable` holds the heaviest values of its column
+    /// in `ranked_sources` (a count-ranked top-k over them), and an IN-list
+    /// over these sources reads it: they are costed as these sources'
+    /// heaviest values, though the top hosts of `flows` need not be the top
+    /// hosts of `auth`. Cost only.
+    HeaviestValuesOfAnotherSource {
+        variable: String,
+        ranked_sources: Vec<String>,
+    },
 }
 
 impl AssumedDataFact {
@@ -67,6 +76,7 @@ impl AssumedDataFact {
             DataFactAssumption::DDSketchValueMagnitudeRange { .. } => false,
             DataFactAssumption::InOrderArrival => true,
             DataFactAssumption::UniformRowsPerValue { .. } => false,
+            DataFactAssumption::HeaviestValuesOfAnotherSource { .. } => false,
         }
     }
 }
@@ -116,6 +126,15 @@ impl fmt::Display for AssumedDataFact {
                 f,
                 "{sources} declares no zipf_exponent_per_label for {column}, so an IN-list \
                  keeping k of its N values is costed as keeping k/N of the rows"
+            )?,
+            DataFactAssumption::HeaviestValuesOfAnotherSource {
+                variable,
+                ranked_sources,
+            } => write!(
+                f,
+                "{sources} reads ${variable}, the heaviest values of {}, which are costed as \
+                 its own heaviest values",
+                ranked_sources.join(", ")
             )?,
         }
         if self.accuracy_target_depends_on_it() {

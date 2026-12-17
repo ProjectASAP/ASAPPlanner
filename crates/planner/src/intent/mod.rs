@@ -4,7 +4,7 @@
 //! data plane runs the plan round by round ([`IntentRound`]).
 
 use asap_types::ir::Slot;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use asap_frontend_sil::{
@@ -22,6 +22,7 @@ use asap_types::ir::schema::{DataType, FieldDataType};
 use asap_types::ir::{NonASAPOp, Operator, OperatorNode, QueryRoot, ScalarExpr};
 use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_types::stages::{Lifetime, PhysicalProperties};
+use asap_types::workload::{bounds::source_name, AssumedDataFact, DataFactAssumption};
 use asap_types::workload::{
     DataWorkload, GroupLatencyBound, PlanningWorkload, Predictability, Query, QueryLanguage,
     QueryRequirements, QueryWorkload, QueryWorkloadEntry, RepeatedDemand, RepeatingEntry,
@@ -177,6 +178,10 @@ pub struct LoweredIntents {
     /// The data the queries are planned with: the caller's, with the
     /// heaviest-value placeholders the lowering adds.
     pub data: DataWorkload,
+    /// What the lowering assumes of the data (cost only), each once: a
+    /// binding of the heaviest values ranked over another source than the
+    /// query reading it.
+    pub assumed_data_facts: Vec<AssumedDataFact>,
     pub lightcone_query_indices: Vec<usize>,
     pub intent_rounds: Vec<IntentRound>,
     /// The hole guard: for each bind slot, no candidate holding its first
@@ -266,6 +271,8 @@ struct BinderFacts {
     /// DESC LIMIT k`, [`binds_heaviest_values`]): its values are the heaviest of
     /// their column.
     binds_heaviest_values: bool,
+    /// The sources its query reads (`flows` for a top-k over `flows`).
+    sources: BTreeSet<String>,
 }
 
 /// Lower `intents` over `catalog`'s tables and `data`'s facts: each query
@@ -315,6 +322,8 @@ pub async fn lower_intents(
     // readers of one variable share its placeholders.
     let mut first_placeholder: BTreeMap<(usize, String), u64> = BTreeMap::new();
     let mut placeholder_count = 0u64;
+    // The data facts the lowering assumes, each once.
+    let mut assumed_data_facts: Vec<AssumedDataFact> = Vec::new();
     // Every placeholder of each binding of the heaviest values, after those
     // the caller lists.
     let mut heaviest_value_placeholders = data.heaviest_value_placeholders.clone();
@@ -358,6 +367,9 @@ pub async fn lower_intents(
             let mut placeholder_texts: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut bind_slots = Vec::new();
             let mut depends_on = Vec::new();
+            // The bound variables of the heaviest values it reads, with
+            // the sources their binders rank.
+            let mut heaviest_binders: Vec<(String, BTreeSet<String>)> = Vec::new();
             // The holes of bound variables first: a variable the asker binds
             // takes its type from the query lowered with the others.
             let mut holes: Vec<_> = query.holes.iter().collect();
@@ -440,7 +452,8 @@ pub async fn lower_intents(
                 }
                 // An `IN $Y` or a `= $Y` of a top-1 reads them as an
                 // `IN`-list; another comparison reads no value set.
-                if binder.is_some_and(|binder| binder.binds_heaviest_values) {
+                if let Some(binder) = binder.filter(|binder| binder.binds_heaviest_values) {
+                    heaviest_binders.push((hole.variable.clone(), binder.sources.clone()));
                     for placeholder in &placeholder_values {
                         if !heaviest_value_placeholders.contains(placeholder) {
                             heaviest_value_placeholders.push(placeholder.clone());
@@ -468,6 +481,24 @@ pub async fn lower_intents(
                     query_id: query_id.clone(),
                     source,
                 })?;
+            // A binding of the heaviest values of another source's column:
+            // costed as this query's sources' heaviest values, an
+            // assumption (cost only).
+            let sources = sources_read(&root);
+            for (variable, ranked_sources) in heaviest_binders.drain(..) {
+                if ranked_sources != sources {
+                    let fact = AssumedDataFact {
+                        sources: sources.iter().cloned().collect(),
+                        assumption: DataFactAssumption::HeaviestValuesOfAnotherSource {
+                            variable,
+                            ranked_sources: ranked_sources.into_iter().collect(),
+                        },
+                    };
+                    if !assumed_data_facts.contains(&fact) {
+                        assumed_data_facts.push(fact);
+                    }
+                }
+            }
             if query.output_variables.iter().any(Option::is_some) {
                 let estimated =
                     memo_of_queries(&[QueryRoot::Operator(root.clone())], &[None], data, &[])
@@ -505,6 +536,7 @@ pub async fn lower_intents(
                             column_type: fields[output_position].dtype.clone(),
                             requested_fraction,
                             binds_heaviest_values: binds_heaviest_values(&root, output_position),
+                            sources: sources.clone(),
                         },
                     );
                 }
@@ -610,6 +642,7 @@ pub async fn lower_intents(
             data_workload: Some(lowered_data.clone()),
         },
         data: lowered_data,
+        assumed_data_facts,
         lightcone_query_indices,
         intent_rounds,
         hole_exclusions,
@@ -669,6 +702,19 @@ fn binds_heaviest_values(root: &OperatorNode, output_position: usize) -> bool {
         && binds_the_key
         && matches!(measures.as_slice(), [Slot::Value(AggIntent::Count)])
         && reads_every_row(child)
+}
+
+/// The sources (tables) `node` and the operators below it scan.
+fn sources_read(node: &OperatorNode) -> BTreeSet<String> {
+    let mut sources = BTreeSet::new();
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if let Some(NonASAPOp::Scan { source, .. }) = node.non_asap() {
+            sources.insert(source_name(source).to_string());
+        }
+        stack.extend(node.children().into_iter().map(|child| child.as_ref()));
+    }
+    sources
 }
 
 /// Whether `node` passes on every row of its source within a time range:
@@ -976,6 +1022,12 @@ pub async fn plan_intents(
             }
         }
     };
+    let mut report = report;
+    for fact in &lowered.assumed_data_facts {
+        if !report.assumed_data_facts.contains(fact) {
+            report.assumed_data_facts.push(fact.clone());
+        }
+    }
     let mut intent_rounds = lowered.intent_rounds;
     for round in &mut intent_rounds {
         for query in &mut round.queries {

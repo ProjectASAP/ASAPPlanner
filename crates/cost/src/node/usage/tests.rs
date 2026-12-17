@@ -5338,11 +5338,15 @@ fn an_ingestion_time_chain_over_a_filtered_scan_counts_the_kept_rows_and_groups(
 /// The usage of a query-time `count(*) GROUP BY key` over a query-time
 /// scan of 10 min of `auth` under `host IN (10 values)`.
 fn count_by_over_selected_hosts(key: usize) -> u64 {
+    count_by_over_selected_hosts_of(key, &auth_data(true))
+}
+
+/// [`count_by_over_selected_hosts`] over `data`.
+fn count_by_over_selected_hosts_of(key: usize, data: &DataWorkload) -> u64 {
     let settings = CostInputs::default();
-    let data = auth_data(true);
     let scan = auth_scan(vec![in_list(HOST, "h", 10)], ExecutionTiming::QueryTime);
     let scan_usage =
-        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(600_000), None, &data, &settings)
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(600_000), None, data, &settings)
             .unwrap();
     let aggregate = node(Payload::NonASAP(NonASAPOp::Aggregate {
         reduction: Slot::Value(Reduction::by(vec![key])),
@@ -5358,7 +5362,7 @@ fn count_by_over_selected_hosts(key: usize) -> u64 {
         (1, 1.0),
         None,
         None,
-        &data,
+        data,
         &settings,
     )
     .unwrap();
@@ -5369,6 +5373,50 @@ fn count_by_over_selected_hosts(key: usize) -> u64 {
         .and_then(|head| head.rsplit(' ').next())
         .and_then(|groups| groups.parse().ok());
     groups.unwrap_or_else(|| panic!("no group count in {detail}"))
+}
+
+/// What two inputs' IN-lists on `host` leave, each 2 of 10,000 hosts:
+/// `m{host=~"a|b"} or m{host=~"c|d"}` passes on the rows of both, 4 hosts
+/// and their 0.0004 of the rows; a merge of windows filtered by the same
+/// IN-list keeps its 2.
+#[test]
+fn a_union_sums_its_inputs_kept_values_and_a_merge_keeps_the_most() {
+    use asap_types::workload::bounds::KeptValues;
+    let two = || {
+        BTreeMap::from([(
+            "host",
+            KeptValues {
+                values: 2,
+                row_share: 0.0002,
+            },
+        )])
+    };
+    let mut union = two();
+    keep_columns_restricted_in(&mut union, &two(), true);
+    assert_eq!(union["host"].values, 4);
+    assert!((union["host"].row_share - 0.0004).abs() < 1e-12);
+    let mut merge = two();
+    keep_columns_restricted_in(&mut merge, &two(), false);
+    assert_eq!(merge, two());
+}
+
+/// `auth`'s 100,000 series are each sampled every 10 s, so a host's share
+/// of the rows is its share of the series: under a declared Zipf(1) skew,
+/// the heaviest 10 of its 10,000 hosts (`h0`..`h9`, listed as the heaviest
+/// values) hold H_10/H_10000 = 0.29925 of the series, 29,925, and `GROUP
+/// BY user` over them is bounded by those series, not by the 10/10,000 of
+/// them (100) uniform hosts would keep.
+#[test]
+fn the_heaviest_hosts_of_periodic_series_keep_their_row_share_of_the_series() {
+    let mut data = auth_data(true);
+    for facts in data.sources.values_mut() {
+        facts.zipf_exponent_per_label.insert("host".into(), 1.0);
+    }
+    data.heaviest_value_placeholders = (0..10)
+        .map(|i| asap_types::ir::scalar::ScalarValue::Utf8(format!("h{i}")))
+        .collect();
+    let groups = count_by_over_selected_hosts_of(USER, &data);
+    assert!(groups.abs_diff(29_925) <= 1, "{groups}");
 }
 
 /// `GROUP BY host` under `host IN (10 values)` has the 10 kept hosts

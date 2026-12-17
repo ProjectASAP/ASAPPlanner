@@ -336,15 +336,16 @@ async fn full_intent_keeps_the_measured_cheaper_state_and_predicts_its_upkeep() 
 }
 
 /// With the hosts' declared Zipf(1) skew (`SourceFacts::zipf_exponent_per_label`),
-/// q2's IN-list over q1's top-10 hosts keeps the 29.9% of `auth` they hold,
-/// not 0.1%. But `auth`'s 100,000 series are sampled every 10 s, so each
-/// 10 s window of the (host, user) counts holds a state for every series,
-/// whatever the skew: keeping those counts costs more than q2 reading
-/// `auth` at query time. Priced from the measured cost file, full intent
-/// planning keeps no state for q2 and costs what the on-demand plan does
-/// (50.90/s); with the formulas alone it keeps none either.
+/// q2's IN-list over q1's top-10 hosts keeps the 29.9% of `auth`'s rows
+/// they hold, and, every series sampled every 10 s, 29.9% of its 100,000
+/// series too (29,925, not 100), which q2's query-time scan visits each
+/// evaluation. Each 10 s window of the (host, user) counts holds a state
+/// for every series. Priced from the measured cost file, full intent
+/// planning keeps the (host, user) counts for q2 (102.75/s) and costs less
+/// than the on-demand plan (109.76/s); with the formulas alone it keeps
+/// none.
 #[tokio::test(flavor = "multi_thread")]
-async fn drill_cnt_keeps_no_state_for_q2_when_every_series_reaches_each_window() {
+async fn drill_cnt_keeps_q2s_state_once_its_hosts_hold_their_share_of_the_series() {
     let (_, inputs) = cost_file(MEASURED_MACHINE);
     let (_, full_report) = planned("drill_cnt", IntentPlanningMode::IntentFull, &inputs).await;
     let (_, on_demand) = planned(
@@ -366,15 +367,16 @@ async fn drill_cnt_keeps_no_state_for_q2_when_every_series_reaches_each_window()
     )
     .await;
     assert!(
-        !keeps_state_for_dependents(&full_report, &on_demand),
-        "state kept for q2"
+        keeps_state_for_dependents(&full_report, &on_demand),
+        "no state kept for q2"
     );
-    assert_eq!(full_report.cost_per_second, on_demand.cost_per_second);
-    assert!(
-        (full_report.cost_per_second.unwrap() - 50.90).abs() < 0.01,
-        "{:?}",
-        full_report.cost_per_second
+    let (full, on_demand) = (
+        full_report.cost_per_second.unwrap(),
+        on_demand.cost_per_second.unwrap(),
     );
+    assert!(full < on_demand, "{full} against {on_demand}");
+    assert!((full - 102.75).abs() < 0.01, "{full}");
+    assert!((on_demand - 109.76).abs() < 0.01, "{on_demand}");
     assert!(
         !keeps_state_for_dependents(&formula_report, &formula_on_demand),
         "the formulas alone keep q2's state"
