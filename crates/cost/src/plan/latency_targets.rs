@@ -344,6 +344,7 @@ mod tests {
                 evaluation_phase: asap_types::workload::TimestampMs(0),
                 requested_fraction: None,
                 exclusive_choice: choice.map(str::to_string),
+                alternative_index: None,
             }),
         };
         let entries = [None, Some("a"), Some("a"), Some("b"), Some("b"), Some("b")].map(entry);
