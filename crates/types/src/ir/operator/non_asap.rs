@@ -1235,7 +1235,14 @@ impl<I: OperatorInput> NonASAPOp<I> {
                     no_state(left, "Join")?;
                 }
                 no_state(right, "Join")?;
-                if !selects_states && left.result_kind() != OperatorResultKind::Relation
+                // A semi- or anti-join with a hole relation keeps the left
+                // input's rows (or series, of a PromQL vector) whose key the
+                // hole holds: its left may be any rows.
+                let selects_by_hole = matches!(kind, JoinKind::Semi | JoinKind::Anti)
+                    && matches!(right.operator(), Operator::NonASAP(HoleRelation { .. }));
+                if !selects_states
+                    && !selects_by_hole
+                    && left.result_kind() != OperatorResultKind::Relation
                     || right.result_kind() != OperatorResultKind::Relation
                 {
                     return Err(invalid("SQL join requires relations"));

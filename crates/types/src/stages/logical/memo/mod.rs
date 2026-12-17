@@ -411,6 +411,14 @@ impl Memo {
             | Operator::ASAP(ASAPOp::FinalizeExactAccumulator { child, .. }) => {
                 return self.keys_of_values(*child);
             }
+            // A semi- or anti-join keeps some of its left input's rows, so
+            // its values have the left's keys: `HAVING count(*) > $T` over a
+            // `GROUP BY host` returns at most the declared hosts.
+            Operator::NonASAP(NonASAPOp::Join {
+                kind: JoinKind::Semi | JoinKind::Anti,
+                left,
+                ..
+            }) => return self.keys_of_values(*left),
             // A merge's children are states of one definition: its first
             // build's keys stand for all of them.
             Operator::ASAP(ASAPOp::SummaryMerge {

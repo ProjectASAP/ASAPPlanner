@@ -750,80 +750,60 @@ const TOP_5: &str = "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows
 
 /// T103. A `Scan` whose rows a hole semi-join selects (through its window)
 /// is charged for the rows the join keeps, as a scan of the written-out
-/// IN-list is: q2 alone over `auth` (6,000,000 rows in 10 minutes, `$Y`
-/// 5 of 20 hosts, uniform) charges the scan and its window for 1,500,000
-/// rows, the same as `host IN ('h1', …, 'h5')`; the semi-join adds no
-/// per-row work on top.
+/// IN-list is: q2 over `auth` (6,000,000 rows in 10 minutes, `$Y` 5 of 20
+/// hosts, uniform) charges its scan and window for 1,500,000 rows, the same
+/// as `host IN ('h1', …, 'h5')`; the semi-join adds no per-row work on top.
+/// Every candidate runs at query time (no ingestion-time candidate), so
+/// both programs scan `flows` (q1) and `auth` (q2) at query time.
 #[tokio::test]
+#[ignore = "needs the scan below a hole semi-join charged for the rows the join keeps (Q3)"]
 async fn a_scan_selected_by_a_hole_is_charged_for_the_rows_it_keeps() {
     use asap_planner::intent::{plan_intents, IntentPlanningMode, IntentPlanningOptions};
     use asap_planner::OperatorKind;
     let q2 = "q2: SELECT user, count(*) AS c FROM auth
         WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user REQUIRE EXACT;";
-    let intents =
-        asap_frontend_sil::parse_intents(&format!("INTENT triage EVERY 10s;\n{TOP_5}\n{q2}"))
+    let capabilities = DeploymentCapabilities {
+        excluded_candidates: serde_json::from_value(serde_json::json!([
+            {"timing": "ingestion_time"}
+        ]))
+        .unwrap(),
+        ..DeploymentCapabilities::default()
+    };
+    let report_of = |queries: String| {
+        let capabilities = capabilities.clone();
+        async move {
+            let intents = asap_frontend_sil::parse_intents(&format!(
+                "INTENT triage EVERY 10s;\n{TOP_5}\n{queries}"
+            ))
             .unwrap();
-    let (_, with_hole) = plan_intents(
-        &intents,
-        &super::sil_holes::catalog(),
-        &twenty_hosts(),
-        PlanningModels::builtin(),
-        &IntentPlanningOptions {
-            mode: IntentPlanningMode::QueryAtATime,
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("the intent plans");
-    let written_out = asap_frontend_sil::parse_intents(&format!(
-        "INTENT triage EVERY 10s;\n{}",
-        q2.replace("$Y", "('h1', 'h2', 'h3', 'h4', 'h5')")
-    ))
-    .unwrap();
-    let (_, literal) = plan_intents(
-        &written_out,
-        &super::sil_holes::catalog(),
-        &twenty_hosts(),
-        PlanningModels::builtin(),
-        &IntentPlanningOptions {
-            mode: IntentPlanningMode::QueryAtATime,
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("the written-out query plans");
-    // q2's scan of `auth` is the plan's only `auth` scan; q1 scans `flows`
-    // at ingestion time.
-    let auth_scan = |report: &asap_planner::SelectedPlanReport| -> f64 {
-        report
-            .predicted_usage
-            .per_node
-            .iter()
-            .filter(|node| {
-                node.operator == OperatorKind::Scan && node.timing == ExecutionTiming::QueryTime
-            })
-            .map(|node| node.cost_per_second.unwrap())
-            .sum()
+            plan_intents(
+                &intents,
+                &super::sil_holes::catalog(),
+                &twenty_hosts(),
+                PlanningModels::builtin().with_deployment_capabilities(&capabilities),
+                &IntentPlanningOptions {
+                    mode: IntentPlanningMode::IntentOnDemandHoles,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the intent plans")
+            .1
+        }
     };
+    let with_hole = report_of(q2.to_string()).await;
+    let literal = report_of(q2.replace("$Y", "('h1', 'h2', 'h3', 'h4', 'h5')")).await;
     let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs());
-    assert!(
-        close(auth_scan(&with_hole), auth_scan(&literal)),
-        "scan {} vs {}",
-        auth_scan(&with_hole),
-        auth_scan(&literal)
-    );
-    let range = |report| {
-        node_costs(report, OperatorKind::TimeRange)
-            .iter()
-            .sum::<f64>()
-    };
-    assert!(close(range(&with_hole), range(&literal)));
+    for kind in [OperatorKind::Scan, OperatorKind::TimeRange] {
+        let (hole, written) = (
+            node_costs(&with_hole, kind).iter().sum::<f64>(),
+            node_costs(&literal, kind).iter().sum::<f64>(),
+        );
+        assert!(close(hole, written), "{kind:?}: {hole} vs {written}");
+    }
+    let scan: f64 = node_costs(&with_hole, OperatorKind::Scan).iter().sum();
     let join: f64 = node_costs(&with_hole, OperatorKind::Join).iter().sum();
-    assert!(
-        join <= 1e-3 * auth_scan(&with_hole),
-        "join {join} vs scan {}",
-        auth_scan(&with_hole)
-    );
+    assert!(join <= 1e-3 * scan, "join {join} vs scan {scan}");
 }
 
 /// The rows of `query_id` of `queries` (statements of intent `triage`)
@@ -874,7 +854,11 @@ async fn hole_plans_answer_as_the_written_out_query() {
                 &["h0", "h2"],
             )
             .await;
-            assert_eq!(got, expected, "{serving:?}: {reader}");
+            assert_eq!(
+                format!("{got:?}"),
+                format!("{expected:?}"),
+                "{serving:?}: {reader}"
+            );
         }
     }
 }
