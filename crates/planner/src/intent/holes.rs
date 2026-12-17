@@ -19,9 +19,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use asap_frontend_sil::{Intent, IntentQuery};
-use asap_frontend_sql::lower_sql;
 use asap_types::ir::operator::arguments::JoinKind;
-use asap_types::ir::scalar::expr_ir::CompareOpKind;
+use asap_types::ir::scalar::expr_ir::{CompareOpKind, ScalarValue};
 use asap_types::ir::schema::{DataType, Field, Schema};
 use asap_types::ir::{
     ExprSemantics, HoleId, NonASAPOp, Operator, OperatorNode, Predicate, ScalarExpr,
@@ -61,18 +60,22 @@ pub struct QueryWithHoles {
 }
 
 /// Lower `intents` with their holes in the IR: each query's text with query
-/// parameters ([`IntentQuery::sql_with_query_parameters`]), its holes'
+/// parameters ([`IntentQuery::text_with_query_parameters`]), its holes'
 /// sizes and binders read from `lowered`
 /// ([`lower_intents`](super::lower_intents)' output). Hole ids
 /// are `{intent}.{variable}` for a row hole and `{query}.c0` for a
-/// query's choice (one choice per query). A query `lower_sql` fails to
-/// lower is an error; a shape the lowering with holes does not support is
+/// query's choice (one choice per query). A query that fails to lower is an error; a shape the lowering with holes does not support is
 /// listed in `unsupported` with its reason.
 pub async fn lower_intents_with_holes(
     intents: &[Intent],
     lowered: &LoweredIntents,
     catalog: &SqlCatalog,
 ) -> Result<IntentsWithHoles, IntentError> {
+    let data = lowered
+        .workload
+        .data_workload
+        .as_ref()
+        .expect("lower_intents carries the data workload");
     let round_queries: BTreeMap<&str, &IntentRoundQuery> = lowered
         .intent_rounds
         .iter()
@@ -105,14 +108,8 @@ pub async fn lower_intents_with_holes(
             let mut roots = Vec::new();
             for query in &alternatives {
                 let round_query = round_queries[query.query_id.as_str()];
-                let (sql, parameters) = query.sql_with_query_parameters();
-                let root =
-                    lower_sql(&sql, catalog)
-                        .await
-                        .map_err(|source| IntentError::Lowering {
-                            query_id: query.query_id.clone(),
-                            source,
-                        })?;
+                let (text, parameters) = query.text_with_query_parameters();
+                let root = super::lower_query_text(query, &text, catalog, data).await?;
                 lowering
                     .written_ids
                     .insert(query.query_id.clone(), written_id.clone());
@@ -507,9 +504,31 @@ fn split(
     (joins, kept)
 }
 
-/// `expr` as a join when it is `x [NOT] IN ($n)` or `x op $n` (either
-/// side) with `x` holding no parameter; `None` otherwise, which leaves a
-/// parameter in the query and the query unsupported.
+/// The parameter number and the label of a PromQL label value set,
+/// `label=~"$n"`: SIL writes a label hole so (and refuses any other
+/// quoted `"$…"` in PromQL), and the PromQL lowering keeps it as a regex
+/// match on that text.
+fn promql_label_parameter(expr: &ScalarExpr) -> Option<(usize, &ScalarExpr)> {
+    let ScalarExpr::Compare {
+        left,
+        op: CompareOpKind::Regex,
+        right,
+        semantics: ExprSemantics::Promql,
+    } = expr
+    else {
+        return None;
+    };
+    let ScalarExpr::Literal(ScalarValue::Utf8(text)) = right.as_ref() else {
+        return None;
+    };
+    let number = text.strip_prefix('$')?.parse::<usize>().ok()?;
+    Some((number, left))
+}
+
+/// `expr` as a join when it is `x [NOT] IN ($n)`, `x op $n` (either side)
+/// or a PromQL label value set `x=~"$n"`, with `x` holding no parameter;
+/// `None` otherwise, which leaves a parameter in the query and the query
+/// unsupported.
 fn hole_join(expr: &ScalarExpr, holes: &QueryRowHoles) -> Option<HoleJoin> {
     let parameter = |expr: &ScalarExpr| match expr {
         ScalarExpr::QueryParameter { number, data_type } => Some((
@@ -518,43 +537,56 @@ fn hole_join(expr: &ScalarExpr, holes: &QueryRowHoles) -> Option<HoleJoin> {
         )),
         _ => None,
     };
-    let (hole, parameter_type, compared, op, kind, hole_on_left) = match expr {
-        ScalarExpr::InList {
-            expr: compared,
-            list,
-            negated,
-        } => {
-            let [item] = list.as_slice() else {
-                return None;
-            };
-            let (hole, parameter_type) = parameter(item)?;
-            let kind = if *negated {
-                JoinKind::Anti
-            } else {
-                JoinKind::Semi
-            };
-            (
-                hole,
-                parameter_type,
-                compared,
-                CompareOpKind::Eq,
-                kind,
-                false,
-            )
-        }
-        ScalarExpr::Compare {
-            left, op, right, ..
-        } => match (parameter(left), parameter(right)) {
-            (None, Some((hole, t))) => (hole, t, left, op.clone(), JoinKind::Semi, false),
-            (Some((hole, t)), None) => (hole, t, right, op.clone(), JoinKind::Semi, true),
+    let (hole, parameter_type, compared, op, kind, hole_on_left): (_, _, &ScalarExpr, _, _, _) =
+        match expr {
+            _ if promql_label_parameter(expr).is_some() => {
+                let (number, label) = promql_label_parameter(expr)?;
+                let hole = *holes.hole_of_parameter.get(number - 1)?;
+                (
+                    hole,
+                    DataType::Utf8,
+                    label,
+                    CompareOpKind::Eq,
+                    JoinKind::Semi,
+                    false,
+                )
+            }
+            ScalarExpr::InList {
+                expr: compared,
+                list,
+                negated,
+            } => {
+                let [item] = list.as_slice() else {
+                    return None;
+                };
+                let (hole, parameter_type) = parameter(item)?;
+                let kind = if *negated {
+                    JoinKind::Anti
+                } else {
+                    JoinKind::Semi
+                };
+                (
+                    hole,
+                    parameter_type,
+                    compared,
+                    CompareOpKind::Eq,
+                    kind,
+                    false,
+                )
+            }
+            ScalarExpr::Compare {
+                left, op, right, ..
+            } => match (parameter(left), parameter(right)) {
+                (None, Some((hole, t))) => (hole, t, left, op.clone(), JoinKind::Semi, false),
+                (Some((hole, t)), None) => (hole, t, right, op.clone(), JoinKind::Semi, true),
+                _ => return None,
+            },
             _ => return None,
-        },
-        _ => return None,
-    };
+        };
     (!expr_holds_a_parameter(compared)).then(|| HoleJoin {
         hole,
         kind,
-        compared: (**compared).clone(),
+        compared: compared.clone(),
         parameter_type,
         op,
         hole_on_left,
@@ -618,9 +650,11 @@ fn joined(
     })
 }
 
-/// Whether `expr` or one of its sub-expressions is a query parameter.
+/// Whether `expr` or one of its sub-expressions is a query parameter (or
+/// a PromQL label value set on one).
 fn expr_holds_a_parameter(expr: &ScalarExpr) -> bool {
     matches!(expr, ScalarExpr::QueryParameter { .. })
+        || promql_label_parameter(expr).is_some()
         || expr.children().into_iter().any(expr_holds_a_parameter)
 }
 
