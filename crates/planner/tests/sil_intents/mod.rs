@@ -5,6 +5,8 @@
 //! metadata a data plane runs the plan with, the guard that keeps every
 //! hole at query time, and the three planning modes.
 
+mod measured_cost_file;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use asap_frontend_sil::{parse_intents, HolePosition};
