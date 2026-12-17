@@ -53,6 +53,18 @@
 //!     GROUP BY {region: 0.5, (region, service): 0.5} REQUIRE EXACT;
 //! ```
 //!
+//! A choice read by several queries is declared once in the intent and
+//! read by name; in a round every reader takes the same alternative
+//! (`q1#0` with `q3#0`):
+//!
+//! ```text
+//! $W := {5m: 0.6, 1h: 0.4};
+//! q1 EVERY 10s: ($U) := KEYS ~100 SELECT user, count(*) AS c FROM flows
+//!     WHERE ts > $now - $W GROUP BY user ORDER BY c DESC LIMIT 100 REQUIRE EXACT;
+//! q3: SELECT host, count(*) AS c FROM flows WHERE user IN $U AND ts > $now - $W
+//!     GROUP BY host REQUIRE EXACT;
+//! ```
+//!
 //! Choices are the structural free variables (aggregate, quantile level,
 //! window range, grouping keys over a declared set); one written twice
 //! with the same text (the grouping keys in SELECT and GROUP BY) is one
@@ -238,8 +250,11 @@ pub enum SilError {
     #[error("$${variable} := {{…}}: {message}")]
     InvalidChoiceDeclaration { variable: String, message: String },
     /// A weighted choice whose probabilities are outside [0, 1], add to
-    /// more than 1 or are all 0, one in a query that binds variables, or
-    /// one whose alternatives read different variables.
+    /// more than 1 or are all 0, one written in place in a query that binds
+    /// variables, or one whose alternatives read different variables; a
+    /// named choice in a row position (`host IN $W`), read with another
+    /// choice in one query, or a reader of a variable bound under a named
+    /// choice that does not read that choice.
     #[error("query {query_id}: {message}")]
     InvalidChoice { query_id: String, message: String },
 }

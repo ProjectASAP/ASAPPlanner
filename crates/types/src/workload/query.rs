@@ -163,6 +163,7 @@ pub struct DemandEstimate {
 ///     evaluation_phase: TimestampMs(0),
 ///     requested_fraction: None,
 ///     exclusive_choice: None,
+///     alternative_index: None,
 /// };
 /// let scheduled = RepeatedDemand::Scheduled(vec![
 ///     TimestampMs(100_000),
@@ -208,6 +209,27 @@ pub enum RepeatedDemand {
     EstimatedRate(DemandEstimate),
 }
 
+/// The fraction of times an exclusive choice is asked, from each reader's
+/// alternative index and requested fraction: readers of one index are
+/// asked together, at the largest of their fractions; different indices,
+/// and readers without one, are asked at different times, so they add.
+/// `[(Some(0), 0.6), (Some(0), 0.6), (Some(1), 0.4)]` is 1.0; `[(None, 0.3),
+/// (None, 0.7)]` is 1.0.
+pub fn exclusive_choice_fraction(readers: &[(Option<usize>, f64)]) -> f64 {
+    let mut largest_by_index: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut unindexed = 0.0;
+    for &(index, fraction) in readers {
+        match index {
+            Some(index) => {
+                let largest = largest_by_index.entry(index).or_default();
+                *largest = largest.max(fraction);
+            }
+            None => unindexed += fraction,
+        }
+    }
+    unindexed + largest_by_index.values().sum::<f64>()
+}
+
 /// Normalized execution recurrence shared by batch and repeating workload
 /// entries. This is independent of [`Predictability`]: a one-time query may
 /// be known in advance or ad hoc, and a repeated query may still be uncertain.
@@ -227,6 +249,7 @@ pub enum RepeatedDemand {
 ///         evaluation_phase: TimestampMs(0),
 ///         requested_fraction: None,
 ///         exclusive_choice: None,
+///         alternative_index: None,
 ///     },
 /// );
 /// ```
@@ -410,6 +433,7 @@ pub struct BatchEntry {
 ///         evaluation_phase: TimestampMs(0),
 ///         requested_fraction: None,
 ///         exclusive_choice: None,
+///         alternative_index: None,
 ///     },
 ///     requirements: QueryRequirements::default(),
 ///     predictability: Predictability::Predictable { known_at: None },
@@ -452,6 +476,7 @@ pub struct RepeatingEntry {
 ///             evaluation_phase: TimestampMs(0),
 ///             requested_fraction: None,
 ///             exclusive_choice: None,
+///             alternative_index: None,
 ///         },
 ///     ),
 ///     range_evaluation: None,
@@ -675,8 +700,9 @@ impl QueryWorkload {
 
     pub(crate) fn validate(&self) -> Result<(), WorkloadError> {
         // Per exclusive choice, its alternatives' (interval, phase) and
-        // the sum of their fractions.
-        let mut exclusive_choices: BTreeMap<String, ((u32, u64), f64)> = BTreeMap::new();
+        // each reader's alternative index and fraction.
+        type Readers = Vec<(Option<usize>, f64)>;
+        let mut exclusive_choices: BTreeMap<String, ((u32, u64), Readers)> = BTreeMap::new();
         for entry in self.entries() {
             validate_entry(&entry)?;
             if let QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
@@ -684,13 +710,13 @@ impl QueryWorkload {
                 evaluation_phase,
                 requested_fraction,
                 exclusive_choice: Some(choice),
-                alternative_index: _,
+                alternative_index,
             }) = &entry.recurrence
             {
                 let schedule = (interval.0, evaluation_phase.0 % u64::from(interval.0));
-                let (first_schedule, sum) = exclusive_choices
+                let (first_schedule, readers) = exclusive_choices
                     .entry(choice.clone())
-                    .or_insert((schedule, 0.0));
+                    .or_insert((schedule, Vec::new()));
                 let invalid = |reason: String| WorkloadError::InvalidExclusiveChoice {
                     exclusive_choice: choice.clone(),
                     reason,
@@ -701,8 +727,9 @@ impl QueryWorkload {
                         first_schedule.0, first_schedule.1, schedule.0, schedule.1
                     )));
                 }
-                *sum += requested_fraction.unwrap_or(1.0);
-                if *sum > 1.0 + 1e-9 {
+                readers.push((*alternative_index, requested_fraction.unwrap_or(1.0)));
+                let sum = exclusive_choice_fraction(readers);
+                if sum > 1.0 + 1e-9 {
                     return Err(invalid(format!(
                         "the alternatives' requested fractions add to {sum}, more than 1"
                     )));

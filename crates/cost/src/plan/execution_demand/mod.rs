@@ -16,7 +16,8 @@ use asap_types::ir::Operator;
 use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_types::stages::{queries_of_context, query_reads, Lifetime};
 use asap_types::workload::{
-    greatest_common_divisor, QueryRecurrence, QueryWorkloadEntry, RangeEvaluation, RepeatedDemand,
+    exclusive_choice_fraction, greatest_common_divisor, QueryRecurrence, QueryWorkloadEntry,
+    RangeEvaluation, RepeatedDemand,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -57,9 +58,9 @@ struct FixedSchedule<'r> {
     /// The largest fraction of the schedule's times any query outside an
     /// exclusive choice is requested at.
     largest_requested_fraction: f64,
-    /// Per exclusive choice, the sum of its alternatives' requested
-    /// fractions.
-    requested_fraction_sum_by_exclusive_choice: BTreeMap<&'r str, f64>,
+    /// Per exclusive choice, each reader's alternative index and requested
+    /// fraction ([`exclusive_choice_fraction`]).
+    readers_by_exclusive_choice: BTreeMap<&'r str, Vec<(Option<usize>, f64)>>,
 }
 
 /// The groups of `queries` evaluated together (each a recurrence with its
@@ -100,7 +101,7 @@ pub fn schedule_groups<'r>(
                 evaluation_phase,
                 requested_fraction,
                 exclusive_choice,
-                alternative_index: _,
+                alternative_index,
             }) => {
                 if interval.0 == 0 {
                     return Err(AnalyticalCostError::InvalidRecurrence);
@@ -120,12 +121,11 @@ pub fn schedule_groups<'r>(
                 // their fractions add.
                 let requested = requested_fraction.unwrap_or(1.0);
                 match exclusive_choice {
-                    Some(choice) => {
-                        *schedule
-                            .requested_fraction_sum_by_exclusive_choice
-                            .entry(choice.as_str())
-                            .or_default() += requested
-                    }
+                    Some(choice) => schedule
+                        .readers_by_exclusive_choice
+                        .entry(choice.as_str())
+                        .or_default()
+                        .push((*alternative_index, requested)),
                     None => {
                         schedule.largest_requested_fraction =
                             schedule.largest_requested_fraction.max(requested)
@@ -169,10 +169,10 @@ pub fn schedule_groups<'r>(
         .into_iter()
         .map(|((interval_ms, _), schedule)| {
             let fraction = schedule
-                .requested_fraction_sum_by_exclusive_choice
+                .readers_by_exclusive_choice
                 .values()
-                .fold(schedule.largest_requested_fraction, |largest, &sum| {
-                    largest.max(sum.min(1.0))
+                .fold(schedule.largest_requested_fraction, |largest, readers| {
+                    largest.max(exclusive_choice_fraction(readers).min(1.0))
                 });
             ScheduleGroup {
                 queries: schedule.queries,
