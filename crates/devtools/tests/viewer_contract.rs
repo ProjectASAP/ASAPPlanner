@@ -236,7 +236,7 @@ fn asap_samples() -> Vec<ASAPOp<()>> {
             inner: (),
             partition_keys: vec![],
             query: asap_types::summary_type::StatisticKind::ItemFrequency,
-            parameter: Some(0),
+            parameter: 0,
         },
         ASAPOp::Extension {
             child: (),

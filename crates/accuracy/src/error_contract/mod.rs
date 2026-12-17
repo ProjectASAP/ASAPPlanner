@@ -11,6 +11,29 @@ use asap_types::ir::Slot;
 use asap_types::ir::{ASAPOp, BinaryOperator, NonASAPOp, Operator, ScalarExpr};
 use asap_types::stages::{ColumnLineage, Memo, MemoGroupId};
 use asap_types::summary_type::{ExactKind, SummaryInputExpr};
+use asap_types::workload::HoleDomain;
+
+/// The most rows `group` returns per evaluation when a hole relation
+/// bounds them: it reads a hole whose domain is a relation, and its rows
+/// are bounded (`Memo::max_values_per_evaluation`). Example: the rows of a
+/// per-binding readout over `$Y`, at most 3. `None` for any other input:
+/// an absolute-error sum over unbounded rows has no contract.
+fn rows_bounded_by_a_hole_relation(memo: &Memo, group: MemoGroupId) -> Option<f64> {
+    let reads_a_relation = memo.groups()[group.0 as usize]
+        .group_properties
+        .reads_holes
+        .iter()
+        .any(|hole| {
+            matches!(
+                memo.hole(hole).map(|hole| &hole.domain),
+                Some(HoleDomain::Relation { .. })
+            )
+        });
+    reads_a_relation
+        .then(|| memo.max_values_per_evaluation(group))
+        .flatten()
+        .map(|rows| rows as f64)
+}
 
 /// $g_c$'s linear bound for errors in `metric`, each input's and the
 /// output's: $\beta_{c,i}$ and $b_{c,i}$ per input, read from the
@@ -20,7 +43,9 @@ use asap_types::summary_type::{ExactKind, SummaryInputExpr};
 /// (the metric rule). No factor is guessed; every contract keeps the metric
 /// (concepts doc, section 4, "Local propagation"):
 /// - value-preserving (`Sort`, `TimeRange`, `TimeShift`, `TimeRangeCover`, `Concat`, a
-///   readout, a finalize, a `SummaryMerge`): $\beta = 1$ in any metric;
+///   readout, a finalize, a `SummaryMerge`): $\beta = 1$ in any metric; a
+///   per-binding readout (`SummaryJoin`): 1 on its states, 0 on its
+///   binding rows;
 /// - PromQL `and`, `unless` and `or`, which copy values and choose series
 ///   by labels only, and `label_replace` / `label_join` of labels
 ///   ([`set_operator_error_factors`], [`reads_an_estimate`]): $\beta = 1$
@@ -38,7 +63,9 @@ use asap_types::summary_type::{ExactKind, SummaryInputExpr};
 /// - an `Aggregate` (or exact accumulator build) of counts ($\beta = 0$),
 ///   min and max (absolute or relative, $\beta = 1$), avg (absolute,
 ///   $\beta = 1$) and sum and avg of values of one sign (relative,
-///   $\beta = 1$, [`values_of_one_sign`]), without measure filters or
+///   $\beta = 1$, [`values_of_one_sign`]), and sum over at most n rows a
+///   hole relation bounds (absolute, $\beta = n$,
+///   [`rows_bounded_by_a_hole_relation`]), without measure filters or
 ///   `HAVING`, whose group-by keys are copied from a source as a
 ///   `Filter`'s predicate columns are (a count by an estimate has no
 ///   bound);
@@ -109,6 +136,11 @@ pub(crate) fn error_contract(
                             factor = factor.max(1.0)
                         }
                         Slot::Value(AggIntent::Avg { .. }) if absolute => factor = factor.max(1.0),
+                        // A sum of at most n values a hole relation bounds
+                        // errs by at most the sum of their errors.
+                        Slot::Value(AggIntent::Sum { .. }) if absolute => {
+                            factor = factor.max(rows_bounded_by_a_hole_relation(memo, *child)?)
+                        }
                         Slot::Value(AggIntent::Sum { col })
                         | Slot::Value(AggIntent::Avg { col })
                             if metric == AccuracyMetric::Relative
@@ -172,6 +204,12 @@ pub(crate) fn error_contract(
             | ASAPOp::FinalizeExactAccumulator { .. }
             | ASAPOp::SummaryMerge { .. }
             | ASAPOp::SummaryMergeWindows { .. } => Some(uniform(1.0)),
+            // A per-binding readout copies each estimate it reads from its
+            // states; its binding rows carry no estimate.
+            ASAPOp::SummaryJoin { .. } => Some(ErrorContract {
+                error_factor_per_input: vec![1.0, 0.0],
+                linear_bound_holds_up_to_per_input: vec![None, None],
+            }),
             ASAPOp::SummaryAgg {
                 summary_type: FieldDataType::ExactAggregate(kind, _),
                 input,
@@ -286,6 +324,9 @@ fn reads_an_estimate(memo: &Memo, child: MemoGroupId, expr: &ScalarExpr<MemoGrou
 fn keeps_error<C>(expr: &ScalarExpr<C>, metric: AccuracyMetric) -> bool {
     match expr {
         ScalarExpr::Column(_) | ScalarExpr::Literal(_) => true,
+        // `coalesce(x, 0)` is `x` where `x` has a value, and exact where
+        // it has none (a sum over no row).
+        _ if function_of_a_column_and_literals(expr, &["coalesce"]) => true,
         ScalarExpr::FunctionCall { name, args } if name == "promql_drop_metric_name" => {
             matches!(args[..], [ScalarExpr::Column(_)])
         }

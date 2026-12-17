@@ -41,10 +41,13 @@ fn count_over_y(require: &str) -> String {
     )
 }
 
+/// An absolute error in multiples of the stream's L1 norm (N), Count-Min's
+/// and a rank's metric. SIL's `ERROR abs` has no scale, so the target is
+/// passed here rather than read from the query text.
 fn absolute(max_error: f64) -> AccuracyTarget {
     AccuracyTarget::max_error(max_error)
         .failure_probability(0.05)
-        .accuracy_metric(AccuracyMetric::ABSOLUTE)
+        .accuracy_metric(AccuracyMetric::ABSOLUTE_STREAM_L1)
 }
 
 fn relative(max_error: f64) -> AccuracyTarget {
@@ -61,7 +64,7 @@ struct PerBindingReadout {
     inner: MemoGroupId,
     partition_keys: Vec<(usize, usize)>,
     query: StatisticKind,
-    parameter: Option<usize>,
+    parameter: usize,
 }
 
 fn per_binding_readouts(memo: &Memo) -> Vec<PerBindingReadout> {
@@ -99,8 +102,8 @@ fn per_binding_readouts(memo: &Memo) -> Vec<PerBindingReadout> {
         .collect()
 }
 
-/// The summary type of the state group `group`, and its partition
-/// columns and update item by name.
+/// The summary type of the state group `group`, its partition columns by
+/// name, and its update (item and weight) as text.
 fn state_of(memo: &Memo, group: MemoGroupId) -> Option<(FieldDataType, Vec<String>, String)> {
     let Operator::ASAP(ASAPOp::SummaryAgg {
         summary_type,
@@ -117,11 +120,7 @@ fn state_of(memo: &Memo, group: MemoGroupId) -> Option<(FieldDataType, Vec<Strin
         .group_keys()
         .map(|by| by.keys().iter().map(|&key| rows[key].clone()).collect())
         .unwrap_or_default();
-    Some((
-        summary_type.clone(),
-        partitions,
-        format!("{:?}", input.item),
-    ))
+    Some((summary_type.clone(), partitions, format!("{input:?}")))
 }
 
 /// The θ of the builds of `group` Pass 2 keeps.
@@ -205,7 +204,7 @@ async fn a_per_binding_readout_reads_one_estimate_per_bound_row() {
         Operator::NonASAP(NonASAPOp::HoleRelation { .. })
     ));
     assert_eq!(readout.partition_keys, vec![]);
-    assert_eq!(readout.parameter, Some(0), "the item is Y.host");
+    assert_eq!(readout.parameter, 0, "the item is Y.host");
     let (summary_type, partitions, item) = state_of(memo, readout.inner).expect("a state");
     assert_eq!(
         summary_type,
@@ -265,7 +264,7 @@ fn a_sum_over_bound_rows_scales_the_absolute_error_by_max_rows() {
                     group: root_group,
                     index_in_group: own,
                 },
-                AccuracyMetric::ABSOLUTE,
+                AccuracyMetric::ABSOLUTE_STREAM_L1,
             )
             .map(|contract| {
                 (
@@ -283,10 +282,9 @@ fn a_sum_over_bound_rows_scales_the_absolute_error_by_max_rows() {
 }
 
 /// T82. A per-host threshold `host = Y.host AND bytes > Y.thresh` (IR
-/// only, as T5) reads, per row of `Y`, the KLL over `bytes` kept for that
-/// row's host at the row's threshold (`Rank`), and the count is the host's
-/// exact count minus that rank: an exact count per `host` is kept over the
-/// same rows.
+/// only, as T5) reads, per row of `Y`, the count of values above the row's
+/// threshold from the KLL over `bytes` kept for that row's host: the KLL's
+/// exact count minus its rank at the threshold.
 #[test]
 fn a_per_host_threshold_reads_each_hosts_kll_at_its_threshold() {
     let thresholds = Schema::new(vec![
@@ -322,18 +320,8 @@ fn a_per_host_threshold_reads_each_hosts_kll_at_its_threshold() {
     let (outer_column, inner_column) = rank.partition_keys[0];
     assert_eq!(outer_column, 0, "Y.host");
     assert_eq!(inner_names[inner_column], "host");
-    assert_eq!(rank.parameter, Some(1), "the threshold is Y.thresh");
+    assert_eq!(rank.parameter, 1, "the threshold is Y.thresh");
     assert!(!reads_holes(memo, rank.inner));
-    assert!(
-        memo.groups().iter().enumerate().any(|(index, _)| {
-            state_of(memo, MemoGroupId(index as u32)).is_some_and(
-                |(summary_type, partitions, _)| {
-                    summary_type == exact_count() && partitions == vec!["host".to_string()]
-                },
-            ) && !reads_holes(memo, MemoGroupId(index as u32))
-        }),
-        "no exact count per host over the static rows"
-    );
 }
 
 /// T83. A per-binding readout lists only the bound rows' keys (R7): `GROUP
@@ -390,35 +378,42 @@ async fn item_frequency_summed_over_a_binding_scales_its_error_by_the_largest_bi
 }
 
 /// T51 (moved from step 3). Key selection with a merge keeps the union's
-/// error: the Count-Min states kept per host, selected by `$Y` and merged
-/// into one, err as if built over the union (U), whatever `max_rows` is. The
-/// kept builds of the per-host state are the same for `LIMIT 3` and
-/// `LIMIT 10`, while T50's per-binding builds shrink with `max_rows`.
+/// error: the KLL states kept per host over `bytes`, selected by `$Y` and
+/// merged into one, err as if built over the union (U), whatever `max_rows`
+/// is. Under rank 0.01 at δ 0.05 the kept builds are k 269, 547, 1404 and
+/// 2863 for `LIMIT 3` and for `LIMIT 10`, while T50's per-binding builds
+/// shrink with `max_rows`. (Pass 1 keeps a `count(*)` exact, so the moved
+/// example's Count-Min per host is a KLL per host here.)
 #[tokio::test]
 async fn key_selection_with_a_merge_keeps_the_union_error() {
-    let query = count_over_y("ERROR abs <= 0.01 DELTA 0.05");
-    let mut kept_per_limit = Vec::new();
+    let query = "q8: SELECT approx_percentile_cont(bytes, 0.99) AS p FROM auth WHERE host IN $Y
+        AND ts > $now - INTERVAL '10 minutes' REQUIRE ERROR rank <= 0.01 DELTA 0.05;";
+    let rank = AccuracyTarget::max_error(0.01)
+        .failure_probability(0.05)
+        .accuracy_metric(AccuracyMetric::Rank);
     for limit in ["LIMIT 3", "LIMIT 10"] {
         let lowered = with_holes(
             "triage",
             &format!("{}\n{query}", TRIAGE_Q1.replace("LIMIT 3", limit)),
         )
         .await;
-        let logical = sized(&lowered, absolute(0.01), &data(), &NoMeasuredGuarantees);
-        let kept: BTreeSet<String> = key_selections(&logical.memo)
+        let logical = sized(&lowered, rank.clone(), &data(), &NoMeasuredGuarantees);
+        let kept: BTreeSet<u32> = key_selections(&logical.memo)
             .iter()
             .filter(|selection| {
                 fine_state(&logical.memo, selection.fine).is_some_and(|fine| {
-                    fine.summary_type == FieldDataType::Sketch(SketchAlgorithm::CountMinSketch)
+                    fine.summary_type == FieldDataType::Sketch(SketchAlgorithm::KLL)
+                        && fine.partition_columns == BTreeSet::from(["host".to_string()])
                 })
             })
             .flat_map(|selection| kept_builds(&logical, selection.fine))
-            .map(|parameters| format!("{parameters:?}"))
+            .filter_map(|parameters| match parameters {
+                SketchParams::Kll { k } => Some(k),
+                _ => None,
+            })
             .collect();
-        assert!(!kept.is_empty(), "{limit}: no Count-Min per host kept");
-        kept_per_limit.push(kept);
+        assert_eq!(kept, BTreeSet::from([269, 547, 1404, 2863]), "{limit}");
     }
-    assert_eq!(kept_per_limit[0], kept_per_limit[1]);
 }
 
 /// T52 (moved from step 3). A relative target on a key's count is served
