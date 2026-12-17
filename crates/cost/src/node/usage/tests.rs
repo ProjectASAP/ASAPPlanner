@@ -4888,3 +4888,142 @@ fn a_scan_kept_at_ingestion_time_describes_the_rows_it_scans() {
     assert_eq!(kept_cpu_ops_per_second, arriving_cpu_ops_per_second);
     assert_eq!(kept_rows_read, 390_000);
 }
+
+/// What one producer outputs, for the key-selection test below: `rows`
+/// rows of `bytes_per_row` bytes each, read from `sources`, of `family`.
+fn produced_rows<'a>(
+    node: &'a PhysicalASAPDAGNode,
+    rows: u64,
+    bytes_per_row: u64,
+    sources: &[&'a str],
+    family: StateFamily<'a>,
+) -> ProducerOutput<'a> {
+    ProducerOutput {
+        payload: &node.payload,
+        output_schema: &node.output_schema,
+        output_facts: OutputFacts {
+            statistics: EdgeStatistics {
+                rows,
+                bytes: rows * bytes_per_row,
+            },
+            sources: sources.iter().copied().collect(),
+            family,
+            unchanged_columns: BTreeSet::new(),
+            tumbling_windows: 1.0,
+            chain_tumbling_window_width_ms: None,
+            raw_rows_span_ms: None,
+            raw_rows_per_ms: None,
+            folded_per_row: None,
+            raw_rows_short_of_range: None,
+            state_data_span_ms: None,
+            raw_rows_shifted_back_ms: 0,
+            states_last_merged: false,
+            state_input_rows: None,
+        },
+    }
+}
+
+/// T79 (holes step 4a). A key selection with a merge is costed per
+/// selected partition and pane: the HLL states of the last 60 panes of
+/// `auth` kept per `(host, dst)` are 300 × 50 × 60 = 900 000 rows; the
+/// semi-join with `$Y` (3 hosts bound, of the 300 `auth` declares) keeps
+/// 900 000 × 3 / 300 = 9000 of them, not all 900 000 (today it passes its
+/// left input's rows on), and the merge by `dst` above it merges those
+/// 9000 states into 50.
+#[test]
+fn a_key_selection_merge_is_costed_per_selected_partition_and_pane() {
+    use asap_types::ir::scalar::expr_ir::CompareOpKind;
+    use asap_types::ir::schema::DataType;
+    use asap_types::ir::{HoleId, Predicate, ScalarExpr};
+    let settings = CostInputs::default();
+    let data: DataWorkload = serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 1000.0}},
+        "sources": {"auth": {"distinct_values_per_label": {"host": 300, "dst": 50},
+                             "rows_held": 100_000_000}},
+    }))
+    .unwrap();
+    let hll = FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::HLL);
+    let hll_params = SketchParams::Hll { precision: 12 };
+    let states = PhysicalASAPDAGNode {
+        output_schema: Schema::new(vec![
+            Field::plain("window_end", DataType::Timestamp, false),
+            Field::plain("host", DataType::Utf8, false),
+            Field::plain("dst", DataType::Utf8, false),
+            Field::new("state", hll.clone(), false),
+        ]),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+            range: Slot::Value(Duration::from_secs(600)),
+            kind: TimeRangeKind::Range,
+            child: 0,
+        }))
+    };
+    let binding = PhysicalASAPDAGNode {
+        output_schema: Schema::new(vec![Field::plain("host", DataType::Utf8, false)]),
+        ..node(Payload::NonASAP(NonASAPOp::HoleRelation {
+            id: HoleId::new("triage.Y"),
+            schema: Schema::new(vec![Field::plain("host", DataType::Utf8, false)]),
+        }))
+    };
+    let semi = PhysicalASAPDAGNode {
+        output_schema: states.output_schema.clone(),
+        ..node(Payload::NonASAP(NonASAPOp::Join {
+            kind: asap_types::ir::operator::arguments::JoinKind::Semi,
+            pred: Predicate(ScalarExpr::Compare {
+                left: Box::new(ScalarExpr::Column(1)),
+                op: CompareOpKind::Eq,
+                right: Box::new(ScalarExpr::Column(4)),
+                semantics: asap_types::ir::ExprSemantics::Sql,
+            }),
+            left: 0,
+            right: 1,
+        }))
+    };
+    let semi_usage = node_resource_usage_and_cost(
+        &semi,
+        &[
+            produced_rows(
+                &states,
+                900_000,
+                4_096,
+                &["auth"],
+                StateFamily::Sketch(&hll_params),
+            ),
+            produced_rows(&binding, 3, 16, &[], StateFamily::None),
+        ],
+        (1, 1.0),
+        None,
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(semi_usage.output_facts.statistics.rows, 9_000);
+    let merge = PhysicalASAPDAGNode {
+        output_schema: Schema::new(vec![
+            Field::plain("dst", DataType::Utf8, false),
+            Field::new("state", hll, false),
+        ]),
+        ..node(Payload::ASAP(ASAPOp::SummaryMerge {
+            children: vec![0],
+            group_by: Some(vec![2]),
+        }))
+    };
+    let merge_usage = node_resource_usage_and_cost(
+        &merge,
+        &[produced(&semi, &semi_usage)],
+        (1, 1.0),
+        None,
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    assert!(
+        merge_usage
+            .cost
+            .detail
+            .starts_with("merge 9000 states into 50;"),
+        "{}",
+        merge_usage.cost.detail
+    );
+}
