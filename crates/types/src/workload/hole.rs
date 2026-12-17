@@ -33,7 +33,10 @@ pub enum HoleDomain {
     /// reads a set), at most `max_rows` rows per binding. `host IN $Y`,
     /// `(host, port) IN $Y`, `bytes > $T` (one row). Example: q1's top 3
     /// `(host, user)` pairs binding `host` give at most 3 distinct hosts,
-    /// each once.
+    /// each once. `expected_rows` is what a binding is expected to hold,
+    /// which the cost model reads: one for a hole the asker binds, the
+    /// binder's `KEYS ~n` in SIL; unset (`None`, the cost model reads
+    /// `max_rows`) without `KEYS` or when `KEYS ~n` is above `max_rows`.
     Relation {
         schema: Schema,
         max_rows: u64,

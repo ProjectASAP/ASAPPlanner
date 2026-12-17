@@ -90,6 +90,7 @@ pub async fn lower_intents_with_holes(
         },
         roots: BTreeMap::new(),
         written_ids: BTreeMap::new(),
+        declared_result_rows: BTreeMap::new(),
     };
     for intent in intents {
         // The written queries, in round order, each with its alternatives.
@@ -118,6 +119,11 @@ pub async fn lower_intents_with_holes(
                     .written_ids
                     .insert(query.query_id.clone(), written_id.clone());
                 lowering.roots.insert(query.query_id.clone(), root.clone());
+                if let Some(rows) = query.declared_result_rows {
+                    lowering
+                        .declared_result_rows
+                        .insert(query.query_id.clone(), rows);
+                }
                 roots.push((root, round_query));
             }
             match lowering.query_with_holes(&intent.name, &written_id, &alternatives, &roots) {
@@ -155,6 +161,9 @@ struct Lowering {
     roots: BTreeMap<String, Rc<OperatorNode>>,
     /// Each lowered query's written query id (`q3` for `q3#0`).
     written_ids: BTreeMap<String, String>,
+    /// The result rows each lowered query declares (`KEYS ~n`), when it
+    /// does.
+    declared_result_rows: BTreeMap<String, u64>,
 }
 
 impl Lowering {
@@ -253,19 +262,27 @@ impl Lowering {
                     [dependency.output_position]
                     .name
                     .clone();
+                // Its binder's `KEYS ~n`, when no more than the bound.
+                let expected_rows = self
+                    .declared_result_rows
+                    .get(&dependency.upstream_query_id)
+                    .copied()
+                    .filter(|&rows| rows <= slot.planned_value_count);
                 Some((
                     column,
                     HoleSource::Upstream {
                         query_index,
                         output_positions: vec![dependency.output_position],
                     },
+                    expected_rows,
                 ))
             }
             None => None,
         };
-        let (column, bound_by) = match binder {
-            Some((column, source)) => (Some(column), source),
-            None => (None, HoleSource::Asker),
+        let (column, bound_by, expected_rows) = match binder {
+            Some((column, source, expected_rows)) => (Some(column), source, expected_rows),
+            // The asker binds one value at each ask.
+            None => (None, HoleSource::Asker, Some(1)),
         };
         Ok(RowHole {
             id: HoleId::new(format!("{intent}.{}", slot.variable)),
@@ -274,6 +291,7 @@ impl Lowering {
             column,
             bound_by,
             max_rows: slot.planned_value_count,
+            expected_rows,
         })
     }
 }
@@ -289,6 +307,10 @@ struct RowHole {
     column: Option<String>,
     bound_by: HoleSource,
     max_rows: u64,
+    /// The rows a binding is expected to hold: one for a hole the asker
+    /// binds, its binder's `KEYS ~n` when no more than `max_rows`, else
+    /// unknown.
+    expected_rows: Option<u64>,
 }
 
 impl RowHole {
@@ -312,16 +334,12 @@ impl RowHole {
     /// The hole's declaration: a relation of the binder's column, at most
     /// the bind slot's size; one row for a hole the asker binds.
     fn declaration(&self) -> Hole {
-        let expected_rows = match self.bound_by {
-            HoleSource::Asker => Some(1),
-            HoleSource::Upstream { .. } => None,
-        };
         Hole {
             id: self.id.clone(),
             domain: HoleDomain::Relation {
                 schema: self.schema(),
                 max_rows: self.max_rows,
-                expected_rows,
+                expected_rows: self.expected_rows,
             },
             bound_by: self.bound_by.clone(),
         }
