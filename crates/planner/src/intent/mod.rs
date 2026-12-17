@@ -435,7 +435,7 @@ pub async fn lower_intents(
                 }
                 // An `IN $Y` or a `= $Y` of a top-1 reads them as an
                 // `IN`-list; another comparison reads no value set.
-                if binder.binds_heaviest_values
+                if binder.is_some_and(|binder| binder.binds_heaviest_values)
                     && !heaviest_value_placeholders.contains(&placeholder_values[0])
                 {
                     heaviest_value_placeholders.push(placeholder_values[0].clone());

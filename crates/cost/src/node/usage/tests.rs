@@ -3495,7 +3495,7 @@ fn a_filter_charges_each_row_and_each_value_it_compares() {
     let rows = PhysicalASAPDAGNode {
         output_schema: auth_schema(),
         ..node(Payload::NonASAP(NonASAPOp::TimeRange {
-            range: Duration::from_secs(10),
+            range: Slot::Value(Duration::from_secs(10)),
             kind: TimeRangeKind::Range,
             child: 0,
         }))
@@ -5365,7 +5365,7 @@ fn a_filter_keeps_its_in_list_share_of_rows() {
     let settings = CostInputs::default();
     let data = auth_data(true);
     let rows = node(Payload::NonASAP(NonASAPOp::TimeRange {
-        range: Duration::from_secs(10),
+        range: Slot::Value(Duration::from_secs(10)),
         kind: TimeRangeKind::Range,
         child: 0,
     }));
@@ -5409,7 +5409,7 @@ fn an_or_of_equalities_keeps_the_share_of_its_in_list() {
     let rows = PhysicalASAPDAGNode {
         output_schema: auth_schema(),
         ..node(Payload::NonASAP(NonASAPOp::TimeRange {
-            range: Duration::from_secs(10),
+            range: Slot::Value(Duration::from_secs(10)),
             kind: TimeRangeKind::Range,
             child: 0,
         }))
@@ -5484,7 +5484,7 @@ fn an_equality_keeps_one_value() {
     let rows = PhysicalASAPDAGNode {
         output_schema: auth_schema(),
         ..node(Payload::NonASAP(NonASAPOp::TimeRange {
-            range: Duration::from_secs(10),
+            range: Slot::Value(Duration::from_secs(10)),
             kind: TimeRangeKind::Range,
             child: 0,
         }))
@@ -5634,8 +5634,8 @@ fn count_by_over_selected_hosts(key: usize) -> u64 {
         node_resource_usage_and_cost(&scan, &[], (1, 1.0), Some(600_000), None, &data, &settings)
             .unwrap();
     let aggregate = node(Payload::NonASAP(NonASAPOp::Aggregate {
-        reduction: Reduction::by(vec![key]),
-        measures: vec![asap_types::ir::operator::AggIntent::Count],
+        reduction: Slot::Value(Reduction::by(vec![key])),
+        measures: vec![Slot::Value(asap_types::ir::operator::AggIntent::Count)],
         output_names: vec!["c".into()],
         filters: vec![],
         having: None,
@@ -5921,7 +5921,7 @@ fn more_values_than_the_column_takes_keep_every_row() {
     let rows = PhysicalASAPDAGNode {
         output_schema: auth_schema(),
         ..node(Payload::NonASAP(NonASAPOp::TimeRange {
-            range: Duration::from_secs(10),
+            range: Slot::Value(Duration::from_secs(10)),
             kind: TimeRangeKind::Range,
             child: 0,
         }))
@@ -5944,7 +5944,7 @@ fn an_undeclared_column_keeps_every_row() {
     let rows = PhysicalASAPDAGNode {
         output_schema: auth_schema(),
         ..node(Payload::NonASAP(NonASAPOp::TimeRange {
-            range: Duration::from_secs(10),
+            range: Slot::Value(Duration::from_secs(10)),
             kind: TimeRangeKind::Range,
             child: 0,
         }))
@@ -6011,7 +6011,7 @@ fn not_in_ranges_and_computed_columns_keep_every_row() {
     let rows = PhysicalASAPDAGNode {
         output_schema: auth_schema(),
         ..node(Payload::NonASAP(NonASAPOp::TimeRange {
-            range: Duration::from_secs(10),
+            range: Slot::Value(Duration::from_secs(10)),
             kind: TimeRangeKind::Range,
             child: 0,
         }))
@@ -6054,7 +6054,7 @@ fn the_share_never_rounds_rows_to_zero() {
     let rows = PhysicalASAPDAGNode {
         output_schema: auth_schema(),
         ..node(Payload::NonASAP(NonASAPOp::TimeRange {
-            range: Duration::from_secs(10),
+            range: Slot::Value(Duration::from_secs(10)),
             kind: TimeRangeKind::Range,
             child: 0,
         }))
@@ -6078,7 +6078,7 @@ fn an_in_list_share_names_the_uniform_rows_per_value_assumption() {
     let rows = PhysicalASAPDAGNode {
         output_schema: auth_schema(),
         ..node(Payload::NonASAP(NonASAPOp::TimeRange {
-            range: Duration::from_secs(10),
+            range: Slot::Value(Duration::from_secs(10)),
             kind: TimeRangeKind::Range,
             child: 0,
         }))
