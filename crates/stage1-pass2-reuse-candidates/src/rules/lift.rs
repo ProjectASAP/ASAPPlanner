@@ -311,16 +311,23 @@ pub(crate) fn add_key_selections_over_panes(
             let [panes] = children.as_slice() else {
                 continue;
             };
-            let Operator::NonASAP(NonASAPOp::TimeRange { child, .. }) =
-                &memo.groups()[panes.0 as usize].expression
-            else {
-                continue;
+            // One level's windows (a `TimeRange` over a chain) or a
+            // multi-level cover's (a `TimeRangeCover` over chains): both
+            // have a chain's rows.
+            let is_chain = |group: &MemoGroupId| {
+                matches!(
+                    memo.groups()[group.0 as usize].expression,
+                    Operator::ASAP(ASAPOp::SummaryTumblingWindowChain { .. })
+                )
             };
-            if matches!(
-                memo.groups()[child.0 as usize].expression,
-                Operator::ASAP(ASAPOp::SummaryTumblingWindowChain { .. })
-            ) && !over_panes.contains(&(index, *panes))
-            {
+            let reads_panes = match &memo.groups()[panes.0 as usize].expression {
+                Operator::NonASAP(NonASAPOp::TimeRange { child, .. }) => is_chain(child),
+                Operator::NonASAP(NonASAPOp::TimeRangeCover { levels, .. }) => {
+                    levels.iter().all(is_chain)
+                }
+                _ => false,
+            };
+            if reads_panes && !over_panes.contains(&(index, *panes)) {
                 over_panes.push((index, *panes));
             }
         }
