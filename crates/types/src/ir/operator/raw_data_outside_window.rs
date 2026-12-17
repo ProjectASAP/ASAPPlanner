@@ -1,9 +1,9 @@
 //! How an operator's rows depend on raw data read outside a window
-//! ([`RawDataOutsideWindow`]), and the rule for what a runtime can keep
-//! across evaluations, which Stage 2 offers `AcrossEvaluations` by.
-//! Installation refuses the same views: a view whose refresh reaches a
-//! `Scan` other than through a raw-data window
-//! (`InstallableDagError::ViewReadsUnwindowedSource`).
+//! ([`RawDataOutsideWindow`]), and the rule Stage 2 offers
+//! `AcrossEvaluations` by: what a runtime can keep across evaluations.
+//! Installation refuses the views the rule rejects through its own walk:
+//! a view whose refresh reaches a `Scan` other than through a raw-data
+//! window (`InstallableDagError::ViewReadsUnwindowedSource`).
 
 use super::node::Operator;
 use super::non_asap::NonASAPOp;

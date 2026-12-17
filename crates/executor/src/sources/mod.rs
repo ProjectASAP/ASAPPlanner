@@ -45,8 +45,8 @@ pub(crate) enum ReadWindow {
     /// The rows of one window: for a chain, the windows the `TimeRange`s
     /// above it select; for any other view, the data its state summarizes.
     Window(TimeWindow),
-    /// Every row up to the time read at: a state over every row, as a
-    /// `SummaryAgg` straight over a `Scan`.
+    /// Every row up to the time read at: a view with no window below it,
+    /// which reads no raw data.
     EveryRow,
 }
 
@@ -205,7 +205,7 @@ impl Scan {
     ) -> Result<OutputStream<'a, Batch>, Error> {
         // A query run reads the window back from its evaluation time; an
         // ingestion run reads the window ending at its end, whatever the
-        // offset. A state over every row is read up to that time.
+        // offset. A view with no window is read up to `at_ms`.
         let ends_before_evaluation_ms = match read_window {
             ReadWindow::Window(window) => window.ends_before_evaluation_ms,
             ReadWindow::EveryRow => 0,

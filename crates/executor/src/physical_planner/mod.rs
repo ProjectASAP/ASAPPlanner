@@ -209,8 +209,8 @@ fn compile_internal(
         if let Some(view) = views_by_node.get(&id) {
             // A chain's rows are read through the `TimeRange`s above it,
             // which select its windows; any other view's state is read for
-            // the window of data it summarizes, or whole when it summarizes
-            // every row.
+            // the window of data it summarizes, or whole when no window is
+            // below it.
             let read_window = match node.payload.chain_tumbling_window_width_ms() {
                 Some(_) => window_read_above(id, &graph).map(ReadWindow::Window),
                 None => window_below(id, &graph),

@@ -631,7 +631,7 @@ fn a_time_independent_group_without_a_grid_is_materialized_across_evaluations() 
 /// at ingestion time only as kept raw data: no ingestion-time candidate
 /// reads its rows.
 #[test]
-fn a_shift_of_raw_rows_is_not_materialized_across_evaluations() {
+fn a_shift_of_raw_rows_is_not_kept_across_evaluations() {
     let mut memo = memo();
     let scan = scan_group(&mut memo, "x", &[], vec![]);
     let shifted = group(&mut memo, shift(30_000, None, scan));
@@ -668,7 +668,7 @@ fn a_shift_of_raw_rows_is_not_materialized_across_evaluations() {
 /// materialized across evaluations: no runtime refreshes a result over
 /// every row. The scan still is.
 #[test]
-fn a_result_computed_from_every_raw_row_is_not_materialized_across_evaluations() {
+fn a_result_computed_from_raw_rows_outside_a_window_is_not_kept_across_evaluations() {
     let mut memo = memo();
     let scan = scan_group(&mut memo, "x", &[], vec![]);
     let count = group(
@@ -717,7 +717,7 @@ fn a_result_computed_from_every_raw_row_is_not_materialized_across_evaluations()
 /// raw rows is kept as the scan's raw data, not as a view. A `Max` state
 /// over the last minute is.
 #[test]
-fn no_state_over_raw_rows_read_through_no_window_is_kept() {
+fn no_state_over_raw_rows_outside_a_window_is_kept_across_evaluations() {
     let mut memo = memo();
     let scan = scan_group(&mut memo, "x", &[], vec![]);
     let whole_stream_max = group(&mut memo, state(FieldDataType::exact(ExactKind::Max), scan));

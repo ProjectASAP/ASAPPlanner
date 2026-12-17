@@ -231,8 +231,8 @@ pub(super) fn time_range_window(id: NodeId, graph: &CompileGraph<'_>) -> Option<
 /// A `TimeShift` materialized at ingestion time and refreshed as a compile
 /// root reads its input at its evaluation time, which this walk reads
 /// unbounded (every consumer outside a window is): its refresh over a
-/// chain slot is refused ("read unbounded"), and over a raw `Scan` it
-/// compiles and reads every row.
+/// chain slot is refused ("read unbounded"). Installation refuses such a
+/// shift over a raw `Scan` (`ViewReadsUnwindowedSource`).
 ///
 /// Example: a `Scan` read by a query-time chain of 1-minute windows, which
 /// `TimeRange(5m)` and `TimeShift(1m) -> TimeRange(5m)` read, is read for
@@ -249,9 +249,10 @@ pub(super) fn window_read_above(id: NodeId, graph: &CompileGraph<'_>) -> Option<
 
 /// The window back from the evaluation time of the data `id`'s state
 /// summarizes: the smallest window holding every window below it
-/// ([`windows_computed_from`]), or every row when none is below it (a
-/// state over every row, as a `SummaryAgg` straight over a `Scan`). `None`
-/// when one is read through an `@` anchor or a negative offset.
+/// ([`windows_computed_from`]), or every row when no window is below it
+/// (a view of no raw data, e.g. over constants; installation refuses a view
+/// reading a `Scan` through no window). `None` when one is read through an
+/// `@` anchor or a negative offset.
 pub(super) fn window_below(id: NodeId, graph: &CompileGraph<'_>) -> Option<ReadWindow> {
     Some(
         windows_computed_from(graph, id)?

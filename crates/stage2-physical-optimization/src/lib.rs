@@ -52,7 +52,8 @@ use candidate::{offered_physical_properties, OfferedPhysicalProperties};
 /// `RawDataOutsideWindow::can_keep_across_evaluations`), and, under
 /// `search_space_pruning`'s `one_evaluation_by_readers` (rule 5),
 /// `OneEvaluation` on a candidate at most one reader reads in an
-/// evaluation. Costs nothing, and cannot fail; alignment with each
+/// evaluation. Costs nothing, and cannot fail on Pass 2's output, whose
+/// memo has no cycle; alignment with each
 /// execution context is Stage 3's check
 /// (`PhysicalASAPMemoCandidates::delivers_on`).
 pub fn generate_physical_asap_memo_candidates(

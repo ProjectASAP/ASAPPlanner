@@ -97,11 +97,10 @@ fn chain_plan(
     use asap_types::ir::operator::Reduction;
     use asap_types::ir::scalar::ColumnRef;
     use asap_types::ir::schema::FieldDataType;
-    use asap_types::ir::{ASAPOp, NonASAPOp, Operator, OperatorNode, QueryRoot, TimeRangeKind};
+    use asap_types::ir::{ASAPOp, NonASAPOp, Operator, QueryRoot, TimeRangeKind};
     use asap_types::plan::physical_asap_dag::ViewCoverage;
     use asap_types::stages::{Lifetime, StorageMedium};
     use asap_types::summary_type::{ExactKind, ExactParams, SummaryUpdate};
-    let node = |operator| OperatorNode::new_shared(operator).unwrap();
     let scan = latency_scan();
     let chain = node(Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
         child: scan,
@@ -350,8 +349,7 @@ fn unrestricted_summaries_default_to_the_executors_families() {
 fn a_root_time_shift_is_read_whole_by_the_installer_not_by_the_cost() {
     use asap_types::ir::operator::Source;
     use asap_types::ir::schema::{DataType, Field, Schema};
-    use asap_types::ir::{NonASAPOp, Operator, OperatorNode, QueryRoot};
-    let node = |operator| OperatorNode::new_shared(operator).unwrap();
+    use asap_types::ir::{NonASAPOp, Operator, QueryRoot};
     let scan = node(Operator::NonASAP(NonASAPOp::Scan {
         source: Source::TimeSeries {
             metric: "latency".into(),
@@ -450,11 +448,10 @@ fn shifted_instant_selector() -> crate::PlanningWorkload {
     .unwrap()
 }
 
-/// Cost model 3 choosing by the lowest mean latency once favoured keeping
-/// the shifted raw rows of `a offset 30s` as a view (no scan at query
-/// time), which no runtime can refresh, so planning ended without a plan
-/// ("materialized view 1 reads a source outside a raw-data window"). The
-/// plan now keeps the raw data of `a` instead and installs.
+/// Cost model 3 choosing by the lowest mean latency keeps the raw data of
+/// `a` and shifts it at query time, not the shifted raw rows of
+/// `a offset 30s` as a view, which no runtime can refresh: the plan
+/// installs.
 #[tokio::test]
 async fn a_shifted_instant_selector_installs_under_the_lowest_mean_latency() {
     let workload = shifted_instant_selector();
@@ -477,8 +474,7 @@ async fn a_shifted_instant_selector_installs_under_the_lowest_mean_latency() {
 
 /// A deployment that keeps no raw data cannot answer `a offset 30s`, as it
 /// cannot answer `a`: planning says so up front, naming the capability,
-/// instead of selecting a view of the shifted raw rows that installation
-/// then refuses.
+/// before installation.
 #[tokio::test]
 async fn a_shifted_instant_selector_without_raw_data_is_refused_by_the_capability() {
     let workload = shifted_instant_selector();
@@ -551,20 +547,19 @@ fn sum_by_job(input: Rc<asap_types::ir::OperatorNode>) -> Rc<asap_types::ir::Ope
     use asap_types::ir::operator::Reduction;
     use asap_types::ir::scalar::ColumnRef;
     use asap_types::ir::schema::FieldDataType;
-    use asap_types::ir::{ASAPOp, Operator, OperatorNode};
+    use asap_types::ir::{ASAPOp, Operator};
     use asap_types::summary_type::{ExactKind, ExactParams, SummaryUpdate};
-    OperatorNode::new_shared(Operator::ASAP(ASAPOp::SummaryAgg {
+    node(Operator::ASAP(ASAPOp::SummaryAgg {
         child: input,
         summary_type: FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum),
         input: SummaryUpdate::column(ColumnRef::SampleValue),
         reduction: Reduction::by(vec![0]),
         filter: None,
     }))
-    .unwrap()
 }
 
 /// `operator` as a node.
-fn shared(
+fn node(
     operator: asap_types::ir::Operator<Rc<asap_types::ir::OperatorNode>>,
 ) -> Rc<asap_types::ir::OperatorNode> {
     asap_types::ir::OperatorNode::new_shared(operator).unwrap()
@@ -572,7 +567,7 @@ fn shared(
 
 /// The finalized sums of `state`.
 fn finalized(state: Rc<asap_types::ir::OperatorNode>) -> Rc<asap_types::ir::OperatorNode> {
-    shared(asap_types::ir::Operator::ASAP(
+    node(asap_types::ir::Operator::ASAP(
         asap_types::ir::ASAPOp::FinalizeExactAccumulator {
             child: state,
             counter_readout: None,
@@ -582,7 +577,7 @@ fn finalized(state: Rc<asap_types::ir::OperatorNode>) -> Rc<asap_types::ir::Oper
 
 /// `latency offset 30s`'s shift of the raw rows.
 fn shifted_latency() -> Rc<asap_types::ir::OperatorNode> {
-    shared(asap_types::ir::Operator::NonASAP(
+    node(asap_types::ir::Operator::NonASAP(
         asap_types::ir::NonASAPOp::TimeShift {
             shift: asap_types::ir::operator::arguments::TimeShift {
                 offset_ms: 30_000,
@@ -600,19 +595,19 @@ fn shifted_latency() -> Rc<asap_types::ir::OperatorNode> {
 /// of `count(*)` over every row, and the last minute of raw rows
 /// (`latency[1m]`, the raw data a runtime keeps for the `Scan` instead).
 #[test]
-fn views_of_raw_rows_read_through_no_window_are_refused() {
+fn views_of_raw_rows_outside_a_window_are_refused() {
     use asap_types::ir::operator::{AggIntent, Reduction};
     use asap_types::ir::scalar::{ProjectItem, ScalarExpr};
     use asap_types::ir::{NonASAPOp, Operator, Slot, TimeRangeKind};
     let shift = shifted_latency();
-    let shift_read = shared(Operator::NonASAP(NonASAPOp::TimeRange {
+    let shift_read = node(Operator::NonASAP(NonASAPOp::TimeRange {
         range: Slot::Value(std::time::Duration::from_millis(100)),
         kind: TimeRangeKind::Range,
         child: shift.clone(),
     }));
     let whole_stream_sum = sum_by_job(latency_scan());
     let shifted_sum = sum_by_job(shifted_latency());
-    let count = shared(Operator::NonASAP(NonASAPOp::Aggregate {
+    let count = node(Operator::NonASAP(NonASAPOp::Aggregate {
         reduction: Slot::Value(Reduction::Reduce(Default::default())),
         measures: vec![Slot::Value(AggIntent::Count)],
         output_names: vec![String::new()],
@@ -620,19 +615,19 @@ fn views_of_raw_rows_read_through_no_window_are_refused() {
         having: None,
         child: latency_scan(),
     }));
-    let projected_count = shared(Operator::NonASAP(NonASAPOp::Project {
+    let projected_count = node(Operator::NonASAP(NonASAPOp::Project {
         cols: vec![ProjectItem {
             alias: Some("count".into()),
             expr: ScalarExpr::Column(0),
         }],
         child: count.clone(),
     }));
-    let last_minute = shared(Operator::NonASAP(NonASAPOp::TimeRange {
+    let last_minute = node(Operator::NonASAP(NonASAPOp::TimeRange {
         range: Slot::Value(std::time::Duration::from_secs(60)),
         kind: TimeRangeKind::Range,
         child: latency_scan(),
     }));
-    let max_of_last_minute = shared(Operator::NonASAP(NonASAPOp::Aggregate {
+    let max_of_last_minute = node(Operator::NonASAP(NonASAPOp::Aggregate {
         reduction: Slot::Value(Reduction::Reduce(Default::default())),
         measures: vec![Slot::Value(AggIntent::Max { col: None })],
         output_names: vec![String::new()],

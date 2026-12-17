@@ -588,13 +588,11 @@ async fn exact_aggregates_of_an_int64_column_are_built_at_ingestion_time() {
 }
 
 /// `approx_distinct(service)` over the whole table every minute: the
-/// distinct count reads every row ever ingested, through no window, so no
-/// result computed from those rows is kept across evaluations. Planning
-/// once kept the count's projection as a view over an ingestion-time count
-/// of each batch, which installation refused ("materialized view 2 reads a
-/// source outside a raw-data window"). Now the count is answered at query
-/// time from the raw rows held, with no view; a deployment that keeps no
-/// raw data gets no plan, and planning says why up front.
+/// distinct count reads every row ever ingested, outside a window, so no
+/// result computed from the rows is kept across evaluations: the count is
+/// answered at query time from the raw rows held, with no view. A
+/// deployment that keeps no raw data gets no plan, and planning says why
+/// up front.
 #[tokio::test]
 async fn a_distinct_count_over_the_whole_table_is_answered_from_the_raw_rows_held() {
     let query = "SELECT approx_distinct(service) FROM http";
