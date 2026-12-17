@@ -13,26 +13,31 @@ use asap_types::stages::{ColumnLineage, Memo, MemoGroupId};
 use asap_types::summary_type::{ExactKind, SummaryInputExpr};
 use asap_types::workload::HoleDomain;
 
-/// The most rows `group` returns per evaluation when a hole relation
-/// bounds them: it reads a hole whose domain is a relation, and its rows
-/// are bounded (`Memo::max_values_per_evaluation`). Example: the rows of a
-/// per-binding readout over `$Y`, at most 3. `None` for any other input:
-/// an absolute-error sum over unbounded rows has no contract.
+/// The most rows `group` returns per evaluation when the bound comes from
+/// a hole relation: a hole relation's `max_rows`, carried up through a
+/// per-binding readout (one row per binding row) and the operators that
+/// return at most their input's rows (`Filter`, `Project`, `Dedup`, an
+/// `Aggregate`). Example: the rows of a per-binding readout over `$Y`, at
+/// most 3. `None` for any other input, such as the rows of `auth ⋉ Y`
+/// (bounded by `auth`, not by `$Y`): an absolute-error sum over them has no
+/// contract.
 fn rows_bounded_by_a_hole_relation(memo: &Memo, group: MemoGroupId) -> Option<f64> {
-    let reads_a_relation = memo.groups()[group.0 as usize]
-        .group_properties
-        .reads_holes
-        .iter()
-        .any(|hole| {
-            matches!(
-                memo.hole(hole).map(|hole| &hole.domain),
-                Some(HoleDomain::Relation { .. })
-            )
-        });
-    reads_a_relation
-        .then(|| memo.max_values_per_evaluation(group))
-        .flatten()
-        .map(|rows| rows as f64)
+    match &memo.groups()[group.0 as usize].expression {
+        Operator::NonASAP(NonASAPOp::HoleRelation { id, .. }) => match &memo.hole(id)?.domain {
+            HoleDomain::Relation { max_rows, .. } => Some(*max_rows as f64),
+            HoleDomain::Choice { .. } => None,
+        },
+        Operator::ASAP(ASAPOp::SummaryJoin { outer, .. }) => {
+            rows_bounded_by_a_hole_relation(memo, *outer)
+        }
+        Operator::NonASAP(
+            NonASAPOp::Filter { child, .. }
+            | NonASAPOp::Project { child, .. }
+            | NonASAPOp::Dedup { child, .. }
+            | NonASAPOp::Aggregate { child, .. },
+        ) => rows_bounded_by_a_hole_relation(memo, *child),
+        _ => None,
+    }
 }
 
 /// $g_c$'s linear bound for errors in `metric`, each input's and the

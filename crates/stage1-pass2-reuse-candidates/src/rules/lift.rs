@@ -34,6 +34,7 @@ use asap_types::summary_type::{
     absorbed_holes, HoleRead, HoleShape, SketchAlgorithm, StateAtCut, StatisticKind,
     SummaryInputExpr, SummaryUpdate,
 };
+use asap_types::workload::HoleDomain;
 
 /// A column of a join's left input and a column of its hole relation.
 type ColumnPair = (ColumnId, ColumnId);
@@ -613,27 +614,99 @@ pub(crate) fn add_per_binding_readout_candidates(memo: &mut Memo) -> Result<(), 
         else {
             continue;
         };
-        // An equal column of a threshold join selects the state kept for
-        // its value: partition `p` of the states is their column `p`.
-        let partition_keys: Vec<ColumnPair> = if join.threshold.is_some() {
-            join.pairs
-                .iter()
-                .zip(0..)
-                .map(|(&(_, right), position)| (right, position))
-                .collect()
-        } else {
-            Vec::new()
+        // The binding rows the readout reads, one count per row:
+        // - an item per distinct row of `$Y` (`Dedup`): a relation hole
+        //   holds distinct rows, but the readout is correct whatever the
+        //   binder sends, as the semi-join counts a row once however many
+        //   rows of `$Y` match it;
+        // - a single threshold only from a one-row `$T` (the count above
+        //   one threshold; over several, a row counts once for the lowest);
+        // - per value of the equal columns, the lowest threshold
+        //   (`min(thresh)` by host): a row counts once if it is above any.
+        let relation_width = memo.groups()[join.relation.0 as usize]
+            .group_properties
+            .schema
+            .fields
+            .len();
+        let (outer_operator, outer_of_relation, partition_keys, parameter) = match join.threshold {
+            None => (
+                Operator::NonASAP(NonASAPOp::Dedup {
+                    cols: (0..relation_width).collect(),
+                    child: join.relation,
+                }),
+                (0..relation_width).collect::<Vec<ColumnId>>(),
+                Vec::new(),
+                parameter,
+            ),
+            Some(_) if join.pairs.is_empty() => {
+                let one_row = matches!(
+                    memo.hole(&join.hole).map(|hole| &hole.domain),
+                    Some(HoleDomain::Relation { max_rows: 1, .. })
+                );
+                if !one_row {
+                    continue;
+                }
+                (
+                    Operator::NonASAP(NonASAPOp::Dedup {
+                        cols: (0..relation_width).collect(),
+                        child: join.relation,
+                    }),
+                    (0..relation_width).collect(),
+                    Vec::new(),
+                    parameter,
+                )
+            }
+            Some(_) => {
+                // Outer row: the equal columns in pair order, then the
+                // lowest threshold; partition `p` of the states is their
+                // column `p`.
+                let keys: Vec<ColumnId> = join.pairs.iter().map(|&(_, right)| right).collect();
+                let mut outer_of_relation = vec![usize::MAX; relation_width];
+                for (position, &right) in keys.iter().enumerate() {
+                    outer_of_relation[right] = position;
+                }
+                let partition_keys = join
+                    .pairs
+                    .iter()
+                    .enumerate()
+                    .map(|(position, &(left, _))| {
+                        let partition = partitions.iter().position(|&p| p == left).unwrap_or(left);
+                        (position, partition)
+                    })
+                    .collect();
+                (
+                    Operator::NonASAP(NonASAPOp::Aggregate {
+                        child: join.relation,
+                        reduction: Slot::Value(Reduction::by(keys.clone())),
+                        measures: vec![Slot::Value(AggIntent::Min {
+                            col: Some(parameter),
+                        })],
+                        output_names: vec![column_names(memo, join.relation)[parameter].clone()],
+                        filters: Vec::new(),
+                        having: None,
+                    }),
+                    outer_of_relation,
+                    partition_keys,
+                    keys.len(),
+                )
+            }
         };
+        let outer =
+            add_group_computing_itself(memo, outer_operator, OriginOfCandidateForMemoGroup::Lift)?;
+        let outer_keys: Vec<ColumnId> = outer_keys
+            .iter()
+            .map(|&right| outer_of_relation[right])
+            .collect();
         // A readout reads no θ of its own: the one candidate has none (as
         // a `SummaryEstimate`'s), whatever θ its states are built with.
         let readout_expression = Operator::ASAP(ASAPOp::SummaryJoin {
             inner: states,
-            outer: join.relation,
+            outer,
             partition_keys,
             query,
             parameter,
         });
-        let readout = memo.find_or_add_group(readout_expression.clone())?;
+        let mut readout = memo.find_or_add_group(readout_expression.clone())?;
         if memo.groups()[readout.0 as usize].candidates.is_empty() {
             add_candidate_if_output_matches(
                 memo,
@@ -643,11 +716,28 @@ pub(crate) fn add_per_binding_readout_candidates(memo: &mut Memo) -> Result<(), 
                 OriginOfCandidateForMemoGroup::Lift,
             )?;
         }
-        let estimate = memo.groups()[join.relation.0 as usize]
+        let estimate = memo.groups()[outer.0 as usize]
             .group_properties
             .schema
             .fields
             .len();
+        // A group the exact aggregate returns has a row; a bound key with
+        // no row has none, where the readout counts 0.
+        if !outer_keys.is_empty() {
+            readout = add_group_computing_itself(
+                memo,
+                Operator::NonASAP(NonASAPOp::Filter {
+                    pred: Predicate(ScalarExpr::Compare {
+                        left: Box::new(ScalarExpr::Column(estimate)),
+                        op: CompareOpKind::Gt,
+                        right: Box::new(ScalarExpr::Literal(ScalarValue::Int64(0))),
+                        semantics: asap_types::ir::ExprSemantics::Sql,
+                    }),
+                    child: readout,
+                }),
+                OriginOfCandidateForMemoGroup::Lift,
+            )?;
+        }
         let sum = Operator::NonASAP(NonASAPOp::Aggregate {
             child: readout,
             reduction: Slot::Value(Reduction::by(outer_keys)),

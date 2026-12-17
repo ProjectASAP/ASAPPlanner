@@ -18,7 +18,10 @@ use asap_types::ir::schema::{DataType, Field, FieldDataType, Schema};
 use asap_types::ir::{
     ASAPOp, NonASAPOp, Operator, OperatorNode, QueryRoot, ScalarExpr, Slot, TimeRangeKind,
 };
-use asap_types::stages::{CandidateForMemoGroupId, LogicalASAPMemoCandidates, Memo, MemoGroupId};
+use asap_types::stages::{
+    CandidateForMemoGroupId, LogicalASAPMemoCandidates, Memo, MemoGroupId,
+    OriginOfCandidateForMemoGroup,
+};
 use asap_types::summary_type::{SketchAlgorithm, SketchParams, StatisticKind};
 use asap_types::test_support::holes::hole_relation;
 
@@ -154,6 +157,56 @@ fn kept_count_min_widths(logical: &LogicalASAPMemoCandidates) -> BTreeSet<u32> {
         .collect()
 }
 
+/// The binding rows a readout reads: its outer group, seen through a
+/// `Dedup` (the distinct rows of `$Y`).
+fn binding_rows(memo: &Memo, outer: MemoGroupId) -> &Operator<MemoGroupId> {
+    match expression(memo, outer) {
+        Operator::NonASAP(NonASAPOp::Dedup { child, .. }) => expression(memo, *child),
+        operator => operator,
+    }
+}
+
+/// Whether the `count(*)` group over the hole's rows (an `Aggregate` of
+/// `Count` that reads a hole) has a `Lift` candidate reading `readout`:
+/// `sum(count)` over it (through `Filter(count > 0)` when grouped), or
+/// `coalesce(sum, 0)` over that sum.
+fn count_reads_readout(memo: &Memo, readout: MemoGroupId) -> bool {
+    let reads = |group: MemoGroupId| {
+        group == readout
+            || matches!(
+                expression(memo, group),
+                Operator::NonASAP(NonASAPOp::Filter { child, .. }) if *child == readout
+            )
+    };
+    let sums_readout = |operator: &Operator<MemoGroupId>| {
+        matches!(
+            operator,
+            Operator::NonASAP(NonASAPOp::Aggregate { child, measures, .. })
+                if matches!(measures.as_slice(), [Slot::Value(AggIntent::Sum { .. })])
+                    && reads(*child)
+        )
+    };
+    memo.groups().iter().enumerate().any(|(index, group)| {
+        let count = matches!(
+            &group.expression,
+            Operator::NonASAP(NonASAPOp::Aggregate { measures, .. })
+                if matches!(measures.as_slice(), [Slot::Value(AggIntent::Count)])
+        );
+        count
+            && reads_holes(memo, MemoGroupId(index as u32))
+            && group.candidates.iter().any(|candidate| {
+                let operator = &candidate.expression.operator;
+                candidate.origin == OriginOfCandidateForMemoGroup::Lift
+                    && (sums_readout(operator)
+                        || matches!(
+                            operator,
+                            Operator::NonASAP(NonASAPOp::Project { child, .. })
+                                if sums_readout(expression(memo, *child))
+                        ))
+            })
+    })
+}
+
 /// `count(*)` over `TimeRange(10m, auth ⋉ relation on pred)`, as SIL lowers
 /// it.
 fn global_count_over(pred: ScalarExpr, relation: Rc<OperatorNode>) -> Rc<OperatorNode> {
@@ -201,6 +254,10 @@ async fn a_per_binding_readout_reads_one_estimate_per_bound_row() {
         .unwrap_or_else(|| panic!("no ItemFrequency readout: {readouts:#?}"));
     assert!(matches!(
         expression(memo, readout.outer),
+        Operator::NonASAP(NonASAPOp::Dedup { .. })
+    ));
+    assert!(matches!(
+        binding_rows(memo, readout.outer),
         Operator::NonASAP(NonASAPOp::HoleRelation { .. })
     ));
     assert_eq!(readout.partition_keys, vec![]);
@@ -216,6 +273,10 @@ async fn a_per_binding_readout_reads_one_estimate_per_bound_row() {
     let schema = names(memo, readout.candidate.group);
     assert_eq!(schema.len(), 2, "{schema:?}");
     assert_eq!(schema[0], "host");
+    assert!(
+        count_reads_readout(memo, readout.candidate.group),
+        "the count group does not read the readout"
+    );
 }
 
 /// T81. A sum in absolute error over rows a hole relation bounds scales
@@ -279,6 +340,16 @@ fn a_sum_over_bound_rows_scales_the_absolute_error_by_max_rows() {
         Some((vec![3.0], vec![None]))
     );
     assert_eq!(contract_of_root(sum_of(scan("auth"), BYTES), &[]), None);
+    // Over `auth ⋉ Y` the rows read `$Y`, but `auth` bounds them, not `$Y`.
+    let hosts = Schema::new(vec![Field::plain("host", DataType::Utf8, false)]);
+    let semi = join(
+        JoinKind::Semi,
+        compare(column(HOST), CompareOpKind::Eq, column(WIDTH)),
+        scan("auth"),
+        hole_relation("t.Y", &hosts),
+    );
+    let declared = [relation_hole("t.Y", &hosts)];
+    assert_eq!(contract_of_root(sum_of(semi, BYTES), &declared), None);
 }
 
 /// T82. A per-host threshold `host = Y.host AND bytes > Y.thresh` (IR
@@ -320,8 +391,83 @@ fn a_per_host_threshold_reads_each_hosts_kll_at_its_threshold() {
     let (outer_column, inner_column) = rank.partition_keys[0];
     assert_eq!(outer_column, 0, "Y.host");
     assert_eq!(inner_names[inner_column], "host");
-    assert_eq!(rank.parameter, 1, "the threshold is Y.thresh");
+    assert_eq!(rank.parameter, 1, "the lowest threshold of the row's host");
     assert!(!reads_holes(memo, rank.inner));
+    // Per host, the lowest of its thresholds: a row above any counts once.
+    assert!(
+        matches!(
+            expression(memo, rank.outer),
+            Operator::NonASAP(NonASAPOp::Aggregate { measures, .. })
+                if matches!(measures.as_slice(), [Slot::Value(AggIntent::Min { .. })])
+        ),
+        "{:?}",
+        expression(memo, rank.outer)
+    );
+    assert!(
+        count_reads_readout(memo, rank.candidate.group),
+        "the count group does not read the readout"
+    );
+}
+
+/// T87. A threshold without equal columns is read only from a one-row
+/// hole: over a `$T` of up to 3 rows a row counts once (for the lowest
+/// threshold) where a sum over the rows would count it up to 3 times, so no
+/// per-binding readout is added.
+#[test]
+fn a_threshold_over_several_rows_is_refused() {
+    let thresholds = Schema::new(vec![Field::plain("thresh", DataType::Float64, false)]);
+    let root = global_count_over(
+        compare(column(BYTES), CompareOpKind::Gt, column(WIDTH)),
+        hole_relation("t.T", &thresholds),
+    );
+    let logical = passes_1_and_2(
+        &[QueryRoot::Operator(root)],
+        &[Some(absolute(0.01))],
+        &[relation_hole("t.T", &thresholds)],
+        &data(),
+        &NoMeasuredGuarantees,
+    );
+    assert!(
+        per_binding_readouts(&logical.memo).is_empty(),
+        "{:#?}",
+        per_binding_readouts(&logical.memo)
+    );
+}
+
+/// T86. A binder whose bound column repeats (q1's top 3 `(host, user)`
+/// pairs binding `host`) may bind a host twice; the per-binding readout
+/// reads the distinct rows of `$Y` (`Dedup`), so each host's count is
+/// summed once, as the semi-join counts each row once.
+#[tokio::test]
+async fn a_repeated_binding_is_counted_once() {
+    let lowered = with_holes(
+        "triage",
+        &format!(
+            "q1 EVERY 10s: ($Y, _, _) := SELECT host, user, count(*) AS c FROM flows
+                WHERE ts > $now - INTERVAL '1 hour' GROUP BY host, user
+                ORDER BY c DESC LIMIT 3 REQUIRE EXACT;\n{}",
+            count_over_y("ERROR abs <= 0.01 DELTA 0.05")
+        ),
+    )
+    .await;
+    let logical = sized(&lowered, absolute(0.01), &data(), &NoMeasuredGuarantees);
+    let memo = &logical.memo;
+    let readouts = per_binding_readouts(memo);
+    assert!(!readouts.is_empty(), "no per-binding readout");
+    for readout in &readouts {
+        let Operator::NonASAP(NonASAPOp::Dedup { cols, child }) = expression(memo, readout.outer)
+        else {
+            panic!(
+                "not the distinct rows: {:?}",
+                expression(memo, readout.outer)
+            );
+        };
+        assert!(matches!(
+            expression(memo, *child),
+            Operator::NonASAP(NonASAPOp::HoleRelation { .. })
+        ));
+        assert_eq!(cols.len(), names(memo, *child).len(), "dedupes whole rows");
+    }
 }
 
 /// T83. A per-binding readout lists only the bound rows' keys (R7): `GROUP
@@ -338,9 +484,31 @@ async fn a_per_binding_readout_lists_only_the_bound_keys() {
         )
     };
     let logical = triage(&grouped("host"), absolute(0.01)).await;
-    assert!(per_binding_readouts(&logical.memo)
+    let memo = &logical.memo;
+    let readout = per_binding_readouts(memo)
+        .into_iter()
+        .find(|readout| readout.query == StatisticKind::ItemFrequency)
+        .expect("a per-binding readout for GROUP BY host");
+    // A bound host with no row has no group, as in the exact count: the
+    // sum reads the readout's rows with a count above 0.
+    let filters: Vec<&Operator<MemoGroupId>> = memo
+        .groups()
         .iter()
-        .any(|readout| readout.query == StatisticKind::ItemFrequency));
+        .map(|group| &group.expression)
+        .filter(|operator| {
+            matches!(
+                operator,
+                Operator::NonASAP(NonASAPOp::Filter { child, .. }) if *child == readout.candidate.group
+            )
+        })
+        .collect();
+    assert_eq!(filters.len(), 1, "{filters:?}");
+    assert!(
+        format!("{:?}", filters[0]).contains("Gt"),
+        "{:?}",
+        filters[0]
+    );
+    assert!(count_reads_readout(memo, readout.candidate.group));
     let logical = triage(&grouped("user"), absolute(0.01)).await;
     assert!(
         per_binding_readouts(&logical.memo).is_empty(),

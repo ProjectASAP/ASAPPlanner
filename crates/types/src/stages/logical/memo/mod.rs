@@ -160,13 +160,10 @@ impl Memo {
     /// query's values `n_q` (`workload::bounds::values_per_result`): `GROUP
     /// BY dst` with 300 `dst` values declared returns up to 300.
     pub fn max_values_per_evaluation(&self, group: MemoGroupId) -> Option<u64> {
-        // A hole relation's rows, and a per-binding readout's (one value
-        // per binding row), are bounded by the hole's `max_rows`.
-        if matches!(
-            &self.groups[group.0 as usize].expression,
-            Operator::ASAP(ASAPOp::SummaryJoin { .. })
-                | Operator::NonASAP(NonASAPOp::HoleRelation { .. })
-        ) {
+        // A per-binding readout: one value per binding row.
+        if let Operator::ASAP(ASAPOp::SummaryJoin { .. }) =
+            &self.groups[group.0 as usize].expression
+        {
             return self.max_rows_per_evaluation(group);
         }
         let (keys, input) = self.keys_of_values(group)?;
