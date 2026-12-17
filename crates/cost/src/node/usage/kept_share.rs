@@ -13,6 +13,7 @@ use asap_types::ir::scalar::ScalarValue;
 use asap_types::ir::schema::Schema;
 use asap_types::ir::ScalarExpr;
 use asap_types::workload::bounds::{value_share, KeptValues};
+use asap_types::workload::DataWorkload;
 
 /// What the sources declare about one column's values.
 #[derive(Debug, Clone, Copy, PartialEq)]

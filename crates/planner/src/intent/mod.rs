@@ -25,6 +25,8 @@ use asap_types::workload::{
 };
 use serde::{Deserialize, Serialize};
 
+use asap_cost::LatencyTarget;
+
 use crate::installable::{installable_with_report, plan_parsed};
 
 mod holes;
@@ -77,6 +79,12 @@ pub struct IntentPlanningOptions {
     /// Trigger rates replacing the text's `WITH RATE`, by query id (a
     /// sensitivity sweep); each in (0, 1], for a query reading a variable.
     pub trigger_rate_overrides: BTreeMap<String, f64>,
+    /// How many values a round is expected to bind to a variable, measured,
+    /// by variable name (without `$`); at least 1. Read where the binder
+    /// declares no `KEYS ~n`, and never above the planner's bound on the
+    /// binder's rows. It is an expected size for cost and latency only: a
+    /// round may bind more.
+    pub binding_size_overrides: BTreeMap<String, u64>,
 }
 
 /// The planned intent: the plan and how to run it in rounds.
@@ -497,6 +505,29 @@ pub async fn plan_intents(
             report.assumed_data_facts.push(fact);
         }
     }
+    // The exceeded latency targets by the intent's own ids.
+    let id_of = |index: usize| -> &str {
+        lowered
+            .intent_rounds
+            .iter()
+            .flat_map(|round| &round.queries)
+            .find(|query| query.query_index == index)
+            .map_or("", |query| &query.query_id)
+    };
+    for exceeded in &mut report.exceeded_latency_targets {
+        exceeded.name = match exceeded.target {
+            LatencyTarget::Query(query) => id_of(query).to_string(),
+            LatencyTarget::Group(group) => {
+                let bounds = &lowered.parsed.query_workload().group_latency_bounds;
+                let ids: Vec<&str> = bounds[group]
+                    .query_indices
+                    .iter()
+                    .map(|&q| id_of(q))
+                    .collect();
+                format!("GROUP ({})", ids.join(", "))
+            }
+        };
+    }
     Ok((
         IntentPlan {
             planning_mode: options.mode,
@@ -624,9 +655,10 @@ fn plan_query_at_a_time(
     Ok(installable_with_report(
         concatenated(dags),
         &all,
+        program,
+        &lowered.parsed.query_dependencies(),
         &data,
         models.cost_inputs,
-        &program.holes,
     )?)
 }
 

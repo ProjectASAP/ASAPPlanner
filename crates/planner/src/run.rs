@@ -18,7 +18,9 @@ use asap_types::ir::{OperatorNode, QueryRoot};
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAG;
 use asap_types::stages::SearchSpacePruning;
 use asap_types::stages::{LogicalASAPMemoCandidates, Memo, PhysicalASAPMemoCandidates};
-use asap_types::workload::{DataWorkload, GroupLatencyBound, Hole, QueryWorkloadEntry};
+use asap_types::workload::{
+    DataWorkload, GroupLatencyBound, Hole, QueryDependency, QueryWorkloadEntry,
+};
 
 use crate::models::PlanningModels;
 use crate::pass::{OptimizationInput, OptimizationPass, OptimizeError, PlanOutput};
@@ -138,20 +140,34 @@ pub struct PlanningRun {
 }
 
 /// Run the planning stages over the frontends' `roots` (query `i` is
-/// `roots[i]`, with workload entry `entries[i]`). Only a Stage 0 or Pass 1
-/// failure is an error; a failed selection is reported in the run.
+/// `roots[i]`, with workload entry `entries[i]`), Stage 3 under
+/// `group_latency_bounds` (`QueryWorkload::group_latency_bounds`). Only a
+/// Stage 0 or Pass 1 failure is an error; a failed selection is reported
+/// in the run.
 pub fn run_planning(
     roots: Vec<QueryRoot>,
     entries: &[QueryWorkloadEntry],
+    group_latency_bounds: &[GroupLatencyBound],
     data: &DataWorkload,
     models: PlanningModels<'_>,
     settings: PlanSearchSettings,
 ) -> Result<PlanningRun, PerComputationCandidateError> {
-    run_planning_until(&roots, entries, data, models, settings, RunUntil::Stage3)
+    run_stages(
+        &roots,
+        entries,
+        &[],
+        group_latency_bounds,
+        &[],
+        data,
+        models,
+        settings,
+        RunUntil::Stage3,
+    )
 }
 
-/// [`run_planning`], stopped after the stage `until`: the stages after it
-/// do not run.
+/// [`run_planning`] without group latency bounds, stopped after the stage
+/// `until`: the stages after it do not run. The queries have no
+/// dependencies (`ParsedWorkload::query_dependencies`).
 pub fn run_planning_until(
     roots: &[QueryRoot],
     entries: &[QueryWorkloadEntry],
@@ -160,7 +176,7 @@ pub fn run_planning_until(
     settings: PlanSearchSettings,
     until: RunUntil,
 ) -> Result<PlanningRun, PerComputationCandidateError> {
-    run_stages(roots, entries, &[], &[], data, models, settings, until)
+    run_stages(roots, entries, &[], &[], &[], data, models, settings, until)
 }
 
 /// [`run_planning_until`] over queries that read the holes `holes`
@@ -173,6 +189,7 @@ fn run_stages(
     entries: &[QueryWorkloadEntry],
     holes: &[Hole],
     group_latency_bounds: &[GroupLatencyBound],
+    query_dependencies: &[QueryDependency],
     data: &DataWorkload,
     models: PlanningModels<'_>,
     settings: PlanSearchSettings,
@@ -272,6 +289,7 @@ fn run_stages(
             physical,
             entries,
             group_latency_bounds,
+            query_dependencies,
             data,
             models.cost_inputs,
             models.deployment_capabilities.final_results_cache(),
@@ -321,6 +339,7 @@ impl OptimizationPass for Stage1ToStage3Pass {
             &entries,
             &workload.query_workload().holes,
             &workload.query_workload().group_latency_bounds,
+            &workload.query_dependencies(),
             &data,
             input.models,
             PlanSearchSettings::default(),

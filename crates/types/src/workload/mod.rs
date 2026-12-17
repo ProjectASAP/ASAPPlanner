@@ -15,14 +15,14 @@ mod query;
 pub use assumed_data_fact::{AssumedDataFact, DataFactAssumption};
 pub(crate) use data::series_facts;
 pub use data::{
-    DataArrival, DataWorkload, LabelSetDistinctValues, PrometheusMetricType, Rate, SourceFacts,
-    StreamNorms, ValueMagnitudeRange, ONE_SECOND_MS,
+    DataArrival, DataWorkload, DistinctSeriesInWindow, LabelSetDistinctValues,
+    PrometheusMetricType, Rate, SourceFacts, StreamNorms, ValueMagnitudeRange, ONE_SECOND_MS,
 };
 pub use hole::{Hole, HoleDomain, HoleSource, HoleValue, WeightedValue};
 pub use planning::{PlanningWorkload, WorkloadError};
 pub use query::{
     exclusive_choice_fraction, greatest_common_divisor, least_common_multiple, BatchEntry,
-    DemandEstimate, DurationMs, GroupLatencyBound, Predictability, Query, QueryLanguage,
-    QueryRecurrence, QueryRequirements, QueryWorkload, QueryWorkloadEntry, RangeEvaluation,
-    RepeatedDemand, RepeatingEntry, RepetitionInterval, SqlDialect, TimestampMs,
+    DemandEstimate, DurationMs, GroupLatencyBound, Predictability, Query, QueryDependency,
+    QueryLanguage, QueryRecurrence, QueryRequirements, QueryWorkload, QueryWorkloadEntry,
+    RangeEvaluation, RepeatedDemand, RepeatingEntry, RepetitionInterval, SqlDialect, TimestampMs,
 };
