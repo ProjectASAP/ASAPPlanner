@@ -127,7 +127,7 @@ pub(super) fn share_of_rows_kept<'a, C>(
 /// values' mass (0.299 for 10 of 10,000 at s = 1); else `kept / values`,
 /// rows per value uniform. Example: 10 of 10,000 hosts keep 0.001
 /// uniformly.
-fn share_of_rows_of_values(kept: u64, values: u64, zipf_exponent: Option<f64>) -> f64 {
+pub(super) fn share_of_rows_of_values(kept: u64, values: u64, zipf_exponent: Option<f64>) -> f64 {
     match zipf_exponent {
         Some(exponent) if kept < values => {
             generalized_harmonic(kept, exponent) / generalized_harmonic(values, exponent)

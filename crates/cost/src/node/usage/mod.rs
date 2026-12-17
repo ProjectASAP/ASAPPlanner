@@ -2025,8 +2025,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     // A semi- or anti-join with a hole relation keeps the
                     // rows of the bound keys: of `left`'s rows, the share
                     // the bound rows are of the key's declared distinct
-                    // values (`|Y| / distinct(C)`, at most all), or its
-                    // complement. Unknown distinct values keep them all.
+                    // values (`|Y| / distinct(C)`, at most all; the
+                    // heaviest values' share when the hole holds them), or
+                    // its complement. Unknown distinct values keep them all.
                     (NonASAPOp::Join { kind, pred, .. }, Some(left))
                         if matches!(kind, JoinKind::Semi | JoinKind::Anti)
                             && matches!(
@@ -2050,9 +2051,33 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                             let column = unchanged.contains(*column).then_some(*column);
                             Some(product.saturating_mul(declared_distinct_values(column)?))
                         });
+                        // A hole holding the heaviest values of its one
+                        // key column (`holds_heaviest_values`) keeps their
+                        // share under the column's declared Zipf skew.
+                        let heaviest_skew = match (producers[1].payload, key_columns.as_slice()) {
+                            (Payload::NonASAP(NonASAPOp::HoleRelation { id, .. }), [column])
+                                if holes.iter().any(|hole| {
+                                    &hole.id == id
+                                        && matches!(
+                                            hole.domain,
+                                            HoleDomain::Relation {
+                                                holds_heaviest_values: true,
+                                                ..
+                                            }
+                                        )
+                                }) && unchanged.contains(*column) =>
+                            {
+                                declared_values(column).and_then(|declared| declared.zipf_exponent)
+                            }
+                            _ => None,
+                        };
                         match distinct.filter(|&distinct| distinct > 0) {
                             Some(distinct) => {
-                                let share = (bound_rows / distinct as f64).min(1.0);
+                                let share = kept_share::share_of_rows_of_values(
+                                    (bound_rows as u64).min(distinct),
+                                    distinct,
+                                    heaviest_skew,
+                                );
                                 let share = if *kind == JoinKind::Anti {
                                     1.0 - share
                                 } else {

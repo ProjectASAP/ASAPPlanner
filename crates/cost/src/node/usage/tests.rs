@@ -7021,3 +7021,92 @@ fn a_per_binding_readout_reads_one_estimate_per_binding_row() {
         usage.cost.detail
     );
 }
+
+/// Holes step 7 (T105). A semi-join with a hole holding the heaviest
+/// values of its column (`holds_heaviest_values`: an upstream count-ranked
+/// top 10 hosts) keeps the heaviest 10 hosts' share of the rows under the
+/// column's declared Zipf(1) skew, H₁₀/H₁₀₀₀₀ = 0.2993; a hole of 10 other
+/// hosts keeps 10/10 000.
+#[test]
+fn a_semi_join_on_the_heaviest_values_keeps_their_zipf_share() {
+    use asap_types::ir::scalar::expr_ir::CompareOpKind;
+    use asap_types::ir::schema::DataType;
+    use asap_types::ir::{HoleId, Predicate, ScalarExpr};
+    use asap_types::workload::{Hole, HoleDomain, HoleSource};
+    let settings = CostInputs::default();
+    let data: DataWorkload = serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 10000.0}},
+        "sources": {"auth": {"distinct_values_per_label": {"host": 10000},
+                             "zipf_exponent_per_label": {"host": 1.0},
+                             "rows_held": 100_000_000}},
+    }))
+    .unwrap();
+    let host = || Schema::new(vec![Field::plain("host", DataType::Utf8, false)]);
+    let hole = |holds_heaviest_values| Hole {
+        id: HoleId::new("triage.Y"),
+        domain: HoleDomain::Relation {
+            schema: host(),
+            max_rows: 10,
+            expected_rows: None,
+            holds_heaviest_values,
+        },
+        bound_by: HoleSource::Upstream {
+            query_index: 0,
+            output_positions: vec![1],
+        },
+    };
+    let rows = PhysicalASAPDAGNode {
+        output_schema: Schema::new(vec![
+            Field::plain("ts", DataType::Timestamp, false),
+            Field::plain("host", DataType::Utf8, false),
+        ]),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+            range: Slot::Value(Duration::from_secs(600)),
+            kind: TimeRangeKind::Range,
+            child: 0,
+        }))
+    };
+    let binding = PhysicalASAPDAGNode {
+        output_schema: host(),
+        ..node(Payload::NonASAP(NonASAPOp::HoleRelation {
+            id: HoleId::new("triage.Y"),
+            schema: host(),
+        }))
+    };
+    let semi = PhysicalASAPDAGNode {
+        output_schema: rows.output_schema.clone(),
+        ..node(Payload::NonASAP(NonASAPOp::Join {
+            kind: asap_types::ir::operator::arguments::JoinKind::Semi,
+            pred: Predicate(ScalarExpr::Compare {
+                left: Box::new(ScalarExpr::Column(1)),
+                op: CompareOpKind::Eq,
+                right: Box::new(ScalarExpr::Column(2)),
+                semantics: asap_types::ir::ExprSemantics::Sql,
+            }),
+            left: 0,
+            right: 1,
+        }))
+    };
+    let kept = |heaviest| {
+        let hole = hole(heaviest);
+        node_resource_usage_and_cost(
+            &semi,
+            &[
+                produced_rows(&rows, 6_000_000, 24, &["auth"], StateFamily::None),
+                produced_rows(&binding, 10, 16, &[], StateFamily::None),
+            ],
+            (1, 1.0),
+            None,
+            None,
+            &data,
+            &settings,
+            std::slice::from_ref(&hole),
+        )
+        .unwrap()
+        .output_facts
+        .statistics
+        .rows
+    };
+    assert_eq!(kept(false), 6_000);
+    assert_eq!(kept(true), 1_795_517);
+}
