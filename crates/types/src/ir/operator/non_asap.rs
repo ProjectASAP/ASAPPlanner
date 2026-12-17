@@ -922,7 +922,7 @@ impl<I: OperatorInput> NonASAPOp<I> {
                 if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
                     // Selecting whole states by their keys keeps the states'
                     // keys unique: they are a subset of `left`'s rows.
-                    let unique_keys = if selects_states_by_join(kind, left, pred) {
+                    let unique_keys = if selects_states_by_join(kind, left, right, pred) {
                         l.unique_keys.clone()
                     } else {
                         Vec::new()
@@ -1105,9 +1105,9 @@ impl<I: OperatorInput> NonASAPOp<I> {
             Join {
                 kind,
                 left,
+                right,
                 pred,
-                ..
-            } if selects_states_by_join(kind, left, pred) => OperatorResultKind::State,
+            } if selects_states_by_join(kind, left, right, pred) => OperatorResultKind::State,
             Join { left, .. } | SetOp { left, .. } => readable(left.result_kind()),
             Concat { children, .. } => children
                 .first()
@@ -1225,7 +1225,7 @@ impl<I: OperatorInput> NonASAPOp<I> {
                 right,
                 pred,
             } => {
-                let selects_states = selects_states_by_join(kind, left, pred);
+                let selects_states = selects_states_by_join(kind, left, right, pred);
                 if !selects_states {
                     no_state(left, "Join")?;
                 }
@@ -1531,18 +1531,24 @@ fn selects_states<I: OperatorInput>(child: &I, pred: &Predicate<I>) -> bool {
 }
 
 /// Whether a join keeps or drops whole states of `left` by their plain
-/// (key) columns: a semi- or anti-join over summary states whose predicate
-/// reads no state column of `left`. Example: the states kept per `(host,
+/// (key) columns: a semi- or anti-join of summary states with a hole
+/// relation whose predicate reads no state column of `left` (the key
+/// selection of the holes rule R4). Example: the states kept per `(host,
 /// user)` semi-joined with a hole relation on `host` keep the states of the
 /// bound hosts.
 fn selects_states_by_join<I: OperatorInput>(
     kind: &JoinKind,
     left: &I,
+    right: &I,
     pred: &Predicate<I>,
 ) -> bool {
     let fields = &left.schema().fields;
     matches!(kind, JoinKind::Semi | JoinKind::Anti)
         && left.result_kind() == OperatorResultKind::State
+        && matches!(
+            right.operator(),
+            Operator::NonASAP(NonASAPOp::HoleRelation { .. })
+        )
         && pred
             .0
             .columns_referenced()

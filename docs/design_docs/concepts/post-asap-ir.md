@@ -73,6 +73,16 @@ computation and its update input. Stage 2 (physical ASAP-aware optimization) dec
 whether and when that state is maintained. Physical binding and runtime
 execution implement the actual build and update operations. Not every summary family supports incremental maintenance.
 
+A semi- or anti-join of summary states with a hole relation (a query's
+bound rows, such as `$Y`), on the states' key columns only, selects whole
+states: its output is still state, keeps the states' unique keys, and a
+`SummaryMerge` may read it. This is how a state kept without the hole serves
+a query that reads it (the key selection of the holes design): the exact
+counts kept by `(user, host)` semi-joined with `$Y` on `host`, merged by
+`user`, answer `count(*) … WHERE host IN $Y GROUP BY user`. A join with
+anything else, or on a state column, still requires its inputs read out
+first.
+
 ## Exact work and composition
 
 Exact work is represented by the ordinary operators, unchanged:

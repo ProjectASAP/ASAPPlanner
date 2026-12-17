@@ -330,6 +330,41 @@ async fn key_selection_needs_no_merge_when_the_hole_column_is_a_group_key() {
     );
 }
 
+/// T84. When the hole's column is already a group key, in any key order
+/// (`GROUP BY user, host` over `host IN $Y`), the fine state is keyed as
+/// the state is and the selected states are the result: no merge, not even
+/// one that only reorders the keys.
+#[tokio::test]
+async fn key_selection_adds_no_merge_that_only_reorders_the_keys() {
+    let logical = triage(
+        "q3: SELECT user, host, count(*) AS c FROM auth WHERE host IN $Y
+            AND ts > $now - INTERVAL '10 minutes' GROUP BY user, host REQUIRE EXACT;",
+        AccuracyTarget::exact(),
+    )
+    .await;
+    assert!(
+        has_key_selection(
+            &logical.memo,
+            None,
+            &[(JoinKind::Semi, "triage.Y")],
+            &exact_count(),
+            &["user", "host"],
+            false,
+        ),
+        "{}",
+        describe(&logical.memo)
+    );
+    assert!(
+        key_selections(&logical.memo)
+            .iter()
+            .filter(|selection| fine_state(&logical.memo, selection.fine)
+                .is_some_and(|fine| !fine.over_panes))
+            .all(|selection| selection.merged_by.is_none()),
+        "{}",
+        describe(&logical.memo)
+    );
+}
+
 /// T71. A top-k of users over the hosts in `$Y` reads one heap per host:
 /// each heap state over the hole's rows (Count-Min with heap, Count
 /// Sketch with heap) is also computed by selecting the hosts in `$Y` from

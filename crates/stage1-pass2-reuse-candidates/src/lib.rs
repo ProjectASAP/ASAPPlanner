@@ -97,7 +97,7 @@ pub fn generate_logical_asap_memo_candidates(
     let mut memo = pass1;
     rollup::add_rollup_candidates(&mut memo)?;
     topk::add_topk_candidates(&mut memo)?;
-    lift::add_key_selection_candidates(&mut memo)?;
+    let key_selections = lift::add_key_selection_candidates(&mut memo)?;
     let topological_order = |memo: &Memo| {
         memo.topological_order()
             .ok_or(Pass2RuleError::CyclicDependencies)
@@ -126,7 +126,7 @@ pub fn generate_logical_asap_memo_candidates(
         &candidates_of(&before_chains),
         &edges_before_chains,
     )?;
-    lift::add_key_selections_over_panes(&mut memo)?;
+    lift::add_key_selections_over_panes(&mut memo, &key_selections)?;
     let order = topological_order(&memo)?;
     let evaluation_grid_of_group =
         evaluation_grids(&evaluation_period_ms_per_query(&memo, entries));

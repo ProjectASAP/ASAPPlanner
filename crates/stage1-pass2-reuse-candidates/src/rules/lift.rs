@@ -7,7 +7,7 @@
 //!
 //! Example: the exact count by `user` over `TimeRange(10m, auth ⋉ Y on
 //! host)` gets the candidate `SummaryMerge { group_by: [user] }(Semi(F, Y
-//! on host))`, where `F` is the exact count by `(host, user)` over
+//! on host))`, where `F` is the exact count by `(user, host)` over
 //! `TimeRange(10m, auth)`. `F` reads no hole, so it may be kept across
 //! evaluations; the selection and the merge read `Y` at query time.
 
@@ -29,12 +29,16 @@ use asap_types::stages::{
 };
 use asap_types::summary_type::{absorbed_holes, HoleRead, HoleShape, StateAtCut, SummaryInputExpr};
 
+/// A column of a join's left input and a column of its hole relation.
+type ColumnPair = (ColumnId, ColumnId);
+
 /// One semi- or anti-join with a hole relation between a state and its
 /// static rows: its kind, its equi-join pairs (column of its left input,
 /// column of the hole relation), and the hole relation's group and id.
+#[derive(Debug, Clone)]
 struct HoleJoin {
     kind: JoinKind,
-    pairs: Vec<(ColumnId, ColumnId)>,
+    pairs: Vec<ColumnPair>,
     relation: MemoGroupId,
     hole: HoleId,
 }
@@ -48,47 +52,70 @@ struct LiftedRows {
     static_rows: MemoGroupId,
 }
 
+/// One key selection [`add_key_selection_candidates`] added: the state
+/// group it computes, the fine state group it selects from, its joins
+/// (left columns the fine state's), and its merge's `group_by` (`None`
+/// without a merge), which [`add_key_selections_over_panes`] adds again
+/// over the fine state's panes.
+#[derive(Debug, Clone)]
+pub(crate) struct KeySelection {
+    state: MemoGroupId,
+    fine: MemoGroupId,
+    joins: Vec<HoleJoin>,
+    merge_by: Option<Vec<ColumnId>>,
+}
+
 /// Adds, to every summary state group whose rows reach static rows through
 /// row-wise layers and equi semi- or anti-joins with hole relations only,
 /// the key-selection candidate over the fine state the capability check
 /// (`absorbed_holes`) accepts: one build per listed θ of the fine state,
-/// origin `Lift`.
-pub(crate) fn add_key_selection_candidates(memo: &mut Memo) -> Result<(), Pass2RuleError> {
+/// origin `Lift`. The fine state is keyed by the state's keys, then the
+/// hole columns that are not among them; it merges only when there are
+/// such columns. Returns the key selections it added.
+pub(crate) fn add_key_selection_candidates(
+    memo: &mut Memo,
+) -> Result<Vec<KeySelection>, Pass2RuleError> {
+    let mut added = Vec::new();
     for index in 0..memo.groups().len() {
         let state = MemoGroupId(index as u32);
-        let Operator::ASAP(ASAPOp::SummaryAgg {
-            child,
-            summary_type,
-            input,
-            reduction: Reduction::Reduce(by),
-            filter,
-        }) = memo.groups()[index].expression.clone()
-        else {
-            continue;
-        };
-        if by.is_without() || reads_no_hole(memo, child) {
-            continue;
-        }
+        let (child, summary_type, input, filter, group_keys) =
+            match &memo.groups()[index].expression {
+                Operator::ASAP(ASAPOp::SummaryAgg {
+                    child,
+                    summary_type,
+                    input,
+                    reduction: Reduction::Reduce(by),
+                    filter,
+                }) if !by.is_without() && !reads_no_hole(memo, *child) => (
+                    *child,
+                    summary_type.clone(),
+                    input.clone(),
+                    filter.clone(),
+                    by.keys().to_vec(),
+                ),
+                _ => continue,
+            };
         let Some(lifted) = lifted_rows(memo, child) else {
             continue;
         };
-        let group_keys: Vec<ColumnId> = by.keys().to_vec();
-        let hole_columns: BTreeSet<ColumnId> = lifted
-            .joins
-            .iter()
-            .flat_map(|join| join.pairs.iter().map(|&(left, _)| left))
-            .collect();
-        let mut partitions: Vec<ColumnId> = group_keys.to_vec();
-        partitions.extend(hole_columns.iter().copied());
-        partitions.sort_unstable();
-        partitions.dedup();
+        let mut partitions: Vec<ColumnId> = group_keys.clone();
+        for join in &lifted.joins {
+            for &(left, _) in &join.pairs {
+                if !partitions.contains(&left) {
+                    partitions.push(left);
+                }
+            }
+        }
         let names = column_names(memo, child);
-        let name_of = |columns: &mut dyn Iterator<Item = ColumnId>| -> BTreeSet<String> {
-            columns.map(|column| names[column].clone()).collect()
+        let name_of = |columns: &[ColumnId]| -> BTreeSet<String> {
+            columns
+                .iter()
+                .map(|&column| names[column].clone())
+                .collect()
         };
         let state_at_cut = StateAtCut {
             summary_type: summary_type.clone(),
-            partition_columns: name_of(&mut partitions.iter().copied()),
+            partition_columns: name_of(&partitions),
             item_columns: input.item.as_ref().map(named_columns).unwrap_or_default(),
             value_column: named_columns(&input.weight).into_iter().next(),
         };
@@ -105,72 +132,101 @@ pub(crate) fn add_key_selection_candidates(memo: &mut Memo) -> Result<(), Pass2R
                     .collect(),
             })
             .collect();
-        let absorbed = absorbed_holes(
-            &state_at_cut,
-            &name_of(&mut group_keys.iter().copied()),
-            &holes,
-            None,
-        );
+        let absorbed = absorbed_holes(&state_at_cut, &name_of(&group_keys), &holes, None);
         if !holes.iter().all(|hole| absorbed.contains(&hole.hole)) {
             continue;
         }
-        // The static rows `s`: the row-wise layers over the rows below the
-        // joins. Every layer and join keeps its input's schema, so the
-        // columns keep their positions.
-        let mut rows = lifted.static_rows;
-        for layer in lifted.row_wise_layers.iter().rev() {
-            rows = add_group_computing_itself(
+        // Partition `p` of the fine state is its column `p`.
+        let joins: Vec<HoleJoin> = lifted
+            .joins
+            .iter()
+            .map(|join| HoleJoin {
+                pairs: join
+                    .pairs
+                    .iter()
+                    .map(|&(left, right)| {
+                        (
+                            partitions.iter().position(|&p| p == left).unwrap_or(left),
+                            right,
+                        )
+                    })
+                    .collect(),
+                ..join.clone()
+            })
+            .collect();
+        let merge_by =
+            (partitions.len() > group_keys.len()).then(|| (0..group_keys.len()).collect());
+        let rows = static_rows_group(memo, &lifted)?;
+        let fine_expression = Operator::ASAP(ASAPOp::SummaryAgg {
+            child: rows,
+            summary_type,
+            input,
+            reduction: Reduction::by(partitions),
+            filter,
+        });
+        let Some(fine) = state_group_with_listed_builds(memo, fine_expression)? else {
+            continue;
+        };
+        add_selection(memo, state, fine, &joins, merge_by.clone())?;
+        added.push(KeySelection {
+            state,
+            fine,
+            joins,
+            merge_by,
+        });
+    }
+    Ok(added)
+}
+
+/// The group of the static rows `s` below `lifted`'s joins: its row-wise
+/// layers over the rows below the joins. Every layer and join keeps its
+/// input's schema, so the columns keep their positions.
+fn static_rows_group(memo: &mut Memo, lifted: &LiftedRows) -> Result<MemoGroupId, Pass2RuleError> {
+    let mut rows = lifted.static_rows;
+    for layer in lifted.row_wise_layers.iter().rev() {
+        rows = add_group_computing_itself(
+            memo,
+            layer.map_children(|_| rows),
+            OriginOfCandidateForMemoGroup::Lift,
+        )?;
+    }
+    Ok(rows)
+}
+
+/// The group of the state build `expression`, with one build per listed θ
+/// when it has no candidate yet; `None` when it has none (a Count-Min over
+/// weights not proven non-negative).
+fn state_group_with_listed_builds(
+    memo: &mut Memo,
+    expression: Operator<MemoGroupId>,
+) -> Result<Option<MemoGroupId>, Pass2RuleError> {
+    let group = memo.find_or_add_group(expression.clone())?;
+    if memo.groups()[group.0 as usize].candidates.is_empty() {
+        let listed = listed_build_parameters(
+            &expression,
+            &memo.groups()[group.0 as usize].group_properties,
+        );
+        for theta in listed {
+            add_candidate_if_output_matches(
                 memo,
-                layer.clone().map_children(|_| rows),
+                group,
+                expression.clone(),
+                theta,
                 OriginOfCandidateForMemoGroup::Lift,
             )?;
         }
-        let fine_expression = Operator::ASAP(ASAPOp::SummaryAgg {
-            child: rows,
-            summary_type: summary_type.clone(),
-            input: input.clone(),
-            reduction: Reduction::by(partitions.clone()),
-            filter: filter.clone(),
-        });
-        let fine = memo.find_or_add_group(fine_expression.clone())?;
-        let listed = listed_build_parameters(
-            &fine_expression,
-            &memo.groups()[fine.0 as usize].group_properties,
-        );
-        if memo.groups()[fine.0 as usize].candidates.is_empty() {
-            for theta in listed {
-                add_candidate_if_output_matches(
-                    memo,
-                    fine,
-                    fine_expression.clone(),
-                    theta,
-                    OriginOfCandidateForMemoGroup::Lift,
-                )?;
-            }
-        }
-        if memo.groups()[fine.0 as usize].candidates.is_empty() {
-            continue;
-        }
-        let merge_by = (partitions != group_keys).then(|| {
-            group_keys
-                .iter()
-                .map(|key| partitions.iter().position(|p| p == key).expect("a key"))
-                .collect::<Vec<_>>()
-        });
-        add_selection(memo, state, fine, &partitions, &lifted.joins, merge_by)?;
     }
-    Ok(())
+    Ok((!memo.groups()[group.0 as usize].candidates.is_empty()).then_some(group))
 }
 
-/// Adds to `state` the selection of `joins` over the group `states` (keyed
-/// by `partitions` of the static rows' columns, then its state column) and,
-/// with `merge_by`, the regrouping merge by those positions: one candidate
-/// per θ of `states`.
+/// Adds to `state` the selection of `joins` (left columns those of
+/// `states`) over the group `states` and, with `merge_by`, the regrouping
+/// merge by those positions of `states`' columns: one candidate per θ of
+/// `states`. Without a merge the outermost join is the candidate.
 fn add_selection(
     memo: &mut Memo,
     state: MemoGroupId,
     states: MemoGroupId,
-    partitions: &[ColumnId],
     joins: &[HoleJoin],
     merge_by: Option<Vec<ColumnId>>,
 ) -> Result<(), Pass2RuleError> {
@@ -179,218 +235,146 @@ fn add_selection(
         .schema
         .fields
         .len();
-    let mut selected = states;
-    let mut operator = None;
-    for (index, join) in joins.iter().enumerate() {
-        let pairs = join.pairs.iter().map(|&(left, right)| {
-            let position = partitions
-                .iter()
-                .position(|p| *p == left)
-                .expect("a hole column is a partition column");
-            (position, width + right)
-        });
-        let join_operator = Operator::NonASAP(NonASAPOp::Join {
+    let join_over = |join: &HoleJoin, left: MemoGroupId| {
+        Operator::NonASAP(NonASAPOp::Join {
             kind: join.kind.clone(),
-            pred: equi_predicate(pairs),
-            left: selected,
+            pred: equi_predicate(
+                join.pairs
+                    .iter()
+                    .map(|&(left, right)| (left, width + right)),
+            ),
+            left,
             right: join.relation,
-        });
-        if index + 1 == joins.len() && merge_by.is_none() {
-            operator = Some(join_operator);
-        } else {
-            selected = add_group_computing_itself(
+        })
+    };
+    let Some((outermost, inner)) = joins.split_last() else {
+        return Ok(());
+    };
+    let mut selected = states;
+    for join in inner {
+        selected = add_group_computing_itself(
+            memo,
+            join_over(join, selected),
+            OriginOfCandidateForMemoGroup::Lift,
+        )?;
+    }
+    let operator = match merge_by {
+        None => join_over(outermost, selected),
+        Some(group_by) => {
+            let selected = add_group_computing_itself(
                 memo,
-                join_operator,
+                join_over(outermost, selected),
                 OriginOfCandidateForMemoGroup::Lift,
             )?;
+            Operator::ASAP(ASAPOp::SummaryMerge {
+                children: vec![selected],
+                group_by: Some(group_by),
+            })
         }
-    }
-    let operator = match (operator, merge_by) {
-        (Some(join), _) => join,
-        (None, merge_by) => Operator::ASAP(ASAPOp::SummaryMerge {
-            children: vec![selected],
-            group_by: merge_by,
-        }),
     };
     add_candidates_per_input_parameters(memo, state, operator, OriginOfCandidateForMemoGroup::Lift)
 }
 
-/// After the chains rule: each key selection whose selected states are a
-/// fine state group with a pane chain (a `SummaryMerge` over a `TimeRange`
-/// over a `SummaryTumblingWindowChain` among its candidates) is added again
-/// over the panes, below the pane merge, so a readout merges the panes of
-/// the selected keys only (`|Y| × panes`), not every key's.
-pub(crate) fn add_key_selections_over_panes(memo: &mut Memo) -> Result<(), Pass2RuleError> {
-    let mut over_panes = Vec::new();
-    for (index, group) in memo.groups().iter().enumerate() {
-        for candidate in &group.candidates {
-            if candidate.origin != OriginOfCandidateForMemoGroup::Lift {
-                continue;
-            }
-            let Some((fine, joins, merge_by)) = selection_of(memo, &candidate.expression.operator)
+/// After the chains rule: each key selection of `selections` whose fine
+/// state group has a pane chain (a `SummaryMerge` over a `TimeRange` over a
+/// `SummaryTumblingWindowChain` among its candidates) is added again over
+/// the panes, below the pane merge, so a readout merges the panes of the
+/// selected keys only (`|Y| × panes`), not every key's.
+pub(crate) fn add_key_selections_over_panes(
+    memo: &mut Memo,
+    selections: &[KeySelection],
+) -> Result<(), Pass2RuleError> {
+    let mut over_panes: Vec<(usize, MemoGroupId)> = Vec::new();
+    for (index, selection) in selections.iter().enumerate() {
+        for candidate in &memo.groups()[selection.fine.0 as usize].candidates {
+            let Operator::ASAP(ASAPOp::SummaryMerge {
+                children,
+                group_by: None,
+            }) = &candidate.expression.operator
             else {
                 continue;
             };
-            let Operator::ASAP(ASAPOp::SummaryAgg {
-                reduction: Reduction::Reduce(by),
-                ..
-            }) = &memo.groups()[fine.0 as usize].expression
+            let [panes] = children.as_slice() else {
+                continue;
+            };
+            let Operator::NonASAP(NonASAPOp::TimeRange { child, .. }) =
+                &memo.groups()[panes.0 as usize].expression
             else {
                 continue;
             };
-            let keys = by.keys().len();
-            for fine_candidate in &memo.groups()[fine.0 as usize].candidates {
-                let Operator::ASAP(ASAPOp::SummaryMerge {
-                    children,
-                    group_by: None,
-                }) = &fine_candidate.expression.operator
-                else {
-                    continue;
-                };
-                let [panes] = children.as_slice() else {
-                    continue;
-                };
-                let Operator::NonASAP(NonASAPOp::TimeRange { child, .. }) =
-                    &memo.groups()[panes.0 as usize].expression
-                else {
-                    continue;
-                };
-                if !matches!(
-                    memo.groups()[child.0 as usize].expression,
-                    Operator::ASAP(ASAPOp::SummaryTumblingWindowChain { .. })
-                ) {
-                    continue;
-                }
-                over_panes.push((
-                    MemoGroupId(index as u32),
-                    *panes,
-                    keys,
-                    joins.clone(),
-                    merge_by.clone(),
-                ));
+            if matches!(
+                memo.groups()[child.0 as usize].expression,
+                Operator::ASAP(ASAPOp::SummaryTumblingWindowChain { .. })
+            ) && !over_panes.contains(&(index, *panes))
+            {
+                over_panes.push((index, *panes));
             }
         }
     }
-    over_panes.sort_by_key(|entry| (entry.0, entry.1));
-    over_panes.dedup_by_key(|entry| (entry.0, entry.1));
-    for (state, panes, keys, joins, merge_by) in over_panes {
+    for (index, panes) in over_panes {
+        let selection = &selections[index];
+        let keys = match &memo.groups()[selection.fine.0 as usize].expression {
+            Operator::ASAP(ASAPOp::SummaryAgg {
+                reduction: Reduction::Reduce(by),
+                ..
+            }) => by.keys().len(),
+            _ => continue,
+        };
         // The panes' rows are (window_end, keys…, state): each key one
         // column right of its place in the fine state's rows.
-        let joins: Vec<HoleJoin> = joins
-            .into_iter()
-            .map(|(kind, pairs, relation, hole)| HoleJoin {
-                kind,
-                pairs: pairs
-                    .into_iter()
-                    .map(|(left, right)| (left + 1, right))
+        let joins: Vec<HoleJoin> = selection
+            .joins
+            .iter()
+            .map(|join| HoleJoin {
+                pairs: join
+                    .pairs
+                    .iter()
+                    .map(|&(left, right)| (left + 1, right))
                     .collect(),
-                relation,
-                hole,
+                ..join.clone()
             })
             .collect();
-        let merge_by = match merge_by {
+        let merge_by = match &selection.merge_by {
             Some(by) => by.iter().map(|&position| position + 1).collect(),
             None => (1..=keys).collect(),
         };
-        add_pane_selection(memo, state, panes, &joins, merge_by)?;
+        add_selection(memo, selection.state, panes, &joins, Some(merge_by))?;
     }
     Ok(())
 }
 
-/// Adds to `state` the selection of `joins` (left columns already the
-/// panes' positions) over the pane group `panes`, merged by `merge_by`.
-fn add_pane_selection(
-    memo: &mut Memo,
-    state: MemoGroupId,
-    panes: MemoGroupId,
-    joins: &[HoleJoin],
-    merge_by: Vec<ColumnId>,
-) -> Result<(), Pass2RuleError> {
-    let width = memo.groups()[panes.0 as usize]
-        .group_properties
-        .schema
-        .fields
-        .len();
-    let mut selected = panes;
-    for join in joins {
-        selected = add_group_computing_itself(
-            memo,
-            Operator::NonASAP(NonASAPOp::Join {
-                kind: join.kind.clone(),
-                pred: equi_predicate(
-                    join.pairs
-                        .iter()
-                        .map(|&(left, right)| (left, width + right)),
-                ),
-                left: selected,
-                right: join.relation,
-            }),
-            OriginOfCandidateForMemoGroup::Lift,
-        )?;
-    }
-    add_candidates_per_input_parameters(
-        memo,
-        state,
-        Operator::ASAP(ASAPOp::SummaryMerge {
-            children: vec![selected],
-            group_by: Some(merge_by),
-        }),
-        OriginOfCandidateForMemoGroup::Lift,
-    )
-}
-
-/// A key-selection candidate's parts: the fine state group, each join
-/// innermost first as (kind, pairs of fine position and hole relation
-/// column after the fine state's columns, relation, hole), and the merge's
-/// `group_by` (`None` without a merge).
-#[allow(clippy::type_complexity)]
-fn selection_of(
-    memo: &Memo,
-    operator: &Operator<MemoGroupId>,
-) -> Option<(
-    MemoGroupId,
-    Vec<(JoinKind, Vec<(ColumnId, ColumnId)>, MemoGroupId, HoleId)>,
-    Option<Vec<ColumnId>>,
-)> {
-    let (mut operator, merge_by) = match operator {
-        Operator::ASAP(ASAPOp::SummaryMerge { children, group_by }) => {
-            let [input] = children.as_slice() else {
-                return None;
-            };
-            (
-                &memo.groups()[input.0 as usize].expression,
-                group_by.clone(),
-            )
-        }
-        operator => (operator, None),
-    };
-    let mut joins = Vec::new();
-    while let Operator::NonASAP(NonASAPOp::Join {
-        kind,
+/// The semi- or anti-join `operator` with a hole relation on column
+/// equalities ([`HoleJoin`]), and its left input; `None` for any other
+/// operator.
+fn hole_join(memo: &Memo, operator: &Operator<MemoGroupId>) -> Option<(HoleJoin, MemoGroupId)> {
+    let Operator::NonASAP(NonASAPOp::Join {
+        kind: kind @ (JoinKind::Semi | JoinKind::Anti),
         pred,
         left,
         right,
     }) = operator
-    {
-        let Operator::NonASAP(NonASAPOp::HoleRelation { id, .. }) =
-            &memo.groups()[right.0 as usize].expression
-        else {
-            return None;
-        };
-        let left_width = memo.groups()[left.0 as usize]
-            .group_properties
-            .schema
-            .fields
-            .len();
-        let pairs = equi_pairs(&pred.0, left_width)?;
-        joins.push((kind.clone(), pairs, *right, id.clone()));
-        operator = &memo.groups()[left.0 as usize].expression;
-        if let Operator::ASAP(ASAPOp::SummaryAgg { .. }) = operator {
-            joins.reverse();
-            return Some((*left, joins, merge_by));
-        }
-    }
-    None
+    else {
+        return None;
+    };
+    let Operator::NonASAP(NonASAPOp::HoleRelation { id, .. }) =
+        &memo.groups()[right.0 as usize].expression
+    else {
+        return None;
+    };
+    let left_width = memo.groups()[left.0 as usize]
+        .group_properties
+        .schema
+        .fields
+        .len();
+    Some((
+        HoleJoin {
+            kind: kind.clone(),
+            pairs: equi_pairs(&pred.0, left_width)?,
+            relation: *right,
+            hole: id.clone(),
+        },
+        *left,
+    ))
 }
 
 /// The rows below a state ([`LiftedRows`]); `None` when anything but a
@@ -403,8 +387,9 @@ fn lifted_rows(memo: &Memo, rows: MemoGroupId) -> Option<LiftedRows> {
     while !reads_no_hole(memo, current) {
         let expression = &memo.groups()[current.0 as usize].expression;
         match expression {
-            Operator::NonASAP(NonASAPOp::TimeRange { child, .. })
-            | Operator::NonASAP(NonASAPOp::TimeShift { child, .. }) => {
+            Operator::NonASAP(
+                NonASAPOp::TimeRange { child, .. } | NonASAPOp::TimeShift { child, .. },
+            ) => {
                 row_wise_layers.push(expression.clone());
                 current = *child;
             }
@@ -414,31 +399,11 @@ fn lifted_rows(memo: &Memo, rows: MemoGroupId) -> Option<LiftedRows> {
                 row_wise_layers.push(expression.clone());
                 current = *child;
             }
-            Operator::NonASAP(NonASAPOp::Join {
-                kind: kind @ (JoinKind::Semi | JoinKind::Anti),
-                pred,
-                left,
-                right,
-            }) => {
-                let Operator::NonASAP(NonASAPOp::HoleRelation { id, .. }) =
-                    &memo.groups()[right.0 as usize].expression
-                else {
-                    return None;
-                };
-                let left_width = memo.groups()[left.0 as usize]
-                    .group_properties
-                    .schema
-                    .fields
-                    .len();
-                joins.push(HoleJoin {
-                    kind: kind.clone(),
-                    pairs: equi_pairs(&pred.0, left_width)?,
-                    relation: *right,
-                    hole: id.clone(),
-                });
-                current = *left;
+            _ => {
+                let (join, left) = hole_join(memo, expression)?;
+                joins.push(join);
+                current = left;
             }
-            _ => return None,
         }
     }
     if joins.is_empty() {
@@ -456,7 +421,7 @@ fn lifted_rows(memo: &Memo, rows: MemoGroupId) -> Option<LiftedRows> {
 /// equalities between a left input of `left_width` columns and the right
 /// one, right columns counted from the right input's first; `None` for any
 /// other predicate (a threshold `bytes > Y.thresh`).
-fn equi_pairs<C>(pred: &ScalarExpr<C>, left_width: usize) -> Option<Vec<(ColumnId, ColumnId)>> {
+fn equi_pairs<C>(pred: &ScalarExpr<C>, left_width: usize) -> Option<Vec<ColumnPair>> {
     let conjuncts: Vec<&ScalarExpr<C>> = match pred {
         ScalarExpr::BoolAnd(conjuncts) => conjuncts.iter().collect(),
         conjunct => vec![conjunct],
@@ -488,7 +453,7 @@ fn equi_pairs<C>(pred: &ScalarExpr<C>, left_width: usize) -> Option<Vec<(ColumnI
 }
 
 /// `left = right` for each pair, as one conjunction.
-fn equi_predicate(pairs: impl Iterator<Item = (ColumnId, ColumnId)>) -> Predicate<MemoGroupId> {
+fn equi_predicate(pairs: impl Iterator<Item = ColumnPair>) -> Predicate<MemoGroupId> {
     let mut conjuncts: Vec<ScalarExpr<MemoGroupId>> = pairs
         .map(|(left, right)| ScalarExpr::Compare {
             left: Box::new(ScalarExpr::Column(left)),

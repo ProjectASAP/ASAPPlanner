@@ -28,7 +28,7 @@ use thiserror::Error;
 
 use super::column_properties::{project_lineage, ColumnLineage};
 use super::MemoGroupAsInput;
-use crate::ir::operator::arguments::{AtModifier, Reduction, SourceColumn, TimeShift};
+use crate::ir::operator::arguments::{AtModifier, JoinKind, Reduction, SourceColumn, TimeShift};
 use crate::ir::operator::asap::{finalized_aggregate, selected_from, summary_agg_layout, ASAPOp};
 use crate::ir::operator::input::{InputOrTemporaryBuild, OperatorInput};
 use crate::ir::operator::node::{Operator, OperatorResultKind};
@@ -299,7 +299,7 @@ pub(super) fn aggregate_coverage<'m>(
 /// user))(TimeRange(10m, auth ⋉ Y))` does, and regrouped by `user` what
 /// the count by `user` over the hosts in `Y` does.
 fn of_key_selection<'m>(
-    kind: &crate::ir::operator::arguments::JoinKind,
+    kind: &JoinKind,
     pred: &Predicate<MemoGroupAsInput<'m>>,
     left: &MemoGroupAsInput<'m>,
     right: &MemoGroupAsInput<'m>,
@@ -328,27 +328,19 @@ fn of_key_selection<'m>(
     if let Some(key) = unmapped {
         return Err(CoverageError::NotAGroupKey { key });
     }
-    let join = Operator::NonASAP(NonASAPOp::Join {
-        kind: kind.clone(),
-        pred: Predicate(rows_pred),
-        left: *left,
-        right: *right,
-    })
-    .map_children(|input| Some(input.group_id));
-    let Operator::NonASAP(NonASAPOp::Join {
-        kind, pred, right, ..
-    }) = join
-    else {
-        unreachable!("a join maps to a join");
-    };
-    let position = 1.min(coverage.definition.unlifted_operators.len());
+    // The join is the first operator below the build (the definition's
+    // first unlifted operator).
+    let below_the_build = 1.min(coverage.definition.unlifted_operators.len());
     coverage.definition.unlifted_operators.insert(
-        position,
+        below_the_build,
         Operator::NonASAP(NonASAPOp::Join {
-            kind,
-            pred,
+            kind: kind.clone(),
+            pred: Predicate(
+                rows_pred
+                    .map_operator_refs(&mut |input: &MemoGroupAsInput<'m>| Some(input.group_id)),
+            ),
             left: None,
-            right,
+            right: Some(right.group_id),
         }),
     );
     Ok(coverage)

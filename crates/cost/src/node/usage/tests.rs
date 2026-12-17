@@ -5027,3 +5027,84 @@ fn a_key_selection_merge_is_costed_per_selected_partition_and_pane() {
         merge_usage.cost.detail
     );
 }
+
+/// A semi-join with a hole relation on a key no source declares distinct
+/// values for is costed as keeping every row, and records the assumption
+/// (cost only).
+#[test]
+fn a_key_selection_on_an_undeclared_key_keeps_every_row_and_says_so() {
+    use asap_types::ir::scalar::expr_ir::CompareOpKind;
+    use asap_types::ir::schema::DataType;
+    use asap_types::ir::{HoleId, Predicate, ScalarExpr};
+    let settings = CostInputs::default();
+    let data: DataWorkload = serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 1000.0}},
+        "sources": {"auth": {"rows_held": 100_000_000}},
+    }))
+    .unwrap();
+    let hll_params = SketchParams::Hll { precision: 12 };
+    let states = PhysicalASAPDAGNode {
+        output_schema: Schema::new(vec![
+            Field::plain("host", DataType::Utf8, false),
+            Field::new(
+                "state",
+                FieldDataType::Sketch(asap_types::summary_type::SketchAlgorithm::HLL),
+                false,
+            ),
+        ]),
+        ..node(Payload::ASAP(ASAPOp::SummaryMerge {
+            children: vec![0],
+            group_by: None,
+        }))
+    };
+    let binding = PhysicalASAPDAGNode {
+        output_schema: Schema::new(vec![Field::plain("host", DataType::Utf8, false)]),
+        ..node(Payload::NonASAP(NonASAPOp::HoleRelation {
+            id: HoleId::new("triage.Y"),
+            schema: Schema::new(vec![Field::plain("host", DataType::Utf8, false)]),
+        }))
+    };
+    let semi = PhysicalASAPDAGNode {
+        output_schema: states.output_schema.clone(),
+        ..node(Payload::NonASAP(NonASAPOp::Join {
+            kind: asap_types::ir::operator::arguments::JoinKind::Semi,
+            pred: Predicate(ScalarExpr::Compare {
+                left: Box::new(ScalarExpr::Column(0)),
+                op: CompareOpKind::Eq,
+                right: Box::new(ScalarExpr::Column(2)),
+                semantics: asap_types::ir::ExprSemantics::Sql,
+            }),
+            left: 0,
+            right: 1,
+        }))
+    };
+    let usage = node_resource_usage_and_cost(
+        &semi,
+        &[
+            produced_rows(
+                &states,
+                300,
+                4_096,
+                &["auth"],
+                StateFamily::Sketch(&hll_params),
+            ),
+            produced_rows(&binding, 3, 16, &[], StateFamily::None),
+        ],
+        (1, 1.0),
+        None,
+        None,
+        &data,
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(usage.output_facts.statistics.rows, 300);
+    assert_eq!(
+        usage.cost.assumed_data_facts,
+        vec![AssumedDataFact {
+            sources: vec!["auth".into()],
+            assumption: DataFactAssumption::HoleKeyDistinctValues {
+                columns: vec!["host".into()],
+            },
+        }]
+    );
+}

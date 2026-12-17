@@ -1679,16 +1679,16 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     {
                         let bound_rows = producers[1].output_facts.statistics.rows as f64;
                         let left_fields = &left.output_schema.fields;
-                        let distinct = pred
+                        let key_columns: Vec<&str> = pred
                             .0
                             .columns_referenced()
                             .into_iter()
                             .filter(|&column| column < left_fields.len())
-                            .try_fold(1_u64, |product, column| {
-                                Some(product.saturating_mul(declared_distinct_values(Some(
-                                    left_fields[column].name.as_str(),
-                                ))?))
-                            });
+                            .map(|column| left_fields[column].name.as_str())
+                            .collect();
+                        let distinct = key_columns.iter().try_fold(1_u64, |product, column| {
+                            Some(product.saturating_mul(declared_distinct_values(Some(column))?))
+                        });
                         match distinct.filter(|&distinct| distinct > 0) {
                             Some(distinct) => {
                                 let share = (bound_rows / distinct as f64).min(1.0);
@@ -1703,7 +1703,18 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                                     bytes: rows.saturating_mul(input.bytes_per_row()),
                                 }
                             }
-                            None => input,
+                            None => {
+                                assumed_data_facts.push(AssumedDataFact {
+                                    sources: sources.iter().map(|s| s.to_string()).collect(),
+                                    assumption: DataFactAssumption::HoleKeyDistinctValues {
+                                        columns: key_columns
+                                            .iter()
+                                            .map(|column| column.to_string())
+                                            .collect(),
+                                    },
+                                });
+                                input
+                            }
                         }
                     }
                     _ => input,
