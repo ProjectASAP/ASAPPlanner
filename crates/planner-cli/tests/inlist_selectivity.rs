@@ -472,10 +472,11 @@ fn a_literal_in_list_shrinks_its_ingestion_time_state() {
 }
 
 /// Without `host` declared, an IN-list on it keeps every row: on-demand holes,
-/// full intent and plain literal SQL cost 192.9132, 169.4972 and 141.1861 per
+/// full intent and plain literal SQL cost 182.8332, 169.4972 and 141.0181 per
 /// second (each scan and filter still evaluates its 10-value IN-list on every
-/// row it reads; `auth`'s periodic series each reach every 10 s window, so its
-/// chain keeps every group).
+/// row it reads, 8.2 ns a row; full intent has an `OR` of 10 equalities
+/// instead, 25 ns; `auth`'s periodic series each reach every 10 s window, so
+/// its chain keeps every group).
 #[test]
 fn an_undeclared_label_keeps_every_row() {
     let rounded = |cost: f64| (cost * 1e4).round() / 1e4;
@@ -483,7 +484,7 @@ fn an_undeclared_label_keeps_every_row() {
         &workload(10, Values::Placeholders, false, false),
         &capabilities(Values::Placeholders, true, &[]),
     );
-    assert_eq!(rounded(mode2.cost_per_second), 192.9132);
+    assert_eq!(rounded(mode2.cost_per_second), 182.8332);
     let lightcone = plan(
         &workload(10, Values::Placeholders, true, false),
         &capabilities(Values::Placeholders, true, &[]),
@@ -493,7 +494,7 @@ fn an_undeclared_label_keeps_every_row() {
         &workload(10, Values::Literals, false, false),
         &capabilities(Values::Literals, false, &[]),
     );
-    assert_eq!(rounded(literal.cost_per_second), 141.1861);
+    assert_eq!(rounded(literal.cost_per_second), 141.0181);
 }
 
 /// `sum(rate(m{job="a"}[5m]))` once, `m` 1,000 series every 15 s holding

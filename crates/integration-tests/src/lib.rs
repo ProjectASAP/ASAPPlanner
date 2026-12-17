@@ -57,6 +57,7 @@ pub mod fixtures {
                 }]),
                 repeating_queries: None,
                 group_latency_bounds: Vec::new(),
+                query_dependencies: Vec::new(),
                 optional_query_count: 0,
                 holes: Vec::new(),
             },
@@ -154,6 +155,7 @@ pub mod planning {
             },
             sources,
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         }
     }
 
@@ -410,6 +412,8 @@ pub mod planning {
                     ns_per_state_emitted: 0.0,
                     measured_series_count: None,
                     measures: Vec::new(),
+                    repeated_read: None,
+                    filtered_read: None,
                 })
             })
             .collect();

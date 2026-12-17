@@ -50,6 +50,7 @@ fn workload_of(queries: &[(&str, u32)], accuracy: AccuracyTarget) -> PlanningWor
                     .collect(),
             ),
             group_latency_bounds: Vec::new(),
+            query_dependencies: Vec::new(),
             optional_query_count: 0,
             holes: Vec::new(),
         },
@@ -81,6 +82,7 @@ fn workload_of(queries: &[(&str, u32)], accuracy: AccuracyTarget) -> PlanningWor
                 })
                 .collect(),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         }),
     }
 }
@@ -95,6 +97,7 @@ fn run(
     run_planning(
         roots.to_vec(),
         entries,
+        &[],
         data,
         models,
         PlanSearchSettings::default(),
@@ -285,6 +288,7 @@ fn example2() -> (PlanningWorkload, asap_frontend_sql::SqlCatalog) {
                     .collect(),
             ),
             group_latency_bounds: Vec::new(),
+            query_dependencies: Vec::new(),
             optional_query_count: 0,
             holes: Vec::new(),
         },
@@ -304,6 +308,7 @@ fn example2() -> (PlanningWorkload, asap_frontend_sql::SqlCatalog) {
             )]
             .into(),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         }),
     };
     let catalog = asap_frontend_sql::SqlCatalog::new().with_table(

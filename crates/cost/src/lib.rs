@@ -33,7 +33,7 @@ pub use asap_types::plan::time_window::read_back_ms;
 pub(crate) use measured::aggregate_lookup;
 pub use measured::{
     lookup_at_scale, MeasuredOperationCosts, NodeCostSource, OperatorCost, OperatorKind,
-    RefreshIoWait, StateFamily,
+    QueryTimeSpeedup, RefreshIoWait, StateFamily,
 };
 pub use model::{
     AnswerCache, CalibrationFit, ClusterLimits, ClusterObjective, CostInputs, CostModel,
@@ -46,12 +46,16 @@ pub use node::operator_statistics::EdgeStatistics;
 pub use node::usage::{
     node_resource_usage_and_cost, output_interval_ms, reads_one_batch_of, summary_type_name,
     CachedViewWindows, NodeCost, NodeMemoryAndDisk, NodeResourceUsageAndCost, OutputFacts,
-    PhaseTimes, ProducerOutput, RawRowsShortOfRange,
+    PhaseTimes, ProducerOutput, RawRowsShortOfRange, WindowStates,
 };
 pub use plan::cost::{
     close_together, ingest_decode_cpu_core_seconds_per_second, ingest_threads_building_copies,
     partial_copy_merge_ms, plan_cost, raw_data_cost_per_second, refresh_queue, request_fixed_cost,
     request_overhead_cost_per_second, requests_per_second, PlanCost, QueryLatency,
     RecommendedThreads, RequestFixedCost, RoleThreads,
+};
+pub use plan::latency_targets::{
+    dependency_chains, exceeded_latency_targets, group_latency_ms, round_scenarios,
+    ExceededLatencyTarget, LatencyLimit, LatencyTarget, ALLOWED_ABOVE_LEAST_LATENCY,
 };
 pub use resources::ResourceUsage;

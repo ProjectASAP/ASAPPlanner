@@ -122,6 +122,26 @@ pub struct DataWorkload {
     /// `zipf_exponent_per_label`. Omitted from JSON when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub heaviest_value_placeholders: Vec<crate::ir::scalar::expr_ir::ScalarValue>,
+    /// How many values an IN-list planned before they are known is expected
+    /// to hold when it runs (default: none, each IN-list holds as many as
+    /// it lists). The IN-list itself lists as many placeholders as it may
+    /// hold at most, which bounds result sizes and accuracy; only the cost
+    /// model reads the expected size. The intent lowering adds one per SIL
+    /// binding whose expected size is below its bound. Omitted from JSON
+    /// when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_binding_sizes: Vec<ExpectedBindingSize>,
+}
+
+/// An IN-list holding `placeholder` is expected to hold `values` values
+/// when it runs. JSON: `{"placeholder": {"Utf8": "__sil_Y_0"}, "values": 4}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedBindingSize {
+    /// The first placeholder of the binding's IN-list.
+    pub placeholder: crate::ir::scalar::expr_ir::ScalarValue,
+    /// At least 1.
+    pub values: u64,
 }
 
 /// What is known about one source (a PromQL metric or a SQL table). Every
@@ -227,6 +247,13 @@ pub struct SourceFacts {
     /// without it every IN-list keeps k/N. Omitted from JSON when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub zipf_exponent_per_label: BTreeMap<String, f64>,
+    /// How many distinct series have a row in a window of a given length, on
+    /// average (default: not declared, and rows are taken as spread evenly over
+    /// the series). Skewed sources have far fewer: 99,805 of 800,000 series in 10
+    /// s, where evenly spread rows would reach 177,000. Series are counted as the
+    /// deployment holds them, one per series key when it declares one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct_series_in_window: Option<DistinctSeriesInWindow>,
     /// How many distinct combinations sets of labels (or columns) take
     /// together, for labels that depend on each other (default: none
     /// declared), e.g. `[{"labels": ["service", "endpoint"],
@@ -273,6 +300,15 @@ impl ValueMagnitudeRange {
     }
 }
 
+/// The distinct series with a row in a window of `window_ms`
+/// (`SourceFacts::distinct_series_in_window`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DistinctSeriesInWindow {
+    pub window_ms: u64,
+    pub series: u64,
+}
+
 /// The distinct combinations of values a set of labels (or columns) of one
 /// source takes together, an upper bound.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,7 +352,7 @@ impl SourceFacts {
     /// count. Only labels some declared set names are searched over (every
     /// other label contributes its own count); with more than 16 of them,
     /// only the per-label product is used.
-    pub(crate) fn declared_distinct_combinations(&self, labels: &[&str]) -> Option<u64> {
+    pub fn declared_distinct_combinations(&self, labels: &[&str]) -> Option<u64> {
         let mut keys = labels.to_vec();
         keys.sort_unstable();
         keys.dedup();
@@ -403,6 +439,21 @@ pub enum PrometheusMetricType {
 }
 
 impl DataWorkload {
+    /// How many values an IN-list of `values` is expected to hold when it
+    /// runs: the expected size of the binding one of them stands for
+    /// ([`Self::expected_binding_sizes`]), at most its length; else its
+    /// length.
+    pub fn expected_in_list_size<'v>(
+        &self,
+        values: impl ExactSizeIterator<Item = &'v crate::ir::scalar::expr_ir::ScalarValue> + Clone,
+    ) -> u64 {
+        let length = values.len() as u64;
+        self.expected_binding_sizes
+            .iter()
+            .find(|size| values.clone().any(|value| *value == size.placeholder))
+            .map_or(length, |size| size.values.clamp(1, length.max(1)))
+    }
+
     /// The facts of the source a PromQL selector over `series` reads, and
     /// that series' own type. A declared histogram family `foo` holds the
     /// series `foo_bucket`, `foo_sum` and `foo_count`; a declared summary
@@ -436,6 +487,7 @@ impl DataWorkload {
                 .map(|metric| (metric, sampled.clone()))
                 .collect(),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         }
     }
 
@@ -503,6 +555,29 @@ impl DataWorkload {
             }
             if facts.rows_held == Some(0) {
                 return Err(WorkloadError::ZeroRowsHeld);
+            }
+            if let Some(DistinctSeriesInWindow { window_ms, series }) =
+                facts.distinct_series_in_window
+            {
+                let rows = super::bounds::source_rows_per_ms(&[source_name.as_str()].into(), self)
+                    .map(|rows_per_ms| (rows_per_ms * window_ms as f64).ceil());
+                let reason = if window_ms == 0 {
+                    Some("window_ms must be greater than zero")
+                } else if series == 0 {
+                    Some("series must be greater than zero")
+                } else if facts.series_count.is_some_and(|count| series > count) {
+                    Some("more series than the source's series_count")
+                } else if rows.is_some_and(|rows| series as f64 > rows) {
+                    Some("more series than rows that arrive in the window")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    return Err(WorkloadError::ImpossibleDistinctSeries {
+                        source_name: source_name.clone(),
+                        reason,
+                    });
+                }
             }
             for set in &facts.distinct_values_per_label_set {
                 let error_labels = || set.labels.clone();
@@ -715,6 +790,43 @@ mod tests {
         assert_eq!(with(0).validate(), Err(WorkloadError::ZeroRowsHeld));
     }
 
+    /// A source of 1,000 series with a row a second has 10,000 rows in 10 s, of at
+    /// most 1,000 series, and 500 in half a second.
+    #[test]
+    fn distinct_series_in_a_window_must_be_possible() {
+        let with = |window_ms: u64, series: u64| {
+            let facts = SourceFacts {
+                series_count: Some(1_000),
+                sample_interval: Some(DurationMs(1_000)),
+                distinct_series_in_window: Some(DistinctSeriesInWindow { window_ms, series }),
+                ..SourceFacts::default()
+            };
+            let data = DataWorkload {
+                arrival: DataArrival::Ingesting {
+                    rows_per_second: 1_000.0,
+                    max_out_of_order_ms: None,
+                },
+                sources: BTreeMap::from([("m".to_string(), facts)]),
+                ..DataWorkload::default()
+            };
+            data.validate().map_err(|error| error.to_string())
+        };
+        assert_eq!(with(10_000, 1_000), Ok(()));
+        assert_eq!(with(500, 500), Ok(()));
+        for (window_ms, series, reason) in [
+            (0, 10, "window_ms must be greater than zero"),
+            (10_000, 0, "series must be greater than zero"),
+            (10_000, 1_001, "more series than the source's series_count"),
+            (500, 501, "more series than rows that arrive in the window"),
+        ] {
+            let error = with(window_ms, series).unwrap_err();
+            assert!(
+                error.contains("source m") && error.contains(reason),
+                "{error}"
+            );
+        }
+    }
+
     /// A declared distinct-value count is positive: a label with no value
     /// would make every grouping over it empty.
     #[test]
@@ -893,6 +1005,7 @@ mod tests {
                 },
             )]),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         };
         assert!(with(10.0, Some(15_000)).validate().is_ok());
         assert!(with(0.0, None).validate().is_ok());
@@ -987,6 +1100,7 @@ mod tests {
                 ("g_sum".to_string(), facts(Gauge)),
             ]),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         };
         let series_type = |series: &str| data.series_facts(series).map(|(_, t)| t);
         assert_eq!(series_type("h"), Some(Some(Histogram)));
