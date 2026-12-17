@@ -6786,6 +6786,7 @@ fn a_key_selection_merge_is_costed_per_selected_partition_and_pane() {
             schema: Schema::new(vec![Field::plain("host", DataType::Utf8, false)]),
             max_rows: 3,
             expected_rows: None,
+            holds_heaviest_values: false,
         },
         bound_by: asap_types::workload::HoleSource::Upstream {
             query_index: 0,

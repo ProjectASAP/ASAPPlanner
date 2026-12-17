@@ -22,7 +22,7 @@ use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
-use super::arguments::{AtModifier, Source};
+use super::arguments::{AtModifier, JoinKind, Source};
 use super::asap::ASAPOp;
 use super::input::OperatorInput;
 use super::non_asap::NonASAPOp;
@@ -268,14 +268,20 @@ impl<C> Operator<C> {
     /// Whether the window its input covers is also its own, with the same
     /// length: `Filter` and `Project` keep each row and its time;
     /// `TimeShift` moves every row's time by one offset, so the window
-    /// moves but keeps its length. E.g. `Filter <- TimeRange(5m)` and
-    /// `TimeShift(1h) <- TimeRange(5m)` both cover 5 minutes;
-    /// `Aggregate <- TimeRange(5m)` combines rows, so `false`.
+    /// moves but keeps its length; a semi- or anti-join keeps some of its
+    /// left input's rows as they are. E.g. `Filter <- TimeRange(5m)`,
+    /// `TimeShift(1h) <- TimeRange(5m)` and `Semi(TimeRange(5m), Y)` all
+    /// cover 5 minutes; `Aggregate <- TimeRange(5m)` combines rows, so
+    /// `false`.
     pub fn keeps_input_window(&self) -> bool {
         match self {
             Operator::NonASAP(
                 NonASAPOp::Filter { .. } | NonASAPOp::Project { .. } | NonASAPOp::TimeShift { .. },
-            ) => true,
+            )
+            | Operator::NonASAP(NonASAPOp::Join {
+                kind: JoinKind::Semi | JoinKind::Anti,
+                ..
+            }) => true,
             Operator::NonASAP(
                 NonASAPOp::Scan { .. }
                 | NonASAPOp::Values { .. }

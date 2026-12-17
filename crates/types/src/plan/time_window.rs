@@ -39,6 +39,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ir::operator::arguments::JoinKind;
 use crate::ir::operator::asap::ASAPOp;
 use crate::ir::operator::node::Operator;
 use crate::ir::operator::non_asap::NonASAPOp;
@@ -187,6 +188,14 @@ impl InputTimeAccess {
             Operator::NonASAP(NonASAPOp::PromqlSubquery { .. }) => {
                 reads(InputRows::CurrentTimeOnly)
             }
+            // A semi- or anti-join keeps some of its left input's rows as
+            // they are (a hole's key selection, `host IN $Y`), so it reads
+            // the rows its readers read: `TimeRange(10m, Semi(Scan, Y))`
+            // scans the last 10 minutes.
+            Operator::NonASAP(NonASAPOp::Join {
+                kind: JoinKind::Semi | JoinKind::Anti,
+                ..
+            }) => reads(InputRows::WhatItsReadersRead),
             Operator::NonASAP(
                 NonASAPOp::Scan { .. }
                 | NonASAPOp::Values { .. }
