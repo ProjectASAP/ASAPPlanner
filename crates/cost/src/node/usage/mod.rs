@@ -786,7 +786,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         true => {
             let read_ms = match &node.payload {
                 Payload::NonASAP(NonASAPOp::TimeRange { range, .. }) => {
-                    u64::try_from(range.as_millis()).ok()
+                    u64::try_from(range.expect_value().as_millis()).ok()
                 }
                 Payload::NonASAP(_) | Payload::ASAP(_) => window_ms,
             };

@@ -5159,7 +5159,7 @@ fn login_counts(rows_per_second: u64, ingestion: bool, steps: &[&str]) -> Vec<(u
         "hour" => PhysicalASAPDAGNode {
             output_schema: states.clone(),
             ..node(Payload::NonASAP(NonASAPOp::TimeRange {
-                range: hour,
+                range: Slot::Value(hour),
                 kind: TimeRangeKind::Range,
                 child: 0,
             }))
