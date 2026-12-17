@@ -5855,7 +5855,7 @@ fn a_union_of_one_source_sums_its_inputs_kept_values_and_a_merge_keeps_the_most(
         BTreeMap::from([(
             "host",
             KeptValues {
-                values: 2,
+                distinct_value_count: 2,
                 row_share: 0.0002,
             },
         )])
@@ -5867,7 +5867,7 @@ fn a_union_of_one_source_sums_its_inputs_kept_values_and_a_merge_keeps_the_most(
         source_rows_per_ms: Some(10.0),
     };
     let union = kept_values_of_union(&[input(), input()]);
-    assert_eq!(union["host"].values, 4);
+    assert_eq!(union["host"].distinct_value_count, 4);
     assert!((union["host"].row_share - 0.0004).abs() < 1e-12);
     let mut merge = two();
     keep_columns_restricted_in(&mut merge, &two());
@@ -5884,7 +5884,7 @@ fn a_union_of_several_sources_weights_each_share_by_its_rows() {
         BTreeMap::from([(
             "host",
             KeptValues {
-                values: 10,
+                distinct_value_count: 10,
                 row_share,
             },
         )])
@@ -5907,7 +5907,7 @@ fn a_union_of_several_sources_weights_each_share_by_its_rows() {
     };
     assert!((union(0.3, 0.3, 10.0).row_share - 0.3).abs() < 1e-12);
     assert!((union(0.3, 0.1, 30.0).row_share - 0.15).abs() < 1e-12);
-    assert_eq!(union(0.3, 0.3, 10.0).values, 20);
+    assert_eq!(union(0.3, 0.3, 10.0).distinct_value_count, 20);
 }
 
 /// A union, a `Concat` and a PromQL `or` pass on the rows of all their

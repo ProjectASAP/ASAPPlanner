@@ -76,7 +76,10 @@ pub(super) fn share_of_rows_kept<'a, C>(
             continue;
         };
         let (before, row_share_before) = kept.get(name).map_or((declared.distinct, 1.0), |kept| {
-            (kept.values.min(declared.distinct), kept.row_share)
+            (
+                kept.distinct_value_count.min(declared.distinct),
+                kept.row_share,
+            )
         });
         let before = before.max(1);
         // Its distinct values, keyed by their text (`ScalarValue` has no
@@ -99,7 +102,7 @@ pub(super) fn share_of_rows_kept<'a, C>(
         kept.insert(
             name,
             KeptValues {
-                values: after,
+                distinct_value_count: after,
                 row_share: row_share_before * rows_kept_share,
             },
         );

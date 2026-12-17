@@ -471,7 +471,9 @@ pub fn keep_columns_restricted_in(
     kept.retain(|column, values| match other.get(column) {
         Some(other_values) => {
             *values = KeptValues {
-                values: values.values.max(other_values.values),
+                distinct_value_count: values
+                    .distinct_value_count
+                    .max(other_values.distinct_value_count),
                 row_share: values.row_share.max(other_values.row_share),
             };
             true
@@ -521,9 +523,9 @@ pub(crate) fn kept_values_of_union<'a>(
                 .iter()
                 .map(|input| input.kept_values_per_column.get(column).copied())
                 .collect::<Option<_>>()?;
-            let values = kept
-                .iter()
-                .fold(0_u64, |total, kept| total.saturating_add(kept.values));
+            let distinct_value_count = kept.iter().fold(0_u64, |total, kept| {
+                total.saturating_add(kept.distinct_value_count)
+            });
             let row_share = match same_sources {
                 true => kept.iter().map(|kept| kept.row_share).sum::<f64>().min(1.0),
                 false => {
@@ -534,7 +536,13 @@ pub(crate) fn kept_values_of_union<'a>(
                         / total_weight.max(f64::MIN_POSITIVE)
                 }
             };
-            Some((column, KeptValues { values, row_share }))
+            Some((
+                column,
+                KeptValues {
+                    distinct_value_count,
+                    row_share,
+                },
+            ))
         })
         .collect()
 }
