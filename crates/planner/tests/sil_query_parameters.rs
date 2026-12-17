@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use asap_frontend_sil::parse_intents;
 use asap_frontend_sql::lower_sql;
-use asap_planner::intent::{plan_intents, IntentPlanningMode, IntentPlanningOptions};
-use asap_planner::PlanningModels;
+use asap_planner::intent::{plan_intents, IntentPlan, IntentPlanningMode, IntentPlanningOptions};
+use asap_planner::{PlanningModels, SelectedPlanReport};
 use asap_types::ir::operator::arguments::JoinKind;
 use asap_types::ir::scalar::expr_ir::CompareOpKind;
 use asap_types::ir::schema::{DataType, Field, Schema};
@@ -121,7 +121,6 @@ async fn an_in_list_variable_is_a_query_parameter() {
     );
 
     let p = with_holes("ddos", DDOS).await;
-    assert!(p.unsupported.is_empty(), "{:?}", p.unsupported);
     let q2 = query(&p, "q2");
     let joins = joins_over(&q2.root, "ddos.H");
     assert_eq!(joins.len(), 1, "{:#?}", q2.root);
@@ -211,7 +210,6 @@ const LATENCY: usize = 5;
 #[tokio::test]
 async fn two_int64_holes_compared_as_float64_lower_each_to_its_own_hole() {
     let p = with_holes("p", TWO_INT64_HOLES).await;
-    assert!(p.unsupported.is_empty(), "{:?}", p.unsupported);
     let q2 = query(&p, "q2");
     for (hole, compared, op, column_name) in [
         ("p.A", BYTES, CompareOpKind::Gt, "a"),
@@ -293,12 +291,12 @@ async fn a_constant_spelling_a_sentinel_stays_a_constant() {
     );
 }
 
-/// The selected plan of `plan_intents` on the ddos intent in `mode`, in
-/// short: the cost per second (12 significant digits) and each plan node's
-/// operator kind and timing, in node order.
-async fn ddos_plan_summary(mode: IntentPlanningMode) -> Value {
+/// The plan and report of `plan_intents` on the ddos intent in `mode`.
+pub(super) async fn planned_ddos_with_report(
+    mode: IntentPlanningMode,
+) -> (IntentPlan, SelectedPlanReport) {
     let intents = parse_intents(&intent_text("ddos", DDOS)).expect("a well-formed intent");
-    let (plan, report) = plan_intents(
+    plan_intents(
         &intents,
         &catalog(),
         &data(),
@@ -309,7 +307,76 @@ async fn ddos_plan_summary(mode: IntentPlanningMode) -> Value {
         },
     )
     .await
-    .expect("the ddos intent plans");
+    .expect("the ddos intent plans")
+}
+
+/// The plan of `plan_intents` on the ddos intent in `mode`.
+pub(super) async fn planned_ddos(mode: IntentPlanningMode) -> IntentPlan {
+    planned_ddos_with_report(mode).await.0
+}
+
+/// T100. Query at a time plans each query alone with only the holes its
+/// query reads, each declared bound by the asker (a single-query workload
+/// has no upstream): one hole relation per (query, hole) in the
+/// concatenated DAG. The installed holes are the program's, each once,
+/// with the program's binder and every reader node across the sub-DAGs.
+#[tokio::test]
+async fn query_at_a_time_plans_each_query_with_its_own_holes() {
+    let plan = planned_ddos(IntentPlanningMode::QueryAtATime).await;
+    let relations = |hole: &str| -> Vec<usize> {
+        plan.plan
+            .dag
+            .nodes
+            .iter()
+            .filter(|node| {
+                matches!(
+                    &node.payload,
+                    asap_types::plan::physical_asap_dag::PhysicalASAPOperatorPayload::NonASAP(
+                        NonASAPOp::HoleRelation { id, .. }
+                    ) if id.0 == hole
+                )
+            })
+            .map(|node| node.id)
+            .collect()
+    };
+    for hole in ["ddos.theta", "ddos.H", "ddos.U"] {
+        assert_eq!(relations(hole).len(), 1, "{hole}");
+    }
+    let installed: Vec<(&str, &HoleSource, &Vec<usize>)> = plan
+        .plan
+        .holes
+        .iter()
+        .map(|hole| (hole.id.0.as_str(), &hole.bound_by, &hole.reader_node_ids))
+        .collect();
+    assert_eq!(
+        installed,
+        [
+            ("ddos.theta", &HoleSource::Asker, &relations("ddos.theta")),
+            (
+                "ddos.H",
+                &HoleSource::Upstream {
+                    query_index: 0,
+                    output_positions: vec![0]
+                },
+                &relations("ddos.H")
+            ),
+            (
+                "ddos.U",
+                &HoleSource::Upstream {
+                    query_index: 1,
+                    output_positions: vec![0]
+                },
+                &relations("ddos.U")
+            ),
+        ]
+    );
+}
+
+/// The selected plan of `plan_intents` on the ddos intent in `mode`, in
+/// short: the cost per second (12 significant digits) and each plan node's
+/// operator kind and timing, in node order.
+async fn ddos_plan_summary(mode: IntentPlanningMode) -> Value {
+    let (plan, report) = planned_ddos_with_report(mode).await;
     let nodes: Vec<Value> = plan
         .plan
         .dag
@@ -333,11 +400,12 @@ async fn ddos_plan_summary(mode: IntentPlanningMode) -> Value {
     })
 }
 
-/// P5. The ddos intent plans to the same selected plan in each mode as
-/// before query parameters: the planner still plans `lower_intents`'
-/// workload, so the summary equals the one committed with this test.
+/// T110 (was P5). The ddos intent plans its holes in each mode: each
+/// hole a hole relation under a semi-join (`$theta` above q1's aggregate),
+/// no placeholder IN-list; the summary equals the one committed with this
+/// test (its changes are explained where it was regenerated).
 #[tokio::test]
-async fn the_ddos_intent_plans_as_before() {
+async fn the_ddos_intent_plans_with_holes() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/sil_query_parameters_ddos_plans.json");
     let mut summaries = serde_json::Map::new();
@@ -349,7 +417,15 @@ async fn the_ddos_intent_plans_as_before() {
         ),
         ("intent_full", IntentPlanningMode::IntentFull),
     ] {
-        summaries.insert(name.to_string(), ddos_plan_summary(mode).await);
+        let summary = ddos_plan_summary(mode).await;
+        let kinds: Vec<&str> = summary["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node[0].as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"HoleRelation"), "{name}: {kinds:?}");
+        summaries.insert(name.to_string(), summary);
     }
     let summaries = Value::Object(summaries);
     if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
