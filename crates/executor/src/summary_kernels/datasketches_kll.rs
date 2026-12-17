@@ -80,6 +80,10 @@ impl AggregateCore for DatasketchesKLLAccumulator {
             }
             SketchStatistic::Quantile { q } if (0.0..=1.0).contains(q) => Ok(self.get_quantile(*q)),
             SketchStatistic::Quantile { .. } => Err("quantile must be in [0, 1]".into()),
+            // The values at most `value`.
+            SketchStatistic::Rank { value } => Ok(self.inner.rank(*value) as f64),
+            // The values counted.
+            SketchStatistic::PointCount { value: None, .. } => Ok(self.inner.count() as f64),
             other => Err(format!("KLL does not answer {other:?}").into()),
         }
     }
