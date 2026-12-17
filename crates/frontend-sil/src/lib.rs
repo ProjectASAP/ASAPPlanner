@@ -229,6 +229,16 @@ impl IntentQuery {
         parse::substitute(&self.sql_template, &self.holes, placeholders)
     }
 
+    /// The query's SQL with `$now` as `now()` and each hole as a query
+    /// parameter, numbered from 1 in text order, as in a prepared
+    /// statement: `col IN $x` as `col IN ($n)`, a comparison hole as `$n`.
+    /// Also returns the variable each parameter reads: `$n` reads the
+    /// `n - 1`th. `host IN $H AND n > $theta` is `host IN ($1) AND n > $2`
+    /// with `["H", "theta"]`.
+    pub fn sql_with_query_parameters(&self) -> (String, Vec<String>) {
+        todo!("SIL query parameters")
+    }
+
     /// The query's lightcone (`col IN $x` dropped, `col` added to the keys,
     /// HAVING/ORDER BY/LIMIT dropped), or `None` when it does not have
     /// exactly one IN-list hole on a plain column; see the planner's
