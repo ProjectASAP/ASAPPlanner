@@ -559,7 +559,7 @@ pub async fn lower_intents(
                 }
                 let first = ExpectedBindingSize {
                     placeholder: placeholder_values[0].clone(),
-                    values: binder.expected_rows.unwrap_or(values),
+                    values: binder.and_then(|binder| binder.expected_rows).unwrap_or(values),
                 };
                 if first.values < values
                     && hole.position == HolePosition::InList
