@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asap_types::accuracy::{AccuracyMetric, AccuracyTarget};
+use asap_types::workload::{QueryLanguage, SqlDialect};
 
 use crate::lex::{statement_ends, tokens, Token, TokenKind, COMPARISONS};
 use crate::{
@@ -339,6 +340,7 @@ fn parse_query(statement: &str, toks: &[Token]) -> Result<Vec<IntentQuery>, Quer
             },
             round_interval_ms,
             output_variables: output_variables.clone(),
+            language: QueryLanguage::SQL(SqlDialect::DataFusionSQL),
             sql_template,
             holes,
             accuracy: accuracy.clone(),
