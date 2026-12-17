@@ -289,7 +289,6 @@ q1 EVERY 10s: SELECT host, count(*) AS c FROM flows GROUP BY host ORDER BY c DES
 /// alternatives with the choice variable, and q3#i reads `ddos.U#i`, which
 /// the plan installs bound by q1#i.
 #[tokio::test]
-#[ignore = "Stage 3 cost's fold assertion under a choice over an IN-list hole, on main too (#1617)"]
 async fn the_named_choice_intent_plans_in_every_mode() {
     let intents = parse_intents(&intent_text(DDOS)).unwrap();
     for mode in [
