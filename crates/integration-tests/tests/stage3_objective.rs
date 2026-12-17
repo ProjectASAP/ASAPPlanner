@@ -199,7 +199,7 @@ fn an_ingestion_time_scan_feeding_chains_of_two_widths_is_charged_once_per_secon
 /// charged: a raw-data source two query-time scans read is kept on disk
 /// once, at the larger read, and each query request pays its overhead.
 #[test]
-fn the_objective_includes_request_overhead_and_charges_raw_data_on_disk_once_per_source() {
+fn the_objective_includes_request_overhead_and_charges_raw_data_kept_once_per_source() {
     let settings = overhead_and_disk_costs();
     let workloads = [
         (
@@ -296,7 +296,7 @@ fn disk_only_costs() -> CostInputs {
 /// scale on the raw-data variable's objective coefficient instead, the
 /// solver dropped the unscaled coefficients and could select either.
 #[test]
-fn raw_data_on_disk_costing_less_than_the_solver_tolerance_still_steers_selection() {
+fn raw_data_kept_costing_less_than_the_solver_tolerance_still_steers_selection() {
     let w = workload(&[
         ("sum_over_time(m[5m] offset 30m)", 60_000, ""),
         ("sum_over_time(m[5m])", 60_000, ""),
