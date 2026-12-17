@@ -739,7 +739,7 @@ const TOP_5: &str = "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows
 /// Every candidate runs at query time (no ingestion-time candidate), so
 /// both programs scan `flows` (q1) and `auth` (q2) at query time.
 #[tokio::test]
-#[ignore = "needs the scan below a hole semi-join charged for the rows the join keeps (Q3)"]
+#[ignore = "needs the scan below a hole semi-join charged for the rows the join keeps (#1619)"]
 async fn a_scan_selected_by_a_hole_is_charged_for_the_rows_it_keeps() {
     use asap_planner::intent::{plan_intents, IntentPlanningMode, IntentPlanningOptions};
     use asap_planner::OperatorKind;
