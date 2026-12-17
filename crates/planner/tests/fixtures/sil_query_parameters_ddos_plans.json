@@ -1,6 +1,6 @@
 {
   "intent_full": {
-    "cost_per_second": "5.94742202018e2",
+    "cost_per_second": "3.35302256748e2",
     "nodes": [
       [
         "Scan",
@@ -15,7 +15,11 @@
         "QueryTime"
       ],
       [
-        "Filter",
+        "HoleRelation",
+        "QueryTime"
+      ],
+      [
+        "Join",
         "QueryTime"
       ],
       [
@@ -31,11 +35,23 @@
         "QueryTime"
       ],
       [
+        "HoleRelation",
+        "QueryTime"
+      ],
+      [
+        "Join",
+        "QueryTime"
+      ],
+      [
         "Project",
         "QueryTime"
       ],
       [
         "Dedup",
+        "QueryTime"
+      ],
+      [
+        "HoleRelation",
         "QueryTime"
       ],
       [
@@ -63,7 +79,7 @@
         "QueryTime"
       ],
       [
-        "Filter",
+        "Join",
         "QueryTime"
       ],
       [
@@ -85,10 +101,14 @@
     ]
   },
   "intent_on_demand_holes": {
-    "cost_per_second": "7.39193999589e2",
+    "cost_per_second": "3.35502119586e2",
     "nodes": [
       [
         "Scan",
+        "QueryTime"
+      ],
+      [
+        "TimeRange",
         "QueryTime"
       ],
       [
@@ -100,7 +120,11 @@
         "QueryTime"
       ],
       [
-        "Filter",
+        "HoleRelation",
+        "QueryTime"
+      ],
+      [
+        "Join",
         "QueryTime"
       ],
       [
@@ -113,6 +137,14 @@
       ],
       [
         "TimeRange",
+        "QueryTime"
+      ],
+      [
+        "HoleRelation",
+        "QueryTime"
+      ],
+      [
+        "Join",
         "QueryTime"
       ],
       [
@@ -124,11 +156,11 @@
         "QueryTime"
       ],
       [
-        "Scan",
+        "HoleRelation",
         "QueryTime"
       ],
       [
-        "TimeRange",
+        "Join",
         "QueryTime"
       ],
       [
@@ -142,7 +174,7 @@
     ]
   },
   "query_at_a_time": {
-    "cost_per_second": "7.39193999589e2",
+    "cost_per_second": "3.35994052448e2",
     "nodes": [
       [
         "Scan",
@@ -157,7 +189,11 @@
         "QueryTime"
       ],
       [
-        "Filter",
+        "HoleRelation",
+        "QueryTime"
+      ],
+      [
+        "Join",
         "QueryTime"
       ],
       [
@@ -170,6 +206,14 @@
       ],
       [
         "TimeRange",
+        "QueryTime"
+      ],
+      [
+        "HoleRelation",
+        "QueryTime"
+      ],
+      [
+        "Join",
         "QueryTime"
       ],
       [
@@ -186,6 +230,14 @@
       ],
       [
         "TimeRange",
+        "QueryTime"
+      ],
+      [
+        "HoleRelation",
+        "QueryTime"
+      ],
+      [
+        "Join",
         "QueryTime"
       ],
       [

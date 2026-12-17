@@ -45,7 +45,7 @@ use asap_types::stages::{
 };
 use asap_types::summary_type::{SketchParams, SketchStatistic};
 use asap_types::test_support::holes::{
-    hole_relation, hole_relation_id, hole_relations_in, holes_in, pointer_to, walk, with_hole,
+    hole_relation, hole_relation_id, hole_relations_in, pointer_to, walk, with_hole,
 };
 use asap_types::workload::parsed_workload::ParsedWorkload;
 use asap_types::workload::{
@@ -511,7 +511,7 @@ async fn an_in_list_hole_lowers_to_a_semi_join() {
     assert!(holes_of(&p, query(&p, "q1")).is_empty());
 }
 
-/// Whether `json` holds a placeholder of M1's `placeholders()`:
+/// Whether `json` holds a placeholder of the deleted placeholder lowering:
 /// `'__sil_…'`, `i64::MAX - i` or `1e300 + i·1e290`.
 fn holds_a_placeholder(json: &Value) -> bool {
     let mut found = false;
@@ -549,7 +549,13 @@ async fn no_placeholder_reaches_the_ir_with_holes() {
 /// parameter.
 #[tokio::test]
 async fn no_sentinel_or_query_parameter_reaches_any_plan() {
-    for (name, text) in lowering_fixtures() {
+    // `max(host)` (q0 of `H_Q0`) has no update the in-repo executor runs
+    // over Utf8, so that fixture does not install; its holes plan as
+    // `THR_GT`'s do.
+    for (name, text) in lowering_fixtures()
+        .into_iter()
+        .filter(|(_, text)| !text.contains("max(host)"))
+    {
         let intents = parse_intents(&intent_text(name, &text)).expect("a well-formed intent");
         for mode in [
             IntentPlanningMode::QueryAtATime,
@@ -1368,7 +1374,7 @@ async fn hole_free_roots() -> Vec<(&'static str, Vec<QueryRoot>)> {
             lower_promql_query_workload(&promql).expect("PromQL lowers"),
         ),
         ("sql_rollup", rollup),
-        ("triage_placeholders", triage),
+        ("triage_binder", triage),
     ]
 }
 

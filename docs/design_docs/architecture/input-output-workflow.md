@@ -112,7 +112,6 @@ struct QueryWorkload {
     query_batch: Option<Vec<BatchEntry>>,
     repeating_queries: Option<Vec<RepeatingEntry>>,
     group_latency_bounds: Vec<GroupLatencyBound>, // default empty
-    optional_query_count: usize,                    // default 0
 }
 ```
 
@@ -122,7 +121,6 @@ struct QueryWorkload {
 | `query_batch` | Optional | Finite one-time query entries. `None` means there is no batch portion. |
 | `repeating_queries` | Optional | Recurrent query entries. `None` means there is no repeating portion. |
 | `group_latency_bounds` | Optional | Bounds on the summed latency of groups of queries, each `{query_indices, max_latency_ms}` (positions in the entry stream). Only cost model 3's `lowest_mean_latency` enforces them. Example: two queries a round runs one after the other within 15 ms, `{"query_indices": [0, 1], "max_latency_ms": 15.0}`. |
-| `optional_query_count` | Optional | How many of the last entries are optional: planned with the others, so the plan may read the state their computations share, but not answered (no root, query text or cost of their own). Default 0. Example: a SIL intent's lightcone query, never issued, whose per-host state its IN-list readers read for any binding. |
 
 Both entry collections may be present. `QueryWorkload::entries()` normalizes
 them into one ordered stream: batch entries first, followed by repeating
