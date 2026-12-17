@@ -121,6 +121,57 @@ pub(super) fn share_of_rows_kept<'a, C>(
     }
 }
 
+/// What a semi-join (`anti`: an anti-join) with a hole relation of
+/// `bound_rows` rows keeps of its left input's rows, on `key_columns`, whose
+/// declared distinct value tuples are `distinct_key_values`: the bound keys'
+/// share of the rows (the heaviest keys' under `heaviest_zipf_exponent`,
+/// given when the hole holds them), or its complement, as a `key IN (…)`
+/// predicate keeps them ([`share_of_rows_kept`]). One key column is
+/// recorded as restricted to the keys kept, its entry in
+/// `kept_values_per_column` (the input's) narrowed. Example: 10 bound hosts
+/// of 10,000 keep 0.001 of the rows and of the per-host states, and leave
+/// `host` 10 values; the heaviest 10 under Zipf(1) keep 0.299 of the rows
+/// and still 0.001 of the per-host states.
+pub(super) fn share_of_rows_of_bound_keys<'a>(
+    key_columns: &[&'a str],
+    bound_rows: u64,
+    distinct_key_values: u64,
+    heaviest_zipf_exponent: Option<f64>,
+    anti: bool,
+    kept_values_per_column: &BTreeMap<&'a str, KeptValues>,
+) -> KeptShare<'a> {
+    let bound_keys = bound_rows.min(distinct_key_values);
+    let share = share_of_rows_of_values(bound_keys, distinct_key_values, heaviest_zipf_exponent);
+    let value_share = share_of_rows_of_values(bound_keys, distinct_key_values, None);
+    let (share, value_share, kept_keys) = match anti {
+        true => (
+            1.0 - share,
+            1.0 - value_share,
+            distinct_key_values - bound_keys,
+        ),
+        false => (share, value_share, bound_keys),
+    };
+    let mut kept = kept_values_per_column.clone();
+    if let [column] = key_columns {
+        let (count_before, row_share_before) = kept.get(column).map_or((u64::MAX, 1.0), |kept| {
+            (kept.distinct_value_count, kept.row_share)
+        });
+        kept.insert(
+            column,
+            KeptValues {
+                distinct_value_count: kept_keys.min(count_before),
+                row_share: row_share_before * share,
+            },
+        );
+    }
+    KeptShare {
+        share,
+        value_share,
+        kept_values_per_column: kept,
+        assumed_uniform_columns: Vec::new(),
+    }
+}
+
 /// The share of a column's rows that `kept` of its `values` distinct values
 /// left hold: under a Zipf exponent s (`zipf_exponent`, given when the
 /// values kept are the heaviest), H_kept(s)/H_values(s), the heaviest

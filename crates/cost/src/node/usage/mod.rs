@@ -1039,9 +1039,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             kept
         }
     };
-    // The share of rows a `Scan`'s predicates or a `Filter`'s keeps, and
-    // the restricted columns' values it leaves (`kept_share`); `None` for
-    // any other node.
+    // The share of rows a `Scan`'s predicates, a `Filter`'s or a semi- or
+    // anti-join with a hole relation keeps, and the restricted columns'
+    // values it leaves (`kept_share`); `None` for any other node.
     let mut kept_by_predicate: Option<kept_share::KeptShare<'a>> = None;
     let operator = OperatorKind::of(&node.payload);
     let measured_unit_cost = match &node.payload {
@@ -1200,8 +1200,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         }
     };
     // The predicate's share of its input, for a `Scan` (over its own
-    // schema) or a `Filter` (over its input's); the restricted columns and
-    // their values are the input's, IN-lists applied.
+    // schema), a `Filter` or a semi- or anti-join with a hole relation (over
+    // its input's); the restricted columns and their values are the
+    // input's, IN-lists and bound keys applied.
     match &node.payload {
         Payload::NonASAP(NonASAPOp::Scan {
             predicates, schema, ..
@@ -1226,6 +1227,80 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     declared_values,
                     &data.heaviest_value_placeholders,
                 ));
+            }
+        }
+        // A semi- or anti-join with a hole relation keeps the rows of the
+        // bound keys, as `key IN (…)` would
+        // ([`kept_share::share_of_rows_of_bound_keys`]); unknown distinct
+        // values keep them all.
+        Payload::NonASAP(NonASAPOp::Join {
+            kind: kind @ (JoinKind::Semi | JoinKind::Anti),
+            pred,
+            ..
+        }) => {
+            if let [left, right] = producers {
+                if let Payload::NonASAP(NonASAPOp::HoleRelation { id, .. }) = right.payload {
+                    let left_fields = &left.output_schema.fields;
+                    let key_columns: Vec<&str> = pred
+                        .0
+                        .columns_referenced()
+                        .into_iter()
+                        .filter(|&column| column < left_fields.len())
+                        .map(|column| left_fields[column].name.as_str())
+                        .collect();
+                    // A key's declared distinct values hold only for a
+                    // source column the rows pass on unchanged.
+                    let unchanged = &left.output_facts.unchanged_columns;
+                    let distinct_key_values = key_columns
+                        .iter()
+                        .try_fold(1_u64, |product, column| {
+                            let column = unchanged.contains(*column).then_some(*column);
+                            Some(product.saturating_mul(declared_distinct_values(column)?))
+                        })
+                        .filter(|&distinct| distinct > 0);
+                    // A hole holding the heaviest values of its one key
+                    // column keeps their share under the column's declared
+                    // Zipf skew.
+                    let holds_heaviest_values = holes
+                        .iter()
+                        .find(|hole| &hole.id == id)
+                        .is_some_and(|hole| {
+                            matches!(
+                                hole.domain,
+                                HoleDomain::Relation {
+                                    holds_heaviest_values: true,
+                                    ..
+                                }
+                            )
+                        });
+                    let heaviest_zipf_exponent = match key_columns.as_slice() {
+                        [column] if holds_heaviest_values && unchanged.contains(*column) => {
+                            declared_values(column).and_then(|declared| declared.zipf_exponent)
+                        }
+                        _ => None,
+                    };
+                    match distinct_key_values {
+                        Some(distinct_key_values) => {
+                            kept_by_predicate = Some(kept_share::share_of_rows_of_bound_keys(
+                                &key_columns,
+                                right.output_facts.statistics.rows,
+                                distinct_key_values,
+                                heaviest_zipf_exponent,
+                                *kind == JoinKind::Anti,
+                                &input_kept_values,
+                            ));
+                        }
+                        None => assumed_data_facts.push(AssumedDataFact {
+                            sources: sources.iter().map(|s| s.to_string()).collect(),
+                            assumption: DataFactAssumption::HoleKeyDistinctValues {
+                                columns: key_columns
+                                    .iter()
+                                    .map(|column| column.to_string())
+                                    .collect(),
+                            },
+                        }),
+                    }
+                }
             }
         }
         Payload::NonASAP(_) | Payload::ASAP(_) => {}
@@ -2022,87 +2097,6 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                                 .ok_or(AnalyticalCostError::Overflow)?,
                         }
                     }
-                    // A semi- or anti-join with a hole relation keeps the
-                    // rows of the bound keys: of `left`'s rows, the share
-                    // the bound rows are of the key's declared distinct
-                    // values (`|Y| / distinct(C)`, at most all; the
-                    // heaviest values' share when the hole holds them), or
-                    // its complement. Unknown distinct values keep them all.
-                    (NonASAPOp::Join { kind, pred, .. }, Some(left))
-                        if matches!(kind, JoinKind::Semi | JoinKind::Anti)
-                            && matches!(
-                                producers.get(1).map(|right| right.payload),
-                                Some(Payload::NonASAP(NonASAPOp::HoleRelation { .. }))
-                            ) =>
-                    {
-                        let bound_rows = producers[1].output_facts.statistics.rows as f64;
-                        let left_fields = &left.output_schema.fields;
-                        let key_columns: Vec<&str> = pred
-                            .0
-                            .columns_referenced()
-                            .into_iter()
-                            .filter(|&column| column < left_fields.len())
-                            .map(|column| left_fields[column].name.as_str())
-                            .collect();
-                        // A key's declared distinct values hold only for a
-                        // source column the rows pass on unchanged.
-                        let unchanged = &left.output_facts.unchanged_columns;
-                        let distinct = key_columns.iter().try_fold(1_u64, |product, column| {
-                            let column = unchanged.contains(*column).then_some(*column);
-                            Some(product.saturating_mul(declared_distinct_values(column)?))
-                        });
-                        // A hole holding the heaviest values of its one
-                        // key column (`holds_heaviest_values`) keeps their
-                        // share under the column's declared Zipf skew.
-                        let heaviest_skew = match (producers[1].payload, key_columns.as_slice()) {
-                            (Payload::NonASAP(NonASAPOp::HoleRelation { id, .. }), [column])
-                                if holes.iter().any(|hole| {
-                                    &hole.id == id
-                                        && matches!(
-                                            hole.domain,
-                                            HoleDomain::Relation {
-                                                holds_heaviest_values: true,
-                                                ..
-                                            }
-                                        )
-                                }) && unchanged.contains(*column) =>
-                            {
-                                declared_values(column).and_then(|declared| declared.zipf_exponent)
-                            }
-                            _ => None,
-                        };
-                        match distinct.filter(|&distinct| distinct > 0) {
-                            Some(distinct) => {
-                                let share = kept_share::share_of_rows_of_values(
-                                    (bound_rows as u64).min(distinct),
-                                    distinct,
-                                    heaviest_skew,
-                                );
-                                let share = if *kind == JoinKind::Anti {
-                                    1.0 - share
-                                } else {
-                                    share
-                                };
-                                let rows = (input.rows as f64 * share).round() as u64;
-                                EdgeStatistics {
-                                    rows,
-                                    bytes: rows.saturating_mul(input.bytes_per_row()),
-                                }
-                            }
-                            None => {
-                                assumed_data_facts.push(AssumedDataFact {
-                                    sources: sources.iter().map(|s| s.to_string()).collect(),
-                                    assumption: DataFactAssumption::HoleKeyDistinctValues {
-                                        columns: key_columns
-                                            .iter()
-                                            .map(|column| column.to_string())
-                                            .collect(),
-                                    },
-                                });
-                                input
-                            }
-                        }
-                    }
                     _ => input,
                 };
                 // It reads and passes on the same rows, each as it outputs
@@ -2201,7 +2195,15 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     (
                         EdgeStatistics { rows, bytes },
                         estimate,
-                        format!("filter: keep {rows} of {} rows", input.rows),
+                        format!(
+                            "{}: keep {rows} of {} rows",
+                            if matches!(operator, NonASAPOp::Join { .. }) {
+                                "join"
+                            } else {
+                                "filter"
+                            },
+                            input.rows
+                        ),
                     )
                 } else {
                     (out, estimate, format!("operator: pass {} rows", input.rows))

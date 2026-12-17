@@ -71,6 +71,10 @@ impl Operator {
 }
 
 /// Runs a `SummaryJoin`: its inputs are the states, then the outer rows.
+/// An outer row with a NULL key or parameter, or with no state for its
+/// key, reads 0 (no row was counted for it, as `count(*) … WHERE host =
+/// NULL` counts none); a state row with a NULL key is never read, and two
+/// state rows for one key are an error.
 pub(in crate::operators) fn execute<'a>(
     operator: &'a Operator,
     mut inputs: Vec<Input<'a, Batch>>,
@@ -94,39 +98,66 @@ pub(in crate::operators) fn execute<'a>(
         )?;
         let (inner, outer) = (&inner.batch, &outer.batch);
         let (states, indices) = state_indices(inner, *state)?;
-        // Each state row by its partition key's text.
-        let key = |batch: &Batch, row: usize, columns: &mut dyn Iterator<Item = usize>| {
-            columns
+        // Each row's partition key over `columns`, by its values' text;
+        // `None` when one is NULL.
+        let keys = |batch: &Batch, columns: &mut dyn Iterator<Item = usize>| {
+            let decoded: Vec<Vec<Value>> = columns
                 .map(|column| {
                     let SummaryFamilyType::Plain(dtype) = &batch.schema().fields[column].dtype
                     else {
                         unreachable!("validated plain key column")
                     };
-                    let value = crate::values::arrow_columns::decode_cell(
+                    crate::values::arrow_columns::decode(
                         batch.column(column).as_ref(),
                         dtype,
-                        row,
+                        ColumnDepth::BatchColumn,
                     )
-                    .unwrap_or(Value::Null);
-                    item_text(&value)
+                })
+                .collect();
+            (0..batch.num_rows())
+                .map(|row| {
+                    decoded
+                        .iter()
+                        .map(|values| match &values[row] {
+                            Value::Null => Ok(None),
+                            value => item_text(value).map(Some),
+                        })
+                        .collect::<Result<Option<Vec<_>>, Error>>()
                 })
                 .collect::<Result<Vec<_>, Error>>()
         };
         let mut state_of_key = std::collections::HashMap::new();
-        for row in 0..inner.num_rows() {
-            let key = key(inner, row, &mut partition_keys.iter().map(|&(_, i)| i))?;
-            state_of_key.insert(key, indices.value(row) as usize);
+        let inner_keys = keys(inner, &mut partition_keys.iter().map(|&(_, i)| i))?;
+        for (row, key) in inner_keys.into_iter().enumerate() {
+            let Some(key) = key else {
+                continue;
+            };
+            if state_of_key
+                .insert(key, indices.value(row) as usize)
+                .is_some()
+            {
+                return Err(invalid(
+                    "a per-binding readout reads one state per partition key",
+                ));
+            }
         }
+        let outer_keys = keys(outer, &mut partition_keys.iter().map(|&(o, _)| o))?;
         let integral = matches!(
             operator.output.fields.last().map(|field| &field.dtype),
             Some(SummaryFamilyType::Plain(DataType::Int64))
         );
         let mut rows = outer.to_rows();
-        for (row, values) in rows.iter_mut().enumerate() {
-            let key = key(outer, row, &mut partition_keys.iter().map(|&(o, _)| o))?;
+        for (values, key) in rows.iter_mut().zip(outer_keys) {
             let parameter = values[*parameter].clone();
-            // No state for the row's key: no row was counted for it.
-            let estimate = match state_of_key.get(&key) {
+            // A NULL key or parameter, or no state for the row's key: no row
+            // was counted for it.
+            let state = match (key, &parameter) {
+                (Some(key), parameter) if !matches!(parameter, Value::Null) => {
+                    state_of_key.get(&key)
+                }
+                _ => None,
+            };
+            let estimate = match state {
                 None => 0.0,
                 Some(&index) => {
                     let summary = states.state(index);

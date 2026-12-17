@@ -117,7 +117,7 @@ impl ParsedWorkload {
 
     /// Each query's entry index and the holes its root reads, operator
     /// roots first, then scalar roots.
-    fn holes_read(&self) -> impl Iterator<Item = (usize, BTreeSet<HoleId>)> + '_ {
+    pub fn holes_read(&self) -> impl Iterator<Item = (usize, BTreeSet<HoleId>)> + '_ {
         let operator_roots = self
             .operator_indices
             .iter()
