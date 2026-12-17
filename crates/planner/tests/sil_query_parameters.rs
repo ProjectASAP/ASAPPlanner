@@ -29,7 +29,7 @@ use super::sil_holes::{
 /// The issue's ddos intent over the test tables: q1 binds `$H` to the hosts
 /// that reached more than `$theta` destinations (`$theta` bound by the
 /// asker), q2 binds `$U` to their users, q3 counts those users' flows.
-const DDOS: &str =
+pub(super) const DDOS: &str =
     "q1 EVERY 10s: ($H, _) := KEYS ~100 SELECT host, COUNT(DISTINCT dst) AS n FROM flows
     WHERE ts > $now - INTERVAL '1 hour' GROUP BY host HAVING COUNT(DISTINCT dst) > $theta
     REQUIRE ERROR rel <= 0.05 DELTA 0.01;

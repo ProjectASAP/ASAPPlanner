@@ -387,6 +387,23 @@ async fn a_query_reading_a_choice_hole_is_refused() {
     }
 }
 
+/// A threshold hole in a `HAVING` (`COUNT(DISTINCT dst) > $theta`, the
+/// ddos intent's q1) lowers to a semi-join of the `Aggregate`'s rows with
+/// the one-row hole relation; the join keeps some of those rows, so it
+/// keeps their unique key (`host`), and the intent plans.
+#[tokio::test]
+async fn a_having_threshold_hole_keeps_its_aggregate_s_key_and_plans() {
+    let lowered = with_holes("ddos", super::sil_query_parameters::DDOS).await;
+    assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+    let targets: Vec<AccuracyTarget> = lowered
+        .queries
+        .iter()
+        .map(|_| AccuracyTarget::exact())
+        .collect();
+    let dag = plan_of(&lowered, &targets, &data(), PlanningModels::builtin());
+    assert_eq!(dag.roots.len(), lowered.queries.len());
+}
+
 // ── The planning modes' switch ──────────────────────────────────────────
 
 /// T99. Under `HoleServing::QueryTimeOnly`, Pass 2 adds no candidate of
