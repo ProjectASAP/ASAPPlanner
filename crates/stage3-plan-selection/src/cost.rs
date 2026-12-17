@@ -57,9 +57,9 @@ use asap_cost::plan::execution_demand::{
     context_executions_per_second, executions_per_second as rate_of_materialized,
 };
 use asap_cost::{
-    keep_columns_restricted_in, node_resource_usage_and_cost, output_interval_ms,
-    raw_data_cost_per_second, AnswerCache, CachedViewWindows, CostInputs, NodeResourceUsageAndCost,
-    ProducerOutput, RawRowsShortOfRange,
+    hole_selection_of_scan, keep_columns_restricted_in, node_resource_usage_and_cost,
+    output_interval_ms, raw_data_cost_per_second, AnswerCache, CachedViewWindows, CostInputs,
+    HoleSelectionOfScan, NodeResourceUsageAndCost, ProducerOutput, RawRowsShortOfRange,
 };
 use asap_types::ir::operator::Source;
 use asap_types::ir::properties::ExecutionTiming;
@@ -421,7 +421,8 @@ pub(crate) fn execution_quantities(
                         inputs: &[ProducerOutput<'_>],
                         per_second: f64,
                         scan_read_ms: Option<u64>,
-                        evaluation_grid: Option<EvaluationGrid>| {
+                        evaluation_grid: Option<EvaluationGrid>,
+                        hole_selection: Option<HoleSelectionOfScan<'_>>| {
         cost_node(
             physical,
             v,
@@ -432,6 +433,7 @@ pub(crate) fn execution_quantities(
             evaluation_grid,
             data,
             cost_inputs,
+            hole_selection,
         )
         .map_err(|error| error.to_string())
         .and_then(|usage| {
@@ -455,7 +457,15 @@ pub(crate) fn execution_quantities(
                 node: &PhysicalASAPDAGNode,
                 inputs: &[ProducerOutput<'_>],
                 per_second: f64| {
-        cost_reading(v, node, inputs, per_second, baseline_scan_read_of(v), None)
+        cost_reading(
+            v,
+            node,
+            inputs,
+            per_second,
+            baseline_scan_read_of(v),
+            None,
+            None,
+        )
     };
     // Each candidate's usage of one computation (what it outputs does not
     // depend on how often it runs) over its baseline inputs.
@@ -477,6 +487,7 @@ pub(crate) fn execution_quantities(
                     None,
                     data,
                     cost_inputs,
+                    None,
                 )
                 .map_err(|error| {
                     // A query-time computation over too few raw rows is
@@ -522,6 +533,7 @@ pub(crate) fn execution_quantities(
             evaluation_grid,
             data,
             cost_inputs,
+            None,
         )
         .ok()?;
         Some(usage.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema))
@@ -576,6 +588,7 @@ pub(crate) fn execution_quantities(
                 per_second,
                 read_ms,
                 evaluation_grid,
+                None,
             )
         })
         .collect();
@@ -670,6 +683,7 @@ pub(crate) fn execution_quantities(
             inputs,
             1.0,
             scan_read_ms,
+            None,
             None,
         )
         .ok()
@@ -789,12 +803,49 @@ pub(crate) fn execution_quantities(
             let produced = usage[u.0].as_ref()?.as_ref().ok()?;
             // At the consumer's context grid, as its own cost (`at_rate`).
             let evaluation_grid = context_grid(selectable.executions()[consumer].context);
+            // A scan that is not materialized reads, in its one consumer's
+            // run, what that consumer reads: on this edge. When that
+            // consumer is a semi-join with a hole relation reading it as
+            // its left input, the scan reads only the rows the hole
+            // selects, which the consumer passes on
+            // ([`asap_cost::hole_selection_of_scan`]), as `plan_cost`
+            // charges them.
+            let unshared_scan_read_ms =
+                scan_read_ms.filter(|_| nodes[u.0].lifetime == Lifetime::None);
+            let hole_selection = match (unshared_scan_read_ms, e.input_index_of_consumer) {
+                (Some(_), 0) => physical.operator(c).children().get(1).and_then(|right| {
+                    hole_selection_of_scan(&nodes[c.0].payload, &group_payloads[right.0 as usize])
+                }),
+                _ => None,
+            };
+            let selected_scan = match (unshared_scan_read_ms, hole_selection) {
+                (Some(read_ms), Some(_)) => Some(
+                    cost_node(
+                        physical,
+                        u,
+                        &nodes[u.0],
+                        baseline[u.0].as_ref()?,
+                        1.0,
+                        read_ms,
+                        None,
+                        data,
+                        cost_inputs,
+                        hole_selection,
+                    )
+                    .ok()?,
+                ),
+                _ => None,
+            };
             let mut inputs = inputs_at(c, evaluation_grid)?;
             if !reads_one_batch_of(&nodes, c, u) {
-                inputs[e.input_index_of_consumer] = cover_output_at(u, evaluation_grid)
-                    .unwrap_or_else(|| {
+                inputs[e.input_index_of_consumer] = match &selected_scan {
+                    Some(selected) => {
+                        selected.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema)
+                    }
+                    None => cover_output_at(u, evaluation_grid).unwrap_or_else(|| {
                         produced.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema)
-                    });
+                    }),
+                };
             }
             let with_u = cost_reading(
                 c,
@@ -803,12 +854,11 @@ pub(crate) fn execution_quantities(
                 per_second,
                 baseline_scan_read_of(c),
                 evaluation_grid,
+                None,
             )
             .ok()?;
-            // A scan that is not materialized reads, in its one consumer's
-            // run, what that consumer reads: on this edge.
-            let scan_read = match scan_read_ms {
-                Some(read_ms) if nodes[u.0].lifetime == Lifetime::None => {
+            let scan_read = match unshared_scan_read_ms {
+                Some(read_ms) => {
                     let &QuantityAtRate {
                         own: scan_own,
                         per_second: scan_per_second,
@@ -819,15 +869,16 @@ pub(crate) fn execution_quantities(
                         &nodes[u.0],
                         baseline[u.0].as_ref()?,
                         scan_per_second,
-                        *read_ms,
+                        read_ms,
                         // A scan's cost does not depend on its readers' grid.
                         None,
+                        hole_selection,
                     )
                     .ok()?
                     .own;
                     reading_own - scan_own
                 }
-                _ => 0.0,
+                None => 0.0,
             };
             Some(with_u.own + with_u.raw_data - own - raw_data + scan_read)
         })
@@ -1198,7 +1249,8 @@ fn logical_output<'a: 'b, 'b, 'c>(
 /// Candidate `v`'s usage as `node` over `inputs`, computed `per_second`
 /// times per second, over its refresh window at ingestion time
 /// ([`ingestion_window_ms`]) or, for a
-/// query-time `Scan`, `scan_read_ms` per execution.
+/// query-time `Scan`, `scan_read_ms` per execution, with `hole_selection`
+/// when its consumer selects its rows by a hole.
 #[allow(clippy::too_many_arguments)]
 fn cost_node<'a>(
     physical: &PhysicalASAPMemoCandidates,
@@ -1210,6 +1262,7 @@ fn cost_node<'a>(
     evaluation_grid: Option<EvaluationGrid>,
     data: &DataWorkload,
     cost_inputs: &'a CostInputs,
+    hole_selection: Option<HoleSelectionOfScan<'_>>,
 ) -> Result<NodeResourceUsageAndCost<'a>, AnalyticalCostError> {
     let window_ms = match node.output_state.timing {
         ExecutionTiming::QueryTime => scan_read_ms,
@@ -1228,6 +1281,7 @@ fn cost_node<'a>(
         data,
         cost_inputs,
         &holes,
+        hole_selection,
     )
 }
 
