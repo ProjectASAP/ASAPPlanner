@@ -1,7 +1,10 @@
 //! Stage 3 solves the selection MILP block by block (its independent
 //! blocks share no variable and no row). On workloads planned through the
 //! production stages, the split must find the whole MILP's optimum: the
-//! same objective and the same plan as solving it as one HiGHS problem.
+//! same objective as solving it as one HiGHS problem. The plans are
+//! equal on these workloads because none has two plans of equal cost; with
+//! ties, HiGHS may pick a different one of the tied plans in a block than
+//! in the whole model.
 //!
 //! The workloads mix queries that share computation (their candidates are
 //! linked by rows, so they stay in one block) with queries over other
