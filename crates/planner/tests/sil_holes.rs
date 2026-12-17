@@ -1140,9 +1140,16 @@ async fn binding_time_is_the_latest_input() {
     let p = with_holes("triage", &format!("{TRIAGE_Q1}\n{both_kinds}")).await;
     let memo = memo(&p);
     assert_eq!(bt(&memo, index_of(&p, "q2")), BindingTime::Ask);
+    // The join with `$Y` sits above the window, whose range the asker
+    // picks, so it binds at the later of the two: each ask.
     let joins = groups_of_kind(&memo, "Join");
     assert_eq!(joins.len(), 1);
-    assert_eq!(joins[0].group_properties.binding_time, BindingTime::Round);
+    assert_eq!(joins[0].group_properties.binding_time, BindingTime::Ask);
+    let relations = groups_of_kind(&memo, "HoleRelation");
+    assert_eq!(
+        relations[0].group_properties.binding_time,
+        BindingTime::Round
+    );
 }
 
 /// T29 (I4, I5). The union rule and monotone binding times hold on every
