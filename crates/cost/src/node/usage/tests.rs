@@ -7990,3 +7990,94 @@ fn a_chain_over_folded_rows_counts_at_most_one_group_per_input_row() {
     .unwrap();
     assert_eq!(usage.output_facts.statistics.rows, 10_000);
 }
+
+/// A chain keeps the groups its keys take under the restrictions below it,
+/// though it drops the restricted column, and a merge of its windows (also
+/// read through a hole join) reaches no more: `auth` of 4 hosts, 20,000
+/// users and 20,000 series at 1,000 rows a second at random, `host IN` 2 of
+/// the hosts. The chain by user records 10,000 (the kept hosts' series);
+/// 10 min of its windows (300,000 kept rows) would reach all 20,000 users,
+/// but the merge outputs 10,000, as the bound passes through a time range
+/// and a semi-join with a hole above it.
+#[test]
+fn a_merge_of_a_chain_s_windows_reaches_at_most_the_groups_its_keys_take() {
+    use asap_types::ir::operator::arguments::JoinKind;
+    let settings = CostInputs::default();
+    let data: DataWorkload = serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 1_000.0}},
+        "sources": {"auth": {"series_count": 20_000,
+            "distinct_values_per_label": {"host": 4, "user": 20_000}}}
+    }))
+    .unwrap();
+    let scan = auth_scan(vec![in_list(HOST, "h", 2)], ExecutionTiming::IngestionTime);
+    let scan_usage =
+        node_resource_usage_and_cost(&scan, &[], (1, 1.0), None, None, &data, &settings, &[])
+            .unwrap();
+    let chain = auth_count_chain_by_user(ExecutionTiming::IngestionTime);
+    let chain_usage = node_resource_usage_and_cost(
+        &chain,
+        &[produced(&scan, &scan_usage)],
+        (1, 1.0),
+        Some(10_000),
+        None,
+        &data,
+        &settings,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(chain_usage.output_facts.key_group_count_bound, Some(10_000));
+    let range = PhysicalASAPDAGNode {
+        output_schema: chain.output_schema.clone(),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRange {
+            range: Slot::Value(Duration::from_secs(600)),
+            kind: TimeRangeKind::Range,
+            child: 0,
+        }))
+    };
+    fn at_query_time<'a>(
+        node: &'a PhysicalASAPDAGNode,
+        inputs: &[ProducerOutput<'a>],
+        holes: &[asap_types::workload::Hole],
+        data: &DataWorkload,
+        settings: &'a CostInputs,
+    ) -> NodeResourceUsageAndCost<'a> {
+        node_resource_usage_and_cost(node, inputs, (1, 0.1), None, None, data, settings, holes)
+            .unwrap()
+    }
+    let range_usage = at_query_time(
+        &range,
+        &[produced(&chain, &chain_usage)],
+        &[],
+        &data,
+        &settings,
+    );
+    let merge = PhysicalASAPDAGNode {
+        output_schema: chain.output_schema.clone(),
+        ..node(Payload::ASAP(ASAPOp::SummaryMerge {
+            children: vec![0],
+            group_by: None,
+        }))
+    };
+    let merged = at_query_time(
+        &merge,
+        &[produced(&range, &range_usage)],
+        &[],
+        &data,
+        &settings,
+    );
+    assert_eq!(merged.output_facts.statistics.rows, 10_000);
+    // `Semi(TimeRange(chain), $Y)` on `user` passes the bound on.
+    let (binding, semi) = joined_with_host_hole(JoinKind::Semi, &range.output_schema, 1);
+    let hole = host_hole_of_10(false);
+    let semi_usage = at_query_time(
+        &semi,
+        &[
+            produced(&range, &range_usage),
+            produced_rows(&binding, 10, 16, &[], StateFamily::None),
+        ],
+        std::slice::from_ref(&hole),
+        &data,
+        &settings,
+    );
+    assert_eq!(semi_usage.output_facts.key_group_count_bound, Some(10_000));
+}
