@@ -177,9 +177,18 @@ impl Lowering {
                     variables.push(variable);
                 }
             }
+            let parameter_types = parameter_types(root);
             let mut row_holes = variables
                 .iter()
-                .map(|variable| self.row_hole(intent, variable, round_query))
+                .map(|variable| {
+                    // Its first parameter's type, which SQL inferred.
+                    let first = parameters
+                        .iter()
+                        .position(|v| v == *variable)
+                        .expect("listed");
+                    let parameter_type = parameter_types.get(&(first + 1)).cloned();
+                    self.row_hole(intent, variable, round_query, parameter_type)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             // Parameter `$n`'s hole is `row_holes[hole_of_parameter[n - 1]]`.
             let hole_of_parameter: Vec<usize> = parameters
@@ -243,12 +252,14 @@ impl Lowering {
 
     /// The row hole of `$variable` in `round_query`: bound by the binder its
     /// dependency names, of the binder's column's type, else by the asker,
-    /// of the type of the first expression it is compared with.
+    /// of `parameter_type`, its first parameter's (the type SQL inferred
+    /// from the expression it is compared with).
     fn row_hole(
         &self,
         intent: &str,
         variable: &str,
         round_query: &IntentRoundQuery,
+        parameter_type: Option<DataType>,
     ) -> Result<RowHole, String> {
         let max_rows = round_query
             .bind_slots
@@ -286,8 +297,12 @@ impl Lowering {
             None => None,
         };
         let (column, data_type, bound_by) = match binder {
-            Some((column, data_type, source)) => (Some(column), Some(data_type), source),
-            None => (None, None, HoleSource::Asker),
+            Some((column, data_type, source)) => (Some(column), data_type, source),
+            None => (
+                None,
+                parameter_type.ok_or_else(|| format!("${variable}'s type is not inferred"))?,
+                HoleSource::Asker,
+            ),
         };
         Ok(RowHole {
             id: HoleId::new(format!("{intent}.{variable}")),
@@ -301,11 +316,11 @@ impl Lowering {
 
 /// A row hole of one query and what declares it. `column` and `data_type`
 /// are the binder's result column's name and type; for a hole the asker
-/// binds, those of the expression it is first compared with (`None` until
-/// then).
+/// binds, the name of the column it is first compared with (`None` until
+/// then) and its first parameter's type.
 struct RowHole {
     id: HoleId,
-    data_type: Option<DataType>,
+    data_type: DataType,
     column: Option<String>,
     bound_by: HoleSource,
     max_rows: u64,
@@ -314,8 +329,7 @@ struct RowHole {
 impl RowHole {
     fn schema(&self) -> Schema {
         let name = self.column.clone().unwrap_or_else(|| self.id.0.clone());
-        let data_type = self.data_type.clone().expect("typed at its first join");
-        Schema::new(vec![Field::plain(name, data_type, false)])
+        Schema::new(vec![Field::plain(name, self.data_type.clone(), false)])
     }
 
     /// The hole relation leaf.
@@ -498,9 +512,10 @@ fn split(
 /// parameter in the query and the query unsupported.
 fn hole_join(expr: &ScalarExpr, holes: &QueryRowHoles) -> Option<HoleJoin> {
     let parameter = |expr: &ScalarExpr| match expr {
-        ScalarExpr::QueryParameter { number, data_type } => {
-            Some((holes.hole_of_parameter[number - 1], data_type.clone()))
-        }
+        ScalarExpr::QueryParameter { number, data_type } => Some((
+            *holes.hole_of_parameter.get(number.checked_sub(1)?)?,
+            data_type.clone(),
+        )),
         _ => None,
     };
     let (hole, parameter_type, compared, op, kind, hole_on_left) = match expr {
@@ -546,8 +561,7 @@ fn hole_join(expr: &ScalarExpr, holes: &QueryRowHoles) -> Option<HoleJoin> {
     })
 }
 
-/// `left` under one join per `joins`, innermost first. A hole the asker
-/// binds takes the parameter's type at its first join. A hole whose type
+/// `left` under one join per `joins`, innermost first. A hole whose type
 /// differs from its parameter's is compared as SQL would: an Int64 side
 /// cast to Float64; any other pair is not supported.
 fn joined(
@@ -563,10 +577,7 @@ fn joined(
                 _ => None,
             };
         }
-        let hole_type = hole
-            .data_type
-            .get_or_insert_with(|| join.parameter_type.clone())
-            .clone();
+        let hole_type = hole.data_type.clone();
         let as_float = |expr: ScalarExpr| ScalarExpr::Cast {
             expr: Box::new(expr),
             to: DataType::Float64,
@@ -611,6 +622,19 @@ fn joined(
 fn expr_holds_a_parameter(expr: &ScalarExpr) -> bool {
     matches!(expr, ScalarExpr::QueryParameter { .. })
         || expr.children().into_iter().any(expr_holds_a_parameter)
+}
+
+/// The type of each query parameter in `root`'s tree, by number.
+fn parameter_types(root: &Rc<OperatorNode>) -> BTreeMap<usize, DataType> {
+    let mut types = BTreeMap::new();
+    let mut pending: Vec<&ScalarExpr> = super::scalar_exprs_of(root);
+    while let Some(expr) = pending.pop() {
+        if let ScalarExpr::QueryParameter { number, data_type } = expr {
+            types.insert(*number, data_type.clone());
+        }
+        pending.extend(expr.children());
+    }
+    types
 }
 
 /// Whether any scalar expression in `root`'s tree still holds a query

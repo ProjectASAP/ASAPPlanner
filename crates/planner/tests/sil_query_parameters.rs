@@ -82,6 +82,17 @@ fn holds_text(json: &Value, text: &str) -> bool {
     found
 }
 
+/// Whether `json` holds an object with key `key` anywhere (an IR variant).
+fn holds_key(json: &Value, key: &str) -> bool {
+    let mut found = false;
+    walk(json, String::new(), &mut |_, value| {
+        if value.get(key).is_some() {
+            found = true;
+        }
+    });
+    found
+}
+
 fn json_of(root: &Rc<OperatorNode>) -> Value {
     serde_json::to_value(root.as_ref()).expect("an IR node serializes")
 }
@@ -128,7 +139,7 @@ async fn an_in_list_variable_is_a_query_parameter() {
         let json = json_of(&q.root);
         assert!(parameters_in(&json).is_empty(), "{}", q.query_id);
         assert!(!holds_text(&json, "__sil_"), "{}", q.query_id);
-        assert!(!holds_text(&json, "InList"), "{}", q.query_id);
+        assert!(!holds_key(&json, "InList"), "{}", q.query_id);
     }
 }
 
