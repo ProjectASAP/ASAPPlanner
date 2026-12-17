@@ -38,8 +38,12 @@ q2: ($U) := KEYS ~1000 SELECT DISTINCT user FROM auth
 q3: SELECT count(*) AS c FROM flows
     WHERE user IN $U AND ts > $now - INTERVAL '10 minutes' REQUIRE EXACT;";
 
-/// q4 reads both of q1's variables: `$H` in WHERE and `$theta` in HAVING.
-const BOTH_HOLES: &str = "q4: SELECT user, count(*) AS c FROM auth WHERE host IN $H
+/// q4 reads `$H`, bound by q1, in WHERE and `$theta`, bound by the
+/// asker, in HAVING.
+const BOTH_HOLES: &str =
+    "q1 EVERY 10s: ($H, _) := KEYS ~100 SELECT host, COUNT(DISTINCT dst) AS n FROM flows
+    WHERE ts > $now - INTERVAL '1 hour' GROUP BY host REQUIRE EXACT;
+q4: SELECT user, count(*) AS c FROM auth WHERE host IN $H
     GROUP BY user HAVING count(*) > $theta REQUIRE EXACT;";
 
 /// Query `query_id` of `queries` (statements of intent `name`).
@@ -102,7 +106,7 @@ async fn an_in_list_variable_is_a_query_parameter() {
         .expect("a query parameter lowers");
     assert_eq!(
         parameters_in(&json_of(&root)),
-        [(1, serde_json::json!("Utf8"))]
+        [(1, serde_json::json!("utf8"))]
     );
 
     let p = with_holes("ddos", DDOS).await;
@@ -134,14 +138,14 @@ async fn an_in_list_variable_is_a_query_parameter() {
 /// asker, joined above the aggregate, whose `HAVING` is gone.
 #[tokio::test]
 async fn a_having_variable_is_numbered_after_the_where_variable() {
-    let queries = format!("{DDOS}\n{BOTH_HOLES}");
-    let q4 = written("ddos", &queries, "q4");
+    let queries = BOTH_HOLES;
+    let q4 = written("ddos", queries, "q4");
     let (sql, variables) = q4.sql_with_query_parameters();
     assert!(sql.contains("WHERE host IN ($1)"), "{sql}");
     assert!(sql.contains("HAVING count(*) > $2"), "{sql}");
     assert_eq!(variables, ["H", "theta"]);
 
-    let p = with_holes("ddos", &queries).await;
+    let p = with_holes("ddos", queries).await;
     let q4 = query(&p, "q4");
     let joins = joins_over(&q4.root, "ddos.theta");
     assert_eq!(joins.len(), 1, "{:#?}", q4.root);
