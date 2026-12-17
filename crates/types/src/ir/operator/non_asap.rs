@@ -920,9 +920,14 @@ impl<I: OperatorInput> NonASAPOp<I> {
                 let l = left.schema();
                 let r = right.schema();
                 if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
-                    // Selecting whole states by their keys keeps the states'
-                    // keys unique: they are a subset of `left`'s rows.
-                    let unique_keys = if selects_states_by_join(kind, left, right, pred) {
+                    // A semi- or anti-join with a hole relation keeps some of
+                    // `left`'s rows as they are (whole states selected by
+                    // their keys, or an `Aggregate`'s rows over a `HAVING`
+                    // threshold hole), so `left`'s keys stay unique.
+                    let unique_keys = if matches!(
+                        right.operator(),
+                        Operator::NonASAP(NonASAPOp::HoleRelation { .. })
+                    ) {
                         l.unique_keys.clone()
                     } else {
                         Vec::new()
