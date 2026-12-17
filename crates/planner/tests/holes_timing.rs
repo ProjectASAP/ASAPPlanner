@@ -759,7 +759,6 @@ const TOP_5: &str = "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows
 /// Every candidate runs at query time (no ingestion-time candidate), so
 /// both programs scan `flows` (q1) and `auth` (q2) at query time.
 #[tokio::test]
-#[ignore = "needs the scan below a hole semi-join charged for the rows the join keeps (#1619)"]
 async fn a_scan_selected_by_a_hole_is_charged_for_the_rows_it_keeps() {
     use asap_planner::intent::{plan_intents, IntentPlanningMode, IntentPlanningOptions};
     use asap_planner::OperatorKind;
@@ -1015,4 +1014,80 @@ async fn a_binding_of_more_than_ten_thousand_rows_plans() {
     )
     .await
     .expect("a binding of 20,000 rows plans");
+}
+
+/// Mode inversion. A brute-force login intent (`q1` binds the users failing
+/// most, `q2` their sources, `q3` the targets of those sources) over
+/// `login_fail` at 5,000 rows a second: each mode searches a superset of
+/// the plans of the one before it (query at a time, the intent with holes
+/// bound on demand, the intent in full), so its plan never costs more.
+#[tokio::test]
+#[ignore = "Stage 3 rates and shares a query-time scan per context, not per reader (#1623)"]
+async fn an_intent_mode_never_costs_more_than_a_narrower_one() {
+    use asap_frontend_sil::parse_intents;
+    use asap_planner::intent::{plan_intents, IntentPlanningMode, IntentPlanningOptions};
+    use asap_planner::SqlCatalog;
+    use asap_types::ir::schema::{DataType, Field, Schema};
+    let intents = parse_intents(
+        "INTENT SB EVERY 10s;
+q1: ($U, _) := SELECT user, count(*) AS v FROM login_fail WHERE ts > $now - INTERVAL '10 minutes' GROUP BY user HAVING count(*) > 20000 ORDER BY v DESC LIMIT 20
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
+q2: ($A, _) := WITH RATE 0.6 SELECT src, count(*) AS v FROM login_fail WHERE user IN $U AND ts > $now - INTERVAL '10 minutes' GROUP BY src ORDER BY v DESC LIMIT 10
+    REQUIRE EXACT, LATENCY <= 1000ms;
+q3: WITH RATE 0.6 SELECT target, count(DISTINCT user) AS v FROM login_fail WHERE src IN $A AND ts > $now - INTERVAL '1 hour' GROUP BY target ORDER BY v DESC LIMIT 20
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
+GROUP (q1, q2, q3) LATENCY <= 2000ms;",
+    )
+    .expect("a well-formed intent");
+    let data: DataWorkload = serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 5000, "max_out_of_order_ms": 2000}},
+        "sources": {"login_fail": {
+            "series_count": 18_000_000,
+            "sample_interval": 3_600_000,
+            "distinct_values_per_label": {"user": 100_000, "src": 50_000, "target": 2000},
+            "rows_held": 20_000_000,
+            "column_signs": {"value": "non_negative"},
+            "column_magnitudes": {"value": {"min_abs": 1.0, "max_abs": 1.0}},
+        }},
+    }))
+    .unwrap();
+    let mut fields = vec![Field::plain("ts", DataType::Timestamp, false)];
+    for label in ["user", "src", "target"] {
+        fields.push(Field::plain(label, DataType::Utf8, false));
+    }
+    fields.push(Field::plain("value", DataType::Float64, false));
+    let catalog =
+        SqlCatalog::new().with_table("login_fail", Schema::with_time_index(fields, 0, vec![]));
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: true,
+        final_query_results_cached: true,
+        ..DeploymentCapabilities::default()
+    };
+    let mut costs = Vec::new();
+    for mode in [
+        IntentPlanningMode::QueryAtATime,
+        IntentPlanningMode::IntentOnDemandHoles,
+        IntentPlanningMode::IntentFull,
+    ] {
+        let (_, report) = plan_intents(
+            &intents,
+            &catalog,
+            &data,
+            PlanningModels::builtin().with_deployment_capabilities(&capabilities),
+            &IntentPlanningOptions {
+                mode,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{mode:?}: {error}"));
+        costs.push((mode, report.cost_per_second.expect("cost model 1")));
+    }
+    for pair in costs.windows(2) {
+        let ((narrower, narrower_cost), (wider, wider_cost)) = (pair[0], pair[1]);
+        assert!(
+            wider_cost <= narrower_cost * (1.0 + 1e-9),
+            "{wider:?} {wider_cost} > {narrower:?} {narrower_cost}: {costs:?}"
+        );
+    }
 }
