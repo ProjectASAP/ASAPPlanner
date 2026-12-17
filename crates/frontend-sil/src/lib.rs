@@ -80,6 +80,11 @@ pub struct Intent {
     pub queries: Vec<IntentQuery>,
     /// `GROUP (…) LATENCY <= d` statements, in source order.
     pub group_latency_bounds: Vec<IntentGroupLatencyBound>,
+    /// `$W := {5m: 0.6, 1h: 0.4};` statements, in source order: each named
+    /// choice's variable (without `$`) and its alternatives, each value's
+    /// text as written and its probability. Every query reading `$W` takes
+    /// the same alternative in a round.
+    pub declared_choices: Vec<(String, Vec<(String, f64)>)>,
 }
 
 /// One query of an intent.
@@ -131,6 +136,11 @@ pub struct IntentQuery {
 pub struct ExclusiveChoice {
     /// The id of the query as written (`q1`): the choice's name.
     pub choice_query_id: String,
+    /// The named choice (`W` of `$W := {…}`) whose alternative this query
+    /// takes, shared with every other query reading it; `None` for a
+    /// choice written in place, the query's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_variable: Option<String>,
     /// Its position among the choice's alternatives asked with a positive
     /// probability (its id is `{choice_query_id}#{alternative_index}`).
     pub alternative_index: usize,
@@ -222,6 +232,11 @@ pub enum SilError {
     /// Two queries with one id.
     #[error("query id {query_id} is used twice")]
     DuplicateQueryId { query_id: String },
+    /// Bad input: a named choice `$variable := {…}` declared twice, with a
+    /// probability outside [0, 1], probabilities adding to more than 1 or
+    /// all 0, or values not all durations or all numbers.
+    #[error("$${variable} := {{…}}: {message}")]
+    InvalidChoiceDeclaration { variable: String, message: String },
     /// A weighted choice whose probabilities are outside [0, 1], add to
     /// more than 1 or are all 0, one in a query that binds variables, or
     /// one whose alternatives read different variables.

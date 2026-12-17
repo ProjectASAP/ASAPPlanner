@@ -100,6 +100,7 @@ pub fn schedule_groups<'r>(
                 evaluation_phase,
                 requested_fraction,
                 exclusive_choice,
+                alternative_index: _,
             }) => {
                 if interval.0 == 0 {
                     return Err(AnalyticalCostError::InvalidRecurrence);

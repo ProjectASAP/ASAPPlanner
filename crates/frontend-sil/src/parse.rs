@@ -71,6 +71,7 @@ pub(crate) fn parse_program(text: &str) -> Result<Vec<Intent>, SilError> {
                 round_interval_ms,
                 queries: Vec::new(),
                 group_latency_bounds: Vec::new(),
+                declared_choices: Vec::new(),
             });
             continue;
         }
@@ -339,6 +340,7 @@ fn parse_query(statement: &str, toks: &[Token]) -> Result<Vec<IntentQuery>, Quer
         }
         let exclusive_choice = probability.map(|probability| ExclusiveChoice {
             choice_query_id: query_id.clone(),
+            choice_variable: None,
             alternative_index: index,
             probability,
         });
