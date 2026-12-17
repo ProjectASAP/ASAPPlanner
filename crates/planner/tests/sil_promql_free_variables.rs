@@ -280,18 +280,49 @@ fn promql_workload(query: &str) -> PlanningWorkload {
     .unwrap()
 }
 
-/// R5. A PromQL query whose variables are written out as values (`$H` as
-/// two hosts, the window as 5 minutes) plans, as a SIL intent, to the same
-/// plan and cost as the PromQL workload of the same text.
+/// R4b. A quoted `$…` that is not a matcher's value set stays as written:
+/// a `label_replace` replacement (`"$1"`) and a regex that names no
+/// variable (`=~"$^"`, the empty value).
+#[test]
+fn a_dollar_outside_a_value_set_is_not_a_variable() {
+    for text in [
+        r#"q1 EVERY 10s: PROMQL sum by (dst) (label_replace(rate(logins_total[5m]), "dst", "$1", "host", "(.*)")) REQUIRE EXACT;"#,
+        r#"q1 EVERY 10s: PROMQL sum(rate(logins_total{host=~"$^"}[5m])) REQUIRE EXACT;"#,
+    ] {
+        let intents = parse_intents(&intent_text(text)).unwrap_or_else(|e| panic!("{text}: {e}"));
+        let q1 = &intents[0].queries[0];
+        assert!(q1.holes.is_empty(), "{text}");
+        assert!(q1.text_template.contains("$"), "{text}");
+    }
+}
+
+/// R5. The issue's q2 with its variables bound to values (`$H` to two
+/// hosts, the window choice to its 5-minute alternative) is the written-out
+/// PromQL, and plans, as a SIL intent, to the same plan and cost as the
+/// PromQL workload of that text. `$H` is written as the regex of its values,
+/// which reads the same rows as exact membership when no value holds a
+/// regex metacharacter.
 #[tokio::test]
 async fn a_bound_query_plans_as_the_written_out_promql() {
-    let text = "sum by (user) (rate(logins_total{host=~\"web-1|web-2\"}[5m]))";
-    let intents = parse_intents(&intent_text(&format!(
-        "q1 EVERY 10s: PROMQL {text} REQUIRE EXACT;"
+    let intents = parse_intents(&intent_text(&format!("{Q1_TOP_HOSTS}\n{Q2_LOGINS}"))).unwrap();
+    let five_minutes = intents[0]
+        .queries
+        .iter()
+        .find(|q| q.query_id == "q2#0")
+        .expect("the 5-minute alternative");
+    let bound = five_minutes.text_with_placeholders(&std::collections::BTreeMap::from([(
+        "H".to_string(),
+        vec!["web-1".to_string(), "web-2".to_string()],
+    )]));
+    let written_out = "sum by (user) (rate(logins_total{host=~\"web-1|web-2\"}[5m]))";
+    assert_eq!(bound, written_out);
+
+    let alone = parse_intents(&intent_text(&format!(
+        "q1 EVERY 10s: PROMQL {bound} REQUIRE EXACT;"
     )))
     .unwrap();
     let (planned, report) = plan_intents(
-        &intents,
+        &alone,
         &SqlCatalog::new(),
         &data(),
         PlanningModels::builtin(),
@@ -302,8 +333,8 @@ async fn a_bound_query_plans_as_the_written_out_promql() {
     )
     .await
     .expect("a PromQL intent plans");
-    let workload = promql_workload(text);
-    let (plan, written_out) = plan_installable(UserInput::new(
+    let workload = promql_workload(written_out);
+    let (plan, written) = plan_installable(UserInput::new(
         &workload,
         FrontendInput::Promql,
         PlanningModels::builtin(),
@@ -311,7 +342,7 @@ async fn a_bound_query_plans_as_the_written_out_promql() {
     .await
     .expect("the PromQL workload plans");
     assert_eq!(planned.plan.dag, plan.dag);
-    assert_eq!(report.cost_per_second, written_out.cost_per_second);
+    assert_eq!(report.cost_per_second, written.cost_per_second);
 }
 
 /// R6. The two-query intent (q1 binds `$H`, q2 reads it over a 5-minute

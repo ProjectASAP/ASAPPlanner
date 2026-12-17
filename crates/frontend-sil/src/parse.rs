@@ -659,47 +659,56 @@ fn holes_of(query_id: &str, sql: &str, language: &QueryLanguage) -> Result<Vec<H
     Ok(holes)
 }
 
-/// The holes of a PromQL query: each label value set `=~"$x"` (the quoted
-/// value is the variable, the hole's range the quoted text). A variable
-/// anywhere else (a metric name, a label, a function, a duration, `$now`),
-/// or a quoted `"$…"` after a matcher other than `=~`, is refused.
+/// The holes of a PromQL query: each label value set `=~"$x"`, the quoted
+/// value naming the variable, the hole's range the quoted text. It reads
+/// exact membership of the label's value in `$x`'s rows, not a regex. Only
+/// a quoted string right after a matcher operator is read: one elsewhere
+/// (`label_replace(v, "dst", "$1", "host", "(.*)")`) or a regex that is no
+/// variable name (`=~"$^"`) is left as written. Refused: a variable outside
+/// quotes (a metric name, a label, a function, a duration, `$now`), a
+/// variable after another matcher (`="$H"`, `!~"$H"`), and `=~"$1"`, which
+/// would read as the query parameter the lowering writes.
 fn promql_holes_of(query_id: &str, text: &str) -> Result<Vec<Hole>, SilError> {
     let toks = tokens(text);
     let mut holes = Vec::new();
+    let refused = |variable: &str| SilError::HoleInNonConstantPosition {
+        query_id: query_id.to_string(),
+        variable: variable.to_string(),
+    };
     for (index, token) in toks.iter().enumerate() {
-        let variable = match token.kind {
-            TokenKind::Variable => &token.text(text)[1..],
-            TokenKind::Quoted => match token.text(text).get(1..token.range.len() - 1) {
-                Some(inner) if inner.starts_with('$') => &inner[1..],
-                _ => continue,
-            },
+        if token.kind == TokenKind::Variable {
+            return Err(refused(&token.text(text)[1..]));
+        }
+        let Some(variable) = (token.kind == TokenKind::Quoted)
+            .then(|| token.text(text).get(1..token.range.len() - 1))
+            .flatten()
+            .and_then(|inner| inner.strip_prefix('$'))
+        else {
+            continue;
+        };
+        let before = |offset: usize| index.checked_sub(offset).map(|p| toks[p].text(text));
+        // The matcher operator the quoted value follows, if any.
+        let matcher = match (before(2), before(1)) {
+            (Some("="), Some("~")) => "=~",
+            (Some("!"), Some("~")) => "!~",
+            (_, Some(op @ ("=" | "!="))) => op,
             _ => continue,
         };
-        let is = |offset: usize, text_of: &str| {
-            index
-                .checked_sub(offset)
-                .is_some_and(|p| toks[p].is(text, text_of))
-        };
-        let names_a_variable = !variable.is_empty()
-            && !variable.starts_with(|c: char| c.is_ascii_digit())
+        let names_a_variable = variable.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && variable
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if token.kind != TokenKind::Quoted
-            || !names_a_variable
-            || variable.eq_ignore_ascii_case(NOW)
-            || !(is(1, "~") && is(2, "="))
-        {
-            return Err(SilError::HoleInNonConstantPosition {
-                query_id: query_id.to_string(),
+        let a_parameter = !variable.is_empty() && variable.bytes().all(|b| b.is_ascii_digit());
+        match (matcher, names_a_variable) {
+            ("=~", true) if !variable.eq_ignore_ascii_case(NOW) => holes.push(Hole {
                 variable: variable.to_string(),
-            });
+                position: HolePosition::InList,
+                byte_range: token.range.clone(),
+            }),
+            (_, true) => return Err(refused(variable)),
+            ("=~", false) if a_parameter => return Err(refused(variable)),
+            _ => {}
         }
-        holes.push(Hole {
-            variable: variable.to_string(),
-            position: HolePosition::InList,
-            byte_range: token.range.clone(),
-        });
     }
     Ok(holes)
 }
@@ -897,7 +906,15 @@ pub(crate) fn substitute(
     for token in tokens(text) {
         let replaced = match holes.iter().find(|hole| hole.byte_range == token.range) {
             Some(hole) => replacement(hole),
-            None if token.kind == TokenKind::Variable => "now()".to_string(),
+            None if token.kind == TokenKind::Variable => {
+                // Every other `$x` is a hole, checked by `holes_of`.
+                debug_assert!(
+                    token.text(text)[1..].eq_ignore_ascii_case(NOW),
+                    "{} is neither a hole nor $now",
+                    token.text(text)
+                );
+                "now()".to_string()
+            }
             None => continue,
         };
         out.push_str(&text[at..token.range.start]);

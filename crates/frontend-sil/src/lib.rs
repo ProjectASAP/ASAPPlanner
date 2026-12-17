@@ -15,7 +15,9 @@
 //! A query written `PROMQL <text>` is PromQL; a program's queries are all
 //! SQL or all PromQL. A PromQL query reads a variable only as a label
 //! value set (`{host=~"$H"}`), and takes a weighted choice only as a
-//! duration (`[{5m: 0.6, 1h: 0.4}]`, `offset {…}`):
+//! duration (`[{5m: 0.6, 1h: 0.4}]`; after `offset` it parses and plans,
+//! and becomes a hole once the offset is a slot, #1609). `{host=~"$H"}` is
+//! exact membership of `host`'s value in `$H`'s rows, not a regex:
 //!
 //! ```text
 //! q1 EVERY 10s: ($H) := KEYS ~100 PROMQL topk(100, sum by (host) (rate(requests_total[5m])))
@@ -154,7 +156,8 @@ pub struct Hole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HolePosition {
-    /// `col IN $Y` (SQL) or `{col=~"$Y"}` (PromQL): a set of values.
+    /// `col IN $Y` (SQL) or `{col=~"$Y"}` (PromQL): a set of values, of
+    /// which `col`'s must be one (exact membership; in PromQL not a regex).
     InList,
     /// One operand of a comparison (`bytes > $T`): exactly one value.
     Comparison,
@@ -242,7 +245,10 @@ impl IntentQuery {
     /// The query's text with `$now` as `now()`, each `IN $x` hole as
     /// `IN (v, …)` and each comparison hole as its one value, the values
     /// being SQL literal texts from `placeholders[x]`. In PromQL, a label
-    /// value set `"$x"` is the regex `"v|…"` of the values as they are.
+    /// value set `"$x"` is the regex `"v|…"` of the values as they are,
+    /// unescaped: for the planner's sentinel values only (`__sil_H_0`, no
+    /// regex metacharacter), until the planner plans the holes themselves
+    /// (#1610).
     pub fn text_with_placeholders(&self, placeholders: &BTreeMap<String, Vec<String>>) -> String {
         parse::substitute(&self.text_template, &self.holes, |hole| {
             let values = placeholders
@@ -265,7 +271,7 @@ impl IntentQuery {
     /// `["H", "theta"]`.
     pub fn text_with_query_parameters(&self) -> (String, Vec<String>) {
         let mut variables = Vec::new();
-        let sql = parse::substitute(&self.text_template, &self.holes, |hole| {
+        let query_text = parse::substitute(&self.text_template, &self.holes, |hole| {
             variables.push(hole.variable.clone());
             let parameter = format!("${}", variables.len());
             match (&self.language, hole.position) {
@@ -274,7 +280,7 @@ impl IntentQuery {
                 (_, HolePosition::Comparison) => parameter,
             }
         });
-        (sql, variables)
+        (query_text, variables)
     }
 
     /// The query's lightcone (`col IN $x` dropped, `col` added to the keys,
