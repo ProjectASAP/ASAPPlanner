@@ -102,17 +102,13 @@ pub(crate) fn parse_program(text: &str) -> Result<Vec<Intent>, SilError> {
                 .group_latency_bounds
                 .push(parse_group(statement, &toks).map_err(|(at, m)| syntax(at, &m))?);
         } else {
-            let declared_choices = intent.declared_choices.clone();
-            intent
-                .queries
-                .extend(
-                    parse_query(statement, &toks, &declared_choices).map_err(
-                        |error| match error {
-                            QueryError::Syntax(at, message) => syntax(at, &message),
-                            QueryError::Sil(error) => error,
-                        },
-                    )?,
-                );
+            let queries = parse_query(statement, &toks, &intent.declared_choices).map_err(
+                |error| match error {
+                    QueryError::Syntax(at, message) => syntax(at, &message),
+                    QueryError::Sil(error) => error,
+                },
+            )?;
+            intent.queries.extend(queries);
         }
     }
     // Ids as written: a query with a choice once, whatever its alternatives.
@@ -234,11 +230,28 @@ fn parse_choice_declaration(statement: &str, toks: &[Token]) -> Result<DeclaredC
         }
         alternatives.push((value, probability));
     }
-    let kinds: BTreeSet<Option<bool>> = alternatives
+    let mut values: Vec<ChoiceValue> = Vec::new();
+    for (text, _) in &alternatives {
+        let value = choice_value(text).ok_or_else(|| {
+            invalid(format!(
+                "{text} is not a duration in ms, s, m or h (5m) or a finite number (10)"
+            ))
+        })?;
+        if value == ChoiceValue::Duration(0.0) {
+            return Err(invalid(format!("{text} is an empty window")));
+        }
+        if values.contains(&value) {
+            return Err(invalid(format!(
+                "{text} is the value of another alternative"
+            )));
+        }
+        values.push(value);
+    }
+    let is_duration = |value: &ChoiceValue| matches!(value, ChoiceValue::Duration(_));
+    if values
         .iter()
-        .map(|(value, _)| choice_value_is_a_duration(value))
-        .collect();
-    if kinds.len() != 1 || kinds.contains(&None) {
+        .any(|value| is_duration(value) != is_duration(&values[0]))
+    {
         return Err(invalid(
             "its values must be of one kind: all durations (5m) or all numbers (10)".into(),
         ));
@@ -256,13 +269,23 @@ fn parse_choice_declaration(statement: &str, toks: &[Token]) -> Result<DeclaredC
     Ok((variable, alternatives))
 }
 
-/// `Some(true)` for a duration (`5m`), `Some(false)` for a number (`10`,
-/// `0.99`), `None` for neither.
-fn choice_value_is_a_duration(value: &str) -> Option<bool> {
-    if duration_ms(value).is_some() {
-        Some(true)
-    } else {
-        value.parse::<f64>().ok().map(|_| false)
+/// A declared choice's value: a duration in ms or a number.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ChoiceValue {
+    Duration(f64),
+    Number(f64),
+}
+
+/// `5m` as a duration of 300 000 ms, `10` or `0.99` as a number; `None`
+/// for neither (an unknown unit such as `1d`, `inf`, `NaN`).
+fn choice_value(text: &str) -> Option<ChoiceValue> {
+    match duration_ms(text) {
+        Some(ms) => Some(ChoiceValue::Duration(ms)),
+        None => text
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .map(ChoiceValue::Number),
     }
 }
 
@@ -582,21 +605,45 @@ fn named_choices_read<'d>(text: &str, declared: &'d [DeclaredChoice]) -> Vec<&'d
     read
 }
 
-/// Why `$variable`, a choice, stands where a row hole would (`host IN $W`,
-/// `bytes > $W`); `None` when it does not.
+/// Why `$variable`, a choice, stands where a row hole would: as an IN-list
+/// item (`host IN $W`, `x IN ($W, 3)`) or as a whole comparison operand
+/// (`bytes > $W`); `None` when it does not. Inside an arithmetic operand of
+/// a comparison it is a value (`$now - $W < ts`).
 fn choice_in_a_row_position(text: &str, variable: &str) -> Option<String> {
     let toks = tokens(text);
     let comparison = |t: Option<&Token>| {
         t.is_some_and(|t| t.kind == TokenKind::Operator && COMPARISONS.contains(&t.text(text)))
     };
+    let arithmetic = |t: Option<&Token>| {
+        t.is_some_and(|t| t.kind == TokenKind::Operator && !COMPARISONS.contains(&t.text(text)))
+    };
+    // The token before the parenthesis enclosing `index`, if any.
+    let before_enclosing = |index: usize| {
+        let mut depth = 0i32;
+        for j in (0..index).rev() {
+            if toks[j].is(text, ")") {
+                depth += 1;
+            } else if toks[j].is(text, "(") {
+                if depth == 0 {
+                    return j.checked_sub(1).map(|p| &toks[p]);
+                }
+                depth -= 1;
+            }
+        }
+        None
+    };
     toks.iter().enumerate().find_map(|(index, token)| {
+        if token.kind != TokenKind::Variable || token.text(text)[1..] != *variable {
+            return None;
+        }
         let previous = index.checked_sub(1).map(|p| &toks[p]);
-        let read = token.kind == TokenKind::Variable && token.text(text)[1..] == *variable;
-        (read
-            && (previous.is_some_and(|t| t.is_word(text, "IN"))
-                || comparison(previous)
-                || comparison(toks.get(index + 1))))
-        .then(|| {
+        let next = toks.get(index + 1);
+        let in_list = previous.is_some_and(|t| t.is_word(text, "IN"))
+            || before_enclosing(index).is_some_and(|t| t.is_word(text, "IN"));
+        let operand = (comparison(previous) || comparison(next))
+            && !arithmetic(previous)
+            && !arithmetic(next);
+        (in_list || operand).then(|| {
             format!("${variable} is a choice, one value per round, not a row hole to compare with")
         })
     })
@@ -1096,6 +1143,30 @@ fn check_intent(intent: &mut Intent) -> Result<(), SilError> {
         .map(|q| queries[q].take().unwrap())
         .collect();
     resolve_intervals(intent, &upstream_ids)?;
+    // The readers of one named choice take one alternative a round, so
+    // they run on one clock.
+    let mut clock_of_choice: BTreeMap<&str, u64> = BTreeMap::new();
+    for query in &intent.queries {
+        let Some(choice) = &query.exclusive_choice else {
+            continue;
+        };
+        let Some(variable) = &choice.choice_variable else {
+            continue;
+        };
+        let clock = *clock_of_choice
+            .entry(variable.as_str())
+            .or_insert(query.round_interval_ms);
+        if clock != query.round_interval_ms {
+            return Err(SilError::InvalidChoice {
+                query_id: choice.choice_query_id.clone(),
+                message: format!(
+                    "it reads ${variable} every {} ms, another reader every {clock} ms; the \
+                     readers of one choice take one alternative a round, so they run on one clock",
+                    query.round_interval_ms
+                ),
+            });
+        }
+    }
     let interval_of: BTreeMap<&str, u64> = intent
         .queries
         .iter()

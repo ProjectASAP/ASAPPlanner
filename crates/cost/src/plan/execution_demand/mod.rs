@@ -77,9 +77,11 @@ struct FixedSchedule<'r> {
 /// whose instants coincide, e.g. every 20 s and every 30 s meet every 60 s);
 /// each estimated rate is its own group.
 /// A fixed group is computed at the largest `requested_fraction` of its
-/// queries' times (all of them when none gives one), the alternatives of
-/// one exclusive choice (`exclusive_choice`, one of them asked a time)
-/// counting as one query at the sum of their fractions, at most 1.
+/// queries' times (all of them when none gives one), the readers of one
+/// exclusive choice (`exclusive_choice`, one alternative asked a time)
+/// counting as one query at [`exclusive_choice_fraction`] of theirs: per
+/// alternative (`alternative_index`, else each query alone) the largest
+/// fraction, summed over the alternatives, at most 1.
 /// One-off, scheduled and unknown queries form one batch group: the most
 /// evaluations among them, spread over `non_repeating_query_horizon_seconds`.
 pub fn schedule_groups<'r>(
@@ -118,7 +120,8 @@ pub fn schedule_groups<'r>(
                 // others' requests (a dependent query's, below its upstream
                 // requested every time) fall on times it is computed anyway.
                 // Exclusive alternatives are asked at different times, so
-                // their fractions add.
+                // their fractions add; the readers of one alternative
+                // (one `alternative_index`) are asked together.
                 let requested = requested_fraction.unwrap_or(1.0);
                 match exclusive_choice {
                     Some(choice) => schedule
