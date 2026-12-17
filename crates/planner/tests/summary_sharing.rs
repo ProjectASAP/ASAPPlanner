@@ -71,6 +71,7 @@ fn promql_workload(queries: &[(&str, f64)]) -> PlanningWorkload {
                     .collect(),
             ),
             group_latency_bounds: Vec::new(),
+            query_dependencies: Vec::new(),
             optional_query_count: 0,
             holes: Vec::new(),
         },
@@ -103,6 +104,7 @@ async fn plan_sql(queries: &[&str]) -> PlanOutput {
             query_batch: None,
             repeating_queries: Some(queries.iter().map(|query| repeating(query, 0.01)).collect()),
             group_latency_bounds: Vec::new(),
+            query_dependencies: Vec::new(),
             optional_query_count: 0,
             holes: Vec::new(),
         },
@@ -118,6 +120,7 @@ async fn plan_sql(queries: &[&str]) -> PlanOutput {
             )]
             .into(),
             heaviest_value_placeholders: Vec::new(),
+            expected_binding_sizes: Vec::new(),
         }),
     };
     let catalog = SqlCatalog::new().with_table(

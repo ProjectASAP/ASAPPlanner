@@ -25,11 +25,13 @@ use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_types::stages::{Lifetime, PhysicalProperties};
 use asap_types::workload::{bounds::source_name, AssumedDataFact, DataFactAssumption};
 use asap_types::workload::{
-    DataWorkload, GroupLatencyBound, PlanningWorkload, Predictability, Query, QueryLanguage,
-    QueryRequirements, QueryWorkload, QueryWorkloadEntry, RepeatedDemand, RepeatingEntry,
-    RepetitionInterval, SqlDialect, TimestampMs,
+    DataWorkload, ExpectedBindingSize, GroupLatencyBound, PlanningWorkload, Predictability, Query,
+    QueryDependency, QueryLanguage, QueryRequirements, QueryWorkload, QueryWorkloadEntry,
+    RepeatedDemand, RepeatingEntry, RepetitionInterval, SqlDialect, TimestampMs,
 };
 use serde::{Deserialize, Serialize};
+
+use asap_cost::LatencyTarget;
 
 use crate::installable::{executor_summaries_when_unrestricted, installable_with_report};
 
@@ -82,6 +84,12 @@ pub struct IntentPlanningOptions {
     /// Trigger rates replacing the text's `WITH RATE`, by query id (a
     /// sensitivity sweep); each in (0, 1], for a query reading a variable.
     pub trigger_rate_overrides: BTreeMap<String, f64>,
+    /// How many values a round is expected to bind to a variable, measured,
+    /// by variable name (without `$`); at least 1. Read where the binder
+    /// declares no `KEYS ~n`, and never above the planner's bound on the
+    /// binder's rows. It is an expected size for cost and latency only: a
+    /// round may bind more.
+    pub binding_size_overrides: BTreeMap<String, u64>,
 }
 
 /// The planned intent: the plan and how to run it in rounds.
@@ -163,7 +171,9 @@ pub struct VariableDependency {
 pub struct BindSlot {
     pub variable: String,
     pub position: HolePosition,
-    /// `|$x|` the plan was costed with (an upper bound).
+    /// The placeholders the plan holds: the planner's upper bound on
+    /// `|$x|` (a round may bind any number; the cost reads the expected
+    /// size, `DataWorkload::expected_binding_sizes`).
     pub planned_value_count: u64,
     pub placeholder_values: Vec<ScalarValue>,
     /// Empty before planning.
@@ -253,6 +263,12 @@ pub enum IntentError {
     /// first query of a language other than the first query's.
     #[error("query {query_id} is not in the language of the program's first query; a program plans one language")]
     MixedQueryLanguages { query_id: String },
+    /// Bad input: a binding size override of a variable no query binds, or
+    /// of 0 values.
+    #[error(
+        "binding size override {variable}: {size} (a variable a query binds, a size of at least 1)"
+    )]
+    InvalidBindingSizeOverride { variable: String, size: u64 },
     /// Internal bug: a placeholder is read before query time.
     #[error("internal: plan node {node} reads a placeholder of ${variable} before query time")]
     HoleReadBeforeQueryTime {
@@ -268,6 +284,9 @@ pub enum IntentError {
 struct BinderFacts {
     query_id: String,
     result_rows: Option<u64>,
+    /// The rows one round is expected to return: `KEYS ~n`, else the
+    /// measured override; `None`: as many as `result_rows`.
+    expected_rows: Option<u64>,
     output_position: usize,
     column_type: FieldDataType,
     requested_fraction: f64,
@@ -334,6 +353,7 @@ pub async fn lower_intents(
     let mut lightcones: Vec<RepeatingEntry> = Vec::new();
     let mut intent_rounds = Vec::new();
     let mut group_latency_bounds = Vec::new();
+    let mut query_dependencies: Vec<QueryDependency> = Vec::new();
     let mut hole_exclusions = Vec::new();
     // Per (intent, variable), the index of its first placeholder: each
     // variable's placeholders are its own, so no plan node (nor memo group
@@ -346,6 +366,26 @@ pub async fn lower_intents(
     // Every placeholder of each binding of the heaviest values, after those
     // the caller lists.
     let mut heaviest_value_placeholders = data.heaviest_value_placeholders.clone();
+    // The bindings expected to hold fewer values than they may at most.
+    let mut expected_binding_sizes: Vec<ExpectedBindingSize> = Vec::new();
+    for (variable, size) in &options.binding_size_overrides {
+        let bound = intents
+            .iter()
+            .flat_map(|intent| &intent.queries)
+            .any(|query| {
+                query
+                    .output_variables
+                    .iter()
+                    .flatten()
+                    .any(|v| v == variable)
+            });
+        if !bound || *size == 0 {
+            return Err(IntentError::InvalidBindingSizeOverride {
+                variable: variable.clone(),
+                size: *size,
+            });
+        }
+    }
     for (intent_index, intent) in intents.iter().enumerate() {
         // Each variable's binder, by variable name and the alternative of
         // the named choice it binds under (0 for none): `q3#1` reads `$U`
@@ -517,6 +557,16 @@ pub async fn lower_intents(
                         }
                     }
                 }
+                let first = ExpectedBindingSize {
+                    placeholder: placeholder_values[0].clone(),
+                    values: binder.expected_rows.unwrap_or(values),
+                };
+                if first.values < values
+                    && hole.position == HolePosition::InList
+                    && !expected_binding_sizes.contains(&first)
+                {
+                    expected_binding_sizes.push(first);
+                }
                 placeholder_texts.insert(hole.variable.clone(), texts);
                 if !bind_slots
                     .iter()
@@ -596,6 +646,9 @@ pub async fn lower_intents(
                         BinderFacts {
                             query_id: query_id.clone(),
                             result_rows: estimated.or(query.declared_result_rows),
+                            expected_rows: query
+                                .declared_result_rows
+                                .or(options.binding_size_overrides.get(variable).copied()),
                             output_position,
                             column_type: fields[output_position].dtype.clone(),
                             requested_fraction,
@@ -610,6 +663,21 @@ pub async fn lower_intents(
                 }
             }
             let query_index = entries.len();
+            // It starts after each query binding one of its variables.
+            for dependency in &depends_on {
+                let upstream = queries
+                    .iter()
+                    .find(|q: &&IntentRoundQuery| q.query_id == dependency.upstream_query_id)
+                    .expect("a binder precedes its readers")
+                    .query_index;
+                let dependency = QueryDependency {
+                    upstream,
+                    dependent: query_index,
+                };
+                if !query_dependencies.contains(&dependency) {
+                    query_dependencies.push(dependency);
+                }
+            }
             entries.push(repeating_entry(
                 query_text,
                 interval_ms,
@@ -701,6 +769,7 @@ pub async fn lower_intents(
     entries.extend(lightcones);
     let lowered_data = DataWorkload {
         heaviest_value_placeholders,
+        expected_binding_sizes,
         ..data.clone()
     };
     Ok(LoweredIntents {
@@ -710,6 +779,7 @@ pub async fn lower_intents(
                 query_batch: None,
                 repeating_queries: Some(entries),
                 group_latency_bounds,
+                query_dependencies,
                 optional_query_count: 0,
                 holes: Vec::new(),
             },
@@ -1190,6 +1260,29 @@ pub async fn plan_intents(
         }
     }
     let mut intent_rounds = lowered.intent_rounds;
+    // The exceeded targets by the intent's own ids.
+    let mut report = report;
+    let id_of = |index: usize| -> &str {
+        intent_rounds
+            .iter()
+            .flat_map(|round| &round.queries)
+            .find(|query| query.query_index == index)
+            .map_or("", |query| &query.query_id)
+    };
+    for exceeded in &mut report.exceeded_latency_targets {
+        exceeded.name = match exceeded.target {
+            LatencyTarget::Query(query) => id_of(query).to_string(),
+            LatencyTarget::Group(group) => {
+                let bounds = &lowered.workload.query_workload.group_latency_bounds;
+                let ids: Vec<&str> = bounds[group]
+                    .query_indices
+                    .iter()
+                    .map(|&q| id_of(q))
+                    .collect();
+                format!("GROUP ({})", ids.join(", "))
+            }
+        };
+    }
     for round in &mut intent_rounds {
         for query in &mut round.queries {
             for slot in &mut query.bind_slots {
@@ -1279,6 +1372,7 @@ async fn plan_query_at_a_time(
                 query_batch: None,
                 repeating_queries: Some(vec![entry.clone()]),
                 group_latency_bounds: Vec::new(),
+                query_dependencies: Vec::new(),
                 optional_query_count: 0,
                 holes: Vec::new(),
             },
@@ -1302,9 +1396,9 @@ async fn plan_query_at_a_time(
     Ok(installable_with_report(
         concatenated(dags),
         &all,
+        &lowered.workload.query_workload,
         &data,
         models.cost_inputs,
-        &[],
     )?)
 }
 
