@@ -5395,6 +5395,7 @@ fn login_counts(rows_per_second: u64, ingestion: bool, steps: &[&str]) -> Vec<(u
             None,
             &data,
             &settings,
+            &[],
         )
         .unwrap();
         let rows = usage.output_facts.statistics.rows;
@@ -6663,6 +6664,8 @@ fn a_stored_window_counts_the_file_bytes_of_the_groups_it_reaches() {
                 ns_per_state_emitted: 0.0,
                 measured_series_count: None,
                 measures: Vec::new(),
+                repeated_read: None,
+                filtered_read: None,
             });
         let scan = auth_scan(vec![], ExecutionTiming::IngestionTime);
         let scan_usage = node_resource_usage_and_cost(
@@ -7056,6 +7059,8 @@ fn produced_rows<'a>(
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
+            window_states: None,
+            raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
             kept_values_per_column: BTreeMap::new(),
@@ -7385,6 +7390,7 @@ fn keyed_scan(predicates: Vec<ScalarExpr<usize>>, settings: &CostInputs) -> (u64
         None,
         &auth_data_with_series(100_000),
         settings,
+        &[],
     )
     .unwrap();
     (
@@ -7470,6 +7476,7 @@ fn an_in_list_costs_its_expected_size() {
             None,
             &data,
             &settings,
+            &[],
         )
         .unwrap();
         (
@@ -7585,9 +7592,17 @@ fn a_merge_of_windows_pays_for_the_states_it_emits() {
     let mut rows = raw_rows(&scan, "logins", 1_000, 1_000);
     rows.output_facts.unchanged_columns = ["user"].into();
     let window_ms = Some(300_000);
-    let chain_usage =
-        node_resource_usage_and_cost(&chain, &[rows], (1, 1.0), window_ms, None, &data, &settings)
-            .unwrap();
+    let chain_usage = node_resource_usage_and_cost(
+        &chain,
+        &[rows],
+        (1, 1.0),
+        window_ms,
+        None,
+        &data,
+        &settings,
+        &[],
+    )
+    .unwrap();
     let narrower = [produced(&chain, &chain_usage)];
     let merged = node_resource_usage_and_cost(
         &merge,
@@ -7597,6 +7612,7 @@ fn a_merge_of_windows_pays_for_the_states_it_emits() {
         None,
         &data,
         &settings,
+        &[],
     )
     .unwrap();
     assert_eq!(merged.cost.cost_source, NodeCostSource::Measured);

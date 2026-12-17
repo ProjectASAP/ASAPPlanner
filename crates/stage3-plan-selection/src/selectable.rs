@@ -244,12 +244,8 @@ pub(crate) struct SelectableExecutions {
 /// (`PhysicalASAPDAGNode::keeps_raw_rows_at_ingestion`): a query-time reader
 /// reads those of its range.
 fn keeps_raw_rows(physical: &PhysicalASAPMemoCandidates, v: PhysicalCandidateId) -> bool {
-    let input = (physical.input_count(v) > 0)
-        .then(|| physical.admissible_edges_into(v, 0).first())
-        .flatten()
-        .map(|&edge| physical.operator(physical.edge(edge).producer_candidate_id));
     let inputs: Vec<usize> = (0..physical.input_count(v)).collect();
-    candidate_node(physical, v, v.0, &inputs).keeps_raw_rows_at_ingestion(input)
+    candidate_node(physical, v, v.0, &inputs).keeps_raw_rows_at_ingestion()
 }
 
 /// Whether `v` runs at query time, is not kept across evaluations, and outputs
