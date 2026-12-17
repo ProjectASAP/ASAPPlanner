@@ -56,9 +56,8 @@ use asap_cost::plan::execution_demand::{
     context_executions_per_second, executions_per_second as rate_of_materialized,
 };
 use asap_cost::{
-    hole_relation_rows, node_resource_usage_and_cost, output_interval_ms,
-    raw_data_disk_cost_per_second, AnswerCache, CachedViewWindows, CostInputs, EdgeStatistics,
-    NodeResourceUsageAndCost, ProducerOutput, RawRowsShortOfRange,
+    node_resource_usage_and_cost, output_interval_ms, raw_data_disk_cost_per_second, AnswerCache,
+    CachedViewWindows, CostInputs, NodeResourceUsageAndCost, ProducerOutput, RawRowsShortOfRange,
 };
 use asap_types::ir::operator::Source;
 use asap_types::ir::properties::ExecutionTiming;
@@ -71,7 +70,7 @@ use asap_types::stages::{
     queries_of_context, EvaluationGrid, ExecutionContext, Lifetime, Memo, MemoGroupId,
     PhysicalASAPMemoCandidates, PhysicalCandidateId, PhysicalEdgeId,
 };
-use asap_types::workload::{DataWorkload, QueryWorkloadEntry};
+use asap_types::workload::{DataWorkload, Hole, QueryWorkloadEntry};
 
 use crate::plan::candidate_node;
 use crate::resident_windows::{resident_reads, ResidentRead};
@@ -1203,7 +1202,18 @@ fn cost_node<'a>(
         ExecutionTiming::QueryTime => scan_read_ms,
         ExecutionTiming::IngestionTime => ingestion_window_ms(physical, v),
     };
-    let mut usage = node_resource_usage_and_cost(
+    // The hole a hole relation reads, from the memo's hole table.
+    let holes: Vec<Hole> = match &node.payload {
+        Operator::NonASAP(NonASAPOp::HoleRelation { id, .. }) => physical
+            .logical_candidates
+            .memo
+            .hole(id)
+            .cloned()
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    node_resource_usage_and_cost(
         node,
         inputs,
         (1, per_second),
@@ -1211,24 +1221,8 @@ fn cost_node<'a>(
         evaluation_grid,
         data,
         cost_inputs,
-    )?;
-    // A hole relation returns the rows its declaration expects.
-    if let Operator::NonASAP(NonASAPOp::HoleRelation { id, .. }) = &node.payload {
-        if let Some(rows) = physical
-            .logical_candidates
-            .memo
-            .hole(id)
-            .and_then(hole_relation_rows)
-        {
-            let statistics = &mut usage.output_facts.statistics;
-            let bytes_per_row = statistics.bytes.div_ceil(statistics.rows.max(1));
-            *statistics = EdgeStatistics {
-                rows,
-                bytes: rows.saturating_mul(bytes_per_row),
-            };
-        }
-    }
-    Ok(usage)
+        &holes,
+    )
 }
 
 /// The time between two outputs of ingestion-time candidate `v`: the

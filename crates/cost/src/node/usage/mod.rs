@@ -271,7 +271,7 @@ fn state_family<'a>(
 /// `hole`: its expected rows, else its row bound (`HoleDomain::Relation`);
 /// `None` for a choice. No producer feeds the leaf, so its cost reads them
 /// from the hole table. Example: `$Y`, q1's top 3 hosts, returns 3.
-pub fn hole_relation_rows(hole: &Hole) -> Option<u64> {
+fn hole_relation_rows(hole: &Hole) -> Option<u64> {
     match &hole.domain {
         HoleDomain::Relation {
             max_rows,
@@ -613,6 +613,11 @@ pub fn output_interval_ms<C>(payload: &Operator<C>, window_ms: Option<u64>) -> u
 /// every 15 s 30.05.
 ///
 /// [`executions_per_second`]: crate::plan::execution_demand::executions_per_second
+///
+/// `holes` is the workload's hole table (`QueryWorkload::holes`): a hole
+/// relation returns the rows its declaration expects (`expected_rows`,
+/// else `max_rows`), as no producer feeds the leaf.
+#[allow(clippy::too_many_arguments)]
 pub fn node_resource_usage_and_cost<'a>(
     node: &'a asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode,
     producers: &[ProducerOutput<'a>],
@@ -621,6 +626,7 @@ pub fn node_resource_usage_and_cost<'a>(
     evaluation_grid: Option<EvaluationGrid>,
     data: &DataWorkload,
     settings: &'a CostInputs,
+    holes: &[Hole],
 ) -> Result<NodeResourceUsageAndCost<'a>, AnalyticalCostError> {
     node_usage_and_cost_terms(
         node,
@@ -630,6 +636,7 @@ pub fn node_resource_usage_and_cost<'a>(
         evaluation_grid,
         data,
         settings,
+        holes,
     )
     .map(|(usage, _)| usage)
 }
@@ -638,6 +645,7 @@ pub fn node_resource_usage_and_cost<'a>(
 /// execution ([`crate::node_cost_terms`]). The formula CPU is computed from
 /// those terms, so the two cannot drift; the terms are taken before a
 /// measured entry or the calibration factor replaces or scales it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn node_usage_and_cost_terms<'a>(
     node: &'a asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode,
     producers: &[ProducerOutput<'a>],
@@ -646,6 +654,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     evaluation_grid: Option<EvaluationGrid>,
     data: &DataWorkload,
     settings: &'a CostInputs,
+    holes: &[Hole],
 ) -> Result<(NodeResourceUsageAndCost<'a>, NodeCostTerms), AnalyticalCostError> {
     // How the executor runs the plan; its row layout sets what a
     // per-series state's row holds beside its state.
@@ -1659,6 +1668,17 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 // state on as it is, its row holding only its own columns
                 // beside it: a `Project` dropping a label drops its bytes.
                 let out = match (operator, producers.first()) {
+                    // A hole relation returns its declared rows.
+                    (NonASAPOp::HoleRelation { id, .. }, _) => {
+                        match holes
+                            .iter()
+                            .find(|hole| &hole.id == id)
+                            .and_then(hole_relation_rows)
+                        {
+                            Some(rows) => edge(rows)?,
+                            None => input,
+                        }
+                    }
                     (NonASAPOp::Filter { .. } | NonASAPOp::Project { .. }, Some(producer))
                         if outputs_states(&node.output_schema) =>
                     {
