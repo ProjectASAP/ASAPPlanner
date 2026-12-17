@@ -464,7 +464,8 @@ pub struct OutputFacts<'a> {
     /// outputs at most this many. `None` for any other node, or when
     /// nothing declares the keys' values. Example: a chain by `user` under
     /// `host IN ('a', 'b')`, 2 of 4 hosts over 20,000 series: 10,000, though
-    /// `host` is not among its columns.
+    /// `host` is not among its columns. An operator computing a new key
+    /// above the chain (a time bucket) would add groups beyond it.
     pub key_group_count_bound: Option<u64>,
 }
 
@@ -3274,11 +3275,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 .then(|| chain_tumbling_window_width_ms(producers))
                 .flatten()
         });
-    // A node that builds or merges states says what they fold; a time
-    // range and an operator keeping each row's window pass on their
-    // input's.
-    // A chain's; the most of its inputs' for a node passing their windows
-    // of states on.
+    // A chain's; its first input's for a node passing windows of states
+    // on (a cover's levels share their chain's keys; a semi-join's second
+    // input selects keys).
     let key_group_count_bound = built_key_group_count_bound.or_else(|| {
         let passes_windows_on = matches!(
             node.payload,
@@ -3286,16 +3285,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 | Payload::ASAP(ASAPOp::SummaryMergeWindows { .. })
         ) || node.payload.keeps_input_window();
         passes_windows_on
-            .then(|| {
-                producers
-                    .iter()
-                    .map(|producer| producer.output_facts.key_group_count_bound)
-                    .collect::<Option<Vec<u64>>>()?
-                    .into_iter()
-                    .max()
-            })
+            .then(|| producers.first()?.output_facts.key_group_count_bound)
             .flatten()
     });
+    // A node that builds or merges states says what they fold; a time
+    // range and an operator keeping each row's window pass on their
+    // input's.
     let state_input_rows = built_state_input_rows.or_else(|| {
         let passes_states_on =
             matches!(node.payload, Payload::NonASAP(NonASAPOp::TimeRange { .. }))
