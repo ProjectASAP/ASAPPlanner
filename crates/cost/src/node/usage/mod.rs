@@ -43,6 +43,7 @@ use crate::{
     CalibrationFit, CostInputs, NodeCostSource, OperatorKind, COST_SOURCE, MEASURED_COST_SOURCE,
     MIXED_COST_SOURCE,
 };
+use asap_types::ir::operator::arguments::JoinKind;
 use asap_types::ir::operator::tumbling_window_chain::mean_cover_windows_per_level;
 use asap_types::ir::operator::{AggIntent, GroupKeys, Reduction, Source};
 use asap_types::ir::properties::ExecutionTiming;
@@ -1662,6 +1663,47 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                                         ),
                                 )
                                 .ok_or(AnalyticalCostError::Overflow)?,
+                        }
+                    }
+                    // A semi- or anti-join with a hole relation keeps the
+                    // rows of the bound keys: of `left`'s rows, the share
+                    // the bound rows are of the key's declared distinct
+                    // values (`|Y| / distinct(C)`, at most all), or its
+                    // complement. Unknown distinct values keep them all.
+                    (NonASAPOp::Join { kind, pred, .. }, Some(left))
+                        if matches!(kind, JoinKind::Semi | JoinKind::Anti)
+                            && matches!(
+                                producers.get(1).map(|right| right.payload),
+                                Some(Payload::NonASAP(NonASAPOp::HoleRelation { .. }))
+                            ) =>
+                    {
+                        let bound_rows = producers[1].output_facts.statistics.rows as f64;
+                        let left_fields = &left.output_schema.fields;
+                        let distinct = pred
+                            .0
+                            .columns_referenced()
+                            .into_iter()
+                            .filter(|&column| column < left_fields.len())
+                            .try_fold(1_u64, |product, column| {
+                                Some(product.saturating_mul(declared_distinct_values(Some(
+                                    left_fields[column].name.as_str(),
+                                ))?))
+                            });
+                        match distinct.filter(|&distinct| distinct > 0) {
+                            Some(distinct) => {
+                                let share = (bound_rows / distinct as f64).min(1.0);
+                                let share = if *kind == JoinKind::Anti {
+                                    1.0 - share
+                                } else {
+                                    share
+                                };
+                                let rows = (input.rows as f64 * share).round() as u64;
+                                EdgeStatistics {
+                                    rows,
+                                    bytes: rows.saturating_mul(input.bytes_per_row()),
+                                }
+                            }
+                            None => input,
                         }
                     }
                     _ => input,

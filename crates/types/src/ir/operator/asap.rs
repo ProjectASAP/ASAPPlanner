@@ -1030,7 +1030,8 @@ fn finalized_data_type(kind: &crate::summary_type::ExactKind) -> DataType {
 }
 
 /// The states `node` selects from when it keeps whole summary states (its
-/// output is state): a `Filter` by their plain columns, or a `TimeRange` or
+/// output is state): a `Filter` or a semi- or anti-join by their plain
+/// columns, or a `TimeRange` or
 /// `TimeShift` over a time-indexed state, which selects windows. `None` for
 /// any other input.
 pub fn selected_from<I: OperatorInput>(node: &I) -> Option<I> {
@@ -1040,6 +1041,13 @@ pub fn selected_from<I: OperatorInput>(node: &I) -> Option<I> {
             | NonASAPOp::TimeRange { child, .. }
             | NonASAPOp::TimeShift { child, .. },
         ) if node.result_kind() == OperatorResultKind::State => Some(child),
+        // A semi- or anti-join with a hole relation by the states' keys
+        // selects the bound keys' states.
+        Operator::NonASAP(NonASAPOp::Join { left, .. })
+            if node.result_kind() == OperatorResultKind::State =>
+        {
+            Some(left)
+        }
         // A cover selects windows of its narrowest level (and of wider
         // levels of the same build).
         Operator::NonASAP(NonASAPOp::TimeRangeCover { levels, .. }) => levels.last().cloned(),

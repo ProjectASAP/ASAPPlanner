@@ -495,14 +495,23 @@ async fn the_cut_lifts_over_row_wise_operators_only() {
     assert!(!selections.is_empty(), "no key selection");
     for selection in &selections {
         let fine = fine_state(memo, selection.fine).expect("a fine state");
-        let Operator::NonASAP(NonASAPOp::TimeRange { range, child, .. }) =
-            expression(memo, fine.rows)
+        // Below the pane merge, the `TimeRange` is over the chain, whose
+        // rows are the scan.
+        let window = match fine.over_panes {
+            true => selection.fine,
+            false => fine.rows,
+        };
+        let Operator::NonASAP(NonASAPOp::TimeRange { range, child, .. }) = expression(memo, window)
         else {
             panic!("{selection:?}: rows {:?}", expression(memo, fine.rows));
         };
         assert_eq!(*range, Slot::Value(Duration::from_secs(600)));
+        let below = match fine.over_panes {
+            true => fine.rows,
+            false => *child,
+        };
         assert!(matches!(
-            expression(memo, *child),
+            expression(memo, below),
             Operator::NonASAP(NonASAPOp::Scan { .. })
         ));
     }

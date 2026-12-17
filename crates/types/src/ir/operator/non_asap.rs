@@ -920,8 +920,15 @@ impl<I: OperatorInput> NonASAPOp<I> {
                 let l = left.schema();
                 let r = right.schema();
                 if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+                    // Selecting whole states by their keys keeps the states'
+                    // keys unique: they are a subset of `left`'s rows.
+                    let unique_keys = if selects_states_by_join(kind, left, pred) {
+                        l.unique_keys.clone()
+                    } else {
+                        Vec::new()
+                    };
                     return Ok(Schema {
-                        unique_keys: Vec::new(),
+                        unique_keys,
                         ..l.clone()
                     });
                 }
@@ -1093,6 +1100,14 @@ impl<I: OperatorInput> NonASAPOp<I> {
             | PromqlRelabel { child, .. }
             | PromqlInfoEnrich { child, .. }
             | PromqlSeriesSample { child, .. } => readable(child.result_kind()),
+            // Selecting whole states by their key columns keeps them states:
+            // the key selection of a summary state by a hole's bound rows.
+            Join {
+                kind,
+                left,
+                pred,
+                ..
+            } if selects_states_by_join(kind, left, pred) => OperatorResultKind::State,
             Join { left, .. } | SetOp { left, .. } => readable(left.result_kind()),
             Concat { children, .. } => children
                 .first()
@@ -1205,11 +1220,17 @@ impl<I: OperatorInput> NonASAPOp<I> {
                 }
             }
             Join {
-                left, right, pred, ..
+                kind,
+                left,
+                right,
+                pred,
             } => {
-                no_state(left, "Join")?;
+                let selects_states = selects_states_by_join(kind, left, pred);
+                if !selects_states {
+                    no_state(left, "Join")?;
+                }
                 no_state(right, "Join")?;
-                if left.result_kind() != OperatorResultKind::Relation
+                if !selects_states && left.result_kind() != OperatorResultKind::Relation
                     || right.result_kind() != OperatorResultKind::Relation
                 {
                     return Err(invalid("SQL join requires relations"));
@@ -1507,6 +1528,26 @@ fn selects_states<I: OperatorInput>(child: &I, pred: &Predicate<I>) -> bool {
                 .get(column)
                 .is_some_and(|field| field.is_plain())
         })
+}
+
+/// Whether a join keeps or drops whole states of `left` by their plain
+/// (key) columns: a semi- or anti-join over summary states whose predicate
+/// reads no state column of `left`. Example: the states kept per `(host,
+/// user)` semi-joined with a hole relation on `host` keep the states of the
+/// bound hosts.
+fn selects_states_by_join<I: OperatorInput>(
+    kind: &JoinKind,
+    left: &I,
+    pred: &Predicate<I>,
+) -> bool {
+    let fields = &left.schema().fields;
+    matches!(kind, JoinKind::Semi | JoinKind::Anti)
+        && left.result_kind() == OperatorResultKind::State
+        && pred
+            .0
+            .columns_referenced()
+            .iter()
+            .all(|&column| fields.get(column).is_none_or(|field| field.is_plain()))
 }
 
 fn readable(kind: OperatorResultKind) -> OperatorResultKind {
