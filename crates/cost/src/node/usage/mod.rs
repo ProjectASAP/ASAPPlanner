@@ -2089,11 +2089,14 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 // Unknown rate or series: no fewer than its input.
                 let retained = match kind {
                     // At the rate of the rows a predicate below it keeps.
-                    TimeRangeKind::Range => input_raw_rows_per_ms
-                        .or(rows_per_ms)
-                        .map_or(input.rows, |rows_per_ms| {
-                            (rows_per_ms * range.expect_value().as_millis() as f64).round() as u64
-                        }),
+                    TimeRangeKind::Range => {
+                        input_raw_rows_per_ms
+                            .or(rows_per_ms)
+                            .map_or(input.rows, |rows_per_ms| {
+                                (rows_per_ms * range.expect_value().as_millis() as f64).round()
+                                    as u64
+                            })
+                    }
                     TimeRangeKind::Instant => series.unwrap_or(input.rows),
                 };
                 let out = edge(input.rows.min(retained.max(1)))?;
