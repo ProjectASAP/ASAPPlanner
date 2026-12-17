@@ -13,7 +13,10 @@ use asap_executor::physical_planner::compile;
 use asap_executor::runtime::{Limits, RunContext, Scope};
 use asap_executor::sources::{BoundHoleRelations, InMemoryDataStore};
 use asap_executor::values::{Batch, Value};
-use asap_planner::{optimize, OptimizationInput, PlanningModels, Stage1ToStage3Pass};
+use asap_planner::{
+    optimize, OptimizationInput, OptimizationInputError, OptimizeError, PlanningModels,
+    Stage1ToStage3Pass,
+};
 use asap_stage2_physical_optimization::generate_physical_asap_memo_candidates;
 use asap_types::accuracy::{AccuracyMetric, AccuracyTarget};
 use asap_types::deployment_capabilities::{CandidateExclusion, DeploymentCapabilities};
@@ -35,7 +38,7 @@ use futures::{executor::block_on, TryStreamExt};
 
 use super::holes_lift::triage;
 use super::sil_holes::{
-    data, passes_1_and_2_serving, table_schema, with_holes, TRIAGE_Q1, TRIAGE_Q2,
+    data, passes_1_and_2_serving, table_schema, with_holes, TRIAGE_Q1, TRIAGE_Q2, WINDOW_CHOICE,
 };
 use asap_planner::intent::IntentsWithHoles;
 
@@ -353,6 +356,37 @@ async fn a_workload_with_holes_plans() {
     ));
 }
 
+/// Holes step 7a (review). A query reading a choice hole (q5's window,
+/// `TimeRange.range` a choice of 5 minutes and 1 hour) is refused with
+/// `ChoiceHoleInQuery` until choice holes are planned, never a panic.
+#[tokio::test]
+async fn a_query_reading_a_choice_hole_is_refused() {
+    let lowered = with_holes("w", WINDOW_CHOICE).await;
+    let [hole] = lowered.holes.as_slice() else {
+        panic!("one hole: {:?}", lowered.holes);
+    };
+    assert!(matches!(hole.domain, HoleDomain::Choice { .. }), "{hole:?}");
+    let parsed = workload_of(&lowered, &[AccuracyTarget::exact()], &data());
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        optimize(
+            &Stage1ToStage3Pass,
+            OptimizationInput::new(&parsed, PlanningModels::builtin()),
+        )
+        .map(|_| ())
+    }))
+    .expect("a choice hole is refused, not a panic");
+    match outcome {
+        Err(OptimizeError::Input(OptimizationInputError::ChoiceHoleInQuery {
+            hole: refused,
+            query_index,
+        })) => {
+            assert_eq!(refused, hole.id);
+            assert_eq!(query_index, 0);
+        }
+        other => panic!("expected ChoiceHoleInQuery: {other:?}"),
+    }
+}
+
 // ── The planning modes' switch ──────────────────────────────────────────
 
 /// T99. Under `HoleServing::QueryTimeOnly`, Pass 2 adds no candidate of
@@ -367,6 +401,9 @@ async fn on_demand_holes_keeps_no_lift_candidate() {
         .map(|query| QueryRoot::Operator(query.root.clone()))
         .collect();
     let targets = vec![Some(AccuracyTarget::exact()); roots.len()];
+    // Each group's candidates, each as (origin, expression), keyed by the
+    // group's name ([`group_names`]): a group both memos hold has one key
+    // in both, however Pass 2 numbered it.
     let candidates = |serving| {
         let logical = passes_1_and_2_serving(
             &roots,
@@ -376,29 +413,110 @@ async fn on_demand_holes_keeps_no_lift_candidate() {
             &NoMeasuredGuarantees,
             serving,
         );
-        logical
-            .memo
-            .groups()
-            .iter()
-            .flat_map(|group| &group.candidates)
-            .map(|candidate| {
-                (
-                    candidate.origin.clone(),
-                    format!("{:?}", candidate.expression),
-                )
-            })
-            .collect::<Vec<_>>()
+        let names = group_names(&logical.memo);
+        let mut candidates = BTreeMap::new();
+        for (group, name) in logical.memo.groups().iter().zip(&names) {
+            let named: Vec<(OriginOfCandidateForMemoGroup, String)> = group
+                .candidates
+                .iter()
+                .map(|candidate| {
+                    (
+                        candidate.origin.clone(),
+                        with_group_names(&format!("{:?}", candidate.expression), &names),
+                    )
+                })
+                .collect();
+            candidates.insert(name.clone(), named);
+        }
+        candidates
     };
     let query_time_only = candidates(HoleServing::QueryTimeOnly);
     let static_states = candidates(HoleServing::StaticStates);
-    let lift = |candidates: &[(OriginOfCandidateForMemoGroup, String)]| {
+    let lift = |candidates: &BTreeMap<String, Vec<(OriginOfCandidateForMemoGroup, String)>>| {
         candidates
-            .iter()
+            .values()
+            .flatten()
             .filter(|(origin, _)| *origin == OriginOfCandidateForMemoGroup::Lift)
             .count()
     };
     assert_eq!(lift(&query_time_only), 0);
     assert!(lift(&static_states) > 0);
+    // Every other candidate of a group both hold is the same under both
+    // (`StaticStates` also holds the groups its key selections add, the
+    // fine states and their windows).
+    for (group, candidates) in &query_time_only {
+        let not_lift = |candidates: &[(OriginOfCandidateForMemoGroup, String)]| {
+            candidates
+                .iter()
+                .filter(|(origin, _)| *origin != OriginOfCandidateForMemoGroup::Lift)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let under_static_states = static_states
+            .get(group)
+            .unwrap_or_else(|| panic!("StaticStates lacks group {group}"));
+        assert_eq!(
+            not_lift(candidates),
+            not_lift(under_static_states),
+            "group {group}"
+        );
+    }
+}
+
+/// Each group of `memo` named by its expression, each child group by its
+/// own name, so a group two memos both hold has one name in both however
+/// each numbered its groups.
+fn group_names(memo: &asap_types::stages::Memo) -> Vec<String> {
+    fn name(group: usize, memo: &asap_types::stages::Memo, names: &mut [Option<String>]) -> String {
+        if let Some(name) = &names[group] {
+            return name.clone();
+        }
+        let expression = format!("{:?}", memo.groups()[group].expression);
+        let mut children = BTreeMap::new();
+        for child in group_ids_in(&expression) {
+            children.insert(child, name(child, memo, names));
+        }
+        let named = replace_group_ids(&expression, |child| children[&child].clone());
+        names[group] = Some(named.clone());
+        named
+    }
+    let mut names = vec![None; memo.groups().len()];
+    (0..names.len())
+        .map(|group| name(group, memo, &mut names))
+        .collect()
+}
+
+/// `text` with each `MemoGroupId(i)` replaced by group i's name.
+fn with_group_names(text: &str, names: &[String]) -> String {
+    replace_group_ids(text, |group| names[group].clone())
+}
+
+/// The group ids `MemoGroupId(i)` in `text`.
+fn group_ids_in(text: &str) -> Vec<usize> {
+    let mut ids = Vec::new();
+    replace_group_ids(text, |group| {
+        ids.push(group);
+        String::new()
+    });
+    ids
+}
+
+/// `text` with each `MemoGroupId(i)` replaced by `{name(i)}`.
+fn replace_group_ids(text: &str, mut name: impl FnMut(usize) -> String) -> String {
+    const ID: &str = "MemoGroupId(";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(ID) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + ID.len()..];
+        let end = after.find(')').expect("a closed MemoGroupId");
+        out.push('{');
+        out.push_str(&name(after[..end].parse().expect("a group index")));
+        out.push('}');
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 // ── The binder's values are the heaviest ────────────────────────────────
@@ -480,14 +598,10 @@ async fn the_executor_reads_the_rows_bound_to_a_hole() {
     );
 }
 
-/// T106 (per-binding readout). `count(*) … WHERE host = $H` (`$H` bound
-/// by the asker, one row) under an absolute error target, with the exact
-/// counts, the key-selection merge and a count over the bound rows
-/// excluded, plans the per-binding readout (`SummaryJoin` of `$H` with one
-/// Count-Min over `host`), which the executor runs: with `$H` = `h0` the
-/// count is 4 (rows 0, 3, 6, 9), within the Count-Min's bound.
-#[tokio::test]
-async fn the_executor_runs_a_per_binding_readout() {
+/// The plan of `count(*) … WHERE host = $H` (`$H` bound by the asker) under
+/// an absolute error target, with the exact counts, the key-selection
+/// merge and a count over the bound rows excluded: a per-binding readout.
+async fn per_binding_readout_plan() -> PhysicalASAPDAG {
     let lowered = with_holes(
         "triage",
         "q2 EVERY 10s: SELECT count(*) AS n FROM auth WHERE host = $H AND ts > $now - INTERVAL '10 minutes' REQUIRE ERROR abs <= 0.01 DELTA 0.05;",
@@ -503,14 +617,25 @@ async fn the_executor_runs_a_per_binding_readout() {
         excluded_candidates: exclusions,
         ..DeploymentCapabilities::default()
     };
-    let dag = plan_of(
+    plan_of(
         &lowered,
         &[AccuracyTarget::max_error(0.01)
             .failure_probability(0.05)
             .accuracy_metric(AccuracyMetric::ABSOLUTE_STREAM_L1)],
         &data_at_rest(),
         PlanningModels::builtin().with_deployment_capabilities(&capabilities),
-    );
+    )
+}
+
+/// T106 (per-binding readout). `count(*) … WHERE host = $H` (`$H` bound
+/// by the asker, one row) under an absolute error target, with the exact
+/// counts, the key-selection merge and a count over the bound rows
+/// excluded, plans the per-binding readout (`SummaryJoin` of `$H` with one
+/// Count-Min over `host`), which the executor runs: with `$H` = `h0` the
+/// count is 4 (rows 0, 3, 6, 9), within the Count-Min's bound.
+#[tokio::test]
+async fn the_executor_runs_a_per_binding_readout() {
+    let dag = per_binding_readout_plan().await;
     assert!(
         dag.nodes.iter().any(|node| matches!(
             node.payload,
@@ -528,4 +653,24 @@ async fn the_executor_runs_a_per_binding_readout() {
         other => panic!("a count: {other:?}"),
     };
     assert!((4.0..=4.0 + 0.01 * 12.0).contains(&count), "{count}");
+}
+
+/// T106 (per-binding readout, no state). With `$H` bound to `h9`, a host
+/// no row has, the readout finds no state and counts 0; with `$H` bound to
+/// no row, the query's `coalesce` over no readout gives 0.
+#[tokio::test]
+async fn a_per_binding_readout_of_a_missing_or_empty_binding_counts_zero() {
+    let dag = per_binding_readout_plan().await;
+    for hosts in [&["h9"][..], &[][..]] {
+        let rows = run_query(&dag, 0, &[("triage.H", hosts)]).expect("q2 runs");
+        let [row] = rows.as_slice() else {
+            panic!("one row for {hosts:?}: {rows:?}");
+        };
+        let count = match &row[0] {
+            Value::Int64(n) => *n as f64,
+            Value::Float64(n) => *n,
+            other => panic!("a count for {hosts:?}: {other:?}"),
+        };
+        assert_eq!(count, 0.0, "{hosts:?}");
+    }
 }

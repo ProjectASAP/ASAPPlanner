@@ -688,14 +688,27 @@ mod tests {
         }
     }
 
-    /// `Filter`, `Project` and `TimeShift` keep their input's time window;
-    /// an operator that combines rows or covers its own window does not.
+    fn join(kind: JoinKind) -> Operator<u32> {
+        Operator::NonASAP(NonASAPOp::Join {
+            kind,
+            pred: Predicate(ScalarExpr::Column(0)),
+            left: 0,
+            right: 1,
+        })
+    }
+
+    /// `Filter`, `Project`, `TimeShift` and a semi- or anti-join keep their
+    /// input's time window; an operator that combines rows (an inner join
+    /// pairs them) or covers its own window does not.
     #[test]
     fn filters_projections_and_shifts_keep_input_window() {
         let table = [
             (filter(), true),
             (project(), true),
             (time_shift_one_hour(), true),
+            (join(JoinKind::Semi), true),
+            (join(JoinKind::Anti), true),
+            (join(JoinKind::Inner), false),
             (aggregate(), false),
             (time_range_five_minutes(), false),
             (chain_one_minute(), false),

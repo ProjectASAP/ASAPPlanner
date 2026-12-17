@@ -709,7 +709,7 @@ fn is_measure_field(pointer: &str, field: &str) -> bool {
         && parts[3].ends_with("/Aggregate")
 }
 
-const WINDOW_CHOICE: &str = "q5 EVERY 10s: SELECT host, sum(bytes) FROM flows
+pub(super) const WINDOW_CHOICE: &str = "q5 EVERY 10s: SELECT host, sum(bytes) FROM flows
     WHERE ts > $now - {INTERVAL '5 minutes': 0.6, INTERVAL '1 hour': 0.4} GROUP BY host REQUIRE EXACT;";
 
 fn choice(hole: &str, alternatives: Vec<(HoleValue, f64)>) -> Hole {
