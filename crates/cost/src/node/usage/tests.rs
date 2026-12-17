@@ -7894,4 +7894,69 @@ fn a_merge_of_windows_counts_the_groups_all_their_rows_reach() {
     )
     .unwrap();
     assert_eq!(wider_usage.output_facts.statistics.rows, 60_000);
+    assert_eq!(rows_per_state(&wider_usage), Some(1));
+    // 60,000 of its 60,000 groups' states, 63.2% reached, every 60 s.
+    assert!(
+        wider_usage.cost.detail.contains("632.1 states emitted"),
+        "{}",
+        wider_usage.cost.detail
+    );
+    // A cover of 10 min over both levels (60 s windows of 60,000 groups, 10
+    // s ones of 10,000) reaches the same 100,000 users, 6 rows each.
+    let cover = PhysicalASAPDAGNode {
+        output_schema: chain.output_schema.clone(),
+        ..node(Payload::NonASAP(NonASAPOp::TimeRangeCover {
+            range: Duration::from_secs(600),
+            offset_ms: 0,
+            levels: vec![0, 1],
+        }))
+    };
+    let cover_usage = node_resource_usage_and_cost(
+        &cover,
+        &[
+            produced(&wider, &wider_usage),
+            produced(&chain, &chain_usage),
+        ],
+        (1, 0.1),
+        None,
+        None,
+        &data,
+        &settings,
+        &[],
+    )
+    .unwrap();
+    let merged_cover = at_query_time(&merge, produced(&cover, &cover_usage), &data, &settings);
+    assert_eq!(merged_cover.output_facts.statistics.rows, 100_000);
+    assert_eq!(rows_per_state(&merged_cover), Some(6));
+}
+
+/// A chain over rows an `Aggregate` already folded (10 source rows each)
+/// counts at most one group per input row of a window: 1,000 such rows a
+/// second hold 10,000 rows (100,000 source rows) in a 10 s window, so
+/// 10,000 of the 100,000 users, not 100,000.
+#[test]
+fn a_chain_over_folded_rows_counts_at_most_one_group_per_input_row() {
+    let settings = CostInputs::default();
+    let data = auth_data_at_1000_rows_per_second();
+    let scan = auth_scan(vec![], ExecutionTiming::IngestionTime);
+    let chain = auth_count_chain_by_user(ExecutionTiming::IngestionTime);
+    let mut rows = auth_rows_at_one_per_ms(&scan, 1_000, 1_000);
+    rows.output_facts.folded_per_row = Some(StateInputRows {
+        folded_rows_per_state: Some(10.0),
+        non_negative: true,
+        value_magnitude_range: None,
+        distinct_values: None,
+    });
+    let usage = node_resource_usage_and_cost(
+        &chain,
+        &[rows],
+        (1, 1.0),
+        Some(10_000),
+        None,
+        &data,
+        &settings,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(usage.output_facts.statistics.rows, 10_000);
 }
