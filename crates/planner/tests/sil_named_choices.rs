@@ -111,6 +111,53 @@ async fn readers_of_one_choice_take_the_same_alternative() {
     }
 }
 
+/// N4b. A reader of a named choice with a second upstream outside the
+/// choice: q3#0 runs when `$W` takes 5m (0.6) and q5 binds `$X` (0.5 of the
+/// rounds, independent of `$W`), so 0.6 × 0.5 = 0.3; q3#1 0.4 × 0.5 = 0.2.
+#[tokio::test]
+async fn a_named_choice_reader_with_another_upstream_multiplies_its_chance() {
+    let queries = format!(
+        "{DDOS}
+q0 EVERY 10s: ($T) := SELECT max(bytes) AS t FROM flows REQUIRE EXACT;
+q5: ($X) := WITH RATE 0.5 SELECT max(bytes) AS x FROM flows WHERE bytes < $T REQUIRE EXACT;"
+    )
+    .replace(
+        "WHERE user IN $U AND",
+        "WHERE user IN $U AND bytes > $X AND",
+    );
+    let intents = parse_intents(&intent_text(&queries)).expect("a well-formed intent");
+    let lowered = lower_intents(
+        &intents,
+        &catalog(),
+        &data(),
+        &IntentPlanningOptions {
+            mode: IntentPlanningMode::IntentOnDemandHoles,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the intent lowers");
+    let entries = lowered.workload.query_workload.repeating_queries.unwrap();
+    let fraction = |id: &str| {
+        let index = lowered
+            .intent_rounds
+            .iter()
+            .flat_map(|round| &round.queries)
+            .find(|q| q.query_id == id)
+            .unwrap_or_else(|| panic!("no {id}"))
+            .query_index;
+        match &entries[index].demand {
+            RepeatedDemand::FixedIntervalAt {
+                requested_fraction, ..
+            } => *requested_fraction,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(close(fraction("q3#0"), 0.3), "{:?}", fraction("q3#0"));
+    assert!(close(fraction("q3#1"), 0.2), "{:?}", fraction("q3#1"));
+    assert!(close(fraction("q5"), 0.5), "{:?}", fraction("q5"));
+}
+
 /// N7. One declaration is one hole: q1 and q3 each read `Slot::Hole(ddos.W)`
 /// at their `TimeRange.range`, and the hole table holds `ddos.W` once,
 /// bound by the asker, with the declaration's chances; no per-query

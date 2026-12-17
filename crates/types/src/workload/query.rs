@@ -188,13 +188,17 @@ pub enum RepeatedDemand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_fraction: Option<f64>,
         /// The name of the exclusive choice this query is one alternative
-        /// of; `None`: none. At each evaluation time at most one query of
-        /// a choice is requested (an uncertain operator mined from
-        /// history: `count` or `distinct` or `quantile(0.99)`), each with
-        /// probability its `requested_fraction`, so a node several of them
-        /// read is computed at the sum of their fractions (at most 1),
-        /// not the largest. The queries of one choice share their interval
-        /// and phase, and their fractions add to at most 1.
+        /// of; `None`: none. At each evaluation time at most one
+        /// alternative of a choice is requested (an uncertain operator
+        /// mined from history: `count` or `distinct` or `quantile(0.99)`),
+        /// each with probability its `requested_fraction`. Without an
+        /// `alternative_index` each query is its own alternative; with one,
+        /// the queries of one index are one alternative, asked together. A
+        /// node several of them read is computed at the sum over its
+        /// alternatives of the largest fraction among each alternative's
+        /// readers ([`exclusive_choice_fraction`]), not the largest overall.
+        /// The queries of one choice share their interval and phase, and
+        /// that sum over all of them is at most 1.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exclusive_choice: Option<String>,
         /// Which alternative of `exclusive_choice` this query is, when the
@@ -705,6 +709,17 @@ impl QueryWorkload {
         let mut exclusive_choices: BTreeMap<String, ((u32, u64), Readers)> = BTreeMap::new();
         for entry in self.entries() {
             validate_entry(&entry)?;
+            if let QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+                exclusive_choice: None,
+                alternative_index: Some(index),
+                ..
+            }) = &entry.recurrence
+            {
+                return Err(WorkloadError::InvalidExclusiveChoice {
+                    exclusive_choice: String::new(),
+                    reason: format!("alternative {index} of no exclusive choice"),
+                });
+            }
             if let QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
                 interval,
                 evaluation_phase,
@@ -1404,6 +1419,15 @@ mod tests {
         ] {
             assert!(validate(refused.clone()).is_err(), "{refused:?}");
         }
+        // An index names an alternative of a choice: none without one.
+        let mut orphan = reader(0, 10_000, 0.6);
+        if let RepeatedDemand::FixedIntervalAt {
+            exclusive_choice, ..
+        } = &mut orphan.demand
+        {
+            *exclusive_choice = None;
+        }
+        assert!(validate(vec![orphan]).is_err());
         let json = serde_json::json!({"fixed_interval_at": {
             "interval": 10_000, "evaluation_phase": 0, "requested_fraction": 0.6,
             "exclusive_choice": "ddos.W", "alternative_index": 0}});

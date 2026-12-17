@@ -161,6 +161,11 @@ fn named_choice_errors_are_named() {
         "$W := {5m: x};",
         "$W := {5m: 0.5, 10: 0.5};",
         "$W := {abc: 1.0};",
+        "$W := {5m: 0.5, 300s: 0.5};",
+        "$W := {10: 0.5, 10.0: 0.5};",
+        "$W := {0s: 1.0};",
+        "$W := {inf: 1.0};",
+        "$W := {NaN: 1.0};",
     ] {
         let (variable, message) = invalid(&with_declaration(bad, READER));
         assert_eq!(variable, "W", "{bad}");
@@ -193,6 +198,23 @@ fn named_choice_errors_are_named() {
         error(&with_declaration("$now := {5m: 1.0};", READER)),
         SilError::ReservedVariable { .. }
     ));
+    // Readers of one choice on two clocks cannot take one alternative per
+    // round.
+    assert!(matches!(
+        error(&with_declaration(
+            "$W := {5m: 0.6, 1h: 0.4};",
+            &format!("{READER}\nq2 EVERY 1m: SELECT count(*) AS n FROM flows WHERE ts > $now - $W REQUIRE EXACT;")
+        )),
+        SilError::InvalidChoice { ref query_id, .. } if query_id == "q2"
+    ));
+    // Inside an IN list too.
+    assert!(matches!(
+        error(&with_declaration(
+            "$W := {5m: 0.6, 1h: 0.4};",
+            "q1 EVERY 10s: SELECT count(*) AS n FROM flows WHERE bytes IN ($W, 3) REQUIRE EXACT;"
+        )),
+        SilError::InvalidChoice { ref query_id, .. } if query_id == "q1"
+    ));
     // Undeclared: today's error.
     assert_eq!(
         error(&with_declaration("", READER)),
@@ -201,6 +223,29 @@ fn named_choice_errors_are_named() {
             variable: "W".into(),
         }
     );
+}
+
+/// N10b. A choice in an arithmetic expression that is compared is not a row
+/// position: `$now - $W < ts` reads `$W` as a value. A day or week unit is
+/// named as unsupported.
+#[test]
+fn a_choice_inside_a_compared_expression_is_a_value() {
+    let intent = one(&with_declaration(
+        "$W := {5m: 0.6, 1h: 0.4};",
+        "q1 EVERY 10s: SELECT count(*) AS n FROM flows WHERE $now - $W < ts REQUIRE EXACT;",
+    ));
+    assert!(query(&intent, "q1#0")
+        .text_template
+        .contains("$now - INTERVAL '300 seconds' < ts"));
+    match error(&with_declaration("$W := {1d: 1.0};", READER)) {
+        SilError::InvalidChoiceDeclaration { message, .. } => {
+            assert!(
+                message.contains("1d") && message.contains("ms, s, m or h"),
+                "{message}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// N11. A query reading a named choice and another choice (in place, or a

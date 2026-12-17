@@ -373,26 +373,27 @@ pub async fn lower_intents(
                 .unwrap_or(query.trigger_rate);
             // Dependents of one upstream fire together, so the smallest
             // upstream fraction bounds a query's; an alternative of a choice
-            // is asked at its probability of that, unless an upstream is
-            // the same alternative of the same named choice, whose fraction
-            // holds the probability already (`q3#0` runs with `q1#0`).
-            let choice_probability = match &query.exclusive_choice {
-                Some(choice)
-                    if choice.choice_variable.is_some()
-                        && upstream
-                            .iter()
-                            .any(|binder| binder.choice_variable == choice.choice_variable) =>
-                {
-                    1.0
-                }
-                Some(choice) => choice.probability,
-                None => 1.0,
-            };
+            // is asked at its probability of that. An upstream that is the
+            // same alternative of the same named choice runs only in the
+            // rounds taking it, so its fraction counts given the
+            // alternative: `q3#0` reading `q1#0` (0.6) and `q5` (0.5) is
+            // 0.6 × min(0.6 / 0.6, 0.5) = 0.3.
+            let (choice_probability, choice_variable) = query
+                .exclusive_choice
+                .as_ref()
+                .map_or((1.0, None), |choice| {
+                    (choice.probability, choice.choice_variable.as_ref())
+                });
             let requested_fraction = own_rate
                 * choice_probability
                 * upstream
                     .iter()
-                    .map(|binder| binder.requested_fraction)
+                    .map(|binder| match choice_variable {
+                        Some(_) if binder.choice_variable.as_ref() == choice_variable => {
+                            binder.requested_fraction / choice_probability
+                        }
+                        _ => binder.requested_fraction,
+                    })
                     .fold(1.0, f64::min);
             let interval_ms = u32::try_from(query.round_interval_ms).map_err(|_| {
                 IntentError::IntervalTooLong {

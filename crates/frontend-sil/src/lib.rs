@@ -146,7 +146,9 @@ pub struct IntentQuery {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExclusiveChoice {
-    /// The id of the query as written (`q1`): the choice's name.
+    /// The id of the query as written (`q1`): its alternatives are
+    /// `q1#0`, `q1#1`. For a choice written in place it is also the
+    /// choice's name; a named choice is named by `choice_variable`.
     pub choice_query_id: String,
     /// The named choice (`W` of `$W := {…}`) whose alternative this query
     /// takes, shared with every other query reading it; `None` for a
@@ -158,8 +160,9 @@ pub struct ExclusiveChoice {
     pub alternative_index: usize,
     /// The chance it is the alternative asked in a round, in (0, 1]: the
     /// product of the probabilities of the alternatives it takes, one per
-    /// choice in the text; the probabilities of one choice's queries add to
-    /// at most 1.
+    /// in-place choice in the text, or the named choice's declared one.
+    /// Per choice, the probabilities of its distinct alternatives add to at
+    /// most 1 (the readers of one named alternative share one).
     pub probability: f64,
 }
 
