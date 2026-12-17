@@ -18,7 +18,9 @@ use crate::ir::schema::aggregate_schema::{aggregate_output, OutputColumnSource};
 use crate::ir::schema::{ColumnId, DataType, Field, FieldDataType, Schema};
 use crate::ir::SchemaDerivationError;
 use crate::summary_type::SummaryTypeCapability;
-use crate::summary_type::{CounterReadout, SketchStatistic, SummaryInputExpr, SummaryUpdate};
+use crate::summary_type::{
+    CounterReadout, SketchStatistic, StatisticKind, SummaryInputExpr, SummaryUpdate,
+};
 
 /// Why an ASAP operator cannot be used yet.
 pub const UNIMPLEMENTED_ASAP_OP: &str =
@@ -130,11 +132,27 @@ pub enum ASAPOp<C = Rc<OperatorNode>> {
         summary_input: C,
         key: ColumnId,
     },
+    /// A per-binding readout (holes rule R3): for each row of `outer`, one
+    /// estimate read from the state of `inner` that row selects, with the
+    /// readout parameter taken from the row. Output: `outer`'s columns,
+    /// then the estimate. Example: `count(*) … WHERE host IN $Y` over one
+    /// Count-Min over `host` reads `ItemFrequency` once per row of `Y`, the
+    /// item being that row's `host`.
     SummaryJoin {
+        /// The binding rows: a hole relation, or rows over it.
         outer: C,
+        /// The states: `SummaryAgg` rows, one per value of their partition
+        /// columns.
         inner: C,
-        key: ColumnId,
-        summary_type: FieldDataType,
+        /// Pairs of (`outer` column, `inner` partition column) selecting
+        /// each outer row's state; empty when `inner` holds one state.
+        partition_keys: Vec<(ColumnId, ColumnId)>,
+        /// What is read from the selected state: `ItemFrequency` or `Rank`.
+        query: StatisticKind,
+        /// The `outer` column that binds the readout parameter (the item
+        /// of `ItemFrequency`, the threshold of `Rank`); `None` when the
+        /// readout takes no parameter.
+        parameter: Option<ColumnId>,
     },
     Extension {
         child: C,
@@ -248,13 +266,15 @@ impl<C> ASAPOp<C> {
             SummaryJoin {
                 outer,
                 inner,
-                key,
-                summary_type: family,
+                partition_keys,
+                query,
+                parameter,
             } => SummaryJoin {
                 outer: f(outer),
                 inner: f(inner),
-                key: *key,
-                summary_type: family.clone(),
+                partition_keys: partition_keys.clone(),
+                query: *query,
+                parameter: *parameter,
             },
             Extension { child, name } => Extension {
                 child: f(child),
@@ -295,10 +315,6 @@ impl<I: OperatorInput> ASAPOp<I> {
                 ..
             }
             | ASAPOp::SummaryTumblingWindowChain {
-                summary_type: family,
-                ..
-            }
-            | ASAPOp::SummaryJoin {
                 summary_type: family,
                 ..
             } => Some(family),

@@ -1,0 +1,499 @@
+//! Holes step 4b: per-binding readouts (R3) and threshold readouts (R2),
+//! and the accuracy of what they serve (T50 to T53, T56 moved from step
+//! 3). A per-binding readout is a `SummaryJoin`: one estimate per row of
+//! the hole relation, read from a state kept over a static input.
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
+use std::time::Duration;
+
+use asap_accuracy::{ErrorMetricsOfMemo, NoMeasuredGuarantees};
+use asap_stage0_memo::memo_of_queries;
+use asap_stage1_pass1_per_computation_candidates::pass1_memo;
+use asap_types::accuracy::{AccuracyMetric, AccuracyTarget};
+use asap_types::ir::operator::arguments::JoinKind;
+use asap_types::ir::operator::{AggIntent, Reduction};
+use asap_types::ir::scalar::expr_ir::CompareOpKind;
+use asap_types::ir::schema::{DataType, Field, FieldDataType, Schema};
+use asap_types::ir::{
+    ASAPOp, NonASAPOp, Operator, OperatorNode, QueryRoot, ScalarExpr, Slot, TimeRangeKind,
+};
+use asap_types::stages::{CandidateForMemoGroupId, LogicalASAPMemoCandidates, Memo, MemoGroupId};
+use asap_types::summary_type::{SketchAlgorithm, SketchParams, StatisticKind};
+use asap_types::test_support::holes::hole_relation;
+
+use super::holes_lift::{
+    exact_count, expression, fine_state, key_selections, names, pruned, reads_holes, triage,
+};
+use super::sil_holes::{
+    column, compare, data, join, passes_1_and_2, relation_hole, scan, sized, with_holes, BYTES,
+    HOST, THR_Q1, TRIAGE_Q1, WIDTH,
+};
+
+// ── Fixtures ────────────────────────────────────────────────────────────
+
+/// `count(*)` of the last 10 minutes of `auth` over the hosts in `$Y`,
+/// under `require`.
+fn count_over_y(require: &str) -> String {
+    format!(
+        "q8: SELECT count(*) AS n FROM auth WHERE host IN $Y
+            AND ts > $now - INTERVAL '10 minutes' REQUIRE {require};"
+    )
+}
+
+fn absolute(max_error: f64) -> AccuracyTarget {
+    AccuracyTarget::max_error(max_error)
+        .failure_probability(0.05)
+        .accuracy_metric(AccuracyMetric::ABSOLUTE)
+}
+
+fn relative(max_error: f64) -> AccuracyTarget {
+    AccuracyTarget::max_error(max_error)
+        .failure_probability(0.05)
+        .accuracy_metric(AccuracyMetric::Relative)
+}
+
+/// One `SummaryJoin` candidate of the memo, with its arguments.
+#[derive(Debug, Clone)]
+struct PerBindingReadout {
+    candidate: CandidateForMemoGroupId,
+    outer: MemoGroupId,
+    inner: MemoGroupId,
+    partition_keys: Vec<(usize, usize)>,
+    query: StatisticKind,
+    parameter: Option<usize>,
+}
+
+fn per_binding_readouts(memo: &Memo) -> Vec<PerBindingReadout> {
+    memo.groups()
+        .iter()
+        .enumerate()
+        .flat_map(|(group, g)| {
+            g.candidates
+                .iter()
+                .enumerate()
+                .filter_map(move |(index_in_group, candidate)| {
+                    let Operator::ASAP(ASAPOp::SummaryJoin {
+                        outer,
+                        inner,
+                        partition_keys,
+                        query,
+                        parameter,
+                    }) = &candidate.expression.operator
+                    else {
+                        return None;
+                    };
+                    Some(PerBindingReadout {
+                        candidate: CandidateForMemoGroupId {
+                            group: MemoGroupId(group as u32),
+                            index_in_group,
+                        },
+                        outer: *outer,
+                        inner: *inner,
+                        partition_keys: partition_keys.clone(),
+                        query: *query,
+                        parameter: *parameter,
+                    })
+                })
+        })
+        .collect()
+}
+
+/// The summary type of the state group `group`, and its partition
+/// columns and update item by name.
+fn state_of(memo: &Memo, group: MemoGroupId) -> Option<(FieldDataType, Vec<String>, String)> {
+    let Operator::ASAP(ASAPOp::SummaryAgg {
+        summary_type,
+        reduction,
+        input,
+        child,
+        ..
+    }) = expression(memo, group)
+    else {
+        return None;
+    };
+    let rows = names(memo, *child);
+    let partitions = reduction
+        .group_keys()
+        .map(|by| by.keys().iter().map(|&key| rows[key].clone()).collect())
+        .unwrap_or_default();
+    Some((
+        summary_type.clone(),
+        partitions,
+        format!("{:?}", input.item),
+    ))
+}
+
+/// The θ of the builds of `group` Pass 2 keeps.
+fn kept_builds(logical: &LogicalASAPMemoCandidates, group: MemoGroupId) -> Vec<SketchParams> {
+    let pruned = pruned(logical);
+    logical.memo.groups()[group.0 as usize]
+        .candidates
+        .iter()
+        .enumerate()
+        .filter(|(index_in_group, _)| {
+            !pruned.contains(&CandidateForMemoGroupId {
+                group,
+                index_in_group: *index_in_group,
+            })
+        })
+        .filter_map(|(_, candidate)| candidate.logical_properties.parameters().cloned())
+        .collect()
+}
+
+/// The widths of the Count-Min builds Pass 2 keeps for the inner state of
+/// every `ItemFrequency` per-binding readout.
+fn kept_count_min_widths(logical: &LogicalASAPMemoCandidates) -> BTreeSet<u32> {
+    per_binding_readouts(&logical.memo)
+        .iter()
+        .filter(|readout| readout.query == StatisticKind::ItemFrequency)
+        .flat_map(|readout| kept_builds(logical, readout.inner))
+        .filter_map(|parameters| match parameters {
+            SketchParams::Cms { width, .. } => Some(width),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `count(*)` over `TimeRange(10m, auth ⋉ relation on pred)`, as SIL lowers
+/// it.
+fn global_count_over(pred: ScalarExpr, relation: Rc<OperatorNode>) -> Rc<OperatorNode> {
+    let semi = join(JoinKind::Semi, pred, scan("auth"), relation);
+    let window = Rc::new(
+        OperatorNode::new(Operator::NonASAP(NonASAPOp::TimeRange {
+            range: Slot::Value(Duration::from_secs(600)),
+            kind: TimeRangeKind::Range,
+            child: semi,
+        }))
+        .expect("a window over the semi-join"),
+    );
+    Rc::new(
+        OperatorNode::new(Operator::NonASAP(NonASAPOp::Aggregate {
+            reduction: Slot::Value(Reduction::by(vec![])),
+            measures: vec![Slot::Value(AggIntent::Count)],
+            output_names: vec!["n".into()],
+            filters: vec![],
+            having: None,
+            child: window,
+        }))
+        .expect("a global count"),
+    )
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────
+
+/// T80. A per-binding readout reads one estimate per bound row: the count
+/// over the hosts in `$Y` is the sum of one Count-Min over `host` (one
+/// state, `K = ∅`, kept over the last 10 minutes of `auth`) read for
+/// `ItemFrequency` at each row of `Y`. Its rows are `Y`'s columns then the
+/// estimate, and the state reads no hole.
+#[tokio::test]
+async fn a_per_binding_readout_reads_one_estimate_per_bound_row() {
+    let logical = triage(
+        &count_over_y("ERROR abs <= 0.01 DELTA 0.05"),
+        absolute(0.01),
+    )
+    .await;
+    let memo = &logical.memo;
+    let readouts = per_binding_readouts(memo);
+    let readout = readouts
+        .iter()
+        .find(|readout| readout.query == StatisticKind::ItemFrequency)
+        .unwrap_or_else(|| panic!("no ItemFrequency readout: {readouts:#?}"));
+    assert!(matches!(
+        expression(memo, readout.outer),
+        Operator::NonASAP(NonASAPOp::HoleRelation { .. })
+    ));
+    assert_eq!(readout.partition_keys, vec![]);
+    assert_eq!(readout.parameter, Some(0), "the item is Y.host");
+    let (summary_type, partitions, item) = state_of(memo, readout.inner).expect("a state");
+    assert_eq!(
+        summary_type,
+        FieldDataType::Sketch(SketchAlgorithm::CountMinSketch)
+    );
+    assert!(partitions.is_empty(), "{partitions:?}");
+    assert!(item.contains("host"), "{item}");
+    assert!(!reads_holes(memo, readout.inner));
+    let schema = names(memo, readout.candidate.group);
+    assert_eq!(schema.len(), 2, "{schema:?}");
+    assert_eq!(schema[0], "host");
+}
+
+/// T81. A sum in absolute error over rows a hole relation bounds scales
+/// the error by the relation's `max_rows`: over `$Y` (at most 3 rows) its
+/// contract is β = 3. Over an unbounded input (`auth`) it has none, as
+/// today.
+#[test]
+fn a_sum_over_bound_rows_scales_the_absolute_error_by_max_rows() {
+    let values = Schema::new(vec![
+        Field::plain("host", DataType::Utf8, false),
+        Field::plain("x", DataType::Float64, false),
+    ]);
+    let sum_of = |child: Rc<OperatorNode>, column: usize| {
+        Rc::new(
+            OperatorNode::new(Operator::NonASAP(NonASAPOp::Aggregate {
+                reduction: Slot::Value(Reduction::by(vec![])),
+                measures: vec![Slot::Value(AggIntent::Sum { col: Some(column) })],
+                output_names: vec!["s".into()],
+                filters: vec![],
+                having: None,
+                child,
+            }))
+            .expect("a global sum"),
+        )
+    };
+    let contract_of_root = |root: Rc<OperatorNode>, holes: &[asap_types::workload::Hole]| {
+        let memo = memo_of_queries(
+            &[QueryRoot::Operator(root)],
+            &[Some(absolute(0.01))],
+            &data(),
+            holes,
+        )
+        .expect("a valid memo");
+        let memo = pass1_memo(memo, &[]).expect("Pass 1 runs");
+        let order = memo.topological_order().expect("no cycle");
+        let root_group = memo.output_groups()[0].1;
+        let group = &memo.groups()[root_group.0 as usize];
+        let own = group
+            .candidates
+            .iter()
+            .position(|candidate| candidate.expression.operator == group.expression)
+            .expect("the sum's own expression");
+        ErrorMetricsOfMemo::of(&memo, &order)
+            .error_contract(
+                CandidateForMemoGroupId {
+                    group: root_group,
+                    index_in_group: own,
+                },
+                AccuracyMetric::ABSOLUTE,
+            )
+            .map(|contract| {
+                (
+                    contract.error_factor_per_input.clone(),
+                    contract.linear_bound_holds_up_to_per_input.clone(),
+                )
+            })
+    };
+    let declared = [relation_hole("t.Y", &values)];
+    assert_eq!(
+        contract_of_root(sum_of(hole_relation("t.Y", &values), 1), &declared),
+        Some((vec![3.0], vec![None]))
+    );
+    assert_eq!(contract_of_root(sum_of(scan("auth"), BYTES), &[]), None);
+}
+
+/// T82. A per-host threshold `host = Y.host AND bytes > Y.thresh` (IR
+/// only, as T5) reads, per row of `Y`, the KLL over `bytes` kept for that
+/// row's host at the row's threshold (`Rank`), and the count is the host's
+/// exact count minus that rank: an exact count per `host` is kept over the
+/// same rows.
+#[test]
+fn a_per_host_threshold_reads_each_hosts_kll_at_its_threshold() {
+    let thresholds = Schema::new(vec![
+        Field::plain("host", DataType::Utf8, false),
+        Field::plain("thresh", DataType::Float64, false),
+    ]);
+    let root = global_count_over(
+        ScalarExpr::BoolAnd(vec![
+            compare(column(HOST), CompareOpKind::Eq, column(WIDTH)),
+            compare(column(BYTES), CompareOpKind::Gt, column(WIDTH + 1)),
+        ]),
+        hole_relation("t.Y", &thresholds),
+    );
+    let logical = passes_1_and_2(
+        &[QueryRoot::Operator(root)],
+        &[Some(absolute(0.01))],
+        &[relation_hole("t.Y", &thresholds)],
+        &data(),
+        &NoMeasuredGuarantees,
+    );
+    let memo = &logical.memo;
+    let readouts = per_binding_readouts(memo);
+    let rank = readouts
+        .iter()
+        .find(|readout| readout.query == StatisticKind::Rank)
+        .unwrap_or_else(|| panic!("no Rank readout: {readouts:#?}"));
+    let (summary_type, partitions, item) = state_of(memo, rank.inner).expect("a state");
+    assert_eq!(summary_type, FieldDataType::Sketch(SketchAlgorithm::KLL));
+    assert_eq!(partitions, vec!["host".to_string()]);
+    assert!(item.contains("bytes"), "{item}");
+    let inner_names = names(memo, rank.inner);
+    assert_eq!(rank.partition_keys.len(), 1);
+    let (outer_column, inner_column) = rank.partition_keys[0];
+    assert_eq!(outer_column, 0, "Y.host");
+    assert_eq!(inner_names[inner_column], "host");
+    assert_eq!(rank.parameter, Some(1), "the threshold is Y.thresh");
+    assert!(!reads_holes(memo, rank.inner));
+    assert!(
+        memo.groups().iter().enumerate().any(|(index, _)| {
+            state_of(memo, MemoGroupId(index as u32)).is_some_and(
+                |(summary_type, partitions, _)| {
+                    summary_type == exact_count() && partitions == vec!["host".to_string()]
+                },
+            ) && !reads_holes(memo, MemoGroupId(index as u32))
+        }),
+        "no exact count per host over the static rows"
+    );
+}
+
+/// T83. A per-binding readout lists only the bound rows' keys (R7): `GROUP
+/// BY host` over `host IN $Y` gets one, its keys being `Y`'s rows; `GROUP
+/// BY user` gets none, as no state lists the users (the pairing with a key
+/// set is not added).
+#[tokio::test]
+async fn a_per_binding_readout_lists_only_the_bound_keys() {
+    let grouped = |key: &str| {
+        format!(
+            "q3: SELECT {key}, count(*) AS c FROM auth WHERE host IN $Y
+                AND ts > $now - INTERVAL '10 minutes' GROUP BY {key}
+                REQUIRE ERROR abs <= 0.01 DELTA 0.05;"
+        )
+    };
+    let logical = triage(&grouped("host"), absolute(0.01)).await;
+    assert!(per_binding_readouts(&logical.memo)
+        .iter()
+        .any(|readout| readout.query == StatisticKind::ItemFrequency));
+    let logical = triage(&grouped("user"), absolute(0.01)).await;
+    assert!(
+        per_binding_readouts(&logical.memo).is_empty(),
+        "{:#?}",
+        per_binding_readouts(&logical.memo)
+    );
+}
+
+/// T50 (moved from step 3). An item frequency summed over a binding of at
+/// most `m` rows errs by at most `m · e / width · N`, failing with
+/// probability at most `m · e^{-depth}`. Under absolute (stream-L1) 0.01
+/// at δ 0.05 with `m = 3` (q1's `LIMIT 3`), the listed Count-Min widths
+/// kept are those with 3e/width ≤ 0.01: 1360 and 2719 (544 gives 0.0150);
+/// every listed depth meets δ / 3 (e⁻⁵ = 0.0067). With `m = 1` (`LIMIT
+/// 1`): e/width ≤ 0.01, widths 272, 544, 1360 and 2719 (e/272 = 0.00999).
+#[tokio::test]
+async fn item_frequency_summed_over_a_binding_scales_its_error_by_the_largest_binding() {
+    let query = count_over_y("ERROR abs <= 0.01 DELTA 0.05");
+    for (limit, widths) in [
+        ("LIMIT 3", vec![1360, 2719]),
+        ("LIMIT 1", vec![272, 544, 1360, 2719]),
+    ] {
+        let lowered = with_holes(
+            "triage",
+            &format!("{}\n{query}", TRIAGE_Q1.replace("LIMIT 3", limit)),
+        )
+        .await;
+        let logical = sized(&lowered, absolute(0.01), &data(), &NoMeasuredGuarantees);
+        assert_eq!(
+            kept_count_min_widths(&logical),
+            widths.into_iter().collect(),
+            "{limit}"
+        );
+    }
+}
+
+/// T51 (moved from step 3). Key selection with a merge keeps the union's
+/// error: the Count-Min states kept per host, selected by `$Y` and merged
+/// into one, err as if built over the union (U), whatever `max_rows` is. The
+/// kept builds of the per-host state are the same for `LIMIT 3` and
+/// `LIMIT 10`, while T50's per-binding builds shrink with `max_rows`.
+#[tokio::test]
+async fn key_selection_with_a_merge_keeps_the_union_error() {
+    let query = count_over_y("ERROR abs <= 0.01 DELTA 0.05");
+    let mut kept_per_limit = Vec::new();
+    for limit in ["LIMIT 3", "LIMIT 10"] {
+        let lowered = with_holes(
+            "triage",
+            &format!("{}\n{query}", TRIAGE_Q1.replace("LIMIT 3", limit)),
+        )
+        .await;
+        let logical = sized(&lowered, absolute(0.01), &data(), &NoMeasuredGuarantees);
+        let kept: BTreeSet<String> = key_selections(&logical.memo)
+            .iter()
+            .filter(|selection| {
+                fine_state(&logical.memo, selection.fine).is_some_and(|fine| {
+                    fine.summary_type == FieldDataType::Sketch(SketchAlgorithm::CountMinSketch)
+                })
+            })
+            .flat_map(|selection| kept_builds(&logical, selection.fine))
+            .map(|parameters| format!("{parameters:?}"))
+            .collect();
+        assert!(!kept.is_empty(), "{limit}: no Count-Min per host kept");
+        kept_per_limit.push(kept);
+    }
+    assert_eq!(kept_per_limit[0], kept_per_limit[1]);
+}
+
+/// T52 (moved from step 3). A relative target on a key's count is served
+/// only by an exact state: `ItemFrequency` bounds only an absolute error,
+/// so no per-binding Count-Min build is kept at any width, while the exact
+/// count per `host` read by key selection is.
+#[tokio::test]
+async fn a_relative_target_on_a_key_count_is_served_only_by_an_exact_state() {
+    let logical = triage(
+        "q3: SELECT host, count(*) AS c FROM auth WHERE host IN $Y
+            AND ts > $now - INTERVAL '10 minutes' GROUP BY host
+            REQUIRE ERROR rel <= 0.05 DELTA 0.05;",
+        relative(0.05),
+    )
+    .await;
+    assert_eq!(kept_count_min_widths(&logical), BTreeSet::new());
+    let pruned = pruned(&logical);
+    assert!(key_selections(&logical.memo).iter().any(|selection| {
+        !pruned.contains(&selection.candidate)
+            && fine_state(&logical.memo, selection.fine)
+                .is_some_and(|fine| fine.summary_type == exact_count())
+    }));
+}
+
+/// T53 (moved from step 3). An asker-bound key must hold for its lightest
+/// value: `host = $H` (no query binds `$H`, at most one row) under relative
+/// 0.05 keeps no per-binding Count-Min; under absolute (stream-L1) 0.001
+/// it keeps the widths with e/width ≤ 0.001: 2719 only (e/2719 =
+/// 0.0009997).
+#[tokio::test]
+async fn an_asker_bound_key_must_hold_for_the_lightest_value() {
+    let query = |require: &str| {
+        format!(
+            "q7 EVERY 10s: SELECT count(*) AS n FROM auth WHERE host = $H
+                AND ts > $now - INTERVAL '10 minutes' REQUIRE {require};"
+        )
+    };
+    let lowered = with_holes("w", &query("ERROR rel <= 0.05 DELTA 0.05")).await;
+    let logical = sized(&lowered, relative(0.05), &data(), &NoMeasuredGuarantees);
+    assert_eq!(kept_count_min_widths(&logical), BTreeSet::new());
+    let lowered = with_holes("w", &query("ERROR abs <= 0.001 DELTA 0.05")).await;
+    let logical = sized(&lowered, absolute(0.001), &data(), &NoMeasuredGuarantees);
+    assert_eq!(kept_count_min_widths(&logical), BTreeSet::from([2719]));
+}
+
+/// T56 (moved from step 3). A threshold hole `bytes > $T` (`$T` = q1's
+/// `max(bytes)`, one row) keeps the KLL builds whose rank error meets the
+/// target: under absolute (stream-L1) 0.01 at δ 0.05, k 269, 547, 1404 and
+/// 2863 (2.296 / k^0.9723 = 0.0100 at k 269). DDSketch has no `Rank`
+/// readout and is never read at a threshold.
+#[tokio::test]
+async fn a_threshold_hole_keeps_the_kll_builds_whose_rank_error_meets_the_target() {
+    let lowered = with_holes(
+        "thr",
+        &format!(
+            "{THR_Q1}\nq2: SELECT count(*) AS n FROM auth WHERE bytes > $T
+                REQUIRE ERROR abs <= 0.01 DELTA 0.05;"
+        ),
+    )
+    .await;
+    let logical = sized(&lowered, absolute(0.01), &data(), &NoMeasuredGuarantees);
+    let readouts: Vec<PerBindingReadout> = per_binding_readouts(&logical.memo)
+        .into_iter()
+        .filter(|readout| readout.query == StatisticKind::Rank)
+        .collect();
+    assert!(!readouts.is_empty(), "no Rank readout");
+    let mut ks = BTreeSet::new();
+    for readout in &readouts {
+        let (summary_type, _, _) = state_of(&logical.memo, readout.inner).expect("a state");
+        assert_eq!(summary_type, FieldDataType::Sketch(SketchAlgorithm::KLL));
+        for parameters in kept_builds(&logical, readout.inner) {
+            if let SketchParams::Kll { k } = parameters {
+                ks.insert(k);
+            }
+        }
+    }
+    assert_eq!(ks, BTreeSet::from([269, 547, 1404, 2863]));
+}
