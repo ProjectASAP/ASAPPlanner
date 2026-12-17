@@ -101,13 +101,12 @@ pub fn generate_logical_asap_memo_candidates(
     rollup::add_rollup_candidates(&mut memo)?;
     topk::add_topk_candidates(&mut memo)?;
     let serves_holes_from_static_states = hole_serving == HoleServing::StaticStates;
-    let key_selections = match serves_holes_from_static_states {
-        true => {
-            let key_selections = lift::add_key_selection_candidates(&mut memo)?;
-            lift::add_per_binding_readout_candidates(&mut memo)?;
-            key_selections
-        }
-        false => Default::default(),
+    let key_selections = if serves_holes_from_static_states {
+        let key_selections = lift::add_key_selection_candidates(&mut memo)?;
+        lift::add_per_binding_readout_candidates(&mut memo)?;
+        key_selections
+    } else {
+        Default::default()
     };
     let topological_order = |memo: &Memo| {
         memo.topological_order()
