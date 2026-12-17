@@ -128,6 +128,29 @@ mod tests {
         assert_eq!(merged.estimate(&q).unwrap(), all.estimate(&q).unwrap());
     }
 
+    // A KLL's rank at x counts the values at most x, and its bare point
+    // count every value: over 1..=10 (exact below k), rank 5 is 5 and the
+    // count 10, so 10 - 5 = 5 values lie above the stored value 5.
+    #[test]
+    fn rank_counts_values_at_most_x_and_point_count_counts_all() {
+        let mut kll = DatasketchesKLLAccumulator::new(200);
+        for v in 1..=10 {
+            kll.update(f64::from(v));
+        }
+        let rank = kll.estimate(&SketchStatistic::Rank { value: 5.0 }).unwrap();
+        let count = kll
+            .estimate(&SketchStatistic::PointCount {
+                key: planner_types::ir::scalar::ColumnRef::SampleValue,
+                value: None,
+            })
+            .unwrap();
+        assert_eq!((rank, count), (5.0, 10.0));
+        assert_eq!(
+            kll.estimate(&SketchStatistic::Rank { value: 0.5 }).unwrap(),
+            0.0
+        );
+    }
+
     // KLL answers only quantiles in [0, 1].
     #[test]
     fn rejects_unsupported_or_out_of_range_queries() {

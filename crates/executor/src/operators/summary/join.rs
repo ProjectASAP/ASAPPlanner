@@ -171,3 +171,143 @@ pub(in crate::operators) fn execute<'a>(
     })
     .boxed_local())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::PhysicalDAG;
+    use crate::runtime::{Limits, Scope};
+    use crate::summary_kernels::DatasketchesKLLAccumulator;
+    use futures::executor::block_on;
+    use planner_types::stages::Lifetime;
+    use planner_types::summary_type::SketchAlgorithm;
+    use std::sync::Arc;
+
+    /// `(host, state)` rows: one KLL per `(host, values)` given.
+    fn kll_states(states: &[(&str, &[f64])]) -> Batch {
+        let family = SummaryFamilyType::Sketch(SketchAlgorithm::KLL);
+        let schema = Arc::new(Schema::new(vec![
+            SummaryField::plain("host", DataType::Utf8, false),
+            SummaryField::new("state", family.clone(), false),
+        ]));
+        let rows = states
+            .iter()
+            .map(|(host, values)| {
+                let mut kll = DatasketchesKLLAccumulator::new(200);
+                for &value in *values {
+                    kll.update(value);
+                }
+                vec![
+                    Value::Utf8((*host).into()),
+                    Value::Summary {
+                        family: family.clone(),
+                        state: Arc::new(kll),
+                    },
+                ]
+            })
+            .collect();
+        Batch::try_new(schema, rows).unwrap()
+    }
+
+    /// `(host, threshold)` rows bound to a hole, either may be NULL.
+    fn bindings(rows: &[(Value, Value)]) -> Batch {
+        let schema = Arc::new(Schema::new(vec![
+            SummaryField::plain("host", DataType::Utf8, true),
+            SummaryField::plain("threshold", DataType::Float64, true),
+        ]));
+        let rows = rows
+            .iter()
+            .map(|(host, threshold)| vec![host.clone(), threshold.clone()])
+            .collect();
+        Batch::try_new(schema, rows).unwrap()
+    }
+
+    /// The per-binding readout of the values above each binding row's
+    /// threshold (`Rank`) in the state of the row's host: each output row's
+    /// count, in binding order.
+    fn counts_above(states: Batch, bound: Batch) -> Result<Vec<Value>, Error> {
+        let inner = states.schema().clone();
+        let outer = bound.schema().clone();
+        let mut fields = outer.fields.clone();
+        fields.push(SummaryField::plain("n", DataType::Float64, false));
+        let operator = Operator::summary_join(
+            inner.clone(),
+            outer.clone(),
+            vec![(0, 0)],
+            StatisticKind::Rank,
+            1,
+            Arc::new(Schema::new(fields)),
+        )?;
+        let mut dag = PhysicalDAG::default();
+        dag.add(
+            0,
+            vec![],
+            Operator::source(inner, vec![states])?,
+            Lifetime::None,
+        )?;
+        dag.add(
+            1,
+            vec![],
+            Operator::source(outer, vec![bound])?,
+            Lifetime::None,
+        )?;
+        dag.add(2, vec![0, 1], operator, Lifetime::None)?;
+        let context = RunContext::new(
+            Scope::Query {
+                evaluation_time_ms: 0,
+            },
+            Limits::default(),
+        )?;
+        let mut outputs = dag.execute(&[2], context)?;
+        block_on(async {
+            let mut counts = Vec::new();
+            while let Some(batch) = outputs[0].next().await {
+                counts.extend(
+                    batch?
+                        .to_rows()
+                        .into_iter()
+                        .map(|row| row.last().cloned().unwrap()),
+                );
+            }
+            Ok(counts)
+        })
+    }
+
+    /// Over host `a`'s KLL of 1..=10: above the stored value 5, the 5
+    /// values 6..=10 (its count minus its rank there); a NULL threshold,
+    /// a NULL host and a host with no state count none.
+    #[test]
+    fn a_rank_readout_counts_the_values_above_each_bound_threshold() {
+        let values: Vec<f64> = (1..=10).map(f64::from).collect();
+        let host = |h: &str| Value::Utf8(h.into());
+        let counts = counts_above(
+            kll_states(&[("a", &values)]),
+            bindings(&[
+                (host("a"), Value::Float64(5.0)),
+                (host("a"), Value::Null),
+                (Value::Null, Value::Float64(5.0)),
+                (host("b"), Value::Float64(5.0)),
+            ]),
+        )
+        .unwrap();
+        let counts: Vec<f64> = counts
+            .iter()
+            .map(|count| match count {
+                Value::Float64(count) => *count,
+                _ => panic!("a Float64 count"),
+            })
+            .collect();
+        assert_eq!(counts, [5.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// Two states for one key: which one a binding row reads is ambiguous,
+    /// so the readout fails.
+    #[test]
+    fn two_states_for_one_key_are_an_error() {
+        let result = counts_above(
+            kll_states(&[("a", &[1.0]), ("a", &[2.0])]),
+            bindings(&[(Value::Utf8("a".into()), Value::Float64(0.0))]),
+        );
+        assert!(result.is_err(), "two states for one key were read");
+    }
+}
