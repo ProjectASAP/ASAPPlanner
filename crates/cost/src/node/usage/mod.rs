@@ -579,6 +579,9 @@ pub(crate) fn passes_on_every_inputs_rows(payload: &Payload) -> bool {
             operator.kind == BinaryOpKind::Set(PromQLVectorSetOpKind::Or)
         }
         Payload::NonASAP(_) | Payload::ASAP(_) => false,
+    }
+}
+
 /// The summary states of one or more tumbling windows, not rounded. A window
 /// holds at most one state per row that falls in it, so several windows
 /// together may hold more groups than any one of them. Example: 20,000 rows
@@ -1749,7 +1752,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 }
                 let read = edge(match ingestion {
                     true => rows.max(1),
-                    false => kept_share::rows_kept(
+                    false => scaled_at_least_one(
                         rows.max(1),
                         selected_by_predicate.as_ref().map_or(1.0, |s| s.share),
                     ),
@@ -2031,7 +2034,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     window_ms,
                     input_raw_rows_per_ms.or(rows_per_ms),
                     input_raw_rows_span_ms,
-                    ) {
+                ) {
                     (false, Some(read_ms), Some(rows_per_ms), Some(_)) => {
                         let read = (rows_per_ms * read_ms as f64).round() as u64;
                         read_raw_rows_span_ms = Some(read_ms);
@@ -2042,7 +2045,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         }
                     }
                     _ => input,
-};
+                };
                 (
                     out,
                     estimate_operator_with_terms(

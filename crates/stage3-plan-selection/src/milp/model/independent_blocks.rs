@@ -27,7 +27,7 @@ use highs::HighsModelStatus;
 
 /// One column of a [`Milp`]: its objective coefficient, bounds and
 /// integrality.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct MilpColumn {
     cost: f64,
     lower: f64,
@@ -45,7 +45,7 @@ struct MilpRow {
 }
 
 /// A minimization MILP as HiGHS takes it.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Milp {
     columns: Vec<MilpColumn>,
     rows: Vec<MilpRow>,
