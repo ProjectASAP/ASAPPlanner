@@ -1345,7 +1345,7 @@ fn raw_data_kept_in_memory_is_charged_as_memory_at_its_bytes_per_row() {
     let (scanning, _) = selected_plan_objective_and_plan_cost(&w, &CostInputs::default(), true);
     assert!(scans_raw_data(&scanning), "{scanning:#?}");
     let usage = |settings: &CostInputs| {
-        asap_cost::plan_cost(&scanning, &entries, &data, settings)
+        asap_cost::plan_cost(&scanning, &entries, &data, settings, &[])
             .unwrap()
             .0
             .usage

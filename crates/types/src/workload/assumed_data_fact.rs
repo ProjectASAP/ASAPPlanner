@@ -134,6 +134,7 @@ impl fmt::Display for AssumedDataFact {
                 "{sources} declares no distinct_values_per_label for {}, so a semi-join with a \
                  hole relation on it is costed as keeping every row",
                 columns.join(", ")
+            )?,
             DataFactAssumption::UniformRowsPerValue { column } => write!(
                 f,
                 "{sources} declares no zipf_exponent_per_label for {column}, so an IN-list \
