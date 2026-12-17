@@ -141,7 +141,8 @@ async fn a_window_range_choice_is_a_time_range_hole() {
 
 /// R2. `{host=~"$H"}` reads `$H` as a set of values (an IN-list hole) and
 /// lowers to a semi-join of the series on `host` with `H`'s relation:
-/// `[host Utf8]`, at most 100 rows (q1's top 100), bound by q1's column 1.
+/// `[host Utf8]`, at most 100 rows (q1's top 100), expected 100 (q1's
+/// `KEYS ~100`), bound by q1's column 1.
 /// No regex matcher on `host` is left.
 #[tokio::test]
 async fn a_label_value_set_is_a_semi_join_with_the_hole_relation() {
@@ -174,7 +175,8 @@ async fn a_label_value_set_is_a_semi_join_with_the_hole_relation() {
         domain: HoleDomain::Relation {
             schema: Schema::new(vec![Field::plain("host", DataType::Utf8, false)]),
             max_rows: 100,
-            expected_rows: None,
+            // q1's `KEYS ~100`.
+            expected_rows: Some(100),
             holds_heaviest_values: false,
         },
         bound_by: HoleSource::Upstream {

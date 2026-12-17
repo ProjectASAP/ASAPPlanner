@@ -112,6 +112,7 @@ fn workload_of(
             query_batch: None,
             repeating_queries: Some(targets.iter().map(entry).collect()),
             group_latency_bounds: Vec::new(),
+            query_dependencies: Vec::new(),
             optional_query_count: 0,
             holes: lowered.holes.clone(),
         },

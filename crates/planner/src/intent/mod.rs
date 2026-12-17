@@ -819,6 +819,7 @@ fn promql_lowering_workload(data: &DataWorkload) -> PlanningWorkload {
             query_batch: None,
             repeating_queries: None,
             group_latency_bounds: Vec::new(),
+            query_dependencies: Vec::new(),
             optional_query_count: 0,
             holes: Vec::new(),
         },

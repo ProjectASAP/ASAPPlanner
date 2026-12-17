@@ -155,6 +155,7 @@ pub fn run_planning(
     run_stages(
         &roots,
         entries,
+        &[],
         group_latency_bounds,
         &[],
         0,
@@ -176,7 +177,18 @@ pub fn run_planning_until(
     settings: PlanSearchSettings,
     until: RunUntil,
 ) -> Result<PlanningRun, PerComputationCandidateError> {
-    run_stages(roots, entries, &[], &[], 0, data, models, settings, until)
+    run_stages(
+        roots,
+        entries,
+        &[],
+        &[],
+        &[],
+        0,
+        data,
+        models,
+        settings,
+        until,
+    )
 }
 
 /// [`run_planning_until`] over queries that read the holes `holes`
