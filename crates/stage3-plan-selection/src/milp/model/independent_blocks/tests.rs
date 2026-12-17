@@ -305,6 +305,32 @@ fn an_infeasible_block_makes_the_milp_infeasible() {
     );
 }
 
+/// Block 0 is unbounded (a continuous column of cost -1 with no upper
+/// bound) and block 1 is infeasible (a binary column that must reach 2):
+/// the MILP is reported infeasible, as the whole model is, not by the
+/// first failing block's status.
+#[test]
+fn an_infeasible_block_is_reported_before_another_blocks_failure() {
+    let milp = Milp {
+        columns: vec![
+            MilpColumn {
+                cost: -1.0,
+                lower: 0.0,
+                upper: INF,
+                integer: false,
+            },
+            binary(1.0),
+        ],
+        rows: vec![at_least(0.0, &[(0, 1.0)]), at_least(2.0, &[(1, 1.0)])],
+    };
+    let blocks = independent_blocks(&milp);
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(
+        solve_by_blocks(&milp, &blocks, HighsSettings::default(), 1),
+        Err(MilpSolveError::Status(HighsModelStatus::Infeasible))
+    );
+}
+
 #[test]
 fn a_row_without_columns_holds_only_when_its_bounds_contain_zero() {
     let mut milp = covering_milp(5, 2, false);
