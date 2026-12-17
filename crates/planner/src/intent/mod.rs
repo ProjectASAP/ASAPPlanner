@@ -1103,7 +1103,6 @@ pub async fn plan_intents(
     }
     let mut intent_rounds = lowered.intent_rounds;
     // The exceeded targets by the intent's own ids.
-    let mut report = report;
     let id_of = |index: usize| -> &str {
         intent_rounds
             .iter()

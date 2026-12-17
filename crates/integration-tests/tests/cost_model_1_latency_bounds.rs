@@ -659,7 +659,7 @@ pub(crate) fn every_costed_plan_of(
     plans
         .into_iter()
         .map(|dag| {
-            let (cost, _) = plan_cost(&dag, &entries, data, &cost_inputs).unwrap();
+            let (cost, _) = plan_cost(&dag, &entries, data, &cost_inputs, &[]).unwrap();
             (dag, cost)
         })
         .collect()
@@ -2630,7 +2630,7 @@ impl ThreeQueries {
                 let data = workload.data_workload.as_ref().unwrap();
                 let settings: CostInputs = serde_json::from_value(settings).unwrap();
                 let dag = &planned.plan.dag;
-                let (cost, _) = plan_cost(dag, &entries, data, &settings).unwrap();
+                let (cost, _) = plan_cost(dag, &entries, data, &settings, &[]).unwrap();
                 let chosen = Combination::of(dag, &cost);
                 let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs();
                 let enumerated = all.iter().any(|plan| {
