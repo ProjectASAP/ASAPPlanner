@@ -301,6 +301,7 @@ pub async fn lower_intents(
         )
     };
     let language = program_language(intents)?;
+    let mut promql = promql_lowering_workload(data);
     for (query_id, rate) in &options.trigger_rate_overrides {
         let known = intents
             .iter()
@@ -498,8 +499,8 @@ pub async fn lower_intents(
                     });
                 }
             }
-            let sql = query.text_with_placeholders(&placeholder_texts);
-            let root = lower_query_text(query, &sql, catalog, data).await?;
+            let query_text = query.text_with_placeholders(&placeholder_texts);
+            let root = lower_query_text(query, &query_text, catalog, &mut promql).await?;
             // A binding of the heaviest values of another source's column:
             // costed as this query's sources' heaviest values, an
             // assumption (cost only).
@@ -531,9 +532,11 @@ pub async fn lower_intents(
                 // A top-k result keeps no select aliases; the query unranked
                 // (same select list over the same inner aggregate) gives them.
                 let unranked = match top_k_parts(&root) {
-                    Some(_) if !promql => lower_sql(&sql_without_order_by_and_limit(&sql), catalog)
-                        .await
-                        .ok(),
+                    Some(_) if !promql => {
+                        lower_sql(&sql_without_order_by_and_limit(&query_text), catalog)
+                            .await
+                            .ok()
+                    }
                     _ => None,
                 };
                 let fields = &root.schema.fields;
@@ -572,7 +575,7 @@ pub async fn lower_intents(
             }
             let query_index = entries.len();
             entries.push(repeating_entry(
-                sql,
+                query_text,
                 interval_ms,
                 (requested_fraction < 1.0).then_some(requested_fraction),
                 query
@@ -692,13 +695,30 @@ fn program_language(intents: &[Intent]) -> Result<QueryLanguage, IntentError> {
     }
 }
 
+/// The workload a PromQL query text is lowered in
+/// ([`lower_query_text`]): `data`'s series facts, made once per lowering and
+/// its one query entry replaced per text.
+fn promql_lowering_workload(data: &DataWorkload) -> PlanningWorkload {
+    PlanningWorkload {
+        query_workload: QueryWorkload {
+            language: QueryLanguage::PromQL,
+            query_batch: None,
+            repeating_queries: None,
+            group_latency_bounds: Vec::new(),
+            optional_query_count: 0,
+            holes: Vec::new(),
+        },
+        data_workload: Some(data.clone()),
+    }
+}
+
 /// `text`, query `query` with its holes filled, lowered to IR: SQL over
-/// `catalog`, PromQL over `data`'s series facts.
+/// `catalog`, PromQL in `promql` ([`promql_lowering_workload`]).
 async fn lower_query_text(
     query: &IntentQuery,
     text: &str,
     catalog: &SqlCatalog,
-    data: &DataWorkload,
+    promql: &mut PlanningWorkload,
 ) -> Result<Rc<OperatorNode>, IntentError> {
     let failed = |source| IntentError::Lowering {
         query_id: query.query_id.clone(),
@@ -709,28 +729,18 @@ async fn lower_query_text(
             .await
             .map_err(|source| failed(LoweringError::Sql(source)));
     }
-    let workload = PlanningWorkload {
-        query_workload: QueryWorkload {
-            language: QueryLanguage::PromQL,
-            query_batch: None,
-            // Any interval: lowering reads only the text and the series facts.
-            repeating_queries: Some(vec![repeating_entry(
-                text.to_string(),
-                1_000,
-                None,
-                None,
-                QueryRequirements {
-                    accuracy: query.accuracy.clone(),
-                    max_latency_ms: None,
-                },
-            )]),
-            group_latency_bounds: Vec::new(),
-            optional_query_count: 0,
-            holes: Vec::new(),
+    // Any interval: lowering reads only the text and the series facts.
+    promql.query_workload.repeating_queries = Some(vec![repeating_entry(
+        text.to_string(),
+        1_000,
+        None,
+        None,
+        QueryRequirements {
+            accuracy: query.accuracy.clone(),
+            max_latency_ms: None,
         },
-        data_workload: Some(data.clone()),
-    };
-    match lower_promql_query_workload(&workload)
+    )]);
+    match lower_promql_query_workload(promql)
         .map_err(|source| failed(LoweringError::Promql(source)))?
         .pop()
     {
