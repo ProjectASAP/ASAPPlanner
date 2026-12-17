@@ -532,17 +532,12 @@ fn regrouped(
     let state = first.group_properties();
     let rows = build_input(first).ok_or(CoverageError::NoCoverage)?;
     let rows_lineage = &rows.group_properties().column_lineage;
-    // A chain's windows carry `window_end` (column 0) before the build's
-    // columns: a key's position in the build is one less, and `window_end`
-    // is no key.
-    let window_columns = usize::from(state.schema.time_index == Some(0));
     // The build's input column each key of the state names: the column of
     // the key's lineage (a computed key only the column of the same group
     // and column).
     let mapped = keys
         .iter()
         .map(|&key| {
-<<<<<<< HEAD
             // The group key of the same lineage: a state's keys in their
             // order, after a chain's `window_end`.
             let column = match reduction {
@@ -550,15 +545,8 @@ fn regrouped(
                     state.column_lineage.get(key).is_some()
                         && state.column_lineage.get(key) == rows_lineage.get(c)
                 }),
-=======
-            let built_key = key.checked_sub(window_columns);
-            let column = match reduction {
-                Reduction::Reduce(by) if !by.is_without() => {
-                    built_key.and_then(|built_key| by.keys().get(built_key).copied())
-                }
->>>>>>> 0bbc12f15 (feat(cost): IN-list selectivity for SIL bindings and a deployment's measured cost calibration)
                 // A per-series state keeps its input's columns in place.
-                Reduction::PerEntity => built_key,
+                Reduction::PerEntity => Some(key),
                 Reduction::Reduce(_) => None,
             };
             column

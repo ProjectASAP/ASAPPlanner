@@ -43,7 +43,9 @@ use crate::{
     CalibrationFit, CostInputs, NodeCostSource, OperatorKind, COST_SOURCE, MEASURED_COST_SOURCE,
     MIXED_COST_SOURCE,
 };
-use asap_types::ir::operator::arguments::JoinKind;
+use asap_types::ir::operator::arguments::{
+    BinaryOpKind, JoinKind, PromQLVectorSetOpKind, RelationalSetOpKind,
+};
 use asap_types::ir::operator::tumbling_window_chain::mean_cover_windows_per_level;
 use asap_types::ir::operator::{AggIntent, GroupKeys, Reduction, Source};
 use asap_types::ir::properties::ExecutionTiming;
@@ -62,7 +64,7 @@ use asap_types::summary_type::{
 use asap_types::workload::bounds::{
     declared_distinct_values, declared_non_negative, declared_series,
     declared_value_magnitude_range, group_count_bound, kept_series_share, scaled_at_least_one,
-    source_name, source_rows_per_ms, unchanged_source_columns,
+    source_name, source_rows_per_ms, unchanged_source_columns, KeptValues,
 };
 use asap_types::workload::{
     AssumedDataFact, DataArrival, DataFactAssumption, DataWorkload, ONE_SECOND_MS,
@@ -446,23 +448,41 @@ pub struct OutputFacts<'a> {
     /// them needs rows held this far back plus its range. Example: `m[5m]
     /// offset 5m` reads the 5 min that end 5 min ago.
     pub raw_rows_shifted_back_ms: u64,
-    /// The distinct values left of each source column an IN-list below it
-    /// restricts (`kept_share`), for the columns it passes on unchanged; a
-    /// column absent is unrestricted. Example: `host IN (10 values)` over
-    /// `auth` leaves `{host: 10}`, which a merge or grouping above keeps.
-    pub kept_values_per_column: BTreeMap<&'a str, u64>,
+    /// What IN-lists below it leave of each source column they restrict
+    /// (`kept_share`), for the columns it passes on unchanged; a column
+    /// absent is unrestricted. Example: `host IN (10 values)` over `auth`
+    /// leaves `{host: 10 values, 0.001 of the rows}`, which a merge or
+    /// grouping above keeps.
+    pub kept_values_per_column: BTreeMap<&'a str, KeptValues>,
 }
 
-/// `kept` (restricted columns and their kept values, as in
+/// `kept` (what IN-lists leave of each restricted column, as in
 /// [`OutputFacts::kept_values_per_column`]) narrowed to the columns `other`
-/// restricts too, each at the most values either keeps: what is known of
-/// an output that is either one (one memo group's candidates) or rows of
-/// both (a node's inputs). Example: `{host: 10, user: 5}` and `{host: 20}`
-/// give `{host: 20}`.
-pub fn keep_columns_restricted_in(kept: &mut BTreeMap<&str, u64>, other: &BTreeMap<&str, u64>) {
+/// restricts too: what is known of an output that is either one (one memo
+/// group's candidates) or built from both (a node's inputs). Each column
+/// keeps the most values and row share either keeps, or, for the rows of
+/// both together (`union`: a union or `Concat` of its inputs, PromQL
+/// `or`), their sum, the row share at most 1 (the values are capped at
+/// the declared ones where those are known). Example: `{host: 10, user:
+/// 5}` and `{host: 20}` give `{host: 20}`; `m{host=~"a|b"} or
+/// m{host=~"c|d"}` gives `{host: 4}`.
+pub fn keep_columns_restricted_in(
+    kept: &mut BTreeMap<&str, KeptValues>,
+    other: &BTreeMap<&str, KeptValues>,
+    union: bool,
+) {
     kept.retain(|column, values| match other.get(column) {
-        Some(&other_values) => {
-            *values = (*values).max(other_values);
+        Some(other_values) => {
+            *values = match union {
+                true => KeptValues {
+                    values: values.values.saturating_add(other_values.values),
+                    row_share: (values.row_share + other_values.row_share).min(1.0),
+                },
+                false => KeptValues {
+                    values: values.values.max(other_values.values),
+                    row_share: values.row_share.max(other_values.row_share),
+                },
+            };
             true
         }
         None => false,
@@ -913,9 +933,23 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             .map(|p| (p.output_schema, &p.output_facts.unchanged_columns))
             .collect::<Vec<_>>(),
     );
-    // The restricted columns' values left below it: a column restricted in
-    // every input, at its most values over them.
-    let input_kept_values: BTreeMap<&'a str, u64> = match producers {
+    // What IN-lists below it leave of a column restricted in every input:
+    // the most over its inputs, or their sum when it passes on the rows of
+    // all of them ([`keep_columns_restricted_in`]).
+    let unions_its_inputs = match &node.payload {
+        Payload::NonASAP(
+            NonASAPOp::SetOp {
+                kind: RelationalSetOpKind::Union,
+                ..
+            }
+            | NonASAPOp::Concat { .. },
+        ) => true,
+        Payload::NonASAP(NonASAPOp::BinaryOp { operator, .. }) => {
+            operator.kind == BinaryOpKind::Set(PromQLVectorSetOpKind::Or)
+        }
+        Payload::NonASAP(_) | Payload::ASAP(_) => false,
+    };
+    let input_kept_values: BTreeMap<&'a str, KeptValues> = match producers {
         [] => BTreeMap::new(),
         [first, rest @ ..] => {
             let mut kept = first.output_facts.kept_values_per_column.clone();
@@ -923,6 +957,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 keep_columns_restricted_in(
                     &mut kept,
                     &producer.output_facts.kept_values_per_column,
+                    unions_its_inputs,
                 );
             }
             kept
@@ -1041,6 +1076,16 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // The declared series its input keeps ([`kept_series_share`]).
     let input_series_share = kept_series_share(&input_kept_values, &sources, data);
     let kept_series = |series: u64| scaled_at_least_one(series, input_series_share);
+    // `groups` unrounded when they are the series its input keeps (a
+    // grouping by series labels): those series at the exact share, so a
+    // state's rows are the exact rows per series, as a merge of windows
+    // folds them; else `groups`.
+    let exact_groups = |groups: u64| -> f64 {
+        series
+            .map(|series| series as f64 * input_series_share)
+            .filter(|exact| (exact.round() as u64).max(1) == groups)
+            .unwrap_or(groups as f64)
+    };
     // What the sources declare about a column's values: its distinct
     // values and, when every source declares the same one, its skew.
     let declared_values = |column: &str| -> Option<kept_share::DeclaredValues> {
@@ -1061,20 +1106,23 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // groups: under a key column (named in its output) with a declared
     // Zipf skew the heavy values' groups take most of them; periodic series
     // are each sampled every interval; otherwise rows fall at random.
+    // Whether every source samples each series at its `sample_interval`:
+    // each series then emits the same rows, so a value's row share is its
+    // share of the series.
+    let periodic_sources = !sources.is_empty()
+        && sources.iter().all(|source| {
+            data.sources
+                .get(*source)
+                .is_some_and(|facts| facts.sample_interval.is_some())
+        });
     let window_reach = || -> GroupReach {
         let skewed_key = node.output_schema.fields.iter().find_map(|field| {
             let declared = declared_values(field.name.as_str())?;
             Some((declared.distinct, declared.zipf_exponent?))
         });
-        let periodic = !sources.is_empty()
-            && sources.iter().all(|source| {
-                data.sources
-                    .get(*source)
-                    .is_some_and(|facts| facts.sample_interval.is_some())
-            });
         // Periodic series put each series in every window whatever their
         // skew; the skew decides reach only for rows at random.
-        match (periodic, skewed_key) {
+        match (periodic_sources, skewed_key) {
             (true, _) => GroupReach::Periodic,
             (false, Some((values, exponent))) => GroupReach::Zipf { values, exponent },
             (false, None) => GroupReach::Uniform,
@@ -1528,7 +1576,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 };
                 built_folded_per_row = Some(StateInputRows {
                     folded_rows_per_state: Some(
-                        source_rows_input.source_rows_read() / group_count.max(1) as f64,
+                        source_rows_input.source_rows_read() / exact_groups(group_count.max(1)),
                     ),
                     non_negative: !measures.is_empty()
                         && measures
@@ -1984,14 +2032,19 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         (estimate, terms)
                     }
                 });
-                // Over states (one per key and window) it keeps its
-                // values' share of them, however many rows each folds; over
-                // rows, its rows' share.
+                // Over states (one per key and window) of periodic series it
+                // keeps its rows' share of them (each series emits the same
+                // rows, so its rows' share is its series'), else its values'
+                // share of them, however many rows each folds; over rows,
+                // its rows' share.
                 let output_share = match outputs_states(&node.output_schema) {
                     true => {
-                        let value_share = kept_by_predicate
-                            .as_ref()
-                            .map_or(1.0, |kept| kept.value_share);
+                        let value_share = match periodic_sources {
+                            true => share_kept,
+                            false => kept_by_predicate
+                                .as_ref()
+                                .map_or(1.0, |kept| kept.value_share),
+                        };
                         // Each kept state folds the rows of a heavier key:
                         // the rows' share over the states' (1 without skew).
                         if share_kept != value_share {
@@ -2071,7 +2124,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 family,
                 update,
                 reduction,
-                folded_rows.map(|rows| rows / group_count.max(1) as f64),
+                folded_rows.map(|rows| rows / exact_groups(group_count.max(1))),
             )?;
             built_state_input_rows = Some(input_rows);
             open_output_bytes = Some(
@@ -2158,7 +2211,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 family,
                 update,
                 reduction,
-                Some(rows_per_tumbling_window / group_count.max(1) as f64),
+                Some(rows_per_tumbling_window / exact_groups(group_count.max(1))),
             )?;
             built_state_input_rows = Some(input_rows);
             let reach = window_reach();

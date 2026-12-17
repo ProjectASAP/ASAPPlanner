@@ -518,21 +518,43 @@ pub fn declared_distinct_values(
     })
 }
 
+/// What IN-lists leave of one source column: its distinct values left and
+/// the share of the rows they hold (k/N for k of its N declared values;
+/// H_k/H_N for the heaviest k under a declared Zipf skew). Example: `host IN
+/// (the top 10 of 10,000)` under Zipf(1) leaves `{ values: 10, row_share:
+/// 0.299 }`; 10 arbitrary hosts leave `{ values: 10, row_share: 0.001 }`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeptValues {
+    pub values: u64,
+    pub row_share: f64,
+}
+
 /// The share of `sources`' declared series that columns restricted to
-/// `kept_values_per_column` values keep: each series has one value per
-/// label, so a label kept to k of its N declared values keeps k/N of them
-/// (a column without declared values keeps all). Example: `host IN (10 of
-/// 10,000)` keeps 0.001 of the series.
+/// `kept_values_per_column` keep. Each series has one value per label: a
+/// label kept to k of its N declared values keeps k/N of the series. When
+/// every source samples each series at its `sample_interval`, each series
+/// emits the same rows, so the kept values' row share is their series
+/// share (the heaviest 10 of 10,000 hosts under Zipf(1) keep 0.299 of the
+/// series, not 0.001). A column without declared values keeps all.
 pub fn kept_series_share(
-    kept_values_per_column: &BTreeMap<&str, u64>,
+    kept_values_per_column: &BTreeMap<&str, KeptValues>,
     sources: &BTreeSet<&str>,
     data: &DataWorkload,
 ) -> f64 {
+    let periodic = !sources.is_empty()
+        && sources.iter().all(|source| {
+            data.sources
+                .get(*source)
+                .is_some_and(|facts| facts.sample_interval.is_some())
+        });
     kept_values_per_column
         .iter()
-        .filter_map(|(label, &kept)| {
-            declared_distinct_values(sources, data, label)
-                .map(|declared| value_share(kept, declared))
+        .filter_map(|(label, kept)| {
+            let declared = declared_distinct_values(sources, data, label)?;
+            Some(match periodic {
+                true => kept.row_share,
+                false => value_share(kept.values, declared),
+            })
         })
         .product()
 }
@@ -580,7 +602,7 @@ pub fn group_count_bound(
     unchanged_input_columns: &BTreeSet<&str>,
     data: &DataWorkload,
     rows_read: u64,
-    kept_values_per_column: &BTreeMap<&str, u64>,
+    kept_values_per_column: &BTreeMap<&str, KeptValues>,
 ) -> u64 {
     let labels = || -> Option<Vec<&str>> {
         keys.keys()
@@ -595,7 +617,7 @@ pub fn group_count_bound(
         kept_values_per_column
             .get(label)
             .zip(label_count(label))
-            .map_or(1.0, |(&kept, declared)| value_share(kept, declared))
+            .map_or(1.0, |(kept, declared)| value_share(kept.values, declared))
     };
     let declared = || -> Option<u64> {
         if keys.is_without() || sources.is_empty() {
@@ -817,7 +839,8 @@ mod tests {
     }
 
     /// The bound for `GROUP BY keys` (columns of [`auth_columns`]) over
-    /// `rows_read` rows of `auth`, with `kept` values per restricted column.
+    /// `rows_read` rows of `auth`, with `kept` values per restricted column
+    /// (each holding its uniform share of `auth`'s 10,000 hosts' rows).
     fn bound(keys: &[usize], data: &DataWorkload, rows_read: u64, kept: &[(&str, u64)]) -> u64 {
         let schema = auth_columns();
         group_count_bound(
@@ -827,7 +850,18 @@ mod tests {
             &BTreeSet::from(["host", "user", "value"]),
             data,
             rows_read,
-            &kept.iter().copied().collect(),
+            &kept
+                .iter()
+                .map(|&(column, values)| {
+                    (
+                        column,
+                        KeptValues {
+                            values,
+                            row_share: values as f64 / 10_000.0,
+                        },
+                    )
+                })
+                .collect(),
         )
     }
 

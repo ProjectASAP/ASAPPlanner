@@ -1560,6 +1560,47 @@ const DRILL_CNT: &str = "q1: ($Y, _) := SELECT host, count(*) AS c FROM flows
 q2: SELECT user, count(*) AS c FROM auth WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes'
     GROUP BY user REQUIRE ERROR rel <= 0.05 DELTA 0.05;";
 
+/// `drill_cnt`'s q1 ranks the hosts of `flows` and q2 reads its top 10
+/// in `auth`: q2's IN-list is costed as `auth`'s 10 heaviest hosts, which
+/// the report lists as an assumed data fact (cost only). Ranked over
+/// `auth` itself, the binding needs no such assumption.
+#[tokio::test]
+async fn a_binding_ranked_over_another_source_is_an_assumed_data_fact() {
+    use asap_types::workload::{AssumedDataFact, DataFactAssumption};
+    let data = drill_cnt_x1_data();
+    let (_, report) = planned_excluding(
+        DRILL_CNT,
+        &data,
+        IntentPlanningMode::IntentOnDemandHoles,
+        serde_json::json!([]),
+    )
+    .await;
+    let fact = AssumedDataFact {
+        sources: vec!["auth".into()],
+        assumption: DataFactAssumption::HeaviestValuesOfAnotherSource {
+            variable: "Y".into(),
+            ranked_sources: vec!["flows".into()],
+        },
+    };
+    assert!(
+        report.assumed_data_facts.contains(&fact),
+        "{:?}",
+        report.assumed_data_facts
+    );
+    assert!(!fact.accuracy_target_depends_on_it());
+    let (_, same_source) = planned_excluding(
+        &DRILL_CNT.replace("FROM flows", "FROM auth"),
+        &data,
+        IntentPlanningMode::IntentOnDemandHoles,
+        serde_json::json!([]),
+    )
+    .await;
+    assert!(!same_source.assumed_data_facts.iter().any(|fact| matches!(
+        fact.assumption,
+        DataFactAssumption::HeaviestValuesOfAnotherSource { .. }
+    )));
+}
+
 /// At `drill_cnt` x1, 10 of 10,000 hosts bound, q2 reading them at
 /// query time (≈0.15/s) is far cheaper than keeping the (host, user)
 /// lightcone (≈68/s): the full intent keeps no lightcone query and costs

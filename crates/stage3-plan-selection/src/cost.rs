@@ -1185,6 +1185,7 @@ fn logical_output<'a: 'b, 'b, 'c>(
         keep_columns_restricted_in(
             &mut known.output_facts.kept_values_per_column,
             &usage.output_facts.kept_values_per_column,
+            false,
         );
     }
     output
