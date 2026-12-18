@@ -359,19 +359,19 @@ fn wrong_costs_for_reading_raw_rows_are_refused() {
             2,
             "/ns_per_unit",
             41.0,
-            "another price, which would not be read",
+            "another cost, which would not be read",
         ),
         (
             2,
             "/ns_per_invocation",
             1.0,
-            "another price, which would not be read",
+            "another cost, which would not be read",
         ),
         (
             2,
             "/ns_per_series",
             8_700.0,
-            "another price, which would not be read",
+            "another cost, which would not be read",
         ),
         (
             2,
@@ -382,7 +382,7 @@ fn wrong_costs_for_reading_raw_rows_are_refused() {
         (2, "/filtered_read/ns_per_series", -1.0, "filtered_read"),
         (2, "/filtered_read/speedup", 0.5, "must be at least 1"),
         (2, "/filtered_read/slice_ms", 60_000.0, "different slice_ms"),
-        (0, "/ns_per_series", 8_700.0, "price other than ns_per_unit"),
+        (0, "/ns_per_series", 8_700.0, "cost other than ns_per_unit"),
         (
             0,
             "/repeated_read/ns_per_new_unit",

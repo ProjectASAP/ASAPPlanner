@@ -248,15 +248,15 @@ pub struct OperatorCost {
     /// single-measure entries. Empty: not a combination entry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub measures: Vec<String>,
-    /// For a query-time `Scan`: what its price per sample leaves out, when the
+    /// For a query-time `Scan`: what its cost per sample leaves out, when the
     /// deployment keeps the columns of the raw rows it has read. Such an entry
-    /// prices each read of raw rows without predicates, by a `Scan` or from raw
-    /// rows kept at ingestion time. A `Scan` with predicates is priced by the entry
-    /// with `filtered_read`, or without one by those that have neither, which
-    /// price every `Scan` when no entry has either.
+    /// costs each read of raw rows without predicates, by a `Scan` or from raw
+    /// rows kept at ingestion time. A `Scan` with predicates is costed by the
+    /// entry with `filtered_read`, or without one by those that have neither,
+    /// which cost every `Scan` when no entry has either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeated_read: Option<RepeatedRead>,
-    /// For a query-time `Scan`: the price of one with predicates, instead of the
+    /// For a query-time `Scan`: the cost of one with predicates, instead of the
     /// entry's other values, which are 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filtered_read: Option<FilteredRead>,
@@ -489,7 +489,7 @@ pub fn lookup_at_scale(
     }
 }
 
-/// The price of a read of raw rows without predicates from a source of `series`
+/// The cost of a read of raw rows without predicates from a source of `series`
 /// series (`None` when unknown), by the entries with
 /// [`OperatorCost::repeated_read`], interpolated as [`lookup_at_scale`]; `None`
 /// without one.
@@ -508,7 +508,7 @@ pub fn repeated_read_at_scale(
     }
 }
 
-/// The price of a scan of raw rows with predicates; `None` without an entry
+/// The cost of a scan of raw rows with predicates; `None` without an entry
 /// with [`OperatorCost::filtered_read`].
 pub fn filtered_read(table: &MeasuredOperationCosts) -> Option<FilteredRead> {
     table.operators.iter().find_map(|entry| entry.filtered_read)
@@ -852,7 +852,7 @@ fn works_on_summary_states(operator: OperatorKind) -> bool {
     )
 }
 
-/// Whether `entry` of `table`, when it prices a read of raw rows, says all it has to
+/// Whether `entry` of `table`, when it costs a read of raw rows, says all it has to
 /// and nothing that is not read.
 fn check_raw_read(
     table: &MeasuredOperationCosts,
@@ -895,9 +895,9 @@ fn check_raw_read(
     {
         "entries for reading raw rows have different slice_ms"
     } else if has_unread_cost_term && filtered {
-        "an entry with filtered_read has another price, which would not be read"
+        "an entry with filtered_read has another cost, which would not be read"
     } else if has_unread_cost_term {
-        "an entry with repeated_read has a price other than ns_per_unit and \
+        "an entry with repeated_read has a cost other than ns_per_unit and \
          ns_per_invocation, which would not be read"
     } else if filtered && entry.measured_series_count.is_some() {
         "an entry with filtered_read has a measured_series_count, which would not be read"

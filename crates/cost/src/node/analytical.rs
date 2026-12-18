@@ -1519,7 +1519,7 @@ pub enum AnalyticalCostError {
     /// operator, phase and family (named in the message).
     #[error("measured_operation_costs has a duplicate: two entries for {0}")]
     DuplicateOperatorCost(String),
-    /// Bad input: a measured price for reading raw rows (`repeated_read` or
+    /// Bad input: a measured cost of reading raw rows (`repeated_read` or
     /// `filtered_read`) that would be read wrong or in part.
     #[error("measured_operation_costs: {0}")]
     InvalidRawReadCost(&'static str),

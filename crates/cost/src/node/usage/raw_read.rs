@@ -34,9 +34,9 @@ pub(super) struct RawReadWork {
 }
 
 impl RawRead {
-    /// Its work at `price`; `None` when that is no price of a repeated read.
-    pub(super) fn work(&self, price: &UnitPrice) -> Option<RawReadWork> {
-        let read = price.repeated_read?;
+    /// Its work at `cost`; `None` when that is no cost of a repeated read.
+    pub(super) fn work(&self, cost: &UnitPrice) -> Option<RawReadWork> {
+        let read = cost.repeated_read?;
         let rows = self.rows as f64;
         let rows_in_slice = self
             .rows_per_ms
@@ -56,10 +56,10 @@ impl RawRead {
             true => distinct_in(new_rows),
             false => new_rows / rows_in_slice * distinct_in(rows_in_slice),
         };
-        let on_one_thread = price.ns_per_unit * rows;
+        let on_one_thread = cost.ns_per_unit * rows;
         let building = read.ns_per_new_unit * new_rows
             + read.ns_per_new_label * self.label_columns as f64 * new_series;
-        let on_many = price.ns_per_invocation + building;
+        let on_many = cost.ns_per_invocation + building;
         Some(RawReadWork {
             cpu_ms: (on_one_thread + on_many) * 1e-6,
             building_ms: building * 1e-6,
@@ -117,20 +117,20 @@ pub(super) struct FilteredScan {
 }
 
 impl FilteredScan {
-    pub(super) fn work(&self, price: &FilteredRead) -> RawReadWork {
+    pub(super) fn work(&self, cost: &FilteredRead) -> RawReadWork {
         let rows_in_slice = self
             .rows_per_ms
-            .map_or(self.rows, |rows_per_ms| rows_per_ms * price.slice_ms as f64);
+            .map_or(self.rows, |rows_per_ms| rows_per_ms * cost.slice_ms as f64);
         let slices = (self.rows / rows_in_slice.max(1.0)).max(1.0);
-        let on_one_thread = price.ns_per_kept_unit_on_one_thread * self.rows_kept;
-        let on_many = price.ns_per_invocation
-            + price.ns_per_series * series_per_slice(self.rows, self.series, slices)
-            + price.ns_per_kept_series * series_per_slice(self.rows_kept, self.series_kept, slices)
-            + price.ns_per_kept_unit * self.rows_kept;
+        let on_one_thread = cost.ns_per_kept_unit_on_one_thread * self.rows_kept;
+        let on_many = cost.ns_per_invocation
+            + cost.ns_per_series * series_per_slice(self.rows, self.series, slices)
+            + cost.ns_per_kept_series * series_per_slice(self.rows_kept, self.series_kept, slices)
+            + cost.ns_per_kept_unit * self.rows_kept;
         RawReadWork {
             cpu_ms: (on_one_thread + on_many) * 1e-6,
             building_ms: 0.0,
-            wall_ms: (on_one_thread + on_many / price.speedup) * 1e-6,
+            wall_ms: (on_one_thread + on_many / cost.speedup) * 1e-6,
         }
     }
 }
@@ -157,7 +157,7 @@ mod tests {
     /// cost per read, half as much.
     #[test]
     fn a_small_filtered_read_pays_its_fixed_cost() {
-        let price = FilteredRead {
+        let cost = FilteredRead {
             ns_per_invocation: 19_227_894.0,
             ns_per_series: 52.76,
             ns_per_kept_series: 619.9,
@@ -173,12 +173,12 @@ mod tests {
             series: Some(10_000.0),
             series_kept: Some(5.0),
         };
-        let work = scan.work(&price);
-        for (what, priced, measured) in [("CPU", work.cpu_ms, 32.3), ("latency", work.wall_ms, 2.4)]
+        let work = scan.work(&cost);
+        for (what, costed, measured) in [("CPU", work.cpu_ms, 32.3), ("latency", work.wall_ms, 2.4)]
         {
             assert!(
-                (priced / measured - 1.0).abs() <= 0.2,
-                "{what}: {priced:.1} ms, measured {measured} ms"
+                (costed / measured - 1.0).abs() <= 0.2,
+                "{what}: {costed:.1} ms, measured {measured} ms"
             );
         }
     }
