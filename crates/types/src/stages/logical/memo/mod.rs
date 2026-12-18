@@ -16,7 +16,7 @@ use crate::accuracy::AccuracyTarget;
 use crate::ir::operator::arguments::{JoinKind, Reduction, Source, SourceColumn};
 use crate::ir::operator::input::InputOrTemporaryBuild;
 use crate::ir::operator::AggIntent;
-use crate::ir::schema::{DataType, FieldDataType, Schema};
+use crate::ir::schema::{ColumnId, DataType, FieldDataType, Schema};
 use crate::ir::QueryRoot;
 use crate::ir::{ASAPOp, NonASAPOp, Operator, TimeRangeKind};
 use crate::stages::{
@@ -232,6 +232,24 @@ impl Memo {
             self.max_rows_per_evaluation(group),
         );
         smaller_known(by_keys, by_rows)
+    }
+
+    /// The distinct values the source declares for column `column` of
+    /// `group`, when it is copied unchanged from a source column; `None`
+    /// for a computed column or an undeclared one. Example: `host` of
+    /// `SELECT host, bytes, count(*) FROM flows GROUP BY host, bytes`,
+    /// with 40 `host` values declared, holds at most 40 distinct values,
+    /// whatever `bytes` declares.
+    pub fn declared_distinct_values(&self, group: MemoGroupId, column: ColumnId) -> Option<u64> {
+        let ColumnLineage::SourceColumn(source_column) = self.groups[group.0 as usize]
+            .group_properties
+            .column_lineage
+            .get(column)?
+        else {
+            return None;
+        };
+        let (facts, _) = series_facts(&self.source_facts, source_name(&source_column.source))?;
+        facts.declared_distinct_combinations(&[source_column.column.as_str()])
     }
 
     /// The source columns that semi-joins with a hole relation below

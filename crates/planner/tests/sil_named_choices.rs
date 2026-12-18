@@ -52,7 +52,8 @@ fn upstream_hole(
                 ),
             ]),
             max_rows,
-            expected_rows: None,
+            // `KEYS ~100`.
+            expected_rows: Some(100),
             holds_heaviest_values: true,
         },
         bound_by: HoleSource::Upstream {

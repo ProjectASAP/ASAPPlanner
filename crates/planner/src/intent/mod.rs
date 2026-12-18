@@ -148,8 +148,10 @@ pub enum IntentError {
         query_id: String,
         source: LoweringError,
     },
-    /// Bad input: neither the planner nor `KEYS ~n` bounds `$variable`.
-    #[error("the size of ${variable} is unknown: declare the binder's KEYS ~n or its keys' distinct values")]
+    /// Bad input: the planner cannot bound `$variable`'s rows: neither its
+    /// binder's rows nor its column's distinct values are bounded by the
+    /// data facts. `KEYS ~n` is an estimate and bounds nothing.
+    #[error("the most rows of ${variable} are unknown: declare the distinct values of its binder's column or of its keys")]
     BindingSizeUnknown { variable: String },
     /// Bad input: a comparison reads a variable that may hold several values.
     #[error("query {query_id} compares with ${variable}, which may hold {values} values")]

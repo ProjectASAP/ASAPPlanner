@@ -1,6 +1,6 @@
 {
   "intent_full": {
-    "cost_per_second": "3.35170158983e2",
+    "cost_per_second": "3.32242206089e2",
     "nodes": [
       [
         "HoleRelation",
@@ -11,15 +11,15 @@
         "QueryTime"
       ],
       [
-        "TimeRange",
-        "QueryTime"
-      ],
-      [
         "HoleRelation",
         "QueryTime"
       ],
       [
         "Join",
+        "QueryTime"
+      ],
+      [
+        "TimeRange",
         "QueryTime"
       ],
       [
@@ -97,7 +97,7 @@
     ]
   },
   "intent_on_demand_holes": {
-    "cost_per_second": "3.35502119586e2",
+    "cost_per_second": "3.32574166692e2",
     "nodes": [
       [
         "Scan",
@@ -132,15 +132,15 @@
         "QueryTime"
       ],
       [
-        "TimeRange",
-        "QueryTime"
-      ],
-      [
         "HoleRelation",
         "QueryTime"
       ],
       [
         "Join",
+        "QueryTime"
+      ],
+      [
+        "TimeRange",
         "QueryTime"
       ],
       [
@@ -170,7 +170,7 @@
     ]
   },
   "query_at_a_time": {
-    "cost_per_second": "3.35994052448e2",
+    "cost_per_second": "3.33066099554e2",
     "nodes": [
       [
         "Scan",
@@ -201,15 +201,15 @@
         "QueryTime"
       ],
       [
-        "TimeRange",
-        "QueryTime"
-      ],
-      [
         "HoleRelation",
         "QueryTime"
       ],
       [
         "Join",
+        "QueryTime"
+      ],
+      [
+        "TimeRange",
         "QueryTime"
       ],
       [

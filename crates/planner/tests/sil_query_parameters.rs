@@ -280,7 +280,8 @@ async fn a_constant_spelling_a_sentinel_stays_a_constant() {
             domain: HoleDomain::Relation {
                 schema: host_schema(),
                 max_rows: 300,
-                expected_rows: None,
+                // `KEYS ~100`.
+                expected_rows: Some(100),
                 holds_heaviest_values: false,
             },
             bound_by: HoleSource::Upstream {

@@ -63,7 +63,14 @@ pub(super) fn variable_of(id: &HoleId) -> &str {
 /// binder is requested in.
 struct BinderFacts {
     query_index: usize,
-    result_rows: Option<u64>,
+    /// The most distinct values the binder's column holds: the planner's
+    /// bound on the binder's rows (Stage 0's $n_q$), or the column's
+    /// declared distinct values, the smaller known. `None` when neither
+    /// bounds it.
+    max_rows: Option<u64>,
+    /// `KEYS ~n`: the rows the binder is expected to return, an estimate
+    /// only cost reads.
+    expected_rows: Option<u64>,
     output_position: usize,
     column_name: String,
     column_type: Option<DataType>,
@@ -80,10 +87,11 @@ struct BinderFacts {
 /// parameters lowered and each hole rewritten to a semi- or anti-join with
 /// its hole relation; on its clock's interval, requested at its trigger
 /// rate times its upstreams' fraction (the smallest), its requirements
-/// carried. A hole bound by an upstream query holds at most the rows the
-/// planner estimates the binder returns (Stage 0's $n_q$ of the binder's
-/// root, with the holes declared so far; `KEYS ~n` when unbounded); a hole
-/// the asker binds holds one row. Hole ids are `{intent}.{variable}`, and
+/// carried. A hole bound by an upstream query holds at most the binder
+/// column's distinct values the planner can bound (Stage 0's $n_q$ of the
+/// binder's root, with the holes declared so far, or the column's declared
+/// distinct values, the smaller), and is expected to hold `KEYS ~n`; a
+/// hole the asker binds holds one row. Hole ids are `{intent}.{variable}`, and
 /// `{intent}.{variable}#{i}` when an alternative `i` of a named choice binds
 /// it (each alternative binds its own rows).
 pub async fn lower_intents_with_holes(
@@ -191,13 +199,18 @@ pub async fn lower_intents_with_holes(
                 let max_rows = match binder {
                     Some(binder) => {
                         binder
-                            .result_rows
+                            .max_rows
                             .ok_or_else(|| IntentError::BindingSizeUnknown {
                                 variable: variable.to_string(),
                             })?
                     }
                     // Bound by the asker: one row at each ask.
                     None => 1,
+                };
+                // `KEYS ~n` above the bound expects the bound.
+                let expected_rows = match binder {
+                    Some(binder) => binder.expected_rows.map(|rows| rows.min(max_rows)),
+                    None => Some(1),
                 };
                 let compared = query.holes.iter().any(|hole| {
                     &hole.variable == *variable && hole.position == HolePosition::Comparison
@@ -228,6 +241,7 @@ pub async fn lower_intents_with_holes(
                             output_positions: vec![binder.output_position],
                         },
                         max_rows,
+                        expected_rows,
                         holds_heaviest_values: binder.holds_heaviest_values,
                     },
                     None => {
@@ -249,6 +263,7 @@ pub async fn lower_intents_with_holes(
                             column: None,
                             bound_by: HoleSource::Asker,
                             max_rows,
+                            expected_rows,
                             holds_heaviest_values: false,
                         }
                     }
@@ -302,14 +317,28 @@ pub async fn lower_intents_with_holes(
             }
             let query_index = entries.len();
             if query.output_variables.iter().any(Option::is_some) {
-                let estimated = memo_of_queries(
+                let memo = memo_of_queries(
                     &[QueryRoot::Operator(root.clone())],
                     &[None],
                     data,
                     &hole_table,
                 )
-                .ok()
-                .and_then(|memo| memo.queries()[0].number_of_values_per_query_evaluation);
+                .ok();
+                // The most distinct values the binder's column
+                // `output_position` holds (see `BinderFacts::max_rows`).
+                let max_rows = |output_position: usize| {
+                    let memo = memo.as_ref()?;
+                    let QueryRoot::Operator(root_group) = &memo.queries()[0].root else {
+                        return None;
+                    };
+                    [
+                        memo.queries()[0].number_of_values_per_query_evaluation,
+                        memo.declared_distinct_values(*root_group, output_position),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                };
                 let promql = query.language == QueryLanguage::PromQL;
                 let names = match promql {
                     true => Vec::new(),
@@ -353,7 +382,8 @@ pub async fn lower_intents_with_holes(
                         (variable.clone(), alternative),
                         BinderFacts {
                             query_index,
-                            result_rows: estimated.or(query.declared_result_rows),
+                            max_rows: max_rows(output_position),
+                            expected_rows: query.declared_result_rows,
                             output_position,
                             column_name: field.name.clone(),
                             column_type: field.plain_dtype().cloned(),
@@ -475,6 +505,8 @@ struct RowHole {
     column: Option<String>,
     bound_by: HoleSource,
     max_rows: u64,
+    /// `KEYS ~n` (at most `max_rows`); one for the asker's.
+    expected_rows: Option<u64>,
     /// Whether the binder's column holds its column's heaviest values
     /// ([`super::binds_heaviest_values`]).
     holds_heaviest_values: bool,
@@ -501,16 +533,12 @@ impl RowHole {
     /// The hole's declaration: a relation of the binder's column, at most
     /// `max_rows` rows; one row for a hole the asker binds.
     fn declaration(&self) -> Hole {
-        let expected_rows = match self.bound_by {
-            HoleSource::Asker => Some(1),
-            HoleSource::Upstream { .. } => None,
-        };
         Hole {
             id: self.id.clone(),
             domain: HoleDomain::Relation {
                 schema: self.schema(),
                 max_rows: self.max_rows,
-                expected_rows,
+                expected_rows: self.expected_rows,
                 holds_heaviest_values: self.holds_heaviest_values,
             },
             bound_by: self.bound_by.clone(),

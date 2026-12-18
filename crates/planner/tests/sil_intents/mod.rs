@@ -1075,12 +1075,17 @@ fn packets_catalog() -> SqlCatalog {
     catalog().with_table("packets", Schema::with_time_index(fields, 0, vec![]))
 }
 
+/// `packets` lowered with `data(300, 1000, 1000.0)` plus `packets`, which
+/// declares only the rows it holds: a binder over a computed key is
+/// bounded by them.
 async fn lowered_packets(queries: &str) -> Result<IntentsWithHoles, IntentError> {
     let intents = parse_intents(&intent_text(queries)).expect("a well-formed intent");
+    let mut data = serde_json::to_value(data(300, 1000, 1000.0)).unwrap();
+    data["sources"]["packets"] = serde_json::json!({"rows_held": 100_000_000});
     lower_intents_with_holes(
         &intents,
         &packets_catalog(),
-        &data(300, 1000, 1000.0),
+        &serde_json::from_value(data).unwrap(),
         &IntentPlanningOptions::default(),
     )
     .await

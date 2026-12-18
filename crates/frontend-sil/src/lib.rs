@@ -128,8 +128,9 @@ pub struct IntentQuery {
     /// in a round they ran; 1 when not given. A planning input only: a data
     /// plane runs the query whenever its bindings are non-empty.
     pub trigger_rate: f64,
-    /// `KEYS ~n`: the result rows per round the user declares, used only
-    /// when the planner cannot bound them.
+    /// `KEYS ~n`: the result rows per round the user expects. An estimate:
+    /// cost reads it as the rows a hole the query binds is expected to
+    /// hold; it never bounds them.
     pub declared_result_rows: Option<u64>,
     /// The choice this query is one alternative of, when its text holds
     /// a weighted choice (`{count: 0.4, approx_distinct: 0.6}(dst)`);
