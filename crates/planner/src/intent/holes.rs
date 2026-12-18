@@ -19,6 +19,7 @@ use asap_frontend_sil::{HolePosition, Intent, IntentQuery};
 use asap_frontend_sql::lower_sql;
 use asap_stage0_memo::memo_of_queries;
 use asap_types::ir::operator::arguments::JoinKind;
+use asap_types::ir::operator::hole_join_commutes_with_window;
 use asap_types::ir::scalar::expr_ir::{CompareOpKind, ScalarValue};
 use asap_types::ir::schema::{DataType, Field, Schema};
 use asap_types::ir::{
@@ -686,11 +687,12 @@ fn above_hole_joins(window: Operator, schema: Schema) -> Rc<OperatorNode> {
     else {
         return rederived(window, &schema);
     };
-    if left
-        .schema
-        .time_index
-        .is_some_and(|time| pred.0.columns_referenced().contains(&time))
-    {
+    // A shift moves the window as a range does.
+    let window_kind = match &window {
+        Operator::NonASAP(NonASAPOp::TimeRange { kind, .. }) => *kind,
+        _ => asap_types::ir::TimeRangeKind::Range,
+    };
+    if !hole_join_commutes_with_window(&pred.0, &left.schema, window_kind) {
         return rederived(window, &schema);
     }
     let below = above_hole_joins(window.map_children(|_| left.clone()), schema);
@@ -1017,8 +1019,18 @@ mod tests {
             .unwrap(),
         );
         for (column, op, relation, moves) in [
-            (2, CompareOpKind::Eq, Field::plain("host", DataType::Utf8, false), true),
-            (1, CompareOpKind::Gt, Field::plain("t", DataType::Float64, false), false),
+            (
+                2,
+                CompareOpKind::Eq,
+                Field::plain("host", DataType::Utf8, false),
+                true,
+            ),
+            (
+                1,
+                CompareOpKind::Gt,
+                Field::plain("t", DataType::Float64, false),
+                false,
+            ),
         ] {
             let join = Rc::new(
                 OperatorNode::new(Operator::NonASAP(NonASAPOp::Join {

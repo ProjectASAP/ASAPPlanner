@@ -11,20 +11,17 @@
 use crate::rules::candidates::{add_candidates_per_input_parameters, add_group_computing_itself};
 use crate::Pass2RuleError;
 use asap_types::ir::operator::arguments::JoinKind;
-use asap_types::ir::operator::HoleJoin;
-use asap_types::ir::schema::DataType;
-use asap_types::ir::{NonASAPOp, Operator, TimeRangeKind};
+use asap_types::ir::operator::{hole_join_commutes_with_window, HoleJoin};
+use asap_types::ir::{NonASAPOp, Operator};
 use asap_types::stages::{Memo, MemoGroupId, OriginOfCandidateForMemoGroup};
 
 /// Adds to each group `Join { Semi, pred }(TimeRange(S), H)`, `S` a `Scan`
 /// group and `H` a hole relation's, the candidate `TimeRange(Join { Semi,
 /// pred }(S, H))`; the join's predicate reads the same columns, as the
-/// time range keeps its input's. Only where the two commute: a range
-/// window keeps rows by their time alone, while an instant window keeps
-/// each series' latest row, so below one the predicate may read only
-/// labels (Utf8 columns, the same on every row of a series). `value >
-/// Y.t` keeps a series whose latest row is over the threshold above an
-/// instant window, and its latest row over the threshold below it.
+/// time range keeps its input's. Only where the two commute
+/// ([`hole_join_commutes_with_window`], which the lowering reads too when
+/// it puts hole joins above windows): below an instant window, the join
+/// may read only labels.
 pub(crate) fn add_semi_joins_below_time_ranges(memo: &mut Memo) -> Result<(), Pass2RuleError> {
     if memo.holes().next().is_none() {
         return Ok(());
@@ -53,14 +50,8 @@ pub(crate) fn add_semi_joins_below_time_ranges(memo: &mut Memo) -> Result<(), Pa
         if !matches!(expression(*scan), Operator::NonASAP(NonASAPOp::Scan { .. })) {
             continue;
         }
-        let fields = &memo.groups()[left.0 as usize]
-            .group_properties
-            .schema
-            .fields;
-        let reads_only_labels = pred.0.columns_referenced().into_iter().all(|column| {
-            column >= fields.len() || fields[column].plain_dtype() == Some(&DataType::Utf8)
-        });
-        if *kind == TimeRangeKind::Instant && !reads_only_labels {
+        let left_schema = &memo.groups()[left.0 as usize].group_properties.schema;
+        if !hole_join_commutes_with_window(&pred.0, left_schema, *kind) {
             continue;
         }
         let join = Operator::NonASAP(NonASAPOp::Join {

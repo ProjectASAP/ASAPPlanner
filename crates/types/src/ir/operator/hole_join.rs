@@ -7,9 +7,9 @@ use std::rc::Rc;
 
 use super::arguments::JoinKind;
 use super::non_asap::NonASAPOp;
-use crate::ir::scalar::{CompareOpKind, Predicate, ScalarExpr};
-use crate::ir::schema::ColumnId;
-use crate::ir::{Operator, OperatorNode};
+use crate::ir::scalar::{resolve_column_ref, ColumnRef, CompareOpKind, Predicate, ScalarExpr};
+use crate::ir::schema::{ColumnId, Schema};
+use crate::ir::{Operator, OperatorNode, TimeRangeKind};
 
 /// The parts of a semi- or anti-join with a hole relation.
 #[derive(Debug)]
@@ -91,6 +91,32 @@ pub fn hole_key_columns<C>(pred: &ScalarExpr<C>, left_width: usize) -> Vec<(Colu
         .collect()
 }
 
+/// Whether a hole join whose predicate is `pred` (over its left input's
+/// columns, of schema `left`, then the hole relation's) computes the same
+/// rows above and below a window of `kind` over its left input. A range
+/// window keeps rows by their time alone, so any predicate not reading the
+/// time column commutes with it. An instant window keeps each series'
+/// latest row, a series being its label set: every column but the time
+/// index and the sample value, as the executor runs it. So below one the
+/// predicate may read only labels: `host = Y.host` commutes, while `value
+/// > Y.t` keeps the latest row over the threshold below the window and a
+/// series whose latest row is over it above. A `TimeShift` moves the
+/// window, as a range does.
+pub fn hole_join_commutes_with_window<C>(
+    pred: &ScalarExpr<C>,
+    left: &Schema,
+    kind: TimeRangeKind,
+) -> bool {
+    let sample_value = match kind {
+        TimeRangeKind::Range => None,
+        TimeRangeKind::Instant => resolve_column_ref(&ColumnRef::SampleValue, left).ok(),
+    };
+    pred.columns_referenced()
+        .into_iter()
+        .filter(|&column| column < left.fields.len())
+        .all(|column| Some(column) != left.time_index && Some(column) != sample_value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +178,40 @@ mod tests {
         };
         assert!(join(&hole).hole_join().is_some());
         assert!(join(&values).hole_join().is_none());
+    }
+
+    /// Over a series `[ts, value, host]`: a label comparison commutes with
+    /// both windows; a value comparison only with a range window; a time
+    /// comparison with neither.
+    #[test]
+    fn a_hole_join_commutes_with_an_instant_window_only_by_its_labels() {
+        let series = Schema::with_time_index(
+            vec![
+                Field::plain("ts", DataType::Timestamp, false),
+                Field::plain("value", DataType::Float64, false),
+                Field::plain("host", DataType::Utf8, true),
+            ],
+            0,
+            vec![],
+        );
+        let reading = |column| {
+            compare(
+                CompareOpKind::Eq,
+                ScalarExpr::<Rc<OperatorNode>>::Column(column),
+                ScalarExpr::Column(3),
+            )
+        };
+        for (column, range, instant) in [(2, true, true), (1, true, false), (0, false, false)] {
+            assert_eq!(
+                hole_join_commutes_with_window(&reading(column), &series, TimeRangeKind::Range),
+                range,
+                "column {column}"
+            );
+            assert_eq!(
+                hole_join_commutes_with_window(&reading(column), &series, TimeRangeKind::Instant),
+                instant,
+                "column {column}"
+            );
+        }
     }
 }

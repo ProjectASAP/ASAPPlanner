@@ -32,5 +32,5 @@ pub use arguments::{
     VectorGrouping, VectorMatch, VectorMatchKind, WindowFrame, WindowFrameBound, WindowFrameOffset,
     WindowFrameUnits, WindowFuncKind,
 };
-pub use hole_join::{hole_key_columns, HoleJoin};
+pub use hole_join::{hole_join_commutes_with_window, hole_key_columns, HoleJoin};
 pub use kind::OperatorKind;

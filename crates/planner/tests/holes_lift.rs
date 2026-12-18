@@ -912,7 +912,12 @@ fn a_semi_join_moves_below_an_instant_window_only_by_its_labels() {
     let time = (0, DataType::Timestamp);
     for (kind, (column_read, hole_type), op, moves) in [
         (TimeRangeKind::Range, label.clone(), CompareOpKind::Eq, true),
-        (TimeRangeKind::Range, sample.clone(), CompareOpKind::Gt, true),
+        (
+            TimeRangeKind::Range,
+            sample.clone(),
+            CompareOpKind::Gt,
+            true,
+        ),
         // The window would drop rows the join keeps by their time.
         (TimeRangeKind::Range, time, CompareOpKind::Eq, false),
         (TimeRangeKind::Instant, label, CompareOpKind::Eq, true),
