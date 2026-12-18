@@ -92,6 +92,33 @@ pub struct IntentPlan {
     /// One per clock of each intent (its queries on one interval), in
     /// program order, an intent's clocks in the order of their first query.
     pub intent_rounds: Vec<IntentRound>,
+    /// Per group latency bound of the planned workload
+    /// (`QueryWorkload::group_latency_bounds`, the index of
+    /// `LatencyTarget::Group`), its queries by workload index.
+    pub group_query_indices: Vec<Vec<usize>>,
+}
+
+impl IntentPlan {
+    /// What the intent calls latency target `target`: a query's own id
+    /// (`q3`), a group's `GROUP (q1, q2)`. `None` for a target the plan does
+    /// not have.
+    pub fn latency_target_name(&self, target: LatencyTarget) -> Option<String> {
+        let id_of = |index: usize| {
+            self.intent_rounds
+                .iter()
+                .flat_map(|round| &round.queries)
+                .find(|query| query.query_index == index)
+                .map(|query| query.query_id.as_str())
+        };
+        match target {
+            LatencyTarget::Query(query) => id_of(query).map(str::to_string),
+            LatencyTarget::Group(group) => {
+                let ids = self.group_query_indices.get(group)?.iter();
+                let ids: Option<Vec<&str>> = ids.map(|&query| id_of(query)).collect();
+                Some(format!("GROUP ({})", ids?.join(", ")))
+            }
+        }
+    }
 }
 
 /// One clock of an intent: every `round_interval_ms`, its queries on that
@@ -499,34 +526,18 @@ pub async fn plan_intents(
             report.assumed_data_facts.push(fact);
         }
     }
-    // The exceeded latency targets by the intent's own ids.
-    let id_of = |index: usize| -> &str {
-        lowered
-            .intent_rounds
-            .iter()
-            .flat_map(|round| &round.queries)
-            .find(|query| query.query_index == index)
-            .map_or("", |query| &query.query_id)
-    };
-    for exceeded in &mut report.exceeded_latency_targets {
-        exceeded.name = match exceeded.target {
-            LatencyTarget::Query(query) => id_of(query).to_string(),
-            LatencyTarget::Group(group) => {
-                let bounds = &lowered.parsed.query_workload().group_latency_bounds;
-                let ids: Vec<&str> = bounds[group]
-                    .query_indices
-                    .iter()
-                    .map(|&q| id_of(q))
-                    .collect();
-                format!("GROUP ({})", ids.join(", "))
-            }
-        };
-    }
     Ok((
         IntentPlan {
             planning_mode: options.mode,
             plan,
             intent_rounds: lowered.intent_rounds,
+            group_query_indices: lowered
+                .parsed
+                .query_workload()
+                .group_latency_bounds
+                .iter()
+                .map(|bound| bound.query_indices.clone())
+                .collect(),
         },
         report,
     ))

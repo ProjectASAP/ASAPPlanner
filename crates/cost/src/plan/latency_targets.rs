@@ -98,10 +98,9 @@ pub enum LatencyTarget {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExceededLatencyTarget {
+    /// Which target; its name is the caller's (the CLI's `query 3`, a SIL
+    /// intent's `q3` or `GROUP (q1, q2)`).
     pub target: LatencyTarget,
-    /// What the target is called: `query 3`, `group 0 (queries 1, 2)`, or
-    /// for a SIL intent its own ids, `q3` and `GROUP (q1, q2)`.
-    pub name: String,
     /// The target, ms.
     pub max_latency_ms: f64,
     /// What the plan is predicted to take, ms: a query's query execution,
@@ -204,7 +203,6 @@ pub fn exceeded_latency_targets(
         if over(query_ms(query), target) {
             exceeded.push(ExceededLatencyTarget {
                 target: LatencyTarget::Query(query),
-                name: format!("query {query}"),
                 max_latency_ms: target,
                 predicted_latency_ms: query_ms(query),
             });
@@ -290,10 +288,8 @@ pub fn exceeded_latency_targets(
             })
             .fold(0.0, f64::max);
         if over(predicted, bound.max_latency_ms) {
-            let queries: Vec<String> = bound.query_indices.iter().map(usize::to_string).collect();
             exceeded.push(ExceededLatencyTarget {
                 target: LatencyTarget::Group(group),
-                name: format!("group {group} (queries {})", queries.join(", ")),
                 max_latency_ms: bound.max_latency_ms,
                 predicted_latency_ms: predicted,
             });

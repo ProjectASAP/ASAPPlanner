@@ -2033,10 +2033,6 @@ async fn x9_the_same_input_gives_the_same_plan() {
     let bounds = conflict_bounds(Some(chain + 0.5 * (scan - chain)), least_group * 1.01);
     assert!(bounds.cheapest(&all).is_none(), "instance: a conflict");
     let first = plan_conflict(&table, &bounds).await.unwrap();
-    assert_eq!(
-        first.report["allowed_above_least_latency"],
-        json!(asap_cost::ALLOWED_ABOVE_LEAST_LATENCY)
-    );
     for _ in 0..3 {
         let again = plan_conflict(&table, &bounds).await.unwrap();
         assert_eq!(

@@ -394,7 +394,7 @@ async fn exceeded_latency_targets_are_named_by_the_intents_ids() {
             ..Default::default()
         };
         let data = data(300, 1000, 1000.0);
-        let (_, report) = plan_intents(
+        let (plan, report) = plan_intents(
             &intents,
             &catalog(),
             &data,
@@ -403,15 +403,20 @@ async fn exceeded_latency_targets_are_named_by_the_intents_ids() {
         )
         .await
         .unwrap_or_else(|error| panic!("{mode:?}: {error}"));
-        let report = serde_json::to_value(report).unwrap();
-        let marked = &report["exceeded_latency_targets"];
-        assert_eq!(marked[0]["name"], "q1", "{mode:?}: {marked}");
-        assert_eq!(marked[1]["name"], "GROUP (q1, q2)", "{mode:?}: {marked}");
-        assert!(marked[2].is_null(), "{mode:?}: {marked}");
-        for target in [&marked[0], &marked[1]] {
+        let marked = &report.exceeded_latency_targets;
+        let names: Vec<Option<String>> = marked
+            .iter()
+            .map(|exceeded| plan.latency_target_name(exceeded.target))
+            .collect();
+        assert_eq!(
+            names,
+            [Some("q1".to_string()), Some("GROUP (q1, q2)".to_string())],
+            "{mode:?}: {marked:?}"
+        );
+        for target in marked {
             assert!(
-                target["predicted_latency_ms"].as_f64() > target["max_latency_ms"].as_f64(),
-                "{mode:?}: {marked}"
+                target.predicted_latency_ms > target.max_latency_ms,
+                "{mode:?}: {marked:?}"
             );
         }
     }

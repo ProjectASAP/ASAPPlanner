@@ -426,8 +426,6 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
                 &data,
                 &cost_inputs,
             );
-            report.allowed_above_least_latency = (!report.exceeded_latency_targets.is_empty())
-                .then_some(asap_cost::ALLOWED_ABOVE_LEAST_LATENCY);
             report
         });
     let exceeded_latency_targets = selected_plan_report
@@ -548,9 +546,15 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             Err(error) => return Err(error.to_string().into()),
         };
         for exceeded in exceeded_latency_targets {
+            // This tool plans without group latency bounds: every target is a
+            // query's.
+            let name = match exceeded.target {
+                asap_cost::LatencyTarget::Query(query) => format!("query {query}"),
+                asap_cost::LatencyTarget::Group(group) => format!("group {group}"),
+            };
             text.push_str(&format!(
-                "latency target exceeded: {}: target {} ms, predicted {:.6} ms\n",
-                exceeded.name, exceeded.max_latency_ms, exceeded.predicted_latency_ms
+                "latency target exceeded: {name}: target {} ms, predicted {:.6} ms\n",
+                exceeded.max_latency_ms, exceeded.predicted_latency_ms
             ));
         }
         for warning in &warnings {

@@ -203,11 +203,6 @@ pub struct SelectedPlanReport {
     /// planned apart. Omitted when empty: every target is met.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exceeded_latency_targets: Vec<asap_cost::ExceededLatencyTarget>,
-    /// How far above its least latency an exceeded target that no plan meets may
-    /// be, relative ([`asap_cost::ALLOWED_ABOVE_LEAST_LATENCY`]): the plan is the
-    /// cheapest within that. `None` when no target is exceeded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_above_least_latency: Option<f64>,
 }
 
 /// What Stage 3 predicts the selected plan uses, per second of wall time
@@ -491,8 +486,6 @@ pub(crate) fn installable_with_report(
         data,
         cost_inputs,
     );
-    report.allowed_above_least_latency = (!report.exceeded_latency_targets.is_empty())
-        .then_some(asap_cost::ALLOWED_ABOVE_LEAST_LATENCY);
     let installable = installable_plan_of(plan, entries, holes).map_err(PlanError::Installable)?;
     Ok((installable, report))
 }
@@ -947,7 +940,6 @@ pub fn selected_plan_report(
         assumed_data_facts,
         optimality_gap: None,
         exceeded_latency_targets: Vec::new(),
-        allowed_above_least_latency: None,
     }
 }
 
