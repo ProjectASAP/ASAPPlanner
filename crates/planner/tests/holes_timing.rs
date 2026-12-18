@@ -970,7 +970,6 @@ async fn triage_q2_under_require_exact_picks_c1_or_c13_by_cost() {
 /// T111. A binding of more than 10,000 rows plans: `$U` (the users of a
 /// `GROUP BY user` over 20,000 declared users) holds at most 20,000 rows.
 #[tokio::test]
-#[ignore = "Stage 3's optimum and plan_cost disagree on a plan reading a 20,000-row hole (#1620)"]
 async fn a_binding_of_more_than_ten_thousand_rows_plans() {
     use asap_planner::intent::{lower_intents_with_holes, plan_intents, IntentPlanningOptions};
     let data: DataWorkload = serde_json::from_value(serde_json::json!({
@@ -1022,7 +1021,6 @@ async fn a_binding_of_more_than_ten_thousand_rows_plans() {
 /// the plans of the one before it (query at a time, the intent with holes
 /// bound on demand, the intent in full), so its plan never costs more.
 #[tokio::test]
-#[ignore = "Stage 3 rates and shares a query-time scan per context, not per reader (#1623)"]
 async fn an_intent_mode_never_costs_more_than_a_narrower_one() {
     use asap_frontend_sil::parse_intents;
     use asap_planner::intent::{plan_intents, IntentPlanningMode, IntentPlanningOptions};

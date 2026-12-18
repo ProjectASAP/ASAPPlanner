@@ -3,27 +3,7 @@
     "cost_per_second": "3.35170158983e2",
     "nodes": [
       [
-        "Scan",
-        "QueryTime"
-      ],
-      [
-        "TimeRange",
-        "QueryTime"
-      ],
-      [
-        "Aggregate",
-        "QueryTime"
-      ],
-      [
         "HoleRelation",
-        "QueryTime"
-      ],
-      [
-        "Join",
-        "QueryTime"
-      ],
-      [
-        "Project",
         "QueryTime"
       ],
       [
@@ -88,6 +68,26 @@
       ],
       [
         "Project",
+        "QueryTime"
+      ],
+      [
+        "Project",
+        "QueryTime"
+      ],
+      [
+        "Scan",
+        "QueryTime"
+      ],
+      [
+        "TimeRange",
+        "QueryTime"
+      ],
+      [
+        "Aggregate",
+        "QueryTime"
+      ],
+      [
+        "Join",
         "QueryTime"
       ],
       [
