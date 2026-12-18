@@ -307,7 +307,14 @@ impl Memo {
                     | NonASAPOp::Project { child, .. }
                     | NonASAPOp::Sort { child, .. }
                     | NonASAPOp::Limit { child, .. }
-                    | NonASAPOp::Dedup { child, .. },
+                    | NonASAPOp::Dedup { child, .. }
+                    // Any other semi- or anti-join (`x IN (SELECT …)`)
+                    // keeps some of its left input's rows too.
+                    | NonASAPOp::Join {
+                        kind: JoinKind::Semi | JoinKind::Anti,
+                        left: child,
+                        ..
+                    },
                 ) => *child,
                 _ => return restricted,
             };
