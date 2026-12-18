@@ -12,9 +12,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::ir::{HoleId, OperatorNode, QueryRoot, ScalarExpr};
-use crate::workload::{
-    DataWorkload, HoleSource, PlanningWorkload, QueryDependency, QueryWorkload, WorkloadError,
-};
+use crate::workload::{DataWorkload, HoleSource, PlanningWorkload, QueryWorkload, WorkloadError};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParsedWorkloadError {
@@ -115,33 +113,6 @@ impl ParsedWorkload {
         );
         roots.sort_by_key(|(index, _)| *index);
         Ok(roots.into_iter().map(|(_, root)| root).collect())
-    }
-
-    /// Which queries start after which: a query reading a hole that an
-    /// upstream query binds (`HoleSource::Upstream`) starts after that
-    /// query returns. Example: q1 binding `$Y` and q2 reading `host IN $Y`
-    /// give `{upstream: 0, dependent: 1}`. One entry per pair, by dependent
-    /// then upstream.
-    pub fn query_dependencies(&self) -> Vec<QueryDependency> {
-        let holes = &self.workload.query_workload.holes;
-        let mut dependencies: Vec<QueryDependency> = self
-            .holes_read()
-            .flat_map(|(dependent, read)| {
-                holes
-                    .iter()
-                    .filter(move |hole| read.contains(&hole.id))
-                    .filter_map(move |hole| match hole.bound_by {
-                        HoleSource::Upstream { query_index, .. } => Some(QueryDependency {
-                            upstream: query_index,
-                            dependent,
-                        }),
-                        HoleSource::Asker => None,
-                    })
-            })
-            .collect();
-        dependencies.sort_by_key(|dependency| (dependency.dependent, dependency.upstream));
-        dependencies.dedup();
-        dependencies
     }
 
     /// Each query's entry index and the holes its root reads, operator

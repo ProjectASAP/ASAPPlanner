@@ -77,7 +77,9 @@ pub fn hole_key_columns<C>(pred: &ScalarExpr<C>, left_width: usize) -> Vec<(Colu
                 right,
                 ..
             } => match (left.as_ref(), right.as_ref()) {
-                (ScalarExpr::Column(x), ScalarExpr::Column(y)) if (*x < left_width) != (*y < left_width) => {
+                (ScalarExpr::Column(x), ScalarExpr::Column(y))
+                    if (*x < left_width) != (*y < left_width) =>
+                {
                     Some(((*x).min(*y), (*x).max(*y) - left_width))
                 }
                 _ => None,
@@ -91,8 +93,8 @@ pub fn hole_key_columns<C>(pred: &ScalarExpr<C>, left_width: usize) -> Vec<(Colu
 mod tests {
     use super::*;
     use crate::ir::scalar::ExprSemantics;
-    use crate::ir::schema::{DataType, Field, Schema};
     use crate::ir::scalar::ScalarValue;
+    use crate::ir::schema::{DataType, Field, Schema};
 
     fn compare(op: CompareOpKind, left: ScalarExpr, right: ScalarExpr) -> ScalarExpr {
         ScalarExpr::Compare {
