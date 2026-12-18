@@ -22,7 +22,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asap_cost::{group_latencies, group_latency_ms, plan_cost, LatencyLimit, PlanCost};
-use std::rc::Rc;
 
 use asap_frontend_sil::parse_intents;
 use asap_planner::intent::{
@@ -30,14 +29,12 @@ use asap_planner::intent::{
     IntentsWithHoles,
 };
 use asap_planner::{
-    run_planning, run_planning_until, CostInputs, DeploymentCapabilities, PlanSearchSettings,
-    PlanningModels, RunUntil, SqlCatalog,
+    run_planning, run_planning_over, run_planning_until, CostInputs, DeploymentCapabilities,
+    PlanSearchSettings, PlanningModels, PlanningRun, RunUntil, SqlCatalog,
 };
 use asap_planner_cli::planning_stages::{lower_promql_roots, run_planning_stages_over};
 use asap_stage3_plan_selection::test_support::every_plan;
 use asap_types::ir::properties::ExecutionTiming;
-use asap_types::ir::schema::series_identity::{with_promql_series_identity, SeriesIdentityError};
-use asap_types::ir::QueryRoot;
 use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_types::stages::{
     HoleServing, MemoGroupId, PhysicalASAPMemoCandidates, PhysicalCandidateId,
@@ -677,27 +674,28 @@ pub(crate) fn every_costed_plan_of(
         excluded_candidates: serde_json::from_value(Value::Array(excluded)).unwrap(),
         ..Default::default()
     };
-    let models = PlanningModels::builtin().with_deployment_capabilities(&capabilities);
-    every_costed_plan_over(&roots, &entries, &[], data, models, cost_inputs)
+    let cost_inputs: CostInputs = serde_json::from_value(cost_inputs.clone()).unwrap();
+    let models = PlanningModels::builtin()
+        .with_cost_inputs(&cost_inputs)
+        .with_deployment_capabilities(&capabilities);
+    let search = PlanSearchSettings::default();
+    let until = RunUntil::Stage2;
+    let run = run_planning_until(&roots, &entries, data, models, search, until).unwrap();
+    every_costed_plan_in(run, &entries, &[], data, &cost_inputs)
 }
 
-/// [`every_costed_plan_of`] of `roots`, which read the holes `holes` declares,
-/// planned with `models` under `cost_inputs`.
-fn every_costed_plan_over(
-    roots: &[QueryRoot],
+/// Every plan of the Stage 2 output of `run` over queries `entries`, which read
+/// the holes `holes` declares, each with what `plan_cost` says of it under
+/// `cost_inputs`.
+fn every_costed_plan_in(
+    run: PlanningRun,
     entries: &[QueryWorkloadEntry],
     holes: &[Hole],
     data: &DataWorkload,
-    models: PlanningModels<'_>,
-    cost_inputs: &Value,
+    cost_inputs: &CostInputs,
 ) -> Vec<(PhysicalASAPDAG, PlanCost)> {
-    let cost_inputs: CostInputs = serde_json::from_value(cost_inputs.clone()).unwrap();
-    let models = models.with_cost_inputs(&cost_inputs);
-    let search = PlanSearchSettings::default();
-    let until = RunUntil::Stage2;
-    let run = run_planning_until(roots, entries, holes, data, models, search, until).unwrap();
     let physical = run.physical_asap_candidates.unwrap();
-    let plans = every_plan(&physical, entries, data, &cost_inputs);
+    let plans = every_plan(&physical, entries, data, cost_inputs);
     // An alternative of an exclusive choice may also read copies of its own,
     // which selection adds to Stage 2's edges.
     let alternatives = entries.iter().any(|entry| {
@@ -720,7 +718,7 @@ fn every_costed_plan_over(
     plans
         .into_iter()
         .map(|dag| {
-            let (cost, _) = plan_cost(&dag, entries, data, &cost_inputs, holes).unwrap();
+            let (cost, _) = plan_cost(&dag, entries, data, cost_inputs, holes).unwrap();
             (dag, cost)
         })
         .collect()
@@ -1236,24 +1234,19 @@ async fn binder_and_dependent_combinations(
 ) -> (Vec<Combination>, Vec<(usize, usize)>) {
     let lowered = binder_and_dependent_lowered(rate, 1.0).await;
     let parsed = &lowered.parsed;
-    // As `Stage1ToStage3Pass` plans the roots: each series' identity as a column.
-    let roots = parsed
-        .map_roots(|node| {
-            Ok::<_, SeriesIdentityError>(match with_promql_series_identity(node) {
-                Ok(realized) => realized,
-                Err(SeriesIdentityError::NotApplicable(_)) => Rc::clone(node),
-                Err(error) => return Err(error),
-            })
-        })
-        .unwrap();
     let entries: Vec<_> = parsed.query_workload().entries().collect();
     let data = parsed.data_workload().unwrap();
+    let holes = &parsed.query_workload().holes;
     let capabilities = intent_capabilities();
+    let settings: CostInputs =
+        serde_json::from_value(cost_model_1(table.to_vec(), json!({}))).unwrap();
+    // As an intent is planned (intent full): `optimize` over the lowered workload.
     let models = PlanningModels::builtin()
+        .with_cost_inputs(&settings)
         .with_deployment_capabilities(&capabilities)
         .with_hole_serving(HoleServing::StaticStates);
-    let holes = &parsed.query_workload().holes;
-    let settings = cost_model_1(table.to_vec(), json!({}));
+    let search = PlanSearchSettings::default();
+    let run = run_planning_over(parsed, models, search, RunUntil::Stage2).unwrap();
     let dependencies: Vec<(usize, usize)> = parsed
         .query_dependencies()
         .iter()
@@ -1266,7 +1259,7 @@ async fn binder_and_dependent_combinations(
         query_indices: vec![0, 1],
         max_latency_ms: f64::MAX,
     }];
-    let costed = every_costed_plan_over(&roots, &entries, holes, data, models, &settings);
+    let costed = every_costed_plan_in(run, &entries, holes, data, &settings);
     let mut plans: Vec<Combination> = costed
         .iter()
         .map(|(dag, cost)| {

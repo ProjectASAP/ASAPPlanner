@@ -45,8 +45,8 @@ pub use pass::{
     PlanOutput,
 };
 pub use run::{
-    run_planning, run_planning_until, PlanSearchSettings, PlanningReport, PlanningRun, RunUntil,
-    SelectionError, Stage1ToStage3Pass,
+    run_planning, run_planning_over, run_planning_until, PlanSearchSettings, PlanningReport,
+    PlanningRun, RunUntil, SelectionError, Stage1ToStage3Pass,
 };
 
 pub mod intent;

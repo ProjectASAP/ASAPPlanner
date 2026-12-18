@@ -65,6 +65,15 @@ pub use milp::model::{
     last_selection_milp_blocks_over_one_column, with_selection_milp_solved_whole,
 };
 
+/// The latency targets beyond each query's own `max_latency_ms`: the
+/// workload's group latency bounds (`QueryWorkload::group_latency_bounds`) and
+/// which queries start after which (`ParsedWorkload::query_dependencies`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LatencyTargets<'a> {
+    pub group_latency_bounds: &'a [GroupLatencyBound],
+    pub query_dependencies: &'a [QueryDependency],
+}
+
 pub use report::{
     large_peak_memory_warning, AcceptedAccuracy, ErrorSelectingPlan, OptimalityGap, RejectionCause,
     Selection,
@@ -76,9 +85,9 @@ pub use report::{
 /// selected edges, each node's `selected_physical_candidate` set and each
 /// materialized view node's `view_coverage` from its memo group
 /// (`asap_types::plan::view_coverage`).
-/// `entries[q]` is query `q`'s workload entry; `group_latency_bounds` the
-/// workload's group latency bounds and `query_dependencies` which queries
-/// start after which (`ParsedWorkload::query_dependencies`). Cost model 1
+/// `entries[q]` is query `q`'s workload entry; `latency_targets` the
+/// workload's group latency bounds and which queries start after which
+/// ([`LatencyTargets`]). Cost model 1
 /// keeps each query's query-time latency within its `max_latency_ms`, each
 /// group within Graham's bound of its schedule and each round within its
 /// interval; a query's or group's bound that cannot be met is best effort
@@ -94,16 +103,18 @@ pub use report::{
 /// Err: invalid or unsupported cost inputs, an infeasible catalog (reported
 /// as excluded by the deployment when Stage 2 pruned some candidate as
 /// such), or a solver failure.
-#[allow(clippy::too_many_arguments)]
 pub fn select_plan(
     physical: &PhysicalASAPMemoCandidates,
     entries: &[QueryWorkloadEntry],
-    group_latency_bounds: &[GroupLatencyBound],
-    query_dependencies: &[QueryDependency],
+    latency_targets: LatencyTargets<'_>,
     data: &DataWorkload,
     cost_inputs: &CostInputs,
     final_results_cache: FinalResultsCache,
 ) -> Result<(PhysicalASAPDAG, Selection), ErrorSelectingPlan> {
+    let LatencyTargets {
+        group_latency_bounds,
+        query_dependencies,
+    } = latency_targets;
     cost_inputs
         .validate()
         .map_err(ErrorSelectingPlan::InvalidSettings)?;
