@@ -1498,7 +1498,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 let hole = holes.iter().find(|hole| &hole.id == selection.hole)?;
                 Some((selection, hole, hole_relation_rows(hole)?))
             });
-            if let Some((selection, hole, bound_rows)) = selection.clone() {
+            if let Some((selection, hole, bound_rows)) = selection {
                 let before = kept_by_predicate
                     .as_ref()
                     .map(|kept| kept.kept_values_per_column.clone())
