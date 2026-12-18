@@ -51,6 +51,19 @@
 //!   rounds and `metrics[1m]` in every round of one 10 s grid: each streams
 //!   its own scan at its own rate, as each would planned alone, instead of
 //!   one scan of the hour held for both every round.
+//! - **How far back an output goes (read length).** What a query-time node
+//!   reading raw rows costs depends on how far back its selected readers
+//!   read. Two mechanisms make that exact, each for its own case:
+//!   - a `Scan` with $\ell$ = None is read by one reader per context, so its
+//!     read is on that reader's edge; per-reader streamed copies (above)
+//!     give each reader its own;
+//!   - a held `Scan` ($\ell$ = `OneEvaluation`) and a `TimeShift` or chain
+//!     that forwards raw rows (`TimeIndexedPlan::forwards_what_it_reads`)
+//!     have one execution per length their readers may need
+//!     ([`Execution::read_back`], [`SelectableExecutions::variants_by_read_back`]);
+//!     the selection picks at most one, and (L) ties it to a reader that
+//!     needs exactly that length. `asap_cost`'s `raw_read_ms` charges a plan
+//!     the same lengths.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -155,8 +168,9 @@ pub(crate) struct Execution {
     /// what its readers read ([`outputs_what_its_readers_read`]): one
     /// execution per length that may be
     /// ([`SelectableExecutions::variants_by_read_back`]). `None` for any
-    /// other execution, and for a `Scan` that is not materialized: its one
-    /// reader's edge says how far it reads.
+    /// other execution, and for a `Scan` with $\ell$ = None: its one
+    /// reader's edge says how far it reads (see the module doc, "How far
+    /// back an output goes").
     pub(crate) read_back: Option<ReadBack>,
 }
 
@@ -350,7 +364,7 @@ impl SplitByReadBack {
     /// on the selection; per length they do not.
     ///
     /// - A `Scan` goes as far back as the longest any selected reader needs.
-    ///   One that is not materialized has one reader and is not split: the
+    ///   One with $\ell$ = None has one reader and is not split: the
     ///   reader's edge carries its read.
     /// - A `TimeShift` or chain forwards what it gets: it reads a producer of
     ///   exactly its own length, shifted. It may go further back than its
@@ -381,6 +395,7 @@ impl SplitByReadBack {
             let properties = physical.physical_candidates[v.0].physical_properties;
             matches!(properties.lifetime(), Lifetime::OneEvaluation(_))
         };
+        // Split by length: see the module doc, "How far back an output goes".
         let is_split = |v: PhysicalCandidateId| {
             as_read.contains(&v) && (shared(v) || !physical.is_query_time_scan(v))
         };

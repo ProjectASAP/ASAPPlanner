@@ -673,17 +673,6 @@ pub struct GroupLatencyBound {
     pub max_latency_ms: f64,
 }
 
-/// Query `dependent` starts only after query `upstream` returns, both as
-/// positions in [`QueryWorkload::entries`]. Example: a SIL query reading
-/// `$Y` after the query that binds `$Y`. JSON:
-/// `{"upstream": 0, "dependent": 1}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QueryDependency {
-    pub upstream: usize,
-    pub dependent: usize,
-}
-
 impl QueryWorkload {
     /// One normalized entry stream, independent of the source's legacy
     /// batch/repeating containers. Mixed workloads preserve both kinds.

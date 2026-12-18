@@ -998,10 +998,13 @@ pub fn raw_data_cost_per_second(bytes: f64, settings: &CostInputs) -> Option<f64
 ///   shared one from the evaluation time back to the furthest any reads
 ///   ([`read_back_ms`], no range-evaluation span). Example: `m[5m] offset 1h`
 ///   reads 5 minutes alone, and 65 from a scan that `m[5m]` reads too;
-/// - a node that reads what its readers read (a `TimeShift` or chain) what they
-///   read, or all that a shared `Scan` below it has for it.
+/// - a node that forwards what it reads (a `TimeShift` or chain,
+///   `TimeIndexedPlan::forwards_what_it_reads`) what its readers read, or all
+///   that a shared `Scan` below it has for it.
 ///
-/// `None` for any other node, or when a consumer reads it whole.
+/// Stage 3 charges the same lengths (`asap-stage3-plan-selection`'s
+/// `selectable` module doc, "How far back an output goes"). `None` for any
+/// other node, or when a consumer reads it whole.
 fn raw_read_ms(dag: &PhysicalASAPDAG, node: &PhysicalASAPDAGNode) -> Option<u64> {
     let of_id = |id: PhysicalASAPNodeId| dag.nodes.iter().find(|node| node.id == id);
     if matches!(node.payload, Payload::NonASAP(NonASAPOp::Scan { .. })) {
