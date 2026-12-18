@@ -23,7 +23,7 @@
 //! store, and the `TimeRange`s above the chain select the windows a query
 //! merges.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use asap_cost::{NodeCostSource, OperatorKind, PlanCost, RecommendedThreads};
 use asap_executor::physical_planner::CompiledPhysicalDAG;
@@ -40,7 +40,10 @@ use asap_types::plan::physical_asap_dag::{
 
 use asap_types::ir::HoleId;
 use asap_types::workload::parsed_workload::ParsedWorkload;
-use asap_types::workload::{AssumedDataFact, DataWorkload, Hole, HoleSource, QueryWorkloadEntry};
+use asap_types::stages::Lifetime;
+use asap_types::workload::{
+    AssumedDataFact, DataWorkload, Hole, HoleDomain, HoleSource, QueryWorkloadEntry,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -72,13 +75,18 @@ pub struct InstallablePlan {
     pub holes: Vec<InstalledHole>,
 }
 
-/// A hole of the installed plan: who binds it, and the query-time nodes
-/// that read it. A runtime binds the hole's rows before each run of a
-/// query reading it, as the input of these nodes.
+/// A hole of the installed plan: the values it may hold, who binds it, and
+/// the query-time nodes that read it. A runtime binds the hole's rows
+/// before each run of a query reading it, as the input of these nodes, and
+/// refuses a binding outside the domain: more rows than a relation's
+/// `max_rows` would break the plan's accuracy split (a query's failure
+/// probability is shared among at most `max_rows` selected keys).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstalledHole {
     pub id: HoleId,
+    /// The hole table's domain of the hole, as planned.
+    pub domain: HoleDomain,
     pub bound_by: HoleSource,
     /// The nodes whose own expression reads the hole (its `HoleRelation`
     /// leaves); each runs at query time and is not kept across
@@ -89,19 +97,66 @@ pub struct InstalledHole {
 /// The installed holes of `dag` for hole table `holes`: each hole with the
 /// nodes whose own expression reads it, in table order.
 fn installed_holes(dag: &PhysicalASAPDAG, holes: &[Hole]) -> Vec<InstalledHole> {
+    let mut readers: BTreeMap<HoleId, Vec<PhysicalASAPNodeId>> = BTreeMap::new();
+    for node in &dag.nodes {
+        for hole in node.payload.own_holes() {
+            readers.entry(hole).or_default().push(node.id);
+        }
+    }
     holes
         .iter()
         .map(|hole| InstalledHole {
             id: hole.id.clone(),
+            domain: hole.domain.clone(),
             bound_by: hole.bound_by.clone(),
-            reader_node_ids: dag
-                .nodes
-                .iter()
-                .filter(|node| node.payload.own_holes().contains(&hole.id))
-                .map(|node| node.id)
-                .collect(),
+            reader_node_ids: readers.remove(&hole.id).unwrap_or_default(),
         })
         .collect()
+}
+
+/// Checks the installed holes `holes` of `dag`: each is read by a node,
+/// and every node reading a hole, itself or through an input, runs at
+/// query time and is not kept across evaluations (a kept or ingestion-time
+/// state would hold one binding's rows for another's).
+fn check_hole_readers(
+    dag: &PhysicalASAPDAG,
+    holes: &[InstalledHole],
+) -> Result<(), InstallablePlanError> {
+    let mut consumers: BTreeMap<PhysicalASAPNodeId, Vec<PhysicalASAPNodeId>> = BTreeMap::new();
+    for edge in &dag.edges {
+        consumers.entry(edge.producer).or_default().push(edge.consumer);
+    }
+    // Each node reading a hole, itself or through an input, with one hole
+    // it reads.
+    let mut hole_read_by: BTreeMap<PhysicalASAPNodeId, &HoleId> = BTreeMap::new();
+    let mut pending: Vec<(PhysicalASAPNodeId, &HoleId)> = Vec::new();
+    for installed in holes {
+        if installed.reader_node_ids.is_empty() {
+            return Err(InstallablePlanError::HoleNotInPlan {
+                hole: installed.id.clone(),
+            });
+        }
+        pending.extend(installed.reader_node_ids.iter().map(|&node| (node, &installed.id)));
+    }
+    while let Some((node, hole)) = pending.pop() {
+        if hole_read_by.insert(node, hole).is_none() {
+            pending.extend(consumers.get(&node).into_iter().flatten().map(|&c| (c, hole)));
+        }
+    }
+    for node in &dag.nodes {
+        let Some(hole) = hole_read_by.get(&node.id) else {
+            continue;
+        };
+        if node.output_state.timing != ExecutionTiming::QueryTime
+            || matches!(node.lifetime, Lifetime::AcrossEvaluations(_))
+        {
+            return Err(InstallablePlanError::HoleReadBeforeQueryTime {
+                node: node.id,
+                hole: (*hole).clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The selected plan's cost (`asap_cost::plan_cost` of the plan), for
@@ -310,6 +365,18 @@ pub enum InstallablePlanError {
         node_id: PhysicalASAPNodeId,
         reason: String,
     },
+    /// Internal bug, or bad input (a plan file): no plan node reads a hole
+    /// of the workload.
+    #[error("no plan node reads hole {}", hole.0)]
+    HoleNotInPlan { hole: HoleId },
+    /// Internal bug, or bad input (a plan file): plan node `node` reads
+    /// hole `hole` (itself or through an input) and runs before query time
+    /// or is kept across evaluations.
+    #[error("plan node {node} reads hole {} before query time or across evaluations", hole.0)]
+    HoleReadBeforeQueryTime {
+        node: PhysicalASAPNodeId,
+        hole: HoleId,
+    },
 }
 
 impl From<InstallableDagError> for InstallablePlanError {
@@ -386,13 +453,13 @@ pub(crate) fn installable_with_report(
         },
     )?;
     let assumed_data_facts = assumed_data_facts(&plan, &cost, data);
-    let mut installable = installable_plan_of(plan, entries).map_err(PlanError::Installable)?;
-    installable.holes = installed_holes(&installable.dag, holes);
+    let installable = installable_plan_of(plan, entries, holes).map_err(PlanError::Installable)?;
     Ok((installable, selected_plan_report(&cost, assumed_data_facts)))
 }
 
 /// The installable plan of `plan`, the plan Stage 3 built for a workload
-/// whose entries are `entries` (in `QueryWorkload::entries()` order): what
+/// whose entries are `entries` (in `QueryWorkload::entries()` order) and
+/// whose hole table is `holes`: what
 /// [`plan_installable`] returns after planning, without its cost report.
 /// [`InstallablePlan::of_dag`], with each view's refresh and the query run
 /// compiled ([`executor_compiles`]): a plan the Planner's executor cannot
@@ -400,9 +467,10 @@ pub(crate) fn installable_with_report(
 pub fn installable_plan_of(
     plan: PhysicalASAPDAG,
     entries: &[QueryWorkloadEntry],
+    holes: &[Hole],
 ) -> Result<InstallablePlan, InstallablePlanError> {
     let query_texts: Vec<String> = entries.iter().map(|entry| entry.query.0.clone()).collect();
-    let plan = InstallablePlan::of_dag(plan, query_texts)?;
+    let plan = InstallablePlan::of_dag(plan, query_texts, holes)?;
     executor_compiles(&plan.dag, &plan.materialized_views()?)?;
     Ok(plan)
 }
@@ -502,7 +570,9 @@ impl InstallablePlan {
     }
 
     /// The plan of `dag` answering `query_texts` (one per root, in workload
-    /// order), checked as [`Self::validate`] checks a plan file: the DAG's
+    /// order), the holes of hole table `holes` installed (each with the
+    /// nodes reading it), checked as [`Self::validate`] checks a plan file:
+    /// the DAG's
     /// validity, one text per root, no standalone scalar query, and each
     /// view's and query-time scan's retention, which Stage 3 set. Not
     /// compiled by the Planner's executor ([`Self::check_compiles`] does
@@ -512,12 +582,14 @@ impl InstallablePlan {
     pub fn of_dag(
         dag: PhysicalASAPDAG,
         query_texts: Vec<String>,
+        holes: &[Hole],
     ) -> Result<Self, InstallablePlanError> {
+        let holes = installed_holes(&dag, holes);
         let plan = InstallablePlan {
             wire_version: INSTALLABLE_PLAN_WIRE_VERSION,
             dag,
             query_texts,
-            holes: Vec::new(),
+            holes,
         };
         plan.validate()?;
         Ok(plan)
@@ -525,9 +597,11 @@ impl InstallablePlan {
 
     /// Checks a plan, e.g. one read from a plan file, for what is not
     /// derived from its DAG: its wire version, the DAG's validity, one query
-    /// text per root and no standalone scalar query, and each view's and
-    /// query-time scan's retention covering how far back it is read (which
-    /// derives the views, [`Self::materialized_views`], validating the DAG).
+    /// text per root and no standalone scalar query, each hole read by a
+    /// node and every node reading it at query time and not kept across
+    /// evaluations, and each view's and query-time scan's retention
+    /// covering how far back it is read (which derives the views,
+    /// [`Self::materialized_views`], validating the DAG).
     pub fn validate(&self) -> Result<(), InstallablePlanError> {
         if self.wire_version != INSTALLABLE_PLAN_WIRE_VERSION {
             return Err(InstallablePlanError::UnsupportedWireVersion(Some(
@@ -535,6 +609,7 @@ impl InstallablePlan {
             )));
         }
         check_queries(&self.dag, &self.query_texts)?;
+        check_hole_readers(&self.dag, &self.holes)?;
         self.materialized_views()?;
         self.raw_data_retention()?;
         Ok(())

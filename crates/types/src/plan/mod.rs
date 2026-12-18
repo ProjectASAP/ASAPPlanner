@@ -15,6 +15,9 @@ pub use view_coverage::view_coverage;
 /// query texts and the installed holes. Bumped to 16 when a sketch family
 /// started being written by `asap_sketchlib`'s full `SketchAlgorithm` names
 /// (`{"Sketch": "KLL"}`, `"CountMinSketch"`, ...); to 17 when a plan started
-/// carrying the holes its queries read (`holes`). A plan file's `wire_version` must equal it. Lives
-/// here so a runtime that depends only on the types crate can check it.
+/// carrying the holes its queries read (`holes`: each hole's id, domain,
+/// binder and reader nodes; a runtime refuses a binding outside the
+/// domain, e.g. more rows than `max_rows`). A plan file's `wire_version`
+/// must equal it. Lives here so a runtime that depends only on the types
+/// crate can check it.
 pub const INSTALLABLE_PLAN_WIRE_VERSION: u32 = 17;

@@ -13,10 +13,9 @@ use asap_frontend_sil::{ExclusiveChoice, Intent, IntentGroupLatencyBound, Intent
 use asap_frontend_sql::lower_sql;
 use asap_types::accuracy::AccuracyTarget;
 use asap_types::ir::operator::AggIntent;
-use asap_types::ir::properties::ExecutionTiming;
 use asap_types::ir::{HoleId, NonASAPOp, Operator, OperatorNode, QueryRoot, ScalarExpr, Slot};
-use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
-use asap_types::stages::{HoleServing, Lifetime};
+use asap_types::plan::physical_asap_dag::PhysicalASAPDAG;
+use asap_types::stages::HoleServing;
 use asap_types::workload::parsed_workload::ParsedWorkload;
 use asap_types::workload::{bounds::source_name, AssumedDataFact, DataFactAssumption};
 use asap_types::workload::{
@@ -177,9 +176,6 @@ pub enum IntentError {
     /// by select position.
     #[error("query {query_id}: no result column binds ${variable}; name it with AS")]
     BindingColumnNotFound { query_id: String, variable: String },
-    /// Internal bug: no plan node reads a hole of the workload.
-    #[error("internal: no plan node reads hole {}", hole.0)]
-    HoleNotInPlan { hole: HoleId },
     /// Bad input: the round interval does not fit the workload's interval
     /// type (ms in a `u32`).
     #[error("query {query_id}: an interval of {round_interval_ms} ms is too long")]
@@ -197,13 +193,6 @@ pub enum IntentError {
     /// first query of a language other than the first query's.
     #[error("query {query_id} is not in the language of the program's first query; a program plans one language")]
     MixedQueryLanguages { query_id: String },
-    /// Internal bug: a plan node reading a hole runs before query time or
-    /// is kept across evaluations.
-    #[error("internal: plan node {node} reads hole {} before query time or across evaluations", hole.0)]
-    HoleReadBeforeQueryTime {
-        node: PhysicalASAPNodeId,
-        hole: HoleId,
-    },
 }
 
 /// The alternative of a named choice `query` takes (`$W`'s index), `None`
@@ -509,7 +498,6 @@ pub async fn plan_intents(
             report.assumed_data_facts.push(fact);
         }
     }
-    check_hole_readers(&plan)?;
     Ok((
         IntentPlan {
             planning_mode: options.mode,
@@ -577,43 +565,6 @@ fn heaviest_values_of_another_source(lowered: &IntentsWithHoles) -> Vec<AssumedD
         }
     }
     facts
-}
-
-/// Checks the installed holes of `plan` (an internal bug otherwise): each
-/// is read by a node, and every node reading a hole, itself or through an
-/// input, runs at query time and is not kept across evaluations.
-fn check_hole_readers(plan: &InstallablePlan) -> Result<(), IntentError> {
-    let dag = &plan.dag;
-    for installed in &plan.holes {
-        if installed.reader_node_ids.is_empty() {
-            return Err(IntentError::HoleNotInPlan {
-                hole: installed.id.clone(),
-            });
-        }
-        // The readers and every node above them.
-        let mut reading: BTreeSet<PhysicalASAPNodeId> =
-            installed.reader_node_ids.iter().copied().collect();
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for edge in &dag.edges {
-                if reading.contains(&edge.producer) && reading.insert(edge.consumer) {
-                    grew = true;
-                }
-            }
-        }
-        for node in dag.nodes.iter().filter(|node| reading.contains(&node.id)) {
-            if node.output_state.timing != ExecutionTiming::QueryTime
-                || matches!(node.lifetime, Lifetime::AcrossEvaluations(_))
-            {
-                return Err(IntentError::HoleReadBeforeQueryTime {
-                    node: node.id,
-                    hole: installed.id.clone(),
-                });
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Each query of `lowered` planned alone (no state shared across queries),
