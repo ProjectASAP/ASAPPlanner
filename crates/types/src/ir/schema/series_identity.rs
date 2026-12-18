@@ -110,6 +110,14 @@ pub fn with_promql_series_identity(
                     schema.add_unique_key(vec![schema.fields.len() - 1, time]);
                 }
             }
+            // A semi- or anti-join with a hole relation keeps some of its
+            // left input's rows (series) as they are, identity included;
+            // the hole relation's rows carry no series.
+            Operator::NonASAP(NonASAPOp::HoleRelation { .. }) => {
+                cache.insert(Rc::as_ptr(node), Rc::clone(node));
+                return Ok(Rc::clone(node));
+            }
+            Operator::NonASAP(join @ NonASAPOp::Join { .. }) if join.hole_join().is_some() => {}
             Operator::NonASAP(NonASAPOp::Sort { partition_by, .. })
                 if partition_by.is_without() =>
             {
