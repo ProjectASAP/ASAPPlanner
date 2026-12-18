@@ -327,7 +327,7 @@ pub enum StateFamily<'a> {
 }
 
 /// A node's unit price, from its entry or interpolated between two.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UnitPrice {
     pub ns_per_unit: f64,
     /// CPU ns per series a scan visits (`OperatorCost::ns_per_series`).
@@ -493,7 +493,7 @@ pub fn lookup_at_scale(
 /// series (`None` when unknown), by the entries with
 /// [`OperatorCost::repeated_read`], interpolated as [`lookup_at_scale`]; `None`
 /// without one.
-pub fn repeated_read_at_scale(
+pub(crate) fn repeated_read_at_scale(
     table: &MeasuredOperationCosts,
     series: Option<u64>,
 ) -> Option<UnitPrice> {
@@ -510,7 +510,7 @@ pub fn repeated_read_at_scale(
 
 /// The cost of a scan of raw rows with predicates; `None` without an entry
 /// with [`OperatorCost::filtered_read`].
-pub fn filtered_read(table: &MeasuredOperationCosts) -> Option<FilteredRead> {
+pub(crate) fn filtered_read(table: &MeasuredOperationCosts) -> Option<FilteredRead> {
     table.operators.iter().find_map(|entry| entry.filtered_read)
 }
 
@@ -871,11 +871,11 @@ fn check_raw_read(
         || entry.exact.is_some()
         || entry.measure.is_some()
         || !entry.measures.is_empty();
-    let has_unread_cost_term = entry.ns_per_series != 0.0
-        || entry.ns_per_state_emitted != 0.0
+    let has_unread_cost_term = !is_zero(&entry.ns_per_series)
+        || !is_zero(&entry.ns_per_state_emitted)
         || entry.memory_bytes_per_state.is_some()
         || entry.stored_bytes_per_state.is_some()
-        || (filtered && (entry.ns_per_unit != 0.0 || entry.ns_per_invocation != 0.0));
+        || (filtered && !(is_zero(&entry.ns_per_unit) && is_zero(&entry.ns_per_invocation)));
     let wrong = if filtered && entry.repeated_read.is_some() {
         "an entry has both repeated_read and filtered_read"
     } else if entry.operator != OperatorKind::Scan

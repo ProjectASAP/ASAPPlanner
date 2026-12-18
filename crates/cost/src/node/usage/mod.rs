@@ -20,7 +20,7 @@
 use asap_types::ir::{HoleId, Slot};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::measured::{filtered_read, repeated_read_at_scale, UnitPrice};
+use crate::measured::{filtered_read, repeated_read_at_scale};
 use crate::node::analytical::{
     estimate_operator_with_terms, AnalyticalCostError, PhysicalOperator, ResourceEstimate,
 };
@@ -3341,7 +3341,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     series,
                     series_kept: series.map(|series| series * share_of_series_selected()),
                 };
-                (UnitPrice::default(), scan.work(&price))
+                raw_read::ScanReadCost::Filtered {
+                    work: scan.work(&price),
+                }
             })
         }
         Payload::NonASAP(_) | Payload::ASAP(_) => None,
@@ -3357,7 +3359,8 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             series: sources.first().and_then(|source| series_used(source)),
             label_columns: raw_read::label_columns(schema),
         };
-        read.work(&price).map(|work| (price, work))
+        read.work(&price)
+            .map(|work| raw_read::ScanReadCost::Repeated { cost: price, work })
     });
     let raw_read = raw_read.or(filtered_scan);
     // A scan is the read. Any other node reads kept rows and does its own work.
@@ -3366,8 +3369,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         true => (raw_read, None),
         false => (None, raw_read),
     };
+    // A scan's entry is its read's; it costs nothing else.
     let measured_unit_cost = match scan_read {
-        Some((price, _)) => Some(price),
+        Some(read) => read.unit_cost(),
         None => measured_unit_cost,
     };
     let mut detail = detail;
@@ -3375,30 +3379,33 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // any other node its formulas' CPU operations times the calibration
     // factor, its scanned bytes unscaled (scaling only the CPU keeps it
     // non-negative whatever the factor).
-    let estimate = match measured_unit_cost {
-        Some(unit) => {
+    let estimate = match (scan_read, measured_unit_cost) {
+        (Some(read), _) => {
+            cost_source = NodeCostSource::Measured;
+            let measured_ms = read.work().cpu_ms;
+            fit.record(measured_ms * per_second, formula_ms * per_second);
+            detail += &format!("; measured read of raw rows, {measured_ms:.3} ms");
+            ResourceEstimate::new(
+                measured_ms / speed.ms_per_cpu_op,
+                estimate.peak_memory_bytes(),
+                0,
+            )
+        }
+        (None, Some(unit)) => {
             cost_source = NodeCostSource::Measured;
             // At ingestion time, the states emitted at window closes too:
             // the formula's emit term, plus the measured cost per state.
-            let measured_ms = match scan_read {
-                Some((_, work)) => work.cpu_ms,
-                None => {
-                    (units as f64 * unit.ns_per_unit
-                        + series_visited as f64 * unit.ns_per_series
-                        + unit.ns_per_invocation
-                        + states_emitted_per_second * unit.ns_per_state_emitted)
-                        * 1e-6
-                        + formula_emit_ms_per_execution
-                }
-            };
+            let measured_ms = (units as f64 * unit.ns_per_unit
+                + series_visited as f64 * unit.ns_per_series
+                + unit.ns_per_invocation
+                + states_emitted_per_second * unit.ns_per_state_emitted)
+                * 1e-6
+                + formula_emit_ms_per_execution;
             fit.record(measured_ms * per_second, formula_ms * per_second);
-            detail += &match scan_read {
-                Some(_) => format!("; measured read of raw rows, {measured_ms:.3} ms"),
-                None => format!(
-                    "; measured {units} x {:.3} ns + {:.3} ns",
-                    unit.ns_per_unit, unit.ns_per_invocation
-                ),
-            };
+            detail += &format!(
+                "; measured {units} x {:.3} ns + {:.3} ns",
+                unit.ns_per_unit, unit.ns_per_invocation
+            );
             if unit.ns_per_series > 0.0 {
                 detail += &format!(" + {series_visited} series x {:.3} ns", unit.ns_per_series);
             }
@@ -3408,7 +3415,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 0,
             )
         }
-        None if formula_scale != 1.0 => {
+        (None, None) if formula_scale != 1.0 => {
             detail += &format!("; formula x {formula_scale:.3} (calibration)");
             ResourceEstimate::new(
                 estimate.cpu_ops() * formula_scale,
@@ -3416,7 +3423,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 estimate.scan_bytes(),
             )
         }
-        None => estimate,
+        (None, None) => estimate,
     };
     let own_ms = match scan_read {
         Some(_) => 0.0,
@@ -3425,8 +3432,8 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 + estimate.scan_bytes() as f64 * speed.ms_per_scanned_byte
         }
     };
-    let estimate = match read_of_kept_rows {
-        Some((_, work)) => {
+    let estimate = match read_of_kept_rows.map(|read| read.work()) {
+        Some(work) => {
             detail += &format!("; reads kept rows, {:.3} ms", work.cpu_ms);
             ResourceEstimate::new(
                 estimate.cpu_ops() + work.cpu_ms / speed.ms_per_cpu_op,
@@ -3438,8 +3445,8 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     };
     let node_ms = estimate.cpu_ops() * speed.ms_per_cpu_op
         + estimate.scan_bytes() as f64 * speed.ms_per_scanned_byte;
-    let query_time_speedup = match raw_read {
-        Some((_, work)) if work.wall_ms > 0.0 => {
+    let query_time_speedup = match raw_read.map(|read| read.work()) {
+        Some(work) if work.wall_ms > 0.0 => {
             node_ms / (own_ms / table.query_time_speedup(operator, family) + work.wall_ms)
         }
         _ => table.query_time_speedup(operator, family),
@@ -3760,7 +3767,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             results.retention_ms
         );
     }
-    let building_ms = raw_read.map_or(0.0, |(_, work)| work.building_ms);
+    let building_ms = raw_read.map_or(0.0, |read| read.work().building_ms);
     let own_cpu_ops = estimate.cpu_ops() - building_ms / speed.ms_per_cpu_op;
     // One computation's CPU and scan cost times its rate, then the
     // materialized state's.
@@ -3995,10 +4002,13 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             assumed_data_facts,
             phase_times,
             query_time_speedup,
-            priced_outside_measured_scale: [measured_unit_cost, raw_read.map(|(price, _)| price)]
-                .iter()
-                .flatten()
-                .any(|unit| unit.outside_measured_scale),
+            priced_outside_measured_scale: [
+                measured_unit_cost,
+                raw_read.and_then(|read| read.unit_cost()),
+            ]
+            .iter()
+            .flatten()
+            .any(|unit| unit.outside_measured_scale),
             memory_and_disk: NodeMemoryAndDisk {
                 average_memory_bytes,
                 peak_memory_bytes,

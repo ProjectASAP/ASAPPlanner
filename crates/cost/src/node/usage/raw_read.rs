@@ -21,6 +21,34 @@ pub(super) struct RawRead {
     pub(super) label_columns: usize,
 }
 
+/// What a read of raw rows costs, by the kind of entry that measured it.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ScanReadCost {
+    /// A read without predicates (`OperatorCost::repeated_read`): the entry's
+    /// unit cost, which also costs what the read leaves out, and the work.
+    Repeated { cost: UnitPrice, work: RawReadWork },
+    /// A scan with predicates (`OperatorCost::filtered_read`): the work alone,
+    /// the entry's other values being 0.
+    Filtered { work: RawReadWork },
+}
+
+impl ScanReadCost {
+    /// What the read takes.
+    pub(super) fn work(&self) -> RawReadWork {
+        match *self {
+            Self::Repeated { work, .. } | Self::Filtered { work } => work,
+        }
+    }
+
+    /// The unit cost of the entry, for a read without predicates.
+    pub(super) fn unit_cost(&self) -> Option<UnitPrice> {
+        match *self {
+            Self::Repeated { cost, .. } => Some(cost),
+            Self::Filtered { .. } => None,
+        }
+    }
+}
+
 /// What one read takes.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RawReadWork {
