@@ -45,7 +45,7 @@ use asap_types::stages::{
 };
 use asap_types::summary_type::{SketchParams, SketchStatistic};
 use asap_types::test_support::holes::{
-    hole_relation, hole_relation_id, hole_relations_in, pointer_to, walk, with_hole,
+    hole_relation, hole_relation_id, hole_relations_in, pointer_to, with_hole,
 };
 use asap_types::workload::parsed_workload::ParsedWorkload;
 use asap_types::workload::{
@@ -511,42 +511,8 @@ async fn an_in_list_hole_lowers_to_a_semi_join() {
     assert!(holes_of(&p, query(&p, "q1")).is_empty());
 }
 
-/// Whether `json` holds a placeholder of the deleted placeholder lowering:
-/// `'__sil_…'`, `i64::MAX - i` or `1e300 + i·1e290`.
-fn holds_a_placeholder(json: &Value) -> bool {
-    let mut found = false;
-    walk(json, String::new(), &mut |_, value| match value {
-        Value::String(text) if text.contains("__sil_") => found = true,
-        Value::Number(number)
-            if number.as_i64().is_some_and(|n| n > i64::MAX - 1_000_000)
-                || number.as_f64().is_some_and(|f| f >= 1e299) =>
-        {
-            found = true
-        }
-        _ => {}
-    });
-    found
-}
-
-/// T12 (I1). No root lowered with holes of any lowering fixture holds a
-/// placeholder.
-#[tokio::test]
-async fn no_placeholder_reaches_the_ir_with_holes() {
-    for (name, text) in lowering_fixtures() {
-        let p = with_holes(name, &text).await;
-        for q in &p.queries {
-            assert!(
-                !holds_a_placeholder(&serde_json::to_value(&q.root).unwrap()),
-                "{text}: {}",
-                q.query_id
-            );
-        }
-    }
-}
-
 /// T89. No plan of any lowering fixture, in any planning mode, holds a
-/// placeholder (`__sil_…`, `i64::MAX - k`, `1e300 + …`) or a query
-/// parameter.
+/// query parameter.
 #[tokio::test]
 async fn no_sentinel_or_query_parameter_reaches_any_plan() {
     // `max(host)` (q0 of `H_Q0`) has no update the in-repo executor runs
@@ -576,7 +542,6 @@ async fn no_sentinel_or_query_parameter_reaches_any_plan() {
             .unwrap_or_else(|error| panic!("{mode:?} {text}: {error}"));
             for node in &plan.plan.dag.nodes {
                 let payload = serde_json::to_value(&node.payload).unwrap();
-                assert!(!holds_a_placeholder(&payload), "{mode:?} {text}: {payload}");
                 assert!(
                     !payload.to_string().contains("QueryParameter"),
                     "{mode:?} {text}: {payload}"
@@ -1536,8 +1501,8 @@ async fn not_in_over_a_nullable_column_drops_its_nulls() {
 }
 
 /// T48. A variable the asker binds takes the type of the expression it is
-/// compared with, even when another variable's Int64 placeholders stand in
-/// the same query: `bytes > $H` gives a Float64 relation `[bytes]`.
+/// compared with, even when another variable of the same query is Int64:
+/// `bytes > $H` gives a Float64 relation `[bytes]`.
 #[tokio::test]
 async fn an_asker_variable_takes_the_type_of_its_own_comparison() {
     let p = with_holes(

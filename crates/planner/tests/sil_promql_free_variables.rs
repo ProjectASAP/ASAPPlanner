@@ -322,8 +322,8 @@ async fn a_bound_query_plans_as_the_written_out_promql() {
 
 /// R6 and T109. The two-query intent (q1 binds `$H`, q2 reads it over a
 /// 5-minute window) plans in each of the three modes: q2 reads hole
-/// `web.H` (at most 100 rows) through a semi-join with its hole relation,
-/// and no plan holds a placeholder regex. A rate over a counter has no key
+/// `web.H` (at most 100 rows) through a semi-join with its hole relation.
+/// A rate over a counter has no key
 /// selection over a kept state (its state is not keyed by the hole's
 /// column alone), so the full intent costs what on-demand holes cost.
 #[tokio::test]
@@ -371,8 +371,6 @@ q2: PROMQL sum by (user) (rate(logins_total{{host=~\"$H\"}}[5m])) REQUIRE EXACT;
             }),
             "{mode:?}: no semi-join reads the hole relation"
         );
-        let json = serde_json::to_string(dag).unwrap();
-        assert!(!json.contains("__sil_"), "{mode:?}: a placeholder is left");
         costs.push(report.cost_per_second.unwrap());
     }
     // [query at a time, on-demand holes, full].

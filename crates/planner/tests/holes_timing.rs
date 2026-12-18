@@ -712,15 +712,7 @@ async fn a_per_binding_readout_of_a_missing_or_empty_binding_counts_zero() {
     }
 }
 
-// ── 7b: the deleted placeholder guard, scan pushdown, answers ───────────
-
-/// T96. `CandidateExclusion` has no `reads_constant` (the placeholder
-/// guard): Stage 2 reads each group's binding time instead.
-#[test]
-fn candidate_exclusion_has_no_reads_constant() {
-    let parsed = serde_json::from_str::<CandidateExclusion>(r#"{"reads_constant": {"Utf8": "a"}}"#);
-    assert!(parsed.is_err(), "{parsed:?}");
-}
+// ── 7b: scans selected by a hole, and the answers ────────────────────────
 
 /// The cost per second of each plan node of operator `kind`, in node order.
 fn node_costs(

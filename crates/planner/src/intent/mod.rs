@@ -236,8 +236,10 @@ fn promql_lowering_workload(data: &DataWorkload) -> PlanningWorkload {
     }
 }
 
-/// `text`, query `query` with its holes filled, lowered to IR: SQL over
-/// `catalog`, PromQL in `promql` ([`promql_lowering_workload`]).
+/// `text`, query `query`'s text with a query parameter (`$1`, `$2`, …) for
+/// each hole, lowered to IR: SQL over `catalog`, PromQL in `promql`
+/// ([`promql_lowering_workload`]). The lowering with holes then replaces
+/// each parameter's conjunct by a hole join.
 async fn lower_query_text(
     query: &IntentQuery,
     text: &str,

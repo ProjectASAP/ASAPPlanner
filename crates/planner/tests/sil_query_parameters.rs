@@ -18,12 +18,12 @@ use asap_types::ir::scalar::expr_ir::CompareOpKind;
 use asap_types::ir::schema::{DataType, Field, Schema};
 use asap_types::ir::{NonASAPOp, Operator, OperatorNode, ScalarExpr};
 use asap_types::test_support::holes::walk;
-use asap_types::workload::{Hole, HoleDomain, HoleSource};
+use asap_types::workload::{HoleDomain, HoleSource};
 use serde_json::Value;
 
 use super::sil_holes::{
-    catalog, column, compare, data, holes_of, host_schema, id, intent_text, join_parts, joins_over,
-    query, with_holes, BYTES, HOST,
+    catalog, column, compare, data, holes_of, id, intent_text, join_parts, joins_over, query,
+    with_holes, BYTES, HOST,
 };
 
 /// The issue's ddos intent over the test tables: q1 binds `$H` to the hosts
@@ -66,17 +66,6 @@ fn parameters_in(json: &Value) -> Vec<(u64, Value)> {
                 parameter["number"].as_u64().expect("a parameter number"),
                 parameter["data_type"].clone(),
             ));
-        }
-    });
-    found
-}
-
-/// Whether `json` holds the string `text` anywhere.
-fn holds_text(json: &Value, text: &str) -> bool {
-    let mut found = false;
-    walk(json, String::new(), &mut |_, value| {
-        if matches!(value, Value::String(s) if s.contains(text)) {
-            found = true;
         }
     });
     found
@@ -137,7 +126,6 @@ async fn an_in_list_variable_is_a_query_parameter() {
     for q in &p.queries {
         let json = json_of(&q.root);
         assert!(parameters_in(&json).is_empty(), "{}", q.query_id);
-        assert!(!holds_text(&json, "__sil_"), "{}", q.query_id);
         assert!(!holds_key(&json, "InList"), "{}", q.query_id);
     }
 }
@@ -247,49 +235,6 @@ async fn two_int64_holes_compared_as_float64_lower_each_to_its_own_hole() {
             "{hole}"
         );
     }
-}
-
-/// P4. A real constant that spells a sentinel (`dst = '__sil_H_1'`, `$H`'s
-/// first sentinel today, `$theta`'s being number 0) stays a constant: `$H`
-/// is one semi-join on `host`, and the comparison with `dst` keeps its
-/// literal. Today it matches `$H`'s first sentinel and becomes a second
-/// join.
-#[tokio::test]
-async fn a_constant_spelling_a_sentinel_stays_a_constant() {
-    let queries = format!(
-        "{DDOS}\nq5: SELECT count(*) AS n FROM auth WHERE host IN $H AND dst = '__sil_H_1' REQUIRE EXACT;"
-    );
-    let p = with_holes("ddos", &queries).await;
-    let q5 = query(&p, "q5");
-    let joins = joins_over(&q5.root, "ddos.H");
-    assert_eq!(joins.len(), 1, "{:#?}", q5.root);
-    let (_, pred, left, _) = join_parts(&joins[0]);
-    assert_eq!(
-        *pred,
-        compare(
-            column(HOST),
-            CompareOpKind::Eq,
-            column(left.schema.fields.len())
-        )
-    );
-    assert!(holds_text(&json_of(&q5.root), "__sil_H_1"));
-    assert_eq!(
-        holes_of(&p, q5),
-        vec![Hole {
-            id: id("ddos.H"),
-            domain: HoleDomain::Relation {
-                schema: host_schema(),
-                max_rows: 300,
-                // `KEYS ~100`.
-                expected_rows: Some(100),
-                holds_heaviest_values: false,
-            },
-            bound_by: HoleSource::Upstream {
-                query_index: 0,
-                output_positions: vec![0],
-            },
-        }]
-    );
 }
 
 /// The plan and report of `plan_intents` on the ddos intent in `mode`.

@@ -245,5 +245,3 @@ fn a_promql_label_matcher_keeps_its_share() {
         all / 10
     );
 }
-
-// The lightcone's compensation filter applied before the time merge.

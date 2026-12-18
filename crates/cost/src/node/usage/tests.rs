@@ -5888,7 +5888,7 @@ fn host_user_count_states_schema() -> Schema {
     ])
 }
 
-/// The lightcone's compensation: `host = 'h0' OR …` (10 hosts) over
+/// A key filter over kept states: `host = 'h0' OR …` (10 hosts) over
 /// 100,000 `(host, user)` count states of `auth` keeps 100 of them, and a
 /// merge by user over those merges 100 states into 100 groups, not
 /// 100,000 into 100,000.

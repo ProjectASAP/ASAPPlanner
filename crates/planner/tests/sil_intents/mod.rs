@@ -923,8 +923,7 @@ async fn three_modes_give_different_plans() {
 }
 
 /// T88. The output is JSON with the contract's keys and reads back: the
-/// plan carries its installed holes, a round query the holes it reads; no
-/// lightcone, bind slot or dependency key is left.
+/// plan carries its installed holes, a round query the holes it reads.
 #[tokio::test]
 async fn intent_plan_json_round_trips() {
     let (planned, _) = planned_with(
@@ -937,7 +936,6 @@ async fn intent_plan_json_round_trips() {
     for key in ["planning_mode", "plan", "intent_rounds"] {
         assert!(json.get(key).is_some(), "{key}");
     }
-    assert!(json.get("lightcone_query_indices").is_none());
     assert_eq!(json["plan"]["holes"][0]["id"], "t.Y");
     let round = &json["intent_rounds"][0];
     assert_eq!(round["round_interval_ms"], 10_000);
@@ -945,24 +943,9 @@ async fn intent_plan_json_round_trips() {
         round["group_latency_bounds"][0]["query_ids"],
         serde_json::json!(["q1", "q2"])
     );
-    // Deleted: always 0, or derivable from the other keys.
-    for key in ["round_phase_ms", "group_latency_ms"] {
-        assert!(round.get(key).is_none(), "{key}");
-    }
     let q2 = &round["queries"][1];
     for key in ["query_id", "query_index", "output_variables", "holes"] {
         assert!(q2.get(key).is_some(), "{key}");
-    }
-    // `plan_root` is `plan.dag.roots[query_index]`; who binds a hole is
-    // `plan.holes[..].bound_by`; `rate` was a record no reader used.
-    for key in [
-        "plan_root",
-        "rate",
-        "skip_if_empty",
-        "depends_on",
-        "bind_slots",
-    ] {
-        assert!(q2.get(key).is_none(), "{key}");
     }
     assert_eq!(q2["holes"], serde_json::json!(["t.Y"]));
     let back: IntentPlan = serde_json::from_value(json.clone()).unwrap();
@@ -1209,8 +1192,8 @@ const Q2_PACKETS_OF_P: &str =
 
 /// An aliased computed group key ranked by a top-k: the result is
 /// `[topk_5, <key>]` and the plan does not keep the alias, so `$P` is
-/// column 1 (the prefix), not column 0 (the byte sums), and its
-/// placeholders have the key's type (Int64).
+/// column 1 (the prefix), not column 0 (the byte sums), and its hole has
+/// the key's type (Int64).
 #[tokio::test]
 async fn binder_of_an_aliased_computed_key_in_a_top_k() {
     let lowered = lowered_packets(&format!(
