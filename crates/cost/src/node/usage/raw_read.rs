@@ -27,7 +27,7 @@ pub(super) struct RawReadWork {
     pub(super) cpu_ms: f64,
     /// Of `cpu_ms`, what builds the columns of the new rows. They are kept for
     /// every reader, so a plan pays for them once per source
-    /// (`NodeResourceUsageAndCost::columns_built`).
+    /// (`NodeResourceUsageAndCost::column_build`).
     pub(super) building_ms: f64,
     /// How long it takes when it comes first and builds them.
     pub(super) wall_ms: f64,

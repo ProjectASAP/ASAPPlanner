@@ -251,11 +251,11 @@ pub struct DataPlaneExecution {
     /// Cores the data plane's ingest, precompute and query work share;
     /// `None` (default): not stated. Under cost model 1 a plan's queries
     /// get the cores its ingest and precompute work leaves
-    /// (`P_eff = cpu_cores - background`): with it, each group latency
+    /// (`P_eff = data_plane_cpu_cores - background`): with it, each group latency
     /// bound holds Graham's bound of the group's schedule and each round
     /// of a clock fits its interval; without it, a group bound holds its
     /// critical path only and rounds are not checked.
-    pub cpu_cores: Option<u32>,
+    pub data_plane_cpu_cores: Option<u32>,
     /// The least query-time latency of a request, in ms, whatever its
     /// work: measured on the deployment as the latency of its cheapest
     /// requests (dispatch, scheduling beside the other requests of a round,
@@ -399,7 +399,7 @@ impl Default for DataPlaneExecution {
         Self {
             ingest_threads: None,
             precompute_threads: 1,
-            cpu_cores: None,
+            data_plane_cpu_cores: None,
             request_latency_floor_ms: 0.0,
             query_threads: 1,
             allowed_lateness_ms: 0,
@@ -461,8 +461,8 @@ impl DataPlaneExecution {
             ),
             ("data_plane_execution.query_threads", self.query_threads),
             (
-                "data_plane_execution.cpu_cores",
-                self.cpu_cores.unwrap_or(1),
+                "data_plane_execution.data_plane_cpu_cores",
+                self.data_plane_cpu_cores.unwrap_or(1),
             ),
         ] {
             if threads == 0 {

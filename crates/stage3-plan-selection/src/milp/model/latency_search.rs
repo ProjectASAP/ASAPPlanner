@@ -793,7 +793,7 @@ pub(super) fn solve_in_at_most(
         .chain(groups)
         .map(|(target, ms)| (target, LatencyLimit { ms }))
         .collect();
-    let cores = bounds.cost_inputs.data_plane_execution.cpu_cores;
+    let cores = bounds.cost_inputs.data_plane_execution.data_plane_cpu_cores;
     let rounds: Vec<Round> = match cores {
         Some(_) => coinciding_clocks(&readers),
         None => Vec::new(),

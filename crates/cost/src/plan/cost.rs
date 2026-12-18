@@ -370,7 +370,8 @@ pub fn plan_cost(
                 *largest = (bytes, node.id);
             }
         }
-        if let Some((source, ms_per_second)) = node_costed.columns_built {
+        if let Some(build) = node_costed.column_build {
+            let (source, ms_per_second) = (build.source, build.cpu_ms_per_second);
             let most = columns_built
                 .entry(source)
                 .or_insert((ms_per_second, node.id));

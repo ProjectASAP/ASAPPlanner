@@ -307,7 +307,10 @@ pub fn group_latencies(
         .map(|node| node.cpu_core_seconds_per_second)
         .sum::<f64>()
         + ingest_decode_cpu_core_seconds_per_second(data, cost_inputs);
-    let cores = cost_inputs.data_plane_execution.cpu_cores.map(f64::from);
+    let cores = cost_inputs
+        .data_plane_execution
+        .data_plane_cpu_cores
+        .map(f64::from);
     group_latency_bounds
         .iter()
         .map(|bound| {

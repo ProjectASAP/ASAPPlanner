@@ -3214,7 +3214,7 @@ fn a_cut_keeps_every_plan_of_a_lower_value() {
     let entries = [every(20_000), every(20_000)];
     let across_timings = [(1, 2), (1, 4), (0, 3), (0, 5)].map(|edge| (edge, 1e3));
     let mut cost_inputs = CostInputs::default();
-    cost_inputs.data_plane_execution.cpu_cores = Some(1);
+    cost_inputs.data_plane_execution.data_plane_cpu_cores = Some(1);
     let group = GroupLatencyBound {
         query_indices: vec![0],
         max_latency_ms: 1.0,

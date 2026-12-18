@@ -329,10 +329,10 @@ pub(crate) fn store_read_terms(
     let reads: Vec<(usize, f64, Variable)> = costs
         .reads_of_stores_without_bound
         .iter()
-        .filter(|read| read.beyond_least > 0.0)
+        .filter(|read| read.quantity_beyond_least > 0.0)
         .filter_map(|read| {
             let selected = read.reader.variable(read.execution, y, z)?;
-            Some((read.execution, read.beyond_least, selected))
+            Some((read.execution, read.quantity_beyond_least, selected))
         })
         .collect();
     let mut most: BTreeMap<usize, f64> = BTreeMap::new();
@@ -366,7 +366,7 @@ pub(crate) fn store_use_beyond_least(
     for read in &costs.reads_of_stores_without_bound {
         if read.reader.is_selected(read.execution, edges, outputs) {
             let most = most.entry(read.execution).or_default();
-            *most = most.max(read.beyond_least);
+            *most = most.max(read.quantity_beyond_least);
         }
     }
     most

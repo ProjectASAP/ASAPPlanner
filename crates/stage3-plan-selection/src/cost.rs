@@ -134,7 +134,7 @@ pub(crate) struct ExecutionCosts {
     /// charged per read, $r_s \ge d_e w_e$ for the read's edge or output $w_e$.
     ///
     /// Also each read of raw rows that builds columns
-    /// (`NodeResourceUsageAndCost::columns_built`), charged in the same way.
+    /// (`NodeResourceUsageAndCost::column_build`), charged in the same way.
     pub(crate) charged_once_per_source: Vec<ChargedRead>,
     /// Each read of a store without $h_v$ ([`StoreRead`]).
     pub(crate) reads_of_stores_without_bound: Vec<StoreRead>,
@@ -214,7 +214,7 @@ impl ExecutionCosts {
 /// consumer could read it whole. A plan retains what its selected readers
 /// read, so the store uses the most of what each alone makes it use. Its own
 /// share (`ExecutionCosts::per_execution`) is the least of them, and a read
-/// uses `beyond_least` more. Example: raw rows of a day that two queries read
+/// uses `quantity_beyond_least` more. Example: raw rows of a day that two queries read
 /// 5 and 65 minutes back, and a copy could read whole: the share of 5 minutes,
 /// and an hour's more when the second reads it.
 #[derive(Debug, Clone)]
@@ -222,7 +222,7 @@ pub(crate) struct StoreRead {
     /// The store's execution, by position.
     pub(crate) execution: usize,
     pub(crate) reader: Reader,
-    pub(crate) beyond_least: f64,
+    pub(crate) quantity_beyond_least: f64,
 }
 
 /// What a plan pays once per source, for the selected read that needs the most.
@@ -515,10 +515,11 @@ pub(crate) fn execution_quantities(
                 own,
                 raw_data,
                 columns: usage
-                    .columns_built
-                    .map(|(source, ms_per_second)| {
-                        let built = columns_quantity(quantity, ms_per_second, cost_inputs);
-                        (source.to_string(), built)
+                    .column_build
+                    .map(|build| {
+                        let built =
+                            columns_quantity(quantity, build.cpu_ms_per_second, cost_inputs);
+                        (build.source.to_string(), built)
                     })
                     .filter(|(_, built)| *built > 0.0),
                 per_second,
@@ -811,11 +812,11 @@ pub(crate) fn execution_quantities(
         reads_of_stores_without_bound.push(StoreRead {
             execution,
             reader,
-            beyond_least: used,
+            quantity_beyond_least: used,
         });
     }
     for read in &mut reads_of_stores_without_bound {
-        read.beyond_least -= least_used_by_store[&read.execution];
+        read.quantity_beyond_least -= least_used_by_store[&read.execution];
     }
     // Each query-time scan's source.
     let mut raw_data_source = BTreeMap::new();
@@ -1080,10 +1081,11 @@ pub(crate) fn execution_quantities(
             // The columns the unshared scan's read builds, on this edge.
             if let Some((reading, _)) = &scan_on_edge {
                 columns = reading
-                    .columns_built
-                    .map(|(source, ms_per_second)| {
-                        let built = columns_quantity(quantity, ms_per_second, cost_inputs);
-                        (source.to_string(), built)
+                    .column_build
+                    .map(|build| {
+                        let built =
+                            columns_quantity(quantity, build.cpu_ms_per_second, cost_inputs);
+                        (build.source.to_string(), built)
                     })
                     .filter(|(_, built)| *built > 0.0);
             }

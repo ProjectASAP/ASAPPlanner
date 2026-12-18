@@ -11,7 +11,7 @@
 //!   $W_G$ the query-time work of $G$'s queries in core-ms, an execution
 //!   several of them read once; $CP_G$ the $E_q$ summed along a chain of
 //!   [`QueryDependency`]; $P$ the deployment's cores
-//!   (`DataPlaneExecution::cpu_cores`); $B(x)$ the plan's ingest and
+//!   (`DataPlaneExecution::data_plane_cpu_cores`); $B(x)$ the plan's ingest and
 //!   precompute cores. Without $P$: $CP_G \le L$;
 //! - per round, for each clock and each set of clocks whose ticks
 //!   coincide: $W + T \cdot B(x) \le T \cdot P$, $W$ their queries' work,
@@ -373,7 +373,10 @@ pub(crate) fn any_latency_bound(
         .iter()
         .any(|entry| entry.requirements.max_latency_ms.is_some())
         || !group_latency_bounds.is_empty()
-        || cost_inputs.data_plane_execution.cpu_cores.is_some()
+        || cost_inputs
+            .data_plane_execution
+            .data_plane_cpu_cores
+            .is_some()
 }
 
 /// Each answered query's reach, fixed costs and clock; a query with a
@@ -752,7 +755,7 @@ pub(crate) fn latency_bound_rows(
         .enumerate()
         .map(|(index, &count)| count == 1 && !at_ingestion(selection, index))
         .collect();
-    let cores = bounds.cost_inputs.data_plane_execution.cpu_cores;
+    let cores = bounds.cost_inputs.data_plane_execution.data_plane_cpu_cores;
     let per_cpu_ms = cores.map_or(0.0, |cores| 1.0 / f64::from(cores));
     let reads: Vec<ReadVariables> = readers
         .iter()
@@ -1453,9 +1456,9 @@ pub(super) fn cut_of(
                 let by = chosen_read(read.reader, read.execution);
                 let most = most_used
                     .entry(read.execution)
-                    .or_insert((read.beyond_least, by));
-                if read.beyond_least > most.0 {
-                    *most = (read.beyond_least, by);
+                    .or_insert((read.quantity_beyond_least, by));
+                if read.quantity_beyond_least > most.0 {
+                    *most = (read.quantity_beyond_least, by);
                 }
             }
         }
@@ -1564,7 +1567,7 @@ pub(super) fn plan_latency(
         .iter()
         .map(|reader| (reader.query.0, reader.request_cpu_ms))
         .collect();
-    let cores = execution.cpu_cores.map(f64::from);
+    let cores = execution.data_plane_cpu_cores.map(f64::from);
     // The CPU of `scenario`'s queries, what several of them read once.
     let work = |scenario: &[usize]| -> f64 {
         let mut once: BTreeMap<(bool, usize), f64> = BTreeMap::new();

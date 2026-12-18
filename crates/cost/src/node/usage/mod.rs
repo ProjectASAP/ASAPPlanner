@@ -320,6 +320,16 @@ fn and_selected_by_hole<'a>(
     }
 }
 
+/// The columns of one source a read of raw rows builds
+/// ([`NodeResourceUsageAndCost::column_build`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColumnBuild<'a> {
+    /// The source, by name.
+    pub source: &'a str,
+    /// The CPU building them takes, ms per second.
+    pub cpu_ms_per_second: f64,
+}
+
 /// A hole's key selection pushed into a query-time `Scan` that is not
 /// materialized: its one consumer is `Join { Semi, pred }(scan,
 /// HoleRelation(hole))`, so the scan reads only the rows of the keys the
@@ -558,7 +568,7 @@ pub struct OutputFacts<'a> {
     /// Whether its rows are raw rows kept at ingestion time
     /// (`PhysicalASAPDAGNode::keeps_raw_rows_at_ingestion`): a query-time
     /// consumer reads those of its range, not all that are kept.
-    pub raw_rows_kept: bool,
+    pub raw_rows_retained_at_ingestion: bool,
     /// What IN-lists below it leave of each source column they restrict
     /// (`kept_share`), for the columns it passes on unchanged; a column
     /// absent is unrestricted. Example: `host IN (10 values)` over `auth`
@@ -811,7 +821,7 @@ pub struct NodeResourceUsageAndCost<'a> {
     /// read their own rows; the 10 s of new rows are built once.
     ///
     /// [`RepeatedRead`]: crate::measured::RepeatedRead
-    pub columns_built: Option<(&'a str, f64)>,
+    pub column_build: Option<ColumnBuild<'a>>,
     /// Its calibration fit.
     pub fit: CalibrationFit,
     /// The series its sources declare, when they all do: the scale its
@@ -844,9 +854,11 @@ impl<'a> NodeResourceUsageAndCost<'a> {
 fn read_back_to<'a>(producer: &ProducerOutput<'a>, read_ms: Option<u64>) -> ProducerOutput<'a> {
     let mut read = producer.clone();
     let facts = &mut read.output_facts;
-    if let (true, Some(read_ms), Some(kept_ms)) =
-        (facts.raw_rows_kept, read_ms, facts.raw_rows_span_ms)
-    {
+    if let (true, Some(read_ms), Some(kept_ms)) = (
+        facts.raw_rows_retained_at_ingestion,
+        read_ms,
+        facts.raw_rows_span_ms,
+    ) {
         if read_ms < kept_ms {
             let share = read_ms as f64 / kept_ms as f64;
             let of_range = |kept: u64| (kept as f64 * share).round() as u64;
@@ -997,7 +1009,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     let reads_kept_rows = node.output_state.timing == ExecutionTiming::QueryTime
         && producers
             .iter()
-            .any(|producer| producer.output_facts.raw_rows_kept);
+            .any(|producer| producer.output_facts.raw_rows_retained_at_ingestion);
     let of_its_range: Vec<ProducerOutput<'a>>;
     let producers = match reads_kept_rows {
         true => {
@@ -3934,10 +3946,11 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         }
         Payload::NonASAP(_) | Payload::ASAP(_) => false,
     };
-    let columns_built = match building_ms > 0.0 {
-        true => sources
-            .first()
-            .map(|&source| (source, building_ms * per_second)),
+    let column_build = match building_ms > 0.0 {
+        true => sources.first().map(|&source| ColumnBuild {
+            source,
+            cpu_ms_per_second: building_ms * per_second,
+        }),
         false => None,
     };
     let usage = NodeResourceUsageAndCost {
@@ -3956,7 +3969,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             raw_rows_short_of_range,
             state_data_span_ms,
             raw_rows_shifted_back_ms,
-            raw_rows_kept: raw_rows_materialized_at_ingestion,
+            raw_rows_retained_at_ingestion: raw_rows_materialized_at_ingestion,
             kept_values_per_column,
             key_group_count_bound,
             selected_by_hole,
@@ -3968,7 +3981,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         cached_windows,
         kept_result_bytes,
         raw_scan,
-        columns_built,
+        column_build,
         fit,
         series,
         cost: NodeCost {
