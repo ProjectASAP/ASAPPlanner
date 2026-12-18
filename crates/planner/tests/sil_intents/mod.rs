@@ -668,6 +668,13 @@ async fn installed_holes_name_their_reader_nodes() {
             planned.plan.holes,
             [InstalledHole {
                 id: HoleId::new("triage.Y"),
+                // q1's `LIMIT 5`: a runtime refuses a binding of more rows.
+                domain: HoleDomain::Relation {
+                    schema: Schema::new(vec![Field::plain("host", DataType::Utf8, false)]),
+                    max_rows: 5,
+                    expected_rows: None,
+                    holds_heaviest_values: true,
+                },
                 bound_by: HoleSource::Upstream {
                     query_index: 0,
                     output_positions: vec![1]
@@ -691,6 +698,62 @@ async fn installed_holes_name_their_reader_nodes() {
     assert_eq!(
         installed,
         [("ddos.theta", true), ("ddos.H", false), ("ddos.U", false)]
+    );
+}
+
+/// S2. A plan built from a DAG and its workload's hole table
+/// (`InstallablePlan::of_dag`, as the CLI writes a plan file) installs
+/// the same holes as `plan_intents`.
+#[tokio::test]
+async fn a_plan_of_a_dag_installs_its_holes() {
+    let queries = format!("{Q1_TOP_5_HOSTS_EXACT}\n{Q2_COUNT_BY_USER}");
+    let intents = parse_intents(&format!("INTENT triage EVERY 10s;\n{queries}")).unwrap();
+    let data = data(20, 50, 10_000.0);
+    let (planned, _) = plan_intents(
+        &intents,
+        &catalog(),
+        &data,
+        PlanningModels::builtin(),
+        &IntentPlanningOptions::default(),
+    )
+    .await
+    .expect("the intent plans");
+    let lowered = lower_intents_with_holes(&intents, &catalog(), &data, &Default::default())
+        .await
+        .unwrap();
+    let rebuilt = asap_planner::InstallablePlan::of_dag(
+        planned.plan.dag.clone(),
+        planned.plan.query_texts.clone(),
+        &lowered.workload.query_workload.holes,
+    )
+    .expect("a valid plan");
+    assert_eq!(rebuilt, planned.plan);
+}
+
+/// C4. A plan whose node reading a hole runs at ingestion time is refused
+/// by the plan's validation, which every path that builds or reads a plan
+/// runs.
+#[tokio::test]
+async fn a_hole_read_at_ingestion_is_refused_by_validation() {
+    let (planned, _) = planned_with(
+        &format!("{Q1_TOP_5_HOSTS_EXACT}\n{Q2_COUNT_BY_USER}"),
+        &data(20, 50, 10_000.0),
+        &IntentPlanningOptions::default(),
+    )
+    .await;
+    let mut plan = planned.plan.clone();
+    plan.validate().expect("the planned plan is valid");
+    let reader = plan.holes[0].reader_node_ids[0];
+    let node = plan.dag.nodes.iter_mut().find(|node| node.id == reader).unwrap();
+    node.output_state.timing = ExecutionTiming::IngestionTime;
+    assert!(
+        matches!(
+            plan.validate(),
+            Err(asap_planner::InstallablePlanError::HoleReadBeforeQueryTime { node, .. })
+                if node == reader
+        ),
+        "{:?}",
+        plan.validate()
     );
 }
 
