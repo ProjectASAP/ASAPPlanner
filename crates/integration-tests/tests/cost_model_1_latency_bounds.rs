@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use asap_cost::{group_latency_ms, plan_cost, LatencyLimit, PlanCost};
+use asap_cost::{group_latencies, group_latency_ms, plan_cost, LatencyLimit, PlanCost};
 use std::rc::Rc;
 
 use asap_frontend_sil::parse_intents;
@@ -43,7 +43,7 @@ use asap_types::stages::{
     HoleServing, MemoGroupId, PhysicalASAPMemoCandidates, PhysicalCandidateId,
 };
 use asap_types::workload::{
-    DataWorkload, Hole, QueryRecurrence, QueryWorkloadEntry, RepeatedDemand,
+    DataWorkload, GroupLatencyBound, Hole, QueryRecurrence, QueryWorkloadEntry, RepeatedDemand,
 };
 use serde_json::{json, Value};
 
@@ -1160,8 +1160,7 @@ async fn g1_group_bound_matches_the_oracle() {
 #[tokio::test]
 async fn g2_a_dependent_runs_after_its_binder() {
     let table = table(100.0, 1_000_000.0, 3_000.0);
-    let all = binder_and_dependent_combinations(None, &table).await;
-    let dependencies = [(0, 1)];
+    let (all, dependencies) = binder_and_dependent_combinations(None, &table).await;
     let independent = all.iter().map(|c| c.graham_ms(&[0, 1], &[], Some(2)));
     let dependent = all
         .iter()
@@ -1188,7 +1187,8 @@ async fn g2_a_dependent_runs_after_its_binder() {
         "instance: the dependency must change the oracle ({all:?})"
     );
     for bound in bounds {
-        check_binder_and_dependent("q0 -> q1", None, &table, &all, bound).await;
+        let oracle = (&all[..], &dependencies[..]);
+        check_binder_and_dependent("q0 -> q1", None, &table, oracle, bound).await;
     }
 }
 
@@ -1226,8 +1226,14 @@ async fn binder_and_dependent_lowered(rate: Option<f64>, group_bound_ms: f64) ->
         .unwrap()
 }
 
-/// Every plan of [`binder_and_dependent`] under cost table `table`.
-async fn binder_and_dependent_combinations(rate: Option<f64>, table: &[Value]) -> Vec<Combination> {
+/// Every plan of [`binder_and_dependent`] under cost table `table`, and the
+/// dependencies of the lowered workload (`ParsedWorkload::query_dependencies`).
+/// Each plan's Graham value on 2 cores is the one the report gives
+/// (`asap_cost::group_latencies`).
+async fn binder_and_dependent_combinations(
+    rate: Option<f64>,
+    table: &[Value],
+) -> (Vec<Combination>, Vec<(usize, usize)>) {
     let lowered = binder_and_dependent_lowered(rate, 1.0).await;
     let parsed = &lowered.parsed;
     // As `Stage1ToStage3Pass` plans the roots: each series' identity as a column.
@@ -1248,13 +1254,43 @@ async fn binder_and_dependent_combinations(rate: Option<f64>, table: &[Value]) -
         .with_hole_serving(HoleServing::StaticStates);
     let holes = &parsed.query_workload().holes;
     let settings = cost_model_1(table.to_vec(), json!({}));
-    let mut plans: Vec<Combination> =
-        every_costed_plan_over(&roots, &entries, holes, data, models, &settings)
-            .iter()
-            .map(|(dag, cost)| Combination::of(dag, cost))
-            .collect();
+    let dependencies: Vec<(usize, usize)> = parsed
+        .query_dependencies()
+        .iter()
+        .map(|dependency| (dependency.upstream, dependency.dependent))
+        .collect();
+    assert_eq!(dependencies, [(0, 1)], "q1 reads the hole q0 binds");
+    let on_two_cores: CostInputs =
+        serde_json::from_value(with_cores(table.to_vec(), Some(2))).unwrap();
+    let group = [GroupLatencyBound {
+        query_indices: vec![0, 1],
+        max_latency_ms: f64::MAX,
+    }];
+    let costed = every_costed_plan_over(&roots, &entries, holes, data, models, &settings);
+    let mut plans: Vec<Combination> = costed
+        .iter()
+        .map(|(dag, cost)| {
+            let plan = Combination::of(dag, cost);
+            let reported = group_latencies(
+                dag,
+                cost,
+                &entries,
+                &group,
+                &parsed.query_dependencies(),
+                data,
+                &on_two_cores,
+            );
+            let oracle = plan.graham_ms(&[0, 1], &dependencies, Some(2));
+            assert!(
+                (oracle - reported[0]).abs() <= 1e-9 * reported[0],
+                "the oracle's group value {oracle} is the report's {}",
+                reported[0]
+            );
+            plan
+        })
+        .collect();
     plans.sort_by(|a, b| a.cost_per_second.total_cmp(&b.cost_per_second));
-    plans
+    (plans, dependencies)
 }
 
 /// The deployment of [`planned`] as an intent is planned on it: the
@@ -1274,7 +1310,7 @@ async fn check_binder_and_dependent(
     label: &str,
     rate: Option<f64>,
     table: &[Value],
-    all: &[Combination],
+    (all, dependencies): (&[Combination], &[(usize, usize)]),
     bound_ms: f64,
 ) {
     let label = format!("{label}: group bound {bound_ms} ms");
@@ -1308,7 +1344,7 @@ async fn check_binder_and_dependent(
     let bounds = Bounds {
         max_latency_ms: vec![None, None],
         groups: vec![(vec![0, 1], bound_ms)],
-        dependencies: vec![(0, 1)],
+        dependencies: dependencies.to_vec(),
         choice: vec![None, None],
         cpu_cores: Some(2),
         interval_ms: 10_000.0,
@@ -1460,17 +1496,55 @@ async fn g6_alternatives_count_at_the_slowest_alternative() {
 /// G7. A dependent requested in a fraction of the rounds counts in full:
 /// q1 (`WITH RATE 0.3`) runs after q0 in 0.3 of its rounds, and the group
 /// bound must hold in the rounds where it runs, so the oracle (which ignores
-/// the fraction) decides.
+/// the fraction) decides. For some bound, q1 counted at 0.3 of its latency
+/// and work would change the oracle's plan.
 #[tokio::test]
 async fn g7_a_dependent_counts_in_full_whatever_its_rate() {
     let table = table(100.0, 1_000_000.0, 3_333.0);
-    let all = binder_and_dependent_combinations(Some(0.3), &table).await;
+    let (all, dependencies) = binder_and_dependent_combinations(Some(0.3), &table).await;
     let values: Vec<f64> = all
         .iter()
-        .map(|c| c.graham_ms(&[0, 1], &[(0, 1)], Some(2)))
+        .map(|c| c.graham_ms(&[0, 1], &dependencies, Some(2)))
         .collect();
-    for bound in sweep(&values) {
-        check_binder_and_dependent("rate 0.3 dependent", Some(0.3), &table, &all, bound).await;
+    let bounds = sweep(&values);
+    // q1 at 0.3: its latency, request and the work only it reaches.
+    let weighted: Vec<Combination> = all
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            c.latency_ms[1] *= 0.3;
+            c.request_ms[1] *= 0.3;
+            for (work_ms, readers) in c.node_work_ms.values_mut() {
+                if readers.iter().all(|&q| q == 1) {
+                    *work_ms *= 0.3;
+                }
+            }
+            c
+        })
+        .collect();
+    let differs = bounds.iter().any(|&bound| {
+        let oracle = |plans: &[Combination]| {
+            Bounds {
+                max_latency_ms: vec![None, None],
+                groups: vec![(vec![0, 1], bound)],
+                dependencies: dependencies.clone(),
+                choice: vec![None, None],
+                cpu_cores: Some(2),
+                interval_ms: 10_000.0,
+                ..Bounds::default()
+            }
+            .best_effort(plans)
+            .map(|c| c.on_chain.clone())
+        };
+        oracle(&all) != oracle(&weighted)
+    });
+    assert!(
+        differs,
+        "instance: weighting q1 by its rate must change the oracle ({all:?})"
+    );
+    for bound in bounds {
+        let oracle = (&all[..], &dependencies[..]);
+        check_binder_and_dependent("rate 0.3 dependent", Some(0.3), &table, oracle, bound).await;
     }
 }
 

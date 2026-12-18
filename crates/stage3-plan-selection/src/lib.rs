@@ -571,30 +571,11 @@ fn check_latency_values(
         values.background_cores,
         background,
     );
-    // Every group's reported latency: each is over a bound of 0.
-    let unbounded: Vec<GroupLatencyBound> = groups
-        .iter()
-        .map(|group| GroupLatencyBound {
-            max_latency_ms: 0.0,
-            ..group.clone()
-        })
-        .collect();
-    for target in asap_cost::exceeded_latency_targets(
-        plan,
-        cost,
-        entries,
-        &unbounded,
-        dependencies,
-        data,
-        cost_inputs,
-    ) {
-        if let asap_cost::LatencyTarget::Group(group) = target.target {
-            let rows = values.group_ms[group].min(f64::MAX);
-            check(
-                format!("group {group}, ms"),
-                rows,
-                target.predicted_latency_ms,
-            );
-        }
+    // Every group's reported latency.
+    let reported =
+        asap_cost::group_latencies(plan, cost, entries, groups, dependencies, data, cost_inputs);
+    for (group, predicted) in reported.into_iter().enumerate() {
+        let rows = values.group_ms[group].min(f64::MAX);
+        check(format!("group {group}, ms"), rows, predicted);
     }
 }

@@ -208,9 +208,47 @@ pub fn exceeded_latency_targets(
             });
         }
     }
-    if group_latency_bounds.is_empty() {
-        return exceeded;
+    let groups = group_latencies(
+        dag,
+        cost,
+        entries,
+        group_latency_bounds,
+        query_dependencies,
+        data,
+        cost_inputs,
+    );
+    for (group, (bound, predicted)) in group_latency_bounds.iter().zip(groups).enumerate() {
+        if over(predicted, bound.max_latency_ms) {
+            exceeded.push(ExceededLatencyTarget {
+                target: LatencyTarget::Group(group),
+                max_latency_ms: bound.max_latency_ms,
+                predicted_latency_ms: predicted,
+            });
+        }
     }
+    exceeded
+}
+
+/// Each group's predicted latency, ms, in the order of
+/// `group_latency_bounds`: Graham's bound ([`group_latency_ms`]) of its worst
+/// round scenario ([`round_scenarios`]), its critical path along
+/// `query_dependencies` ([`dependency_chains`]) and its query-time work over
+/// the cores ingestion-time work leaves free. What the report marks and Stage
+/// 3's latency rows count.
+pub fn group_latencies(
+    dag: &PhysicalASAPDAG,
+    cost: &PlanCost,
+    entries: &[QueryWorkloadEntry],
+    group_latency_bounds: &[GroupLatencyBound],
+    query_dependencies: &[QueryDependency],
+    data: &DataWorkload,
+    cost_inputs: &CostInputs,
+) -> Vec<f64> {
+    if group_latency_bounds.is_empty() {
+        return Vec::new();
+    }
+    let latency = &cost.usage.latency_per_query;
+    let query_ms = |query: usize| latency.get(query).map_or(0.0, |l| l.query_execution_ms);
     let timing: HashMap<PhysicalASAPNodeId, ExecutionTiming> = dag
         .nodes
         .iter()
@@ -270,32 +308,27 @@ pub fn exceeded_latency_targets(
         .sum::<f64>()
         + ingest_decode_cpu_core_seconds_per_second(data, cost_inputs);
     let cores = cost_inputs.data_plane_execution.cpu_cores.map(f64::from);
-    for (group, bound) in group_latency_bounds.iter().enumerate() {
-        let members: Vec<usize> = bound
-            .query_indices
-            .iter()
-            .copied()
-            .filter(|&query| query < entries.len())
-            .collect();
-        let predicted = round_scenarios(&members, entries)
-            .iter()
-            .map(|scenario| {
-                let critical_path = dependency_chains(scenario, query_dependencies)
-                    .iter()
-                    .map(|chain| chain.iter().map(|&query| query_ms(query)).sum())
-                    .fold(0.0, f64::max);
-                group_latency_ms(critical_path, work_ms(scenario), cores, background)
-            })
-            .fold(0.0, f64::max);
-        if over(predicted, bound.max_latency_ms) {
-            exceeded.push(ExceededLatencyTarget {
-                target: LatencyTarget::Group(group),
-                max_latency_ms: bound.max_latency_ms,
-                predicted_latency_ms: predicted,
-            });
-        }
-    }
-    exceeded
+    group_latency_bounds
+        .iter()
+        .map(|bound| {
+            let members: Vec<usize> = bound
+                .query_indices
+                .iter()
+                .copied()
+                .filter(|&query| query < entries.len())
+                .collect();
+            round_scenarios(&members, entries)
+                .iter()
+                .map(|scenario| {
+                    let critical_path = dependency_chains(scenario, query_dependencies)
+                        .iter()
+                        .map(|chain| chain.iter().map(|&query| query_ms(query)).sum())
+                        .fold(0.0, f64::max);
+                    group_latency_ms(critical_path, work_ms(scenario), cores, background)
+                })
+                .fold(0.0, f64::max)
+        })
+        .collect()
 }
 
 #[cfg(test)]
