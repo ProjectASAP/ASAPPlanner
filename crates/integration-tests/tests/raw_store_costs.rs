@@ -512,7 +512,7 @@ async fn p5_a_reader_is_costed_at_its_own_range() {
         every("max_over_time(m[5m] offset 1h)", 10_000, Some(35.0)),
         every("min_over_time(m[1h])", 10_000, None),
     ];
-    let workload = workload(entries, json!([]), &[], 0).unwrap();
+    let workload = workload(entries, json!([])).unwrap();
     let capabilities = DeploymentCapabilities {
         raw_data_retained: true,
         excluded_candidates: serde_json::from_value(json!([
@@ -552,7 +552,7 @@ async fn p6_a_costed_read_does_not_hide_the_store() {
                 every("min_over_time(m[5m])", 10_000, None),
                 every("max_over_time(m[5m] offset 1h)", 10_000, None),
             ];
-            let mut workload = workload(entries, json!([]), &[], 0).unwrap();
+            let mut workload = workload(entries, json!([])).unwrap();
             let data = workload.data_workload.as_mut().unwrap();
             data.sources.get_mut("m").unwrap().rows_held = Some(86_400_000);
             let mut excluded = vec![
@@ -625,7 +625,7 @@ async fn p7_the_cheapest_plan_within_the_bound_may_read_a_store() {
         excluded_candidates: serde_json::from_value(Value::Array(excluded)).unwrap(),
         ..Default::default()
     };
-    let workload = workload(entries, json!([]), &[], 0).unwrap();
+    let workload = workload(entries, json!([])).unwrap();
     let planned = planned_with(&workload, &settings, &capabilities)
         .await
         .unwrap();
@@ -718,7 +718,7 @@ async fn p10_an_ingestion_scan_does_not_become_a_store() {
         ..Default::default()
     };
     let entries = vec![every("max_over_time(m[5m])", 10_000, None)];
-    let workload = workload(entries, json!([]), &[], 0).unwrap();
+    let workload = workload(entries, json!([])).unwrap();
     let planned = planned_with(&workload, &settings, &capabilities)
         .await
         .unwrap();
@@ -969,7 +969,7 @@ async fn p17_a_range_over_a_shared_filtered_read_keeps_its_own_rows() {
     let mut folds = Vec::new();
     for queries in [vec![short], vec![short, long]] {
         let entries = queries.iter().map(|query| every(query, 10_000, None));
-        let workload = workload(entries.collect(), json!([]), &[], 0).unwrap();
+        let workload = workload(entries.collect(), json!([])).unwrap();
         let capabilities = DeploymentCapabilities {
             raw_data_retained: true,
             excluded_candidates: serde_json::from_value(json!([
@@ -1026,7 +1026,7 @@ async fn p18_building_states_from_a_store_costs_the_read_and_the_building() {
             ..Default::default()
         };
         let entries = vec![every("max_over_time(m[5m])", 10_000, None)];
-        let workload = workload(entries, json!([]), &[], 0).unwrap();
+        let workload = workload(entries, json!([])).unwrap();
         let planned = planned_with(&workload, &settings, &capabilities)
             .await
             .unwrap();

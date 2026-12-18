@@ -37,9 +37,7 @@ use asap_types::plan::physical_asap_dag::{
     PhysicalASAPDAG, PhysicalASAPDAGNode, PhysicalASAPNodeId,
     PhysicalASAPOperatorPayload as Payload,
 };
-use asap_types::plan::time_window::{
-    read_back_ms, windows_readers_need, InputRows, TimeIndexedPlan,
-};
+use asap_types::plan::time_window::{read_back_ms, windows_readers_need, TimeIndexedPlan};
 use asap_types::stages::{anchor_is_evaluation_time, Lifetime, StorageMedium};
 use asap_types::summary_type::SketchParams;
 use asap_types::workload::{
@@ -1006,10 +1004,9 @@ pub fn raw_data_cost_per_second(bytes: f64, settings: &CostInputs) -> Option<f64
 /// `None` for any other node, or when a consumer reads it whole.
 fn raw_read_ms(dag: &PhysicalASAPDAG, node: &PhysicalASAPDAGNode) -> Option<u64> {
     let of_id = |id: PhysicalASAPNodeId| dag.nodes.iter().find(|node| node.id == id);
-    let hands_on = |id| dag.input_time_access(id).reads == InputRows::WhatItsReadersRead;
     if matches!(node.payload, Payload::NonASAP(NonASAPOp::Scan { .. })) {
         let one_reader = match (node.lifetime, dag.readers_of(node.id).as_slice()) {
-            (Lifetime::None, &[reader]) if hands_on(reader) => of_id(reader),
+            (Lifetime::None, &[reader]) if dag.hands_on_what_it_reads(reader) => of_id(reader),
             _ => None,
         };
         return match one_reader {
@@ -1017,7 +1014,7 @@ fn raw_read_ms(dag: &PhysicalASAPDAG, node: &PhysicalASAPDAGNode) -> Option<u64>
             None => read_back_ms(dag, node.id, |_| 0),
         };
     }
-    if !hands_on(node.id) {
+    if !dag.hands_on_what_it_reads(node.id) {
         return None;
     }
     let producer = dag.inputs_of(node.id).first().copied().and_then(of_id)?;
@@ -1025,10 +1022,11 @@ fn raw_read_ms(dag: &PhysicalASAPDAG, node: &PhysicalASAPDAGNode) -> Option<u64>
     let is_scan = matches!(producer.payload, Payload::NonASAP(NonASAPOp::Scan { .. }));
     let shared = producer.lifetime != Lifetime::None;
     // Both count from the evaluation time, so with the node's own shift.
-    let reaches_back_ms = match at_query_time && shared && (is_scan || hands_on(producer.id)) {
-        true => raw_read_ms(dag, producer),
-        false => read_back_ms(dag, node.id, |_| 0),
-    };
+    let reaches_back_ms =
+        match at_query_time && shared && (is_scan || dag.hands_on_what_it_reads(producer.id)) {
+            true => raw_read_ms(dag, producer),
+            false => read_back_ms(dag, node.id, |_| 0),
+        };
     let shift_ms = u64::try_from(dag.input_time_access(node.id).shifts_back_ms).ok()?;
     reaches_back_ms?.checked_sub(shift_ms)
 }

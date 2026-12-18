@@ -598,8 +598,9 @@ fn without_alternatives_no_copy_is_offered_and_equivalent_contexts_stay_shared()
 
 /// `m[5m]` and `m[10m]` every 10 s and the same two every 20 s, the scan
 /// offered `None` and `OneEvaluation`: each query may stream its own copy
-/// of the scan (four copies), and the 20 s context, with its queries'
-/// copies, still shares the 10 s one's variables: all six of its
+/// of the scan (four copies), the shared scan runs 5 or 10 minutes back
+/// (`Execution::read_back`), and the 20 s context, with its queries'
+/// copies, still shares the 10 s one's variables: all seven of its
 /// executions are copies.
 #[test]
 fn equivalent_contexts_stay_shared_with_their_queries_streamed_copies() {
@@ -623,8 +624,9 @@ fn equivalent_contexts_stay_shared_with_their_queries_streamed_copies() {
     let entries = vec![every(10_000), every(10_000), every(20_000), every(20_000)];
     let (selectable, costs) =
         selection_inputs(&physical, &entries, &[1.0, 2.0, 1.0, 1.0], &[], &[]);
-    // Per context its four candidates and a scan copy per query.
-    assert_eq!(selectable.executions().len(), 12);
+    // Per context its four candidates, the shared scan in two lengths, and a
+    // scan copy per query.
+    assert_eq!(selectable.executions().len(), 14);
     let inputs = SelectionInputs {
         physical: &physical,
         entries: &entries,
@@ -633,14 +635,14 @@ fn equivalent_contexts_stay_shared_with_their_queries_streamed_copies() {
         kept_query_time_results: None,
         answer_cache: None,
     };
-    let shared = copies_in_equivalent_contexts(&inputs, &[true; 12], None, &BTreeSet::new());
+    let shared = copies_in_equivalent_contexts(&inputs, &[true; 14], None, &BTreeSet::new());
     let copies = shared
         .original_of_execution
         .iter()
         .enumerate()
         .filter(|(index, original)| index != *original)
         .count();
-    assert_eq!(copies, 6);
+    assert_eq!(copies, 7);
     assert_eq!(
         shared.original_of_query,
         vec![QueryId(0), QueryId(1), QueryId(0), QueryId(1)]
@@ -674,7 +676,7 @@ fn equivalent_contexts_listing_their_queries_in_another_order_stay_shared() {
     let entries = vec![every(10_000), every(10_000), every(20_000), every(20_000)];
     let (selectable, costs) =
         selection_inputs(&physical, &entries, &[1.0, 2.0, 1.0, 1.0], &[], &[]);
-    assert_eq!(selectable.executions().len(), 12);
+    assert_eq!(selectable.executions().len(), 14);
     let inputs = SelectionInputs {
         physical: &physical,
         entries: &entries,
@@ -683,14 +685,14 @@ fn equivalent_contexts_listing_their_queries_in_another_order_stay_shared() {
         kept_query_time_results: None,
         answer_cache: None,
     };
-    let shared = copies_in_equivalent_contexts(&inputs, &[true; 12], None, &BTreeSet::new());
+    let shared = copies_in_equivalent_contexts(&inputs, &[true; 14], None, &BTreeSet::new());
     let copies = shared
         .original_of_execution
         .iter()
         .enumerate()
         .filter(|(index, original)| index != *original)
         .count();
-    assert_eq!(copies, 6);
+    assert_eq!(copies, 7);
     assert_eq!(
         shared.original_of_query,
         vec![QueryId(0), QueryId(1), QueryId(1), QueryId(0)]

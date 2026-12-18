@@ -165,18 +165,31 @@ pub fn run_planning(
     )
 }
 
-/// [`run_planning`] without group latency bounds, stopped after the stage
-/// `until`: the stages after it do not run. The queries have no
-/// dependencies (`ParsedWorkload::query_dependencies`).
+/// [`run_planning`] without group latency bounds, over queries that read
+/// the holes `holes` declares (`QueryWorkload::holes`, empty for queries
+/// that read none), stopped after the stage `until`: the stages after it do
+/// not run. Selection sees no dependencies between the queries
+/// (`ParsedWorkload::query_dependencies`).
 pub fn run_planning_until(
     roots: &[QueryRoot],
     entries: &[QueryWorkloadEntry],
+    holes: &[Hole],
     data: &DataWorkload,
     models: PlanningModels<'_>,
     settings: PlanSearchSettings,
     until: RunUntil,
 ) -> Result<PlanningRun, PerComputationCandidateError> {
-    run_stages(roots, entries, &[], &[], &[], data, models, settings, until)
+    run_stages(
+        roots,
+        entries,
+        holes,
+        &[],
+        &[],
+        data,
+        models,
+        settings,
+        until,
+    )
 }
 
 /// [`run_planning_until`] over queries that read the holes `holes`

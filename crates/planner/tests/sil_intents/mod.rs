@@ -1178,7 +1178,6 @@ async fn trigger_rate_lowers_the_dependents_cost() {
                 &IntentPlanningOptions {
                     mode: IntentPlanningMode::IntentOnDemandHoles,
                     trigger_rate_overrides: BTreeMap::from([("q2".to_string(), rate)]),
-                    ..Default::default()
                 },
             )
             .await

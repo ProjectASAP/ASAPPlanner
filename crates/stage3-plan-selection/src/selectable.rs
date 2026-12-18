@@ -252,7 +252,7 @@ fn keeps_raw_rows(physical: &PhysicalASAPMemoCandidates, v: PhysicalCandidateId)
 /// the raw rows, or windows of them, that its readers read: a `Scan`, and over
 /// one or over raw rows kept at ingestion time a node that reads what its
 /// readers read
-/// ([`InputRows::WhatItsReadersRead`]: a `TimeShift` or a chain). What such a
+/// (`TimeIndexedPlan::hands_on_what_it_reads`: a `TimeShift` or a chain). What such a
 /// node costs and outputs depends on how far back its selected readers read.
 fn outputs_what_its_readers_read(
     physical: &PhysicalASAPMemoCandidates,
@@ -270,7 +270,7 @@ fn outputs_what_its_readers_read(
         if physical.is_query_time_scan(v) {
             return true;
         }
-        physical.input_time_access(v).reads == InputRows::WhatItsReadersRead
+        physical.hands_on_what_it_reads(v)
             && open.insert(v)
             && (0..physical.input_count(v)).any(|input| {
                 let edges = physical.admissible_edges_into(v, input);

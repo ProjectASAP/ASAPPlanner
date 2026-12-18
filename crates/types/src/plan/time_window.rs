@@ -251,6 +251,19 @@ pub trait TimeIndexedPlan {
     /// `node`'s operator, which the walks down read: a `TimeRange`'s range,
     /// a chain's tumbling window, a `TimeShift`'s offset.
     fn operator_of(&self, node: Self::Node) -> &Operator<Self::Child>;
+
+    /// Whether `node` hands its readers the rows it reads, shifted back, as
+    /// far back as they read: a query-time `TimeShift` or chain. A semi- or
+    /// anti-join also reads what its readers read
+    /// ([`InputRows::WhatItsReadersRead`]), but outputs only the rows a hole
+    /// selects.
+    fn hands_on_what_it_reads(&self, node: Self::Node) -> bool {
+        self.input_time_access(node).reads == InputRows::WhatItsReadersRead
+            && !matches!(
+                self.operator_of(node),
+                Operator::NonASAP(NonASAPOp::Join { .. })
+            )
+    }
 }
 
 /// The plan as installed and costed: its edges give the readers and
@@ -671,6 +684,47 @@ mod tests {
                 child: 0,
             }),
         }
+    }
+
+    /// A query-time `TimeShift(1h)` hands on what it reads; a semi-join keeping
+    /// the rows a hole selects reads what its readers read too, but does not
+    /// hand them on as they are, nor does a `TimeRange(5m)`.
+    #[test]
+    fn a_shift_hands_on_what_it_reads_and_a_semi_join_does_not() {
+        let hands_on = |operator: Operator<u32>| {
+            let access = InputTimeAccess::of(&operator, ExecutionTiming::QueryTime, Lifetime::None);
+            let plan = Plan {
+                readers: |_: u32| Vec::new(),
+                access: move |_: u32| access,
+                raw_data: false,
+                operator,
+            };
+            plan.hands_on_what_it_reads(0)
+        };
+        let shift = Operator::NonASAP(NonASAPOp::TimeShift {
+            shift: crate::ir::operator::arguments::TimeShift {
+                offset_ms: 3_600_000,
+                at: None,
+            },
+            child: 0,
+        });
+        let semi_join = Operator::NonASAP(NonASAPOp::Join {
+            kind: JoinKind::Semi,
+            // Which rows it keeps does not matter here.
+            pred: crate::ir::scalar::Predicate(crate::ir::scalar::ScalarExpr::Column(1)),
+            left: 0,
+            right: 1,
+        });
+        // The operator `plan` holds for the walks down.
+        let range = plan(
+            |_: u32| Vec::<u32>::new(),
+            |_: u32| InputTimeAccess::of(&shift, ExecutionTiming::QueryTime, Lifetime::None),
+            false,
+        )
+        .operator;
+        assert!(hands_on(shift));
+        assert!(!hands_on(semi_join));
+        assert!(!hands_on(range));
     }
 
     /// Nodes 0 (a scan) ← 1 `TimeRange(5m)`, and 0 ← 2 `TimeShift(1h)` ← 3

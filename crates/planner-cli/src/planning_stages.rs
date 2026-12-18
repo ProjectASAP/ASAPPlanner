@@ -158,15 +158,14 @@ fn run_until(
     settings: PlanSearchSettings,
     until: RunUntil,
 ) -> Result<PlanningStagesRun, PlanningStagesError> {
-    let run =
-        run_planning_until(&roots, entries, data, models, settings, until).map_err(|error| {
-            match error {
-                PerComputationCandidateError::Structure(error) => {
-                    PlanningStagesError::Validation(error.to_string())
-                }
-                error => PlanningStagesError::Pass1(error.to_string()),
+    let run = run_planning_until(&roots, entries, &[], data, models, settings, until).map_err(
+        |error| match error {
+            PerComputationCandidateError::Structure(error) => {
+                PlanningStagesError::Validation(error.to_string())
             }
-        })?;
+            error => PlanningStagesError::Pass1(error.to_string()),
+        },
+    )?;
     Ok(PlanningStagesRun {
         run_until: until,
         stage0_query_language_frontends: roots,
