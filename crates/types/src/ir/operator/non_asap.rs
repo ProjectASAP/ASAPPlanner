@@ -927,10 +927,7 @@ impl<I: OperatorInput> NonASAPOp<I> {
                     // semi-joins keep the earlier rule (no keys): only the
                     // holes' lowering needs the keys, and keeping them for
                     // every semi-join would change plans of unrelated SQL.
-                    let unique_keys = if matches!(
-                        right.operator(),
-                        Operator::NonASAP(NonASAPOp::HoleRelation { .. })
-                    ) {
+                    let unique_keys = if right.operator().is_hole_relation() {
                         l.unique_keys.clone()
                     } else {
                         Vec::new()
@@ -1241,8 +1238,9 @@ impl<I: OperatorInput> NonASAPOp<I> {
                 // A semi- or anti-join with a hole relation keeps the left
                 // input's rows (or series, of a PromQL vector) whose key the
                 // hole holds: its left may be any rows.
-                let selects_by_hole = matches!(kind, JoinKind::Semi | JoinKind::Anti)
-                    && matches!(right.operator(), Operator::NonASAP(HoleRelation { .. }));
+                let selects_by_hole = self
+                    .hole_join_where(|right| right.operator().is_hole_relation())
+                    .is_some();
                 if !selects_states
                     && !selects_by_hole
                     && left.result_kind() != OperatorResultKind::Relation
@@ -1560,10 +1558,7 @@ fn selects_states_by_join<I: OperatorInput>(
     let fields = &left.schema().fields;
     matches!(kind, JoinKind::Semi | JoinKind::Anti)
         && left.result_kind() == OperatorResultKind::State
-        && matches!(
-            right.operator(),
-            Operator::NonASAP(NonASAPOp::HoleRelation { .. })
-        )
+        && right.operator().is_hole_relation()
         && pred
             .0
             .columns_referenced()

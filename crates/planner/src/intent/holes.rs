@@ -676,25 +676,20 @@ fn rederived(operator: Operator, lowered: &Schema) -> Rc<OperatorNode> {
 /// stays below.
 fn above_hole_joins(window: Operator, schema: Schema) -> Rc<OperatorNode> {
     let child = window.children()[0].clone();
-    let Operator::NonASAP(NonASAPOp::Join {
+    let Some(asap_types::ir::operator::HoleJoin {
         kind,
         pred,
         left,
         right,
-    }) = &child.operator
+    }) = child.non_asap().and_then(NonASAPOp::hole_join)
     else {
         return rederived(window, &schema);
     };
-    let hole_join = matches!(kind, JoinKind::Semi | JoinKind::Anti)
-        && matches!(
-            right.operator,
-            Operator::NonASAP(NonASAPOp::HoleRelation { .. })
-        )
-        && left
-            .schema
-            .time_index
-            .is_none_or(|time| !pred.0.columns_referenced().contains(&time));
-    if !hole_join {
+    if left
+        .schema
+        .time_index
+        .is_some_and(|time| pred.0.columns_referenced().contains(&time))
+    {
         return rederived(window, &schema);
     }
     let below = above_hole_joins(window.map_children(|_| left.clone()), schema);

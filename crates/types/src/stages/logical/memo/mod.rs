@@ -14,6 +14,7 @@ use super::group::{
 };
 use crate::accuracy::AccuracyTarget;
 use crate::ir::operator::arguments::{JoinKind, Reduction, Source, SourceColumn};
+use crate::ir::operator::hole_join::{hole_key_columns, HoleJoin};
 use crate::ir::operator::input::InputOrTemporaryBuild;
 use crate::ir::operator::AggIntent;
 use crate::ir::schema::{ColumnId, DataType, FieldDataType, Schema};
@@ -234,6 +235,18 @@ impl Memo {
         smaller_known(by_keys, by_rows)
     }
 
+    /// Group `group`'s expression as a hole's key selection (a semi- or
+    /// anti-join whose right input is a hole relation's group), if it is
+    /// one.
+    pub fn hole_join(&self, group: MemoGroupId) -> Option<HoleJoin<'_, MemoGroupId>> {
+        match &self.groups[group.0 as usize].expression {
+            Operator::NonASAP(op) => op.hole_join_where(|right| {
+                self.groups[right.0 as usize].expression.is_hole_relation()
+            }),
+            Operator::ASAP(_) => None,
+        }
+    }
+
     /// The distinct values the source declares for column `column` of
     /// `group`, when it is copied unchanged from a source column; `None`
     /// for a computed column or an undeclared one. Example: `host` of
@@ -262,51 +275,31 @@ impl Memo {
         let mut restricted = Vec::new();
         let mut current = group;
         loop {
-            current = match &self.groups[current.0 as usize].expression {
-                Operator::NonASAP(NonASAPOp::Join {
-                    kind,
-                    pred,
-                    left,
-                    right,
-                }) if matches!(kind, JoinKind::Semi | JoinKind::Anti) => {
-                    let max_rows = match &self.groups[right.0 as usize].expression {
-                        Operator::NonASAP(NonASAPOp::HoleRelation { id, .. }) => {
-                            match self.holes.get(id).map(|hole| &hole.domain) {
-                                Some(HoleDomain::Relation { max_rows, .. }) => Some(*max_rows),
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let (JoinKind::Semi, Some(max_rows)) = (kind, max_rows) {
-                        let left_properties = &self.groups[left.0 as usize].group_properties;
-                        let width = left_properties.schema.fields.len();
-                        for conjunct in pred.0.conjuncts() {
-                            let crate::ir::ScalarExpr::Compare {
-                                left: a,
-                                op: crate::ir::scalar::expr_ir::CompareOpKind::Eq,
-                                right: b,
-                                ..
-                            } = conjunct
-                            else {
-                                continue;
-                            };
-                            let column = match (a.as_ref(), b.as_ref()) {
-                                (
-                                    crate::ir::ScalarExpr::Column(x),
-                                    crate::ir::ScalarExpr::Column(y),
-                                ) if (*x < width) != (*y < width) => (*x).min(*y),
-                                _ => continue,
-                            };
-                            if let Some(ColumnLineage::SourceColumn(source_column)) =
-                                left_properties.column_lineage.get(column)
-                            {
-                                restricted.push((source_column, max_rows));
-                            }
+            if let Some(join) = self.hole_join(current) {
+                let max_rows = match &self.groups[join.right.0 as usize].expression {
+                    Operator::NonASAP(NonASAPOp::HoleRelation { id, .. }) => {
+                        match self.holes.get(id).map(|hole| &hole.domain) {
+                            Some(HoleDomain::Relation { max_rows, .. }) => Some(*max_rows),
+                            _ => None,
                         }
                     }
-                    *left
+                    _ => None,
+                };
+                if let (JoinKind::Semi, Some(max_rows)) = (&join.kind, max_rows) {
+                    let left_properties = &self.groups[join.left.0 as usize].group_properties;
+                    let width = left_properties.schema.fields.len();
+                    for (column, _) in hole_key_columns(&join.pred.0, width) {
+                        if let Some(ColumnLineage::SourceColumn(source_column)) =
+                            left_properties.column_lineage.get(column)
+                        {
+                            restricted.push((source_column, max_rows));
+                        }
+                    }
                 }
+                current = *join.left;
+                continue;
+            }
+            current = match &self.groups[current.0 as usize].expression {
                 Operator::NonASAP(
                     NonASAPOp::Filter { child, .. }
                     | NonASAPOp::TimeRange { child, .. }

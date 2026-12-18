@@ -277,6 +277,10 @@ pub(crate) fn execution_quantities(
     quantity: Quantity,
 ) -> ExecutionCosts {
     let memo = &physical.logical_candidates.memo;
+    // The memo's hole table: a hole relation returns its declared rows, and
+    // a semi-join with one keeps the heaviest values' share when its hole
+    // holds them, as `plan_cost` reads them.
+    let holes: Vec<Hole> = memo.holes().cloned().collect();
     let count = physical.physical_candidates.len();
     let executions = selectable.executions();
     // Each candidate's node, its inputs numbered 0.. (the ids do not
@@ -433,6 +437,7 @@ pub(crate) fn execution_quantities(
             evaluation_grid,
             data,
             cost_inputs,
+            &holes,
             hole_selection,
         )
         .map_err(|error| error.to_string())
@@ -487,6 +492,7 @@ pub(crate) fn execution_quantities(
                     None,
                     data,
                     cost_inputs,
+                    &holes,
                     None,
                 )
                 .map_err(|error| {
@@ -533,6 +539,7 @@ pub(crate) fn execution_quantities(
             evaluation_grid,
             data,
             cost_inputs,
+            &holes,
             None,
         )
         .ok()?;
@@ -812,37 +819,53 @@ pub(crate) fn execution_quantities(
             // charges them.
             let unshared_scan_read_ms =
                 scan_read_ms.filter(|_| nodes[u.0].lifetime == Lifetime::None);
-            let hole_selection = match (unshared_scan_read_ms, e.input_index_of_consumer) {
-                (Some(_), 0) => physical.operator(c).children().get(1).and_then(|right| {
-                    hole_selection_of_scan(&nodes[c.0].payload, &group_payloads[right.0 as usize])
-                }),
-                _ => None,
-            };
-            let selected_scan = match (unshared_scan_read_ms, hole_selection) {
-                (Some(read_ms), Some(_)) => Some(
-                    cost_node(
+            let hole_selection = unshared_scan_read_ms.and_then(|_| {
+                let right = physical.operator(c).children().get(1).copied()?;
+                hole_selection_of_scan(
+                    &nodes[u.0],
+                    &nodes[c.0].payload,
+                    e.input_index_of_consumer,
+                    &group_payloads[right.0 as usize],
+                )
+            });
+            // The unshared scan, costed once at its rate for this edge's
+            // read: its usage (with the hole's selection, its output is what
+            // the consumer reads) and the cost its read adds to its own.
+            let scan_on_edge = match unshared_scan_read_ms {
+                Some(read_ms) => {
+                    let &QuantityAtRate {
+                        own: scan_own,
+                        per_second: scan_per_second,
+                        ..
+                    } = at_rate[producer].as_ref().ok()?;
+                    let reading = cost_node(
                         physical,
                         u,
                         &nodes[u.0],
                         baseline[u.0].as_ref()?,
-                        1.0,
+                        scan_per_second,
                         read_ms,
+                        // A scan's cost does not depend on its readers' grid.
                         None,
                         data,
                         cost_inputs,
+                        &holes,
                         hole_selection,
                     )
-                    .ok()?,
-                ),
-                _ => None,
+                    .ok()?;
+                    let (reading_own, _) =
+                        quantity_of(quantity, &reading, &nodes[u.0], cost_inputs).ok()?;
+                    Some((reading, reading_own - scan_own))
+                }
+                None => None,
             };
             let mut inputs = inputs_at(c, evaluation_grid)?;
             if !reads_one_batch_of(&nodes, c, u) {
-                inputs[e.input_index_of_consumer] = match &selected_scan {
-                    Some(selected) => {
+                inputs[e.input_index_of_consumer] = match (&scan_on_edge, hole_selection) {
+                    (Some((selected, _)), Some(_)) => {
                         selected.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema)
                     }
-                    None => cover_output_at(u, evaluation_grid).unwrap_or_else(|| {
+                    _ => cover_output_at(u, evaluation_grid).unwrap_or_else(|| {
                         produced.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema)
                     }),
                 };
@@ -857,29 +880,7 @@ pub(crate) fn execution_quantities(
                 None,
             )
             .ok()?;
-            let scan_read = match unshared_scan_read_ms {
-                Some(read_ms) => {
-                    let &QuantityAtRate {
-                        own: scan_own,
-                        per_second: scan_per_second,
-                        ..
-                    } = at_rate[producer].as_ref().ok()?;
-                    let reading_own = cost_reading(
-                        u,
-                        &nodes[u.0],
-                        baseline[u.0].as_ref()?,
-                        scan_per_second,
-                        read_ms,
-                        // A scan's cost does not depend on its readers' grid.
-                        None,
-                        hole_selection,
-                    )
-                    .ok()?
-                    .own;
-                    reading_own - scan_own
-                }
-                None => 0.0,
-            };
+            let scan_read = scan_on_edge.map_or(0.0, |(_, read)| read);
             Some(with_u.own + with_u.raw_data - own - raw_data + scan_read)
         })
         .collect();
@@ -1262,16 +1263,13 @@ fn cost_node<'a>(
     evaluation_grid: Option<EvaluationGrid>,
     data: &DataWorkload,
     cost_inputs: &'a CostInputs,
+    holes: &[Hole],
     hole_selection: Option<HoleSelectionOfScan<'_>>,
 ) -> Result<NodeResourceUsageAndCost<'a>, AnalyticalCostError> {
     let window_ms = match node.output_state.timing {
         ExecutionTiming::QueryTime => scan_read_ms,
         ExecutionTiming::IngestionTime => ingestion_window_ms(physical, v),
     };
-    // The memo's hole table: a hole relation returns its declared rows, and
-    // a semi-join with one keeps the heaviest values' share when its hole
-    // holds them, as `plan_cost` reads them.
-    let holes: Vec<Hole> = physical.logical_candidates.memo.holes().cloned().collect();
     node_resource_usage_and_cost(
         node,
         inputs,
@@ -1280,7 +1278,7 @@ fn cost_node<'a>(
         evaluation_grid,
         data,
         cost_inputs,
-        &holes,
+        holes,
         hole_selection,
     )
 }

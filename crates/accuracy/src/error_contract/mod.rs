@@ -2,7 +2,7 @@
 //! output error from its inputs' errors (concepts doc, section 4).
 
 use asap_types::accuracy::AccuracyMetric;
-use asap_types::ir::operator::arguments::{BinaryOpKind, JoinKind, PromQLVectorSetOpKind};
+use asap_types::ir::operator::arguments::{BinaryOpKind, PromQLVectorSetOpKind};
 use asap_types::ir::operator::{AggIntent, Reduction};
 use asap_types::ir::scalar::expr_ir::ArithmeticOpKind;
 use asap_types::ir::scalar::{resolve_column_ref, ColumnRef, ScalarValue};
@@ -125,26 +125,23 @@ pub(crate) fn error_contract(
             // A key selection: a semi- or anti-join with a hole relation
             // comparing only left columns copied from a source keeps or
             // drops whole rows, as a key filter does.
-            NonASAPOp::Join {
-                kind: JoinKind::Semi | JoinKind::Anti,
-                pred,
-                left,
-                right,
-            } if matches!(
-                memo.groups()[right.0 as usize].expression,
-                Operator::NonASAP(NonASAPOp::HoleRelation { .. })
-            ) =>
-            {
-                let width = memo.groups()[left.0 as usize]
+            NonASAPOp::Join { .. } => {
+                let join = op.hole_join_where(|right| {
+                    memo.groups()[right.0 as usize]
+                        .expression
+                        .is_hole_relation()
+                })?;
+                let width = memo.groups()[join.left.0 as usize]
                     .group_properties
                     .schema
                     .fields
                     .len();
-                (pred.0.operator_refs().is_empty()
+                (join.pred.0.operator_refs().is_empty()
                     && copied_from_a_source(
                         memo,
-                        *left,
-                        pred.0
+                        *join.left,
+                        join.pred
+                            .0
                             .columns_referenced()
                             .into_iter()
                             .filter(|&column| column < width),

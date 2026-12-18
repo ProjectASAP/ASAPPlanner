@@ -368,15 +368,19 @@ pub(crate) fn add_key_selections_over_panes(
 /// equalities and at most one threshold ([`HoleJoin`]), and its left
 /// input; `None` for any other operator.
 fn hole_join(memo: &Memo, operator: &Operator<MemoGroupId>) -> Option<(HoleJoin, MemoGroupId)> {
-    let Operator::NonASAP(NonASAPOp::Join {
-        kind: kind @ (JoinKind::Semi | JoinKind::Anti),
+    let Operator::NonASAP(op) = operator else {
+        return None;
+    };
+    let asap_types::ir::operator::HoleJoin {
+        kind,
         pred,
         left,
         right,
-    }) = operator
-    else {
-        return None;
-    };
+    } = op.hole_join_where(|right| {
+        memo.groups()[right.0 as usize]
+            .expression
+            .is_hole_relation()
+    })?;
     let Operator::NonASAP(NonASAPOp::HoleRelation { id, .. }) =
         &memo.groups()[right.0 as usize].expression
     else {
@@ -390,7 +394,7 @@ fn hole_join(memo: &Memo, operator: &Operator<MemoGroupId>) -> Option<(HoleJoin,
     let (pairs, threshold) = split_join_predicate(&pred.0, left_width)?;
     Some((
         HoleJoin {
-            kind: kind.clone(),
+            kind,
             pairs,
             threshold,
             relation: *right,

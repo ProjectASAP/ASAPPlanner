@@ -39,8 +39,8 @@ use asap_types::plan::physical_asap_dag::{
 };
 
 use asap_types::ir::HoleId;
-use asap_types::workload::parsed_workload::ParsedWorkload;
 use asap_types::stages::Lifetime;
+use asap_types::workload::parsed_workload::ParsedWorkload;
 use asap_types::workload::{
     AssumedDataFact, DataWorkload, Hole, HoleDomain, HoleSource, QueryWorkloadEntry,
 };
@@ -124,7 +124,10 @@ fn check_hole_readers(
 ) -> Result<(), InstallablePlanError> {
     let mut consumers: BTreeMap<PhysicalASAPNodeId, Vec<PhysicalASAPNodeId>> = BTreeMap::new();
     for edge in &dag.edges {
-        consumers.entry(edge.producer).or_default().push(edge.consumer);
+        consumers
+            .entry(edge.producer)
+            .or_default()
+            .push(edge.consumer);
     }
     // Each node reading a hole, itself or through an input, with one hole
     // it reads.
@@ -136,11 +139,22 @@ fn check_hole_readers(
                 hole: installed.id.clone(),
             });
         }
-        pending.extend(installed.reader_node_ids.iter().map(|&node| (node, &installed.id)));
+        pending.extend(
+            installed
+                .reader_node_ids
+                .iter()
+                .map(|&node| (node, &installed.id)),
+        );
     }
     while let Some((node, hole)) = pending.pop() {
         if hole_read_by.insert(node, hole).is_none() {
-            pending.extend(consumers.get(&node).into_iter().flatten().map(|&c| (c, hole)));
+            pending.extend(
+                consumers
+                    .get(&node)
+                    .into_iter()
+                    .flatten()
+                    .map(|&c| (c, hole)),
+            );
         }
     }
     for node in &dag.nodes {

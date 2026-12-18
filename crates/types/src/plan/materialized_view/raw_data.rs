@@ -6,7 +6,7 @@
 
 use super::views::ViewIndex;
 use super::{InstallableDagError, RawDataRetention};
-use crate::ir::operator::arguments::{JoinKind, Source};
+use crate::ir::operator::arguments::Source;
 use crate::ir::operator::node::Operator;
 use crate::ir::operator::non_asap::NonASAPOp;
 use crate::ir::properties::execution_data_state::ExecutionTiming;
@@ -194,33 +194,15 @@ impl ViewIndex<'_> {
         let mut end_offset_ms = 0i64;
         let mut current = time_range;
         loop {
-            let below = match self.relational(current) {
-                Some(NonASAPOp::Join {
-                    kind: JoinKind::Semi | JoinKind::Anti,
-                    left,
-                    right,
-                    ..
-                }) if matches!(
-                    self.relational(*right),
-                    Some(NonASAPOp::HoleRelation { .. })
-                ) =>
-                {
-                    Some(*left)
-                }
-                _ => self.only_input(current),
+            let below = match self.hole_join(current) {
+                Some(join) => Some(*join.left),
+                None => self.only_input(current),
             };
             current = below.ok_or(unsupported(
                 "an operator with several inputs below the range",
             ))?;
             match self.relational(current) {
-                Some(NonASAPOp::Join {
-                    kind: JoinKind::Semi | JoinKind::Anti,
-                    right,
-                    ..
-                }) if matches!(
-                    self.relational(*right),
-                    Some(NonASAPOp::HoleRelation { .. })
-                ) => {}
+                Some(_) if self.hole_join(current).is_some() => {}
                 Some(NonASAPOp::TimeShift { shift, .. }) if shift.at.is_some() => {
                     return Err(unsupported("an @ anchor below the range"))
                 }

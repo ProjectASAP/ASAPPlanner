@@ -33,21 +33,13 @@ pub(crate) fn add_semi_joins_below_time_ranges(memo: &mut Memo) -> Result<(), Pa
     // (the join's group, the join over the scan, the time range over it)
     let mut additions: Vec<(MemoGroupId, Operator<MemoGroupId>, Operator<MemoGroupId>)> =
         Vec::new();
-    for (index, group) in memo.groups().iter().enumerate() {
-        let Operator::NonASAP(op) = &group.expression else {
-            continue;
-        };
+    for index in 0..memo.groups().len() {
         let Some(HoleJoin {
             kind: JoinKind::Semi,
             pred,
             left,
             right,
-        }) = op.hole_join_where(|right| {
-            matches!(
-                expression(*right),
-                Operator::NonASAP(NonASAPOp::HoleRelation { .. })
-            )
-        })
+        }) = memo.hole_join(MemoGroupId(index as u32))
         else {
             continue;
         };
@@ -61,7 +53,10 @@ pub(crate) fn add_semi_joins_below_time_ranges(memo: &mut Memo) -> Result<(), Pa
         if !matches!(expression(*scan), Operator::NonASAP(NonASAPOp::Scan { .. })) {
             continue;
         }
-        let fields = &memo.groups()[left.0 as usize].group_properties.schema.fields;
+        let fields = &memo.groups()[left.0 as usize]
+            .group_properties
+            .schema
+            .fields;
         let reads_only_labels = pred.0.columns_referenced().into_iter().all(|column| {
             column >= fields.len() || fields[column].plain_dtype() == Some(&DataType::Utf8)
         });

@@ -910,11 +910,8 @@ fn compile_internal(
                 };
                 // A tumbling window reads its window through `TimeShift`s; the
                 // deployment supplies the shifted raw rows.
-                let source = below_hole_selections(below_time_shifts(
-                    child,
-                    |node| node.non_asap(),
-                    Ok,
-                )?);
+                let source =
+                    below_hole_selections(below_time_shifts(child, |node| node.non_asap(), Ok)?);
                 let Some(NonASAPOp::Scan { schema, .. }) = source.non_asap() else {
                     return Err(invalid("per-entity summary requires a resolved source"));
                 };

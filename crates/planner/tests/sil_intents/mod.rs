@@ -338,7 +338,10 @@ async fn keys_does_not_shrink_the_values_a_failure_probability_splits_over() {
         &lowered.workload.query_workload.holes,
     )
     .expect("a valid memo");
-    assert_eq!(memo.queries()[0].number_of_values_per_query_evaluation, Some(40));
+    assert_eq!(
+        memo.queries()[0].number_of_values_per_query_evaluation,
+        Some(40)
+    );
 }
 
 /// q2 is lowered with `$Y` substituted, so its own LIMIT bounds `$U`.
@@ -744,7 +747,12 @@ async fn a_hole_read_at_ingestion_is_refused_by_validation() {
     let mut plan = planned.plan.clone();
     plan.validate().expect("the planned plan is valid");
     let reader = plan.holes[0].reader_node_ids[0];
-    let node = plan.dag.nodes.iter_mut().find(|node| node.id == reader).unwrap();
+    let node = plan
+        .dag
+        .nodes
+        .iter_mut()
+        .find(|node| node.id == reader)
+        .unwrap();
     node.output_state.timing = ExecutionTiming::IngestionTime;
     assert!(
         matches!(

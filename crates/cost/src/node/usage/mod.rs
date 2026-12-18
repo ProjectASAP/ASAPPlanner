@@ -48,9 +48,8 @@ use asap_types::ir::operator::arguments::{
     BinaryOpKind, JoinKind, PromQLVectorSetOpKind, RelationalSetOpKind,
 };
 use asap_types::ir::operator::tumbling_window_chain::mean_cover_windows_per_level;
-use asap_types::ir::operator::{AggIntent, GroupKeys, Reduction, Source};
+use asap_types::ir::operator::{hole_key_columns, AggIntent, GroupKeys, Reduction, Source};
 use asap_types::ir::properties::ExecutionTiming;
-use asap_types::ir::scalar::expr_ir::CompareOpKind;
 use asap_types::ir::scalar::{resolve_column_ref, ColumnRef, ScalarExpr};
 use asap_types::ir::schema::{ColumnId, Field, FieldDataType, Schema};
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator, TimeRangeKind};
@@ -304,61 +303,62 @@ pub struct HoleSelectionOfScan<'a> {
     pub pred: &'a ScalarExpr<PhysicalASAPNodeId>,
 }
 
-/// The selection `consumer` makes of the scan that is its left input
-/// ([`HoleSelectionOfScan`]), `right_input` its right input's payload:
-/// `Some` for a semi-join with a hole relation on an equality with the
-/// hole's column; `None` for any other consumer (an anti-join, `n >
-/// Y.theta`). The caller checks that the scan is query-time, not
-/// materialized, and read by `consumer` alone.
+/// The selection `consumer` makes of `scan` ([`HoleSelectionOfScan`]),
+/// `right_input` its right input's payload: `Some` when `scan` is a
+/// query-time `Scan` that is not kept (`Lifetime::None`) and `consumer`
+/// reads it as its left input (`input_index` 0) in a semi-join with a hole
+/// relation equating a scan column with a hole column
+/// ([`hole_key_columns`]); `None` otherwise (an anti-join, `n > Y.theta`,
+/// a materialized scan). The node-local conditions only: the caller checks
+/// that `consumer` is the scan's only reader and the scan is not a root,
+/// which `plan_cost` reads from the DAG and Stage 3 from the edge.
 pub fn hole_selection_of_scan<'a>(
+    scan: &PhysicalASAPDAGNode,
     consumer: &'a Payload,
+    input_index: usize,
     right_input: &'a Payload,
 ) -> Option<HoleSelectionOfScan<'a>> {
-    let Payload::NonASAP(NonASAPOp::Join {
-        kind: JoinKind::Semi,
-        pred,
-        ..
-    }) = consumer
-    else {
+    if !matches!(scan.payload, Payload::NonASAP(NonASAPOp::Scan { .. }))
+        || scan.output_state.timing != ExecutionTiming::QueryTime
+        || scan.lifetime != Lifetime::None
+        || input_index != 0
+    {
+        return None;
+    }
+    let Payload::NonASAP(op) = consumer else {
         return None;
     };
+    let join = op.hole_join_where(|_| right_input.is_hole_relation())?;
     let Payload::NonASAP(NonASAPOp::HoleRelation { id, .. }) = right_input else {
         return None;
     };
-    pred.0
-        .conjuncts()
-        .into_iter()
-        .any(is_equality)
-        .then_some(HoleSelectionOfScan {
-            hole: id,
-            pred: &pred.0,
-        })
+    (join.kind == JoinKind::Semi
+        && !hole_key_columns(&join.pred.0, scan.output_schema.fields.len()).is_empty())
+    .then_some(HoleSelectionOfScan {
+        hole: id,
+        pred: &join.pred.0,
+    })
 }
 
-/// Whether `conjunct` is an equality, the only comparison with a hole's
-/// column that selects keys.
-fn is_equality<C, Col>(conjunct: &ScalarExpr<C, Col>) -> bool {
+/// The names of the columns of `left_fields` a hole join's predicate
+/// `pred` equates with the hole's ([`hole_key_columns`]): the keys it
+/// selects. Example: `host = Y.host` gives `[host]`; `n > Y.theta` none.
+fn hole_key_column_names<'a, C>(pred: &ScalarExpr<C>, left_fields: &'a [Field]) -> Vec<&'a str> {
+    hole_key_columns(pred, left_fields.len())
+        .into_iter()
+        .map(|(column, _)| left_fields[column].name.as_str())
+        .collect()
+}
+
+/// Whether hole `hole` holds the heaviest values of its column.
+fn holds_heaviest_values(hole: &Hole) -> bool {
     matches!(
-        conjunct,
-        ScalarExpr::Compare {
-            op: CompareOpKind::Eq,
+        hole.domain,
+        HoleDomain::Relation {
+            holds_heaviest_values: true,
             ..
         }
     )
-}
-
-/// The columns of `left_fields` a semi- or anti-join predicate `pred`
-/// (over the left input's columns then the hole's) equates with the
-/// hole's: the keys it selects. Example: `host = Y.host` gives `[host]`;
-/// `n > Y.theta` none.
-fn hole_key_columns<'a, C>(pred: &ScalarExpr<C>, left_fields: &'a [Field]) -> Vec<&'a str> {
-    pred.conjuncts()
-        .into_iter()
-        .filter(|conjunct| is_equality(conjunct))
-        .flat_map(|conjunct| conjunct.columns_referenced())
-        .filter(|&column| column < left_fields.len())
-        .map(|column| left_fields[column].name.as_str())
-        .collect()
 }
 
 /// How the states an estimate reads (its first producer's) were last
@@ -1309,7 +1309,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // when in `unchanged`. `None` when it selects no key or a key's
     // distinct values are unknown (keeping every row; the latter recorded
     // as an assumption).
-    let mut share_of_bound_keys = |hole: &HoleId,
+    let mut share_of_bound_keys = |holds_heaviest_values: bool,
                                    pred: &ScalarExpr<PhysicalASAPNodeId>,
                                    fields: &'a [Field],
                                    bound_rows: u64,
@@ -1317,7 +1317,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                                    unchanged: &BTreeSet<&str>,
                                    kept: &BTreeMap<&'a str, KeptValues>|
      -> Option<kept_share::KeptShare<'a>> {
-        let key_columns = hole_key_columns(pred, fields);
+        let key_columns = hole_key_column_names(pred, fields);
         // A key's declared distinct values hold only for a source column
         // the rows pass on unchanged; one key column brings its declared
         // skew.
@@ -1339,15 +1339,6 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 }),
         }
         .filter(|declared| declared.distinct > 0);
-        let holds_heaviest_values = holes.iter().find(|h| &h.id == hole).is_some_and(|h| {
-            matches!(
-                h.domain,
-                HoleDomain::Relation {
-                    holds_heaviest_values: true,
-                    ..
-                }
-            )
-        });
         match declared {
             Some(declared) => Some(kept_share::share_of_rows_of_bound_keys(
                 &key_columns,
@@ -1381,7 +1372,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // `hole_selection`: what its consumer reads as `left_selected_by_its_hole`.
     let mut selected_by_hole: Option<HoleId> = None;
     // The bound values a scan compares each row with for `hole_selection`.
-    let mut scan_bound_values: Option<u64> = None;
+    let mut bound_values_compared_per_row: Option<u64> = None;
     match &node.payload {
         Payload::NonASAP(NonASAPOp::Scan {
             predicates, schema, ..
@@ -1398,7 +1389,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             }
             // A hole's key selection pushed into it, from what its
             // predicates leave.
-            let selection = hole_selection.filter(|_| !ingestion).and_then(|selection| {
+            let selection = hole_selection.and_then(|selection| {
                 let hole = holes.iter().find(|hole| &hole.id == selection.hole)?;
                 Some((selection, hole, hole_relation_rows(hole)?))
             });
@@ -1408,7 +1399,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     .map(|kept| kept.kept_values_per_column.clone())
                     .unwrap_or_default();
                 if let Some(selected) = share_of_bound_keys(
-                    &hole.id,
+                    holds_heaviest_values(hole),
                     selection.pred,
                     &schema.fields,
                     bound_rows,
@@ -1434,7 +1425,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         }
                     });
                     selected_by_hole = Some(hole.id.clone());
-                    scan_bound_values = Some(bound_rows);
+                    bound_values_compared_per_row = Some(bound_rows);
                 }
             }
         }
@@ -1477,7 +1468,10 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         });
                     } else {
                         kept_by_predicate = share_of_bound_keys(
-                            id,
+                            holes
+                                .iter()
+                                .find(|hole| &hole.id == id)
+                                .is_some_and(holds_heaviest_values),
                             &pred.0,
                             &left.output_schema.fields,
                             right.output_facts.statistics.rows,
@@ -1863,7 +1857,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         terms.plus_terms(
                             &filter_terms_per_row_with_bound_values(
                                 predicates.iter().map(|p| &p.0),
-                                scan_bound_values,
+                                bound_values_compared_per_row,
                             )
                             .times(out.rows as f64),
                         ),

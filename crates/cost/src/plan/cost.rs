@@ -987,24 +987,17 @@ fn hole_selection_in_plan<'a>(
     consumers_of: &HashMap<PhysicalASAPNodeId, Vec<PhysicalASAPNodeId>>,
     node: &PhysicalASAPDAGNode,
 ) -> Option<HoleSelectionOfScan<'a>> {
-    if !matches!(node.payload, Payload::NonASAP(NonASAPOp::Scan { .. }))
-        || node.output_state.timing != ExecutionTiming::QueryTime
-        || node.lifetime != Lifetime::None
-        || dag.roots.contains(&node.id)
-    {
+    if dag.roots.contains(&node.id) {
         return None;
     }
     let [consumer] = consumers_of.get(&node.id)?.as_slice() else {
         return None;
     };
     let consumer = nodes[consumer];
-    let Payload::NonASAP(NonASAPOp::Join { left, right, .. }) = &consumer.payload else {
-        return None;
-    };
-    if *left != node.id {
-        return None;
-    }
-    hole_selection_of_scan(&consumer.payload, &nodes[right].payload)
+    let children = consumer.payload.children();
+    let input_index = children.iter().position(|&&child| child == node.id)?;
+    let right = children.get(1)?;
+    hole_selection_of_scan(node, &consumer.payload, input_index, &nodes[*right].payload)
 }
 
 /// The CPU cores a candidate needs at its peak: enough for its

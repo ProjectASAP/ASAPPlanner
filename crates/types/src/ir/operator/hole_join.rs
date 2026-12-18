@@ -49,16 +49,18 @@ impl<C> NonASAPOp<C> {
     }
 }
 
+impl<C> Operator<C> {
+    /// Whether this is a hole relation leaf (`NonASAPOp::HoleRelation`).
+    pub fn is_hole_relation(&self) -> bool {
+        matches!(self, Operator::NonASAP(NonASAPOp::HoleRelation { .. }))
+    }
+}
+
 impl NonASAPOp<Rc<OperatorNode>> {
     /// This operator as a hole's key selection
     /// ([`NonASAPOp::hole_join_where`]) in a tree.
     pub fn hole_join(&self) -> Option<HoleJoin<'_, Rc<OperatorNode>>> {
-        self.hole_join_where(|right| {
-            matches!(
-                right.operator,
-                Operator::NonASAP(NonASAPOp::HoleRelation { .. })
-            )
-        })
+        self.hole_join_where(|right| right.operator.is_hole_relation())
     }
 }
 
