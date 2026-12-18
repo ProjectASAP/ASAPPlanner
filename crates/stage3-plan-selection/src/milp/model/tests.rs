@@ -586,7 +586,7 @@ fn without_alternatives_no_copy_is_offered_and_equivalent_contexts_stay_shared()
         kept_query_time_results: None,
         answer_cache: None,
     };
-    let shared = copies_in_equivalent_contexts(&inputs, &[true; 10], None);
+    let shared = copies_in_equivalent_contexts(&inputs, &[true; 10], None, &BTreeSet::new());
     let copies = shared
         .original_of_execution
         .iter()
@@ -633,7 +633,7 @@ fn equivalent_contexts_stay_shared_with_their_queries_streamed_copies() {
         kept_query_time_results: None,
         answer_cache: None,
     };
-    let shared = copies_in_equivalent_contexts(&inputs, &[true; 12], None);
+    let shared = copies_in_equivalent_contexts(&inputs, &[true; 12], None, &BTreeSet::new());
     let copies = shared
         .original_of_execution
         .iter()
@@ -683,7 +683,7 @@ fn equivalent_contexts_listing_their_queries_in_another_order_stay_shared() {
         kept_query_time_results: None,
         answer_cache: None,
     };
-    let shared = copies_in_equivalent_contexts(&inputs, &[true; 12], None);
+    let shared = copies_in_equivalent_contexts(&inputs, &[true; 12], None, &BTreeSet::new());
     let copies = shared
         .original_of_execution
         .iter()

@@ -78,7 +78,7 @@ pub use report::{
 /// (`asap_types::plan::view_coverage`).
 /// `entries[q]` is query `q`'s workload entry; `group_latency_bounds` the
 /// workload's group latency bounds and `query_dependencies` which queries
-/// start after which (`QueryWorkload::query_dependencies`). Cost model 1
+/// start after which (`ParsedWorkload::query_dependencies`). Cost model 1
 /// keeps each query's query-time latency within its `max_latency_ms`, each
 /// group within Graham's bound of its schedule and each round within its
 /// interval; a query's or group's bound that cannot be met is best effort

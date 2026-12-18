@@ -80,7 +80,7 @@ pub fn every_plan(
     // One with a cycle is no plan.
     let plans = search.selections.iter();
     plans
-        .filter_map(|selection| plan_of(physical, selection, &outputs, entries.len()).ok())
+        .filter_map(|selection| plan_of(physical, selection, &outputs).ok())
         .collect()
 }
 

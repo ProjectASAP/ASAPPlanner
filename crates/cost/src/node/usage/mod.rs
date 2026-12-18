@@ -2331,8 +2331,6 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 // Over a chain, the windows inside the range: one
                 // window's states per window.
                 let windows = tumbling_windows as u64;
-                built_window_states =
-                    input_window_states.map(|states| states.times(windows as f64));
                 let out = EdgeStatistics {
                     rows: input
                         .rows
@@ -3010,18 +3008,6 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             let merged_input_rows = StateInputRows::merged(producers.iter().map(|producer| {
                 let rows = producer.output_facts.statistics.rows as f64;
                 let windows = producer.output_facts.tumbling_windows;
-                // Windows of states merged by their own keys: their states
-                // per group, not rounded.
-                let exact = producer
-                    .output_facts
-                    .window_states
-                    .filter(|windows| windows.groups().round() as u64 == group_count);
-                if let Some(exact) = exact {
-                    return producer
-                        .output_facts
-                        .state_input_rows
-                        .map(|input_rows| (input_rows, exact.states / exact.groups()));
-                }
                 let keeps_window_groups = group_by
                     .as_ref()
                     .is_none_or(|keys| keys_are_input_keys(keys, producer.output_schema));

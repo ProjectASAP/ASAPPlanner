@@ -344,89 +344,29 @@ async fn keys_does_not_shrink_the_values_a_failure_probability_splits_over() {
     );
 }
 
-/// The expected size of `$variable` the lowering hands the cost model;
-/// `None`: the size of its IN-list.
-fn expected_size(lowered: &LoweredIntents, variable: &str) -> Option<u64> {
-    let first = ScalarValue::Utf8(format!("__sil_{variable}_0"));
-    let data = lowered.workload.data_workload.as_ref().unwrap();
-    data.expected_binding_sizes
-        .iter()
-        .find(|size| size.placeholder == first)
-        .map(|size| size.values)
-}
-
-/// The expected size of a binding: `KEYS ~n`, else the measured override,
-/// else the planner's bound (no entry); never above the bound. The
-/// IN-list keeps as many placeholders as the bound in every case, since a
-/// round may bind more than expected.
+/// A smaller expected binding costs less (A3): q1's `KEYS ~3`, `~30` and
+/// `~300` set `$Y`'s expected rows, which the semi-join of q2's scan with
+/// the hole reads, so q2 scans fewer of `auth`'s rows; the hole's most rows
+/// stay the planner's bound, 300, in every case.
 #[tokio::test]
-async fn expected_binding_size_is_keys_then_override_then_bound() {
-    let program = |keys: &str| {
+async fn a_smaller_expected_binding_costs_less() {
+    let program = |keys: u64| {
         format!(
-            "q1: ($Y, _) := {keys}SELECT host, count(*) FROM flows GROUP BY host HAVING count(*) > 9 REQUIRE EXACT;
-             q2: SELECT count(*) FROM auth WHERE host IN $Y REQUIRE EXACT;"
+            "q1: ($Y, _) := KEYS ~{keys} SELECT host, count(*) FROM flows GROUP BY host HAVING count(*) > 9 REQUIRE EXACT;
+             q2: SELECT user, count(*) AS c FROM auth WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user REQUIRE EXACT;"
         )
     };
-    for (keys, measured, expected) in [
-        ("KEYS ~50 ", None, Some(50)),
-        ("KEYS ~50 ", Some(7), Some(50)),
-        ("", Some(7), Some(7)),
-        ("", None, None),
-        ("KEYS ~5000 ", None, None),
-        ("", Some(5000), None),
-    ] {
+    let mut costs = Vec::new();
+    for keys in [3, 30, 300] {
         let options = IntentPlanningOptions {
-            binding_size_overrides: measured
-                .map(|size| ("Y".to_string(), size))
-                .into_iter()
-                .collect(),
+            mode: IntentPlanningMode::QueryAtATime,
             ..Default::default()
         };
         let lowered = lowered_with(&program(keys), &data(300, 1000, 1000.0), &options)
             .await
             .unwrap();
-        assert_eq!(
-            expected_size(&lowered, "Y"),
-            expected,
-            "{keys:?} {measured:?}"
-        );
-        assert_eq!(slot_size(&lowered, "q2"), 300, "{keys:?} {measured:?}");
-        assert_eq!(placeholders_in(text_of(&lowered, "q2")), 300);
-    }
-}
-
-/// An override of no bound variable, or of 0 values, is refused.
-#[tokio::test]
-async fn a_bad_binding_size_override_is_refused() {
-    for (variable, size) in [("Z", 3), ("Y", 0)] {
-        let options = IntentPlanningOptions {
-            binding_size_overrides: [(variable.to_string(), size)].into(),
-            ..Default::default()
-        };
-        let program = format!("{Q1_TOP_5_HOSTS_EXACT}\n{Q2_COUNT_BY_USER}");
-        let error = lowered_with(&program, &data(300, 1000, 1000.0), &options)
-            .await
-            .expect_err("a bad override");
-        assert!(error.to_string().contains(variable), "{error}");
-    }
-}
-
-/// A smaller expected binding costs less in query-at-a-time mode (q2 scans
-/// the bound hosts), and the plan still holds every placeholder of the
-/// bound.
-#[tokio::test]
-async fn a_smaller_expected_binding_costs_less() {
-    let program = "q1: ($Y, _) := SELECT host, count(*) FROM flows GROUP BY host HAVING count(*) > 9 REQUIRE EXACT;
-         q2: SELECT user, count(*) AS c FROM auth WHERE host IN $Y AND ts > $now - INTERVAL '10 minutes' GROUP BY user REQUIRE EXACT;";
-    let mut costs = Vec::new();
-    for size in [3, 30, 300] {
-        let options = IntentPlanningOptions {
-            mode: IntentPlanningMode::QueryAtATime,
-            binding_size_overrides: [("Y".to_string(), size)].into(),
-            ..Default::default()
-        };
-        let (plan, cost) = planned_with(program, &data(300, 1000, 1000.0), &options).await;
-        assert_eq!(slot_size_of(&plan, "q2"), 300);
+        assert_eq!(slot_rows(&lowered, "q2"), (300, Some(keys)));
+        let (_, cost) = planned_with(&program(keys), &data(300, 1000, 1000.0), &options).await;
         costs.push(cost);
     }
     assert!(costs[0] < costs[1] && costs[1] < costs[2], "{costs:?}");
@@ -639,19 +579,19 @@ async fn group_latency_lowers_to_query_indices() {
     );
 }
 
-/// Each dependent runs after its binder: the lowering lists the
-/// dependency as entry indices (`QueryWorkload::query_dependencies`, which
-/// Stage 3 reads for a group's critical path).
+/// Each dependent runs after its binder: q2 reads `$Y`, which q1 binds,
+/// so the lowered workload's dependencies, derived from its holes
+/// (`ParsedWorkload::query_dependencies`, which Stage 3 reads for a
+/// group's critical path), are q1 before q2.
 #[tokio::test]
-async fn dependencies_lower_to_query_indices() {
+async fn dependencies_follow_the_intents_holes() {
     let lowered = lowered(&format!("{Q1_TOP_10_HOSTS}\n{Q2_USERS_OF_Y}")).await;
-    let workload = serde_json::to_value(&lowered.workload.query_workload).unwrap();
     assert_eq!(
-        workload["query_dependencies"],
-        serde_json::json!([{
-            "upstream": query_index(&lowered, "q1"),
-            "dependent": query_index(&lowered, "q2"),
-        }])
+        lowered.parsed.query_dependencies(),
+        vec![asap_types::workload::QueryDependency {
+            upstream: query_index(&lowered, "q1"),
+            dependent: query_index(&lowered, "q2"),
+        }]
     );
 }
 

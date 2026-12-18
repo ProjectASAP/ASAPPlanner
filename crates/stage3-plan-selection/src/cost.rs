@@ -63,6 +63,7 @@ use asap_cost::{
 };
 use asap_types::ir::operator::Source;
 use asap_types::ir::properties::ExecutionTiming;
+use asap_types::ir::{NonASAPOp, Operator};
 use asap_types::plan::materialized_view::RefreshWindow;
 use asap_types::plan::physical_asap_dag::{
     PhysicalASAPDAGNode, PhysicalASAPNodeId, PhysicalASAPOperatorPayload,
@@ -667,6 +668,8 @@ pub(crate) fn execution_quantities(
                 None,
                 data,
                 cost_inputs,
+                &holes,
+                None,
             );
             if let Ok(usage) = costed {
                 let output = usage.producer_output(&nodes[u.0].payload, &nodes[u.0].output_schema);
@@ -1414,14 +1417,6 @@ fn logical_output<'a: 'b, 'b, 'c>(
             known.output_facts.family = usage.output_facts.family;
             known.output_facts.state_input_rows = usage.output_facts.state_input_rows;
         }
-        known.output_facts.window_states = known
-            .output_facts
-            .window_states
-            .zip(usage.output_facts.window_states)
-            .map(|(known, other)| asap_cost::WindowStates {
-                key_groups: known.key_groups.max(other.key_groups),
-                states: known.states.max(other.states),
-            });
         known.output_facts.raw_rows_span_ms = known
             .output_facts
             .raw_rows_span_ms

@@ -763,7 +763,6 @@ mod tests {
                     max_out_of_order_ms: None,
                 },
                 sources: BTreeMap::from([("m".to_string(), facts)]),
-                ..DataWorkload::default()
             };
             data.validate().map_err(|error| error.to_string())
         };

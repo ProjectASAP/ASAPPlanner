@@ -511,43 +511,6 @@ async fn an_in_list_hole_lowers_to_a_semi_join() {
     assert!(holes_of(&p, query(&p, "q1")).is_empty());
 }
 
-/// A binding's expected size is its binder's `KEYS ~n`, declared as the
-/// hole's `expected_rows`, at most the bound on the binder's rows; without
-/// `KEYS` it is unset and the cost model reads `max_rows`. `max_rows` stays
-/// the bound in every case.
-#[tokio::test]
-async fn a_holes_expected_rows_is_its_binders_keys_else_unset() {
-    let (bound, unset) = y_rows_with_keys("").await;
-    assert_eq!(unset, None);
-    assert!(bound > 50, "{bound}");
-    assert_eq!(y_rows_with_keys("KEYS ~50 ").await, (bound, Some(50)));
-    assert_eq!(
-        y_rows_with_keys(&format!("KEYS ~{} ", bound + 1)).await,
-        (bound, Some(bound))
-    );
-}
-
-/// `$Y`'s `(max_rows, expected_rows)` when its binder declares `keys`.
-async fn y_rows_with_keys(keys: &str) -> (u64, Option<u64>) {
-    let program = format!(
-        "q1: ($Y, _) := {keys}SELECT host, count(*) FROM flows GROUP BY host HAVING count(*) > 9 REQUIRE EXACT;
-         q2: SELECT count(*) FROM auth WHERE host IN $Y REQUIRE EXACT;"
-    );
-    let p = with_holes("triage", &program).await;
-    let holes = holes_of(&p, query(&p, "q2"));
-    let [hole] = holes.as_slice() else {
-        panic!("{holes:?}")
-    };
-    match &hole.domain {
-        HoleDomain::Relation {
-            max_rows,
-            expected_rows,
-            ..
-        } => (*max_rows, *expected_rows),
-        other => panic!("{other:?}"),
-    }
-}
-
 /// T89. No plan of any lowering fixture, in any planning mode, holds a
 /// query parameter.
 #[tokio::test]

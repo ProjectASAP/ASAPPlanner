@@ -399,6 +399,7 @@ async fn avg_as_sum_and_count(
         &without_candidates(physical, own),
         &[single_query_entry(accuracy())],
         &[],
+        &[],
         &declared_data(&exact),
         &asap_cost::CostInputs::default(),
         asap_types::deployment_capabilities::FinalResultsCache::NotCached,

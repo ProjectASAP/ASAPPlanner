@@ -512,10 +512,6 @@ struct RowHole {
     /// Whether the binder's column holds its column's heaviest values
     /// ([`super::binds_heaviest_values`]).
     holds_heaviest_values: bool,
-    /// The rows a binding is expected to hold: one for a hole the asker
-    /// binds, its binder's `KEYS ~n` when no more than `max_rows`, else
-    /// unknown.
-    expected_rows: Option<u64>,
 }
 
 impl RowHole {

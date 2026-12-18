@@ -58,15 +58,13 @@
 )]
 
 use asap_types::ir::operator::AggIntent;
-use asap_types::ir::scalar::{CompareOpKind, ScalarValue};
+use asap_types::ir::scalar::ScalarValue;
 use asap_types::ir::schema::FieldDataType;
 use asap_types::ir::{ScalarExpr, Slot};
 use asap_types::summary_type::{
     ExactKind, SamplingKind, SamplingParams, SketchParams, StatModelKind, StatModelParams,
     WaveletKind, WaveletParams,
 };
-
-use asap_types::workload::DataWorkload;
 
 use crate::node::cost_terms::{CostConstant, NodeCostTerms};
 use crate::node::state_bytes::StateInputRows;

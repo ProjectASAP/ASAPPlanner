@@ -68,7 +68,6 @@ fn a_merge_over_a_chain_s_windows_outputs_one_state_per_group() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -194,7 +193,6 @@ fn an_operator_keeping_its_input_window_over_a_chain_or_its_windows_selects_what
                 raw_rows_short_of_range: None,
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
-                window_states: None,
                 raw_rows_kept: false,
                 states_last_merged: false,
                 state_input_rows: None,
@@ -277,7 +275,6 @@ fn a_merge_over_a_chain_s_windows_is_costed_by_the_chain_s_family() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -365,7 +362,6 @@ fn a_project_or_filter_over_states_passes_their_family_on() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: true,
             state_input_rows: None,
@@ -457,7 +453,6 @@ fn a_merge_over_a_rate_chain_s_windows_is_costed_by_the_rate_accumulator() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -544,7 +539,6 @@ fn raw_rows<'a>(
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -832,7 +826,6 @@ fn a_query_time_chain_pays_the_time_range_over_the_rows_it_reads() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -1177,7 +1170,6 @@ fn a_merge_reading_one_state_per_group_passes_it_through() {
                 raw_rows_short_of_range: None,
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
-                window_states: None,
                 raw_rows_kept: false,
                 states_last_merged: false,
                 state_input_rows: Some(StateInputRows {
@@ -1880,7 +1872,6 @@ fn a_kmv_rollup_merge_costs_per_hash_it_inserts() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: Some(rows),
@@ -1974,7 +1965,6 @@ fn a_rollup_merges_its_states_when_its_group_estimate_ties_its_input() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: Some(rows),
@@ -2054,7 +2044,6 @@ fn query_time_memory_is_held_only_while_the_node_computes() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -2216,7 +2205,6 @@ fn a_view_without_retention_is_not_costed() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -2306,7 +2294,6 @@ fn a_view_over_an_ingestion_time_chain_keeps_one_output_per_chain_window() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -2389,7 +2376,6 @@ fn ddsketch_build_cost(
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -2629,7 +2615,6 @@ fn ddsketch_assumed_facts_over_sources(
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
@@ -2835,7 +2820,6 @@ fn kll_merge_cpu_ops_over(k: u32, window_ms: u64, range_s: u64) -> f64 {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -2975,7 +2959,6 @@ fn a_finalize_charges_each_group_its_measured_time() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -3041,7 +3024,6 @@ fn a_per_series_aggregate_charges_the_labels_it_carries() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -3173,7 +3155,6 @@ fn a_merge_over_several_inputs_sizes_its_state_for_all_of_them() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: Some(rows),
@@ -3196,7 +3177,6 @@ fn a_merge_over_several_inputs_sizes_its_state_for_all_of_them() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: Some(StateInputRows {
@@ -3280,7 +3260,6 @@ fn kll_estimate_us_per_group(producer: Payload, rows_per_state: u64, state_bytes
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             // A merge leaves its states merged.
             states_last_merged: matches!(
@@ -3879,7 +3858,6 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                 raw_rows_short_of_range: None,
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
-                window_states: None,
                 raw_rows_kept: false,
                 states_last_merged: false,
                 state_input_rows: Some(rows_per_state),
@@ -4037,7 +4015,6 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                 raw_rows_short_of_range: None,
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
-                window_states: None,
                 raw_rows_kept: false,
                 states_last_merged: false,
                 state_input_rows: Some(kmv_rows),
@@ -4120,7 +4097,6 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                     raw_rows_short_of_range: None,
                     state_data_span_ms: None,
                     raw_rows_shifted_back_ms: 0,
-                    window_states: None,
                     raw_rows_kept: false,
                     states_last_merged: false,
                     state_input_rows: Some(StateInputRows {
@@ -4166,7 +4142,6 @@ fn terms_reproduce_the_formula_cpu_of_every_costed_node() {
                 raw_rows_short_of_range: None,
                 state_data_span_ms: None,
                 raw_rows_shifted_back_ms: 0,
-                window_states: None,
                 raw_rows_kept: false,
                 states_last_merged: false,
                 state_input_rows: None,
@@ -4412,7 +4387,6 @@ fn rows_of<'a>(producer: &'a PhysicalASAPDAGNode, rows: u64) -> ProducerOutput<'
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
@@ -4666,7 +4640,6 @@ fn counter_sketch_charges_ms(shape: &CounterSketchShape) -> CounterSketchCharges
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -4972,7 +4945,6 @@ fn a_ddsketch_build_holds_open_states_and_keeps_sealed_ones() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
@@ -5065,7 +5037,6 @@ fn a_measured_ddsketch_state_size_replaces_the_estimate() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             kept_values_per_column: BTreeMap::new(),
@@ -5396,6 +5367,7 @@ fn login_counts(rows_per_second: u64, ingestion: bool, steps: &[&str]) -> Vec<(u
             &data,
             &settings,
             &[],
+            None,
         )
         .unwrap();
         let rows = usage.output_facts.statistics.rows;
@@ -6163,7 +6135,6 @@ fn a_merge_by_key_over_a_filtered_state_merges_the_kept_states() {
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: true,
             state_input_rows: None,
@@ -7059,7 +7030,6 @@ fn produced_rows<'a>(
             raw_rows_short_of_range: None,
             state_data_span_ms: None,
             raw_rows_shifted_back_ms: 0,
-            window_states: None,
             raw_rows_kept: false,
             states_last_merged: false,
             state_input_rows: None,
@@ -7391,6 +7361,7 @@ fn keyed_scan(predicates: Vec<ScalarExpr<usize>>, settings: &CostInputs) -> (u64
         &auth_data_with_series(100_000),
         settings,
         &[],
+        None,
     )
     .unwrap();
     (
@@ -7452,43 +7423,6 @@ fn a_keyed_store_holds_one_series_per_key_value() {
     );
     assert_eq!(rows, 600);
     assert_close(work_ms, 333.0, 1e-9, "one series per host");
-}
-
-/// K7. An IN-list of 2,000 placeholder hosts expected to hold 10 costs as
-/// one of 10: 6,000 rows of 100 series, 1.116 ms, not 2,000/10,000 of them
-/// (223.2 ms). One whose placeholder has no expected size is costed at its
-/// length, and an expected size above the length changes nothing.
-#[test]
-fn an_in_list_costs_its_expected_size() {
-    let scan = auth_scan(vec![in_list(HOST, "h", 2_000)], ExecutionTiming::QueryTime);
-    let work = |placeholder: &str, values: u64| {
-        let mut data = auth_data_with_series(100_000);
-        data.expected_binding_sizes = vec![asap_types::workload::ExpectedBindingSize {
-            placeholder: asap_types::ir::scalar::ScalarValue::Utf8(placeholder.into()),
-            values,
-        }];
-        let settings = measured_scan(41.0, 8_700.0);
-        let usage = node_resource_usage_and_cost(
-            &scan,
-            &[],
-            (1, 1.0),
-            Some(600_000),
-            None,
-            &data,
-            &settings,
-            &[],
-        )
-        .unwrap();
-        (
-            usage.output_facts.statistics.rows,
-            usage.work_ms_per_execution,
-        )
-    };
-    let (rows, work_ms) = work("h0", 10);
-    assert_eq!(rows, 6_000);
-    assert_close(work_ms, 1.116, 1e-9, "the expected 10");
-    assert_close(work("other", 10).1, 223.2, 1e-9, "its length");
-    assert_close(work("h0", 5_000).1, 223.2, 1e-9, "at most its length");
 }
 
 /// K4. A table the input does not list keeps today's rule (every label
@@ -7601,6 +7535,7 @@ fn a_merge_of_windows_pays_for_the_states_it_emits() {
         &data,
         &settings,
         &[],
+        None,
     )
     .unwrap();
     let narrower = [produced(&chain, &chain_usage)];
@@ -7613,6 +7548,7 @@ fn a_merge_of_windows_pays_for_the_states_it_emits() {
         &data,
         &settings,
         &[],
+        None,
     )
     .unwrap();
     assert_eq!(merged.cost.cost_source, NodeCostSource::Measured);
