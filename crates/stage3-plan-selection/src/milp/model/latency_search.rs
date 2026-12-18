@@ -82,6 +82,15 @@ pub(crate) enum LatencySelectionError {
     NotSettled { stage: &'static str, why: String },
 }
 
+/// `stage` found no plan within its rows, although rounds fit and a core is
+/// free: it did not settle.
+fn no_plan_in(stage: &Stage<'_>) -> LatencySelectionError {
+    LatencySelectionError::NotSettled {
+        stage: stage.name,
+        why: "no plan is within its rows".into(),
+    }
+}
+
 /// The most solves of one run of a stage: past it, planning fails with an
 /// error that names the stage.
 const MOST_SOLVES_PER_STAGE: usize = 200;
@@ -870,7 +879,7 @@ pub(super) fn solve_in_at_most(
             optimum: Optimum::Value(target, limit),
         };
         let plan = search.solve(&least)?;
-        let plan = plan.ok_or(LatencySelectionError::NoFreeCore)?;
+        let plan = plan.ok_or_else(|| no_plan_in(&least))?;
         let value = search.kept[plan].latency.value(target);
         if limit.accepts(value) {
             continue;
@@ -983,7 +992,7 @@ pub(super) fn solve_in_at_most(
             optimum: Optimum::Excess(Excess::Meetable),
         };
         let plan = search.solve(&least)?;
-        let plan = plan.ok_or(LatencySelectionError::NoFreeCore)?;
+        let plan = plan.ok_or_else(|| no_plan_in(&least))?;
         // No excess: no conflict among these.
         if search.score(&least, plan) > 0.0 {
             let most_meetable = Some(most(&search, &least, plan));
