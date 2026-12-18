@@ -527,10 +527,7 @@ fn no_plan_on_the_cores(
     data: &DataWorkload,
     cost_inputs: &CostInputs,
 ) -> ErrorSelectingPlan {
-    let cores = cost_inputs
-        .data_plane_execution
-        .data_plane_cpu_cores
-        .unwrap_or(0);
+    let cores = cost_inputs.data_plane_execution.cpu_cores.unwrap_or(0);
     let decode = asap_cost::ingest_decode_cpu_core_seconds_per_second(data, cost_inputs);
     let decoding = match decode > 0.0 {
         true => format!("; decoding arriving samples alone keeps {decode:.2} of them busy"),

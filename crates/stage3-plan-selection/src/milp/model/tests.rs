@@ -3214,7 +3214,7 @@ fn a_cut_keeps_every_plan_of_a_lower_value() {
     let entries = [every(20_000), every(20_000)];
     let across_timings = [(1, 2), (1, 4), (0, 3), (0, 5)].map(|edge| (edge, 1e3));
     let mut cost_inputs = CostInputs::default();
-    cost_inputs.data_plane_execution.data_plane_cpu_cores = Some(1);
+    cost_inputs.data_plane_execution.cpu_cores = Some(1);
     let group = GroupLatencyBound {
         query_indices: vec![0],
         max_latency_ms: 1.0,
@@ -3369,5 +3369,74 @@ fn a_reader_needs_a_forwarding_producer_without_its_offset() {
     assert_eq!(
         crate::selectable::read_need(&physical, consumer, None, edge),
         crate::selectable::ReadBack::LastMs(360_000)
+    );
+}
+
+/// The production shape: `TimeRange(5m)` over `Semi(TimeShift(1h), $Y)` over
+/// `m` (`m{job=~"$Y"}[5m] offset 1h`). The semi-join reads what its readers
+/// read; it needs the shift's output 5 minutes back, not the 65 minutes back
+/// the shift reads `m`.
+#[test]
+fn a_semi_join_needs_a_shift_below_it_without_its_offset() {
+    use asap_types::ir::schema::{DataType, Field, Schema};
+    use asap_types::ir::{HoleId, NonASAPOp, Predicate, ScalarExpr};
+    use asap_types::workload::{Hole, HoleDomain, HoleSource};
+    let jobs = || Schema::new(vec![Field::plain("job", DataType::Utf8, false)]);
+    let declared = Hole {
+        id: HoleId::new("t.Y"),
+        domain: HoleDomain::Relation {
+            schema: jobs(),
+            max_rows: 3,
+            expected_rows: None,
+            holds_heaviest_values: false,
+        },
+        bound_by: HoleSource::Asker,
+    };
+    let mut memo = Memo::with_holes(&DataWorkload::default(), &[declared]);
+    let m = scan(&mut memo);
+    let hour_ago = group(&mut memo, shift(3_600_000, m));
+    let width = memo.groups()[hour_ago.0 as usize]
+        .group_properties
+        .schema
+        .fields
+        .len();
+    let hole = group(
+        &mut memo,
+        Operator::NonASAP(NonASAPOp::HoleRelation {
+            id: HoleId::new("t.Y"),
+            schema: jobs(),
+        }),
+    );
+    let semi = group(
+        &mut memo,
+        Operator::NonASAP(NonASAPOp::Join {
+            kind: asap_types::ir::operator::arguments::JoinKind::Semi,
+            pred: Predicate(ScalarExpr::Compare {
+                left: Box::new(ScalarExpr::Column(2)),
+                op: CompareOpKind::Eq,
+                right: Box::new(ScalarExpr::Column(width)),
+                semantics: ExprSemantics::Promql,
+            }),
+            left: hour_ago,
+            right: hole,
+        }),
+    );
+    let last_5m = range(&mut memo, 300, semi);
+    query(&mut memo, last_5m, None);
+    let physical = physical(
+        memo,
+        &[
+            (own_candidate(m), NONE),
+            (own_candidate(hour_ago), NONE),
+            (own_candidate(hole), NONE),
+            (own_candidate(semi), NONE),
+            (own_candidate(last_5m), NONE),
+        ],
+    );
+    let consumer = PhysicalCandidateId(3);
+    let edge = physical.admissible_edges_into(consumer, 0)[0];
+    assert_eq!(
+        crate::selectable::read_need(&physical, consumer, None, edge),
+        crate::selectable::ReadBack::LastMs(300_000)
     );
 }

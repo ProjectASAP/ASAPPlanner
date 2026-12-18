@@ -73,13 +73,13 @@ pub(crate) fn cost_model_1(table: Vec<Value>, data_plane_execution: Value) -> Va
     cost_inputs(usage_over_time(), table, json!({}), data_plane_execution)
 }
 
-/// [`cost_model_1`] with the deployment's `data_plane_cpu_cores` (the input this work
+/// [`cost_model_1`] with the deployment's `cpu_cores` (the input this work
 /// adds), or without the field.
 pub(crate) fn with_cores(table: Vec<Value>, cpu_cores: Option<u32>) -> Value {
     cost_model_1(
         table,
         match cpu_cores {
-            Some(cores) => json!({"data_plane_cpu_cores": cores}),
+            Some(cores) => json!({"cpu_cores": cores}),
             None => json!({}),
         },
     )
@@ -1508,7 +1508,7 @@ async fn g7_a_dependent_counts_in_full_whatever_its_rate() {
             c.latency_ms[1] *= 0.3;
             c.request_ms[1] *= 0.3;
             for (work_ms, readers) in c.node_work_ms.values_mut() {
-                if readers.iter().all(|&q| q == 1) {
+                if readers.iter().eq([1].iter()) {
                     *work_ms *= 0.3;
                 }
             }
@@ -2246,7 +2246,7 @@ async fn r7_a_range_request_s_work_is_every_step_s() {
         let workload = workload(vec![query], group).unwrap();
         let settings = cost_model_1(
             table(100.0, 1_000_000.0, 0.0),
-            json!({"data_plane_cpu_cores": 1, "query_threads": threads}),
+            json!({"cpu_cores": 1, "query_threads": threads}),
         );
         let scan = planned_with(&workload, &settings, &forcing(&["max"], &[false]))
             .await

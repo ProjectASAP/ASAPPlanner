@@ -20,7 +20,7 @@ Inputs that shape the bounds:
 - **Dependencies.** A query that reads a hole an upstream query binds starts
   after that query returns (`ParsedWorkload::query_dependencies`). They come
   from the hole table only; a workload has no other way to state them.
-- **Cores.** `DataPlaneExecution::data_plane_cpu_cores`: the cores the data
+- **Cores.** `DataPlaneExecution::cpu_cores`: the cores the data
   plane's ingest, precompute and query work share. Without it, a group bound
   holds its critical path only and rounds are not checked.
 - **Request floor.** `DataPlaneExecution::request_latency_floor_ms`: the least
@@ -50,7 +50,10 @@ Data and deployment facts these read:
   take, per row and label column, and how much longer than a plan asks the
   data plane keeps them.
 
-Without these inputs every cost is as before.
+Without these inputs every cost is as before, except one: an IN-list of
+literals, or a hole's bound values compared in a scan, costs at most 3
+comparisons per row (1 + 3 × 2.4 = 8.2 ns), since the executor looks each
+row up in a hash set; before, it cost 1 + 2.4 ns per listed value.
 
 ## 2. Algorithm
 
@@ -65,7 +68,7 @@ $$ L_G = CP + \frac{W}{P - B} $$
   the group's queries (`dependency_chains`);
 - $W$: the query-time work of the nodes any of them reaches, each once, plus
   each request's fixed cost;
-- $P$: `data_plane_cpu_cores`; $B$: the cores ingestion-time work keeps busy
+- $P$: `cpu_cores`; $B$: the cores ingestion-time work keeps busy
   (refreshes and decoding arriving rows).
 
 The group's value is the largest over its scenarios (`round_scenarios`). A
@@ -120,4 +123,4 @@ selection is pushed into an unshared scan below it.
 | `SelectedPlanReport::exceeded_latency_targets` | `asap-planner` | targets the plan is predicted to exceed; `IntentPlan::latency_target_name` names them by the intent's ids |
 | `TimeIndexedPlan::forwards_what_it_reads` | `asap-types` | which nodes forward the rows they read |
 | `OperatorCost::repeated_read`, `OperatorCost::filtered_read`, `MeasuredOperationCosts::query_time_speedups` | `asap-cost` | measured raw-read costs |
-| `DataPlaneExecution::{data_plane_cpu_cores, request_latency_floor_ms, bytes_per_cached_label_column, extra_raw_data_retention_ms}`, `CostInputs::series_key_columns`, `SourceFacts::distinct_series_in_window` | `asap-cost`, `asap-types` | the inputs of section 1 |
+| `DataPlaneExecution::{cpu_cores, request_latency_floor_ms, bytes_per_cached_label_column, extra_raw_data_retention_ms}`, `CostInputs::series_key_columns`, `SourceFacts::distinct_series_in_window` | `asap-cost`, `asap-types` | the inputs of section 1 |

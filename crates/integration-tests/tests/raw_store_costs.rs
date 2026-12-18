@@ -343,7 +343,7 @@ fn free_queries(cpu_cores: Option<u32>) -> Value {
         operators.push(entry("Aggregate", "query_time", fields));
     }
     let execution = match cpu_cores {
-        Some(cores) => json!({"data_plane_cpu_cores": cores}),
+        Some(cores) => json!({"cpu_cores": cores}),
         None => json!({}),
     };
     cost_inputs(usage_over_time(), operators, json!({}), execution)

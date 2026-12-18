@@ -29,16 +29,6 @@ pub enum ParsedWorkloadError {
 /// entries is an invariant, not a convention: the fields are private and
 /// [`Self::from_roots`] is the only constructor, so a caller cannot hand the
 /// optimizer a root bound to the wrong entry's recurrence.
-/// Query `dependent` starts only after query `upstream` returns, both as
-/// positions in `QueryWorkload::entries`
-/// ([`ParsedWorkload::query_dependencies`]). Example: a SIL query reading `$Y`
-/// after the query that binds `$Y`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QueryDependency {
-    pub upstream: usize,
-    pub dependent: usize,
-}
-
 #[derive(Debug, Clone)]
 pub struct ParsedWorkload {
     workload: PlanningWorkload,
@@ -213,4 +203,14 @@ impl ParsedWorkload {
             None => Ok(()),
         }
     }
+}
+
+/// Query `dependent` starts only after query `upstream` returns, both as
+/// positions in `QueryWorkload::entries`
+/// ([`ParsedWorkload::query_dependencies`]). Example: a SIL query reading `$Y`
+/// after the query that binds `$Y`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryDependency {
+    pub upstream: usize,
+    pub dependent: usize,
 }

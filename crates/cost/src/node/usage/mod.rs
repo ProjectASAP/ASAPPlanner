@@ -1552,22 +1552,23 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                                 .into_iter()
                                 .filter(|column| key_columns.contains(column))
                                 .collect();
-                        let declared = match keyed.as_slice() {
-                            [] => None,
-                            [column] => declared_values(column),
-                            columns => columns
-                                .iter()
-                                .try_fold(1_u64, |product, column| {
-                                    Some(product.saturating_mul(declared_distinct_values(
-                                        Some(column),
-                                    )?))
-                                })
-                                .map(|distinct| kept_share::DeclaredValues {
-                                    distinct,
-                                    zipf_exponent: None,
-                                }),
-                        }
-                        .filter(|declared| declared.distinct > 0)?;
+                        let declared =
+                            match keyed.as_slice() {
+                                [] => None,
+                                [column] => declared_values(column),
+                                columns => columns
+                                    .iter()
+                                    .try_fold(1_u64, |product, column| {
+                                        Some(product.saturating_mul(declared_distinct_values(
+                                            Some(column),
+                                        )?))
+                                    })
+                                    .map(|distinct| kept_share::DeclaredValues {
+                                        distinct,
+                                        zipf_exponent: None,
+                                    }),
+                            }
+                            .filter(|declared| declared.distinct > 0)?;
                         let before = by_predicates
                             .as_ref()
                             .map(|kept| kept.kept_values_per_column.clone())
