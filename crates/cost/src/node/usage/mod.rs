@@ -296,6 +296,30 @@ fn hole_relation_rows(hole: &Hole) -> Option<u64> {
     }
 }
 
+/// The rows `by_predicates` keeps (all of them when `None`) that a hole's key
+/// selection `selected` keeps too: the shares multiply, and the kept values
+/// are the selection's.
+fn and_selected_by_hole<'a>(
+    by_predicates: Option<kept_share::KeptShare<'a>>,
+    selected: kept_share::KeptShare<'a>,
+) -> kept_share::KeptShare<'a> {
+    let Some(by_predicates) = by_predicates else {
+        return selected;
+    };
+    let mut assumed_uniform_columns = by_predicates.assumed_uniform_columns;
+    for column in selected.assumed_uniform_columns {
+        if !assumed_uniform_columns.contains(&column) {
+            assumed_uniform_columns.push(column);
+        }
+    }
+    kept_share::KeptShare {
+        share: by_predicates.share * selected.share,
+        value_share: by_predicates.value_share * selected.value_share,
+        kept_values_per_column: selected.kept_values_per_column,
+        assumed_uniform_columns,
+    }
+}
+
 /// A hole's key selection pushed into a query-time `Scan` that is not
 /// materialized: its one consumer is `Join { Semi, pred }(scan,
 /// HoleRelation(hole))`, so the scan reads only the rows of the keys the
@@ -1462,7 +1486,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 let hole = holes.iter().find(|hole| &hole.id == selection.hole)?;
                 Some((selection, hole, hole_relation_rows(hole)?))
             });
-            if let Some((selection, hole, bound_rows)) = selection {
+            if let Some((selection, hole, bound_rows)) = selection.clone() {
                 let before = kept_by_predicate
                     .as_ref()
                     .map(|kept| kept.kept_values_per_column.clone())
@@ -1476,50 +1500,56 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     &unchanged_columns,
                     &before,
                 ) {
-                    kept_by_predicate = Some(match kept_by_predicate.take() {
-                        None => selected,
-                        Some(by_predicates) => {
-                            let mut assumed_uniform_columns = by_predicates.assumed_uniform_columns;
-                            for column in selected.assumed_uniform_columns {
-                                if !assumed_uniform_columns.contains(&column) {
-                                    assumed_uniform_columns.push(column);
-                                }
-                            }
-                            kept_share::KeptShare {
-                                share: by_predicates.share * selected.share,
-                                value_share: by_predicates.value_share * selected.value_share,
-                                kept_values_per_column: selected.kept_values_per_column,
-                                assumed_uniform_columns,
-                            }
-                        }
-                    });
+                    kept_by_predicate =
+                        Some(and_selected_by_hole(kept_by_predicate.take(), selected));
                     selected_by_hole = Some(hole.id.clone());
                     bound_values_compared_per_row = Some(bound_rows);
                 }
             }
-            // The series it reads: those its predicates on the series key
-            // select, when the deployment names the key; else those all its
-            // predicates (and a hole's selection) keep.
+            // The series it reads: those its predicates and a hole's
+            // selection keep, on the series key's columns alone when the
+            // deployment names the key.
             selected_by_predicate = match settings
                 .series_key_columns
                 .as_ref()
                 .and_then(|keys| keys.get(source_name(source)))
             {
-                Some(key) if !predicates.is_empty() => {
-                    let conjuncts: Vec<_> = predicates.iter().map(|p| &p.0).collect();
-                    Some(kept_share::share_of_rows_kept(
-                        &conjuncts,
-                        schema,
-                        &unchanged_columns
-                            .iter()
-                            .copied()
-                            .filter(|column| key.contains(*column))
-                            .collect(),
-                        &BTreeMap::new(),
-                        declared_values,
-                    ))
+                Some(key) => {
+                    let key_columns = unchanged_columns
+                        .iter()
+                        .copied()
+                        .filter(|column| key.contains(*column))
+                        .collect();
+                    let by_predicates = (!predicates.is_empty()).then(|| {
+                        let conjuncts: Vec<_> = predicates.iter().map(|p| &p.0).collect();
+                        kept_share::share_of_rows_kept(
+                            &conjuncts,
+                            schema,
+                            &key_columns,
+                            &BTreeMap::new(),
+                            declared_values,
+                        )
+                    });
+                    let by_hole = selection.and_then(|(selection, hole, bound_rows)| {
+                        let before = by_predicates
+                            .as_ref()
+                            .map(|kept| kept.kept_values_per_column.clone())
+                            .unwrap_or_default();
+                        share_of_bound_keys(
+                            holds_heaviest_values(hole),
+                            selection.pred,
+                            &schema.fields,
+                            bound_rows,
+                            false,
+                            &key_columns,
+                            &before,
+                        )
+                    });
+                    match by_hole {
+                        Some(selected) => Some(and_selected_by_hole(by_predicates, selected)),
+                        None => by_predicates,
+                    }
                 }
-                Some(_) => None,
                 None => kept_by_predicate.clone(),
             };
         }

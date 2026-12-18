@@ -100,7 +100,7 @@ pub(crate) struct SelectionVariables {
     /// times a share in $[0, 1]$, for a candidate with a retention cost and
     /// an execution kept ([`retention_variables`]).
     pub(super) h: BTreeMap<PhysicalCandidateId, RetentionShare>,
-    /// $n_v$ of (L), by execution that hands on what it reads: whether its
+    /// $n_v$ of (L), by execution that forwards what it reads: whether its
     /// output is needed to its full length.
     needed_to_full_length: BTreeMap<usize, Variable>,
     /// $n_{v,w}$ of (L), by edge into such an execution $w$: whether $w$
@@ -214,7 +214,7 @@ fn selection_variables(
     let (mut needed_to_full_length, mut needed_by_edge) = (BTreeMap::new(), BTreeMap::new());
     if !inputs.selectable.variants_by_read_back().is_empty() {
         for index in (0..kept.len()).filter(|&index| kept[index]) {
-            if hands_on_what_it_reads(inputs, index) {
+            if inputs.selectable.forwards_what_it_reads(index) {
                 needed_to_full_length.insert(index, problem.add(variable().min(0).max(1)));
                 for input in 0..inputs.selectable.input_count(index) {
                     for position in inputs.selectable.edges_into(index, input) {
@@ -402,7 +402,7 @@ fn read_back_constraints(
             if let Some(&needed) = variables.needed_by_edge.get(position) {
                 needing += needed;
             } else if selectable.read_need(*position) == read
-                && !hands_on_what_it_reads(inputs, selectable.edges()[*position].consumer)
+                && !selectable.forwards_what_it_reads(selectable.edges()[*position].consumer)
             {
                 needing += variables
                     .y
@@ -423,7 +423,7 @@ fn read_back_constraints(
         let selected: Expression = variants.iter().map(|&index| variables.x[index]).sum();
         rows.push(constraint!(selected <= 1));
         for &index in variants {
-            if !hands_on_what_it_reads(inputs, index) {
+            if !selectable.forwards_what_it_reads(index) {
                 rows.push(constraint!(variables.x[index] <= needing(index)));
             }
         }
@@ -443,13 +443,6 @@ fn read_back_constraints(
         }
     }
     rows
-}
-
-/// Whether execution `index` hands on what it reads, as long as it gets it: a
-/// query-time `TimeShift` or chain over raw rows.
-fn hands_on_what_it_reads(inputs: &SelectionInputs<'_>, index: usize) -> bool {
-    let read_back = inputs.selectable.executions()[index].read_back;
-    read_back.is_some() && inputs.selectable.input_count(index) > 0
 }
 
 /// One row that keeps a source's raw data, unscaled: ($r_s$,

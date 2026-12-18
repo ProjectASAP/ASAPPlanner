@@ -3341,3 +3341,33 @@ fn a_cut_keeps_every_plan_of_a_lower_value() {
         assert_eq!(cut.cuts_off(&plans[3].0), !lowers, "{edge_cores}");
     }
 }
+
+/// `TimeRange(5m)` over `TimeShift(1m)` over `TimeShift(1h)` over `m`: the
+/// outer shift needs the inner one's output 6 minutes back (its own minute
+/// plus the range), not the 66 minutes back the inner one reads `m`. A
+/// producer that forwards what it reads outputs its rows shifted, so its
+/// own offset is not part of what its reader needs of it.
+#[test]
+fn a_reader_needs_a_forwarding_producer_without_its_offset() {
+    let mut memo = empty_memo();
+    let m = scan(&mut memo);
+    let hour_ago = group(&mut memo, shift(3_600_000, m));
+    let minute_more = group(&mut memo, shift(60_000, hour_ago));
+    let last_5m = range(&mut memo, 300, minute_more);
+    query(&mut memo, last_5m, None);
+    let physical = physical(
+        memo,
+        &[
+            (own_candidate(m), NONE),
+            (own_candidate(hour_ago), NONE),
+            (own_candidate(minute_more), NONE),
+            (own_candidate(last_5m), NONE),
+        ],
+    );
+    let consumer = PhysicalCandidateId(2);
+    let edge = physical.admissible_edges_into(consumer, 0)[0];
+    assert_eq!(
+        crate::selectable::read_need(&physical, consumer, None, edge),
+        crate::selectable::ReadBack::LastMs(360_000)
+    );
+}

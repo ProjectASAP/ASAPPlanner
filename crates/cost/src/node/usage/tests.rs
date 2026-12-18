@@ -7425,6 +7425,49 @@ fn a_keyed_store_holds_one_series_per_key_value() {
     assert_close(work_ms, 333.0, 1e-9, "one series per host");
 }
 
+/// K7. Keyed by `host`, a hole's key selection pushed into the scan
+/// (`Semi(Scan(auth), $Y)` on `host = Y.host`, `$Y` 10 hosts) selects series
+/// as `host IN (10)` does in K2: 10 series, their 6,000 rows, 0.333 ms. Keyed
+/// by `user`, it selects none and the scan reads every row, as in K1.
+#[test]
+fn a_hole_selection_on_the_series_key_selects_series() {
+    use asap_types::ir::operator::arguments::JoinKind;
+    let scan = auth_scan(Vec::new(), ExecutionTiming::QueryTime);
+    let (_, join) = joined_with_host_hole(JoinKind::Semi, &auth_schema(), HOST);
+    let Payload::NonASAP(NonASAPOp::Join { pred, .. }) = &join.payload else {
+        unreachable!("a join")
+    };
+    let hole = host_hole_of_10(false);
+    let read = |key: &str| {
+        let settings = measured_scan_keyed(&[key]);
+        let usage = node_resource_usage_and_cost(
+            &scan,
+            &[],
+            (1, 1.0),
+            Some(600_000),
+            None,
+            &auth_data_with_series(100_000),
+            &settings,
+            std::slice::from_ref(&hole),
+            Some(HoleSelectionOfScan {
+                hole: &hole.id,
+                pred: &pred.0,
+            }),
+        )
+        .unwrap();
+        (
+            usage.output_facts.statistics.rows,
+            usage.work_ms_per_execution,
+        )
+    };
+    let (rows, work_ms) = read("host");
+    assert_eq!(rows, 6_000);
+    assert_close(work_ms, 0.333, 1e-9, "10 host series");
+    let (rows, work_ms) = read("user");
+    assert_eq!(rows, 6_000);
+    assert_close(work_ms, 1_116.0, 1e-9, "every series and row");
+}
+
 /// K4. A table the input does not list keeps today's rule (every label
 /// column selects series), as does no input at all.
 #[test]

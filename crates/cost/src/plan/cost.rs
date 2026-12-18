@@ -1006,7 +1006,7 @@ fn raw_read_ms(dag: &PhysicalASAPDAG, node: &PhysicalASAPDAGNode) -> Option<u64>
     let of_id = |id: PhysicalASAPNodeId| dag.nodes.iter().find(|node| node.id == id);
     if matches!(node.payload, Payload::NonASAP(NonASAPOp::Scan { .. })) {
         let one_reader = match (node.lifetime, dag.readers_of(node.id).as_slice()) {
-            (Lifetime::None, &[reader]) if dag.hands_on_what_it_reads(reader) => of_id(reader),
+            (Lifetime::None, &[reader]) if dag.forwards_what_it_reads(reader) => of_id(reader),
             _ => None,
         };
         return match one_reader {
@@ -1014,7 +1014,7 @@ fn raw_read_ms(dag: &PhysicalASAPDAG, node: &PhysicalASAPDAGNode) -> Option<u64>
             None => read_back_ms(dag, node.id, |_| 0),
         };
     }
-    if !dag.hands_on_what_it_reads(node.id) {
+    if !dag.forwards_what_it_reads(node.id) {
         return None;
     }
     let producer = dag.inputs_of(node.id).first().copied().and_then(of_id)?;
@@ -1023,7 +1023,7 @@ fn raw_read_ms(dag: &PhysicalASAPDAG, node: &PhysicalASAPDAGNode) -> Option<u64>
     let shared = producer.lifetime != Lifetime::None;
     // Both count from the evaluation time, so with the node's own shift.
     let reaches_back_ms =
-        match at_query_time && shared && (is_scan || dag.hands_on_what_it_reads(producer.id)) {
+        match at_query_time && shared && (is_scan || dag.forwards_what_it_reads(producer.id)) {
             true => raw_read_ms(dag, producer),
             false => read_back_ms(dag, node.id, |_| 0),
         };

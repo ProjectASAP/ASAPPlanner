@@ -238,6 +238,8 @@ pub(crate) struct SelectableExecutions {
     variants_by_read_back: Vec<Vec<usize>>,
     /// [`Self::read_need`], by position in [`Self::edges`].
     read_need_of_edge: BTreeMap<usize, ReadBack>,
+    /// [`Self::forwards_what_it_reads`], by position in [`Self::executions`].
+    forwards_of_execution: Vec<bool>,
 }
 
 /// Whether `v` keeps raw rows at ingestion time
@@ -252,7 +254,7 @@ fn keeps_raw_rows(physical: &PhysicalASAPMemoCandidates, v: PhysicalCandidateId)
 /// the raw rows, or windows of them, that its readers read: a `Scan`, and over
 /// one or over raw rows kept at ingestion time a node that reads what its
 /// readers read
-/// (`TimeIndexedPlan::hands_on_what_it_reads`: a `TimeShift` or a chain). What such a
+/// (`TimeIndexedPlan::forwards_what_it_reads`: a `TimeShift` or a chain). What such a
 /// node costs and outputs depends on how far back its selected readers read.
 fn outputs_what_its_readers_read(
     physical: &PhysicalASAPMemoCandidates,
@@ -270,7 +272,7 @@ fn outputs_what_its_readers_read(
         if physical.is_query_time_scan(v) {
             return true;
         }
-        physical.hands_on_what_it_reads(v)
+        physical.forwards_what_it_reads(v)
             && open.insert(v)
             && (0..physical.input_count(v)).any(|input| {
                 let edges = physical.admissible_edges_into(v, input);
@@ -285,7 +287,7 @@ fn outputs_what_its_readers_read(
 
 /// How far back `consumer`, whose own output goes `read_back`, needs the
 /// producer of `edge`, which outputs what its readers read, to go: one that
-/// hands on what it reads as far as that, shifted by its offset; any other as
+/// forwards what it reads as far as that, shifted by its offset; any other as
 /// far as its operator reads (`asap_cost::read_back_ms` over a plan, one step
 /// at a time).
 ///
@@ -306,8 +308,20 @@ pub(crate) fn read_need(
         (InputRows::LastWindow { length_ms }, _) => shifted(length_ms),
         (InputRows::WhatItsReadersRead, Some(ReadBack::LastMs(ms))) => shifted(ms),
         (InputRows::WhatItsReadersRead, Some(read)) => read,
-        // Kept across evaluations: for every reader it may have.
-        (InputRows::WhatItsReadersRead, None) => ReadBack::of_ms(edge_scan_read_ms(physical, edge)),
+        // For every reader it may have. `edge_scan_read_ms` counts from the
+        // evaluation time; a producer that forwards what it reads outputs it
+        // shifted by its own offset, which its reader does not read.
+        (InputRows::WhatItsReadersRead, None) => {
+            let producer = physical.edge(edge).producer_candidate_id;
+            let own_shift_ms = match physical.forwards_what_it_reads(producer) {
+                true => {
+                    u64::try_from(physical.input_time_access(producer).shifts_back_ms).unwrap_or(0)
+                }
+                false => 0,
+            };
+            let read_ms = edge_scan_read_ms(physical, edge);
+            ReadBack::of_ms(read_ms.map(|ms| ms.saturating_sub(own_shift_ms)))
+        }
         (InputRows::CurrentTimeOnly | InputRows::AllRows, _) => ReadBack::Whole,
     }
 }
@@ -338,7 +352,7 @@ impl SplitByReadBack {
     /// - A `Scan` goes as far back as the longest any selected reader needs.
     ///   One that is not materialized has one reader and is not split: the
     ///   reader's edge carries its read.
-    /// - A `TimeShift` or chain hands on what it gets: it reads a producer of
+    /// - A `TimeShift` or chain forwards what it gets: it reads a producer of
     ///   exactly its own length, shifted. It may go further back than its
     ///   readers need, as far as a producer it shares with others. Raw rows kept
     ///   at ingestion time can be read at any length, so over them it goes as
@@ -374,10 +388,10 @@ impl SplitByReadBack {
             read_back: Some(read),
             ..execution
         };
-        let hands_on =
+        let forwards =
             |v: PhysicalCandidateId| as_read.contains(&v) && !physical.is_query_time_scan(v);
         // Each execution's producers to split, and each one's consumers that
-        // hand on.
+        // forward.
         let mut split_producers: BTreeMap<Execution, Vec<(PhysicalEdgeId, Execution)>> =
             BTreeMap::new();
         let mut handing_on: BTreeMap<Execution, Vec<Execution>> = BTreeMap::new();
@@ -385,13 +399,13 @@ impl SplitByReadBack {
             if is_split(producer.candidate) {
                 let producers = split_producers.entry(consumer).or_default();
                 producers.push((edge, producer));
-                if hands_on(consumer.candidate) {
+                if forwards(consumer.candidate) {
                     handing_on.entry(producer).or_default().push(consumer);
                 }
             }
         }
         // The lengths of each execution split: what its readers need, and what
-        // one that hands on may get. Each new length may add one below or
+        // one that forwards may get. Each new length may add one below or
         // above it.
         let mut lengths: BTreeMap<Execution, BTreeSet<ReadBack>> = BTreeMap::new();
         let mut open: Vec<Execution> = reached
@@ -450,7 +464,7 @@ impl SplitByReadBack {
                 if !as_read.contains(&producer.candidate) {
                     let key = (consumer, edge, producer);
                     // Any length can be read of kept rows.
-                    if let (true, Some(read)) = (hands_on(consumer.candidate), consumer.read_back) {
+                    if let (true, Some(read)) = (forwards(consumer.candidate), consumer.read_back) {
                         need_of_edge.insert(key, read);
                     }
                     split.insert(key);
@@ -461,7 +475,7 @@ impl SplitByReadBack {
                 for producer in producers {
                     let long_enough = match producer.read_back {
                         None => true,
-                        Some(read) if hands_on(consumer.candidate) => read == need,
+                        Some(read) if forwards(consumer.candidate) => read == need,
                         Some(read) => read >= need,
                     };
                     if long_enough {
@@ -469,7 +483,7 @@ impl SplitByReadBack {
                         // One with one reader reads that one's range, however
                         // far back it lies.
                         let need = match (producer.read_back, consumer.read_back) {
-                            (None, Some(read)) if hands_on(consumer.candidate) => read,
+                            (None, Some(read)) if forwards(consumer.candidate) => read,
                             _ => need,
                         };
                         need_of_edge.insert(key, need);
@@ -534,6 +548,7 @@ impl SelectableExecutions {
             outputs: outputs.to_vec(),
             variants_by_read_back: Vec::new(),
             read_need_of_edge: BTreeMap::new(),
+            forwards_of_execution: Vec::new(),
             evaluation_context_of_query: vec![None; entries.len()],
             retained_span_ms_of_query: entries
                 .iter()
@@ -629,6 +644,14 @@ impl SelectableExecutions {
             need_of_edge,
         } = SplitByReadBack::of(physical, reached, edges, answering);
         selectable.executions = reached.into_iter().collect();
+        selectable.forwards_of_execution = selectable
+            .executions
+            .iter()
+            .map(|execution| {
+                execution.read_back.is_some()
+                    && physical.forwards_what_it_reads(execution.candidate)
+            })
+            .collect();
         let position = |execution: Execution| {
             selectable
                 .executions
@@ -987,6 +1010,14 @@ impl SelectableExecutions {
     /// at most one.
     pub(crate) fn variants_by_read_back(&self) -> &[Vec<usize>] {
         &self.variants_by_read_back
+    }
+
+    /// Whether execution `index` forwards what it reads, as long as it gets
+    /// it: one length of a query-time `TimeShift` or chain over raw rows
+    /// (`TimeIndexedPlan::forwards_what_it_reads`, split by
+    /// [`Execution::read_back`]).
+    pub(crate) fn forwards_what_it_reads(&self, index: usize) -> bool {
+        self.forwards_of_execution[index]
     }
 
     /// How far back the consumer of the edge at `position` needs its producer

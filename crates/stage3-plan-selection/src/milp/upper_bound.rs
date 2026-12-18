@@ -270,12 +270,11 @@ impl GreedyPlan {
     /// Of the executions added after the first `before`, one of which another
     /// variant by read length is in the plan, where (L) allows one and the
     /// readers cannot move to the longest ([`Self::meet_read_back_constraints`]):
-    /// it has inputs, or a reader that hands on exactly what it reads.
+    /// it forwards what it reads, or a reader forwards exactly what it reads.
     fn second_variant(&self, inputs: &SelectionInputs<'_>, before: usize) -> Option<usize> {
         let selectable = inputs.selectable;
-        let hands_on = |position: &usize| {
-            let consumer = selectable.edges()[*position].consumer;
-            selectable.executions()[consumer].read_back.is_some()
+        let forwards = |position: &usize| {
+            selectable.forwards_what_it_reads(selectable.edges()[*position].consumer)
         };
         let mut variants = selectable.variants_by_read_back().iter();
         variants.find_map(|variants| {
@@ -284,8 +283,8 @@ impl GreedyPlan {
                 let producer = selectable.edges()[**position].producer;
                 variants.contains(&producer)
             };
-            let readers_stay = selectable.input_count(variants[0]) > 0
-                || self.edges.iter().filter(reads).any(hands_on);
+            let readers_stay = selectable.forwards_what_it_reads(variants[0])
+                || self.edges.iter().filter(reads).any(forwards);
             if !readers_stay || self.executions.iter().filter(is_variant).count() < 2 {
                 return None;
             }
