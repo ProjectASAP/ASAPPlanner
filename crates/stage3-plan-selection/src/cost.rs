@@ -819,13 +819,17 @@ pub(crate) fn execution_quantities(
             // charges them.
             let unshared_scan_read_ms =
                 scan_read_ms.filter(|_| nodes[u.0].lifetime == Lifetime::None);
+            // The consumer's node numbers its inputs 0..; input `i` is its
+            // candidate's `i`-th child group.
             let hole_selection = unshared_scan_read_ms.and_then(|_| {
-                let right = physical.operator(c).children().get(1).copied()?;
                 hole_selection_of_scan(
                     &nodes[u.0],
                     &nodes[c.0].payload,
                     e.input_index_of_consumer,
-                    &group_payloads[right.0 as usize],
+                    |&input| {
+                        let group = **physical.operator(c).children().get(input)?;
+                        Some(&group_payloads[group.0 as usize])
+                    },
                 )
             });
             // The unshared scan, costed once at its rate for this edge's

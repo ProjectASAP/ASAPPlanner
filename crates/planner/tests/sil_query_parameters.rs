@@ -237,6 +237,35 @@ async fn two_int64_holes_compared_as_float64_lower_each_to_its_own_hole() {
     }
 }
 
+/// P4. A literal beside a hole stays a literal: in `host IN $H AND dst =
+/// 'h1'`, `$H` is one semi-join on `host`, and the comparison with `dst`
+/// keeps its literal `'h1'`, not a second join.
+#[tokio::test]
+async fn a_literal_beside_a_hole_stays_a_literal() {
+    let queries = format!(
+        "{DDOS}\nq5: SELECT count(*) AS n FROM auth WHERE host IN $H AND dst = 'h1' REQUIRE EXACT;"
+    );
+    let p = with_holes("ddos", &queries).await;
+    let q5 = query(&p, "q5");
+    let joins = joins_over(&q5.root, "ddos.H");
+    assert_eq!(joins.len(), 1, "{:#?}", q5.root);
+    let (_, pred, left, _) = join_parts(&joins[0]);
+    assert_eq!(
+        *pred,
+        compare(
+            column(HOST),
+            CompareOpKind::Eq,
+            column(left.schema.fields.len())
+        )
+    );
+    let mut literal = false;
+    walk(&json_of(&q5.root), String::new(), &mut |_, value| {
+        literal |= *value == serde_json::json!({"Literal": {"Utf8": "h1"}});
+    });
+    assert!(literal, "{:#?}", q5.root);
+    assert_eq!(holes_of(&p, q5).len(), 1);
+}
+
 /// The plan and report of `plan_intents` on the ddos intent in `mode`.
 pub(super) async fn planned_ddos_with_report(
     mode: IntentPlanningMode,

@@ -712,7 +712,7 @@ fn above_hole_joins(window: Operator, schema: Schema) -> Rc<OperatorNode> {
 /// One conjunct comparing with a query parameter, turned into a join: the
 /// parameter's hole (by index), the join kind, and the comparison, with
 /// the relation's column standing where the parameter stood.
-struct HoleJoin {
+struct ParameterJoin {
     hole: usize,
     kind: JoinKind,
     /// The expression compared with the parameter, over the left input.
@@ -732,11 +732,11 @@ fn split(
     exprs: Vec<ScalarExpr>,
     input: &Schema,
     holes: &QueryRowHoles,
-) -> (Vec<HoleJoin>, Vec<ScalarExpr>) {
+) -> (Vec<ParameterJoin>, Vec<ScalarExpr>) {
     let mut joins = Vec::new();
     let mut kept = Vec::new();
     for expr in exprs {
-        match hole_join(&expr, holes) {
+        match parameter_join(&expr, holes) {
             Some(join) => {
                 let nullable = match &join.compared {
                     ScalarExpr::Column(index) => {
@@ -781,7 +781,7 @@ fn promql_label_parameter(expr: &ScalarExpr) -> Option<(usize, &ScalarExpr)> {
 /// or a PromQL label value set `x=~"$n"`, with `x` holding no parameter;
 /// `None` otherwise, which leaves a parameter in the query and the query
 /// unsupported.
-fn hole_join(expr: &ScalarExpr, holes: &QueryRowHoles) -> Option<HoleJoin> {
+fn parameter_join(expr: &ScalarExpr, holes: &QueryRowHoles) -> Option<ParameterJoin> {
     let hole_of = |number: usize| holes.hole_of_parameter.get(number.checked_sub(1)?).copied();
     let parameter = |expr: &ScalarExpr| match expr {
         ScalarExpr::QueryParameter { number, data_type } => {
@@ -790,7 +790,7 @@ fn hole_join(expr: &ScalarExpr, holes: &QueryRowHoles) -> Option<HoleJoin> {
         _ => None,
     };
     let join = |hole, parameter_type, compared: &ScalarExpr, op, kind, hole_on_left| {
-        (!expr_holds_a_parameter(compared)).then(|| HoleJoin {
+        (!expr_holds_a_parameter(compared)).then(|| ParameterJoin {
             hole,
             kind,
             compared: compared.clone(),
@@ -849,7 +849,7 @@ fn hole_join(expr: &ScalarExpr, holes: &QueryRowHoles) -> Option<HoleJoin> {
 /// cast to Float64; any other pair is not supported.
 fn joined(
     left: Rc<OperatorNode>,
-    joins: Vec<HoleJoin>,
+    joins: Vec<ParameterJoin>,
     holes: &mut [RowHole],
 ) -> Result<Rc<OperatorNode>, String> {
     joins.into_iter().try_fold(left, |left, join| {

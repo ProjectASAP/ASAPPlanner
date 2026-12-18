@@ -994,10 +994,14 @@ fn hole_selection_in_plan<'a>(
         return None;
     };
     let consumer = nodes[consumer];
-    let children = consumer.payload.children();
-    let input_index = children.iter().position(|&&child| child == node.id)?;
-    let right = children.get(1)?;
-    hole_selection_of_scan(node, &consumer.payload, input_index, &nodes[*right].payload)
+    let input_index = consumer
+        .payload
+        .children()
+        .iter()
+        .position(|&&child| child == node.id)?;
+    hole_selection_of_scan(node, &consumer.payload, input_index, |child| {
+        nodes.get(child).map(|node| &node.payload)
+    })
 }
 
 /// The CPU cores a candidate needs at its peak: enough for its

@@ -98,9 +98,9 @@ pub fn hole_key_columns<C>(pred: &ScalarExpr<C>, left_width: usize) -> Vec<(Colu
 /// time column commutes with it. An instant window keeps each series'
 /// latest row, a series being its label set: every column but the time
 /// index and the sample value, as the executor runs it. So below one the
-/// predicate may read only labels: `host = Y.host` commutes, while `value
-/// > Y.t` keeps the latest row over the threshold below the window and a
-/// series whose latest row is over it above. A `TimeShift` moves the
+/// predicate may read only labels: `host = Y.host` commutes, while
+/// `value > Y.t` keeps the latest row over the threshold below the window
+/// and a series whose latest row is over it above. A `TimeShift` moves the
 /// window, as a range does.
 pub fn hole_join_commutes_with_window<C>(
     pred: &ScalarExpr<C>,

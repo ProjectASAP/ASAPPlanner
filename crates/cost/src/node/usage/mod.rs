@@ -304,7 +304,8 @@ pub struct HoleSelectionOfScan<'a> {
 }
 
 /// The selection `consumer` makes of `scan` ([`HoleSelectionOfScan`]),
-/// `right_input` its right input's payload: `Some` when `scan` is a
+/// `payload_of` giving the payload of `consumer`'s child by its id (the
+/// hole relation, for a hole join): `Some` when `scan` is a
 /// query-time `Scan` that is not kept (`Lifetime::None`) and `consumer`
 /// reads it as its left input (`input_index` 0) in a semi-join with a hole
 /// relation equating a scan column with a hole column
@@ -316,7 +317,7 @@ pub fn hole_selection_of_scan<'a>(
     scan: &PhysicalASAPDAGNode,
     consumer: &'a Payload,
     input_index: usize,
-    right_input: &'a Payload,
+    payload_of: impl Fn(&PhysicalASAPNodeId) -> Option<&'a Payload>,
 ) -> Option<HoleSelectionOfScan<'a>> {
     if !matches!(scan.payload, Payload::NonASAP(NonASAPOp::Scan { .. }))
         || scan.output_state.timing != ExecutionTiming::QueryTime
@@ -328,8 +329,9 @@ pub fn hole_selection_of_scan<'a>(
     let Payload::NonASAP(op) = consumer else {
         return None;
     };
-    let join = op.hole_join_where(|_| right_input.is_hole_relation())?;
-    let Payload::NonASAP(NonASAPOp::HoleRelation { id, .. }) = right_input else {
+    let join =
+        op.hole_join_where(|right| payload_of(right).is_some_and(Payload::is_hole_relation))?;
+    let Payload::NonASAP(NonASAPOp::HoleRelation { id, .. }) = payload_of(join.right)? else {
         return None;
     };
     (join.kind == JoinKind::Semi

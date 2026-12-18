@@ -69,8 +69,9 @@ pub struct InstallablePlan {
     /// workload gave it: query `i` is answered by `dag.roots[i]`.
     pub query_texts: Vec<String>,
     /// The holes the queries read, in the workload's hole table order:
-    /// who binds each and the plan nodes that read it. Empty (and left
-    /// out of the JSON) for a workload without holes.
+    /// each one's domain (what a binding may hold, e.g. at most
+    /// `max_rows` rows), who binds it and the plan nodes that read it.
+    /// Empty (and left out of the JSON) for a workload without holes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holes: Vec<InstalledHole>,
 }
