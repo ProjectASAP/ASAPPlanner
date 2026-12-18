@@ -267,29 +267,78 @@ async fn scalar_hole_bound_to_many_rows_is_rejected() {
     );
 }
 
-/// `KEYS ~n` is used only when the planner cannot bound the binder's
-/// rows; with neither, lowering fails.
+/// The hole's rows `(max_rows, expected_rows)` that `query_id` reads.
+fn slot_rows(lowered: &IntentsWithHoles, query_id: &str) -> (u64, Option<u64>) {
+    match &hole_read_by(lowered, query_id).domain {
+        HoleDomain::Relation {
+            max_rows,
+            expected_rows,
+            ..
+        } => (*max_rows, *expected_rows),
+        other => panic!("{query_id} reads a choice: {other:?}"),
+    }
+}
+
+/// `KEYS ~n` is an estimate: it sets the hole's expected rows (what cost
+/// reads), never its most rows (what accuracy splits a failure
+/// probability over). The most rows are the planner's bound on the
+/// binder; without one, the bound column's declared distinct values;
+/// without either, lowering fails.
 #[tokio::test]
-async fn keys_is_only_a_fallback() {
+async fn keys_sets_only_the_expected_rows() {
     let reader = "q2: SELECT count(*) FROM auth WHERE host IN $Y REQUIRE EXACT;";
-    let unknown = format!(
-        "q1: ($Y, _) := KEYS ~50 SELECT host, count(*) FROM events GROUP BY host REQUIRE EXACT;\n{reader}"
-    );
-    assert_eq!(slot_size(&lowered(&unknown).await, "q2"), 50);
     let declared = format!(
         "q1: ($Y, _) := KEYS ~50 SELECT host, count(*) FROM flows GROUP BY host REQUIRE EXACT;\n{reader}"
     );
-    assert_eq!(slot_size(&lowered(&declared).await, "q2"), 300);
-    let neither = format!(
-        "q1: ($Y, _) := SELECT host, count(*) FROM events GROUP BY host REQUIRE EXACT;\n{reader}"
+    assert_eq!(slot_rows(&lowered(&declared).await, "q2"), (300, Some(50)));
+    // `(host, bytes)` groups have no bound (`bytes` declares nothing),
+    // and `host` declares 300 values.
+    let by_column = format!(
+        "q1: ($Y, _, _) := KEYS ~50 SELECT host, bytes, count(*) FROM flows GROUP BY host, bytes REQUIRE EXACT;\n{reader}"
     );
-    let error = lowered_with(&neither, &data(300, 1000, 1000.0), &Default::default())
+    assert_eq!(slot_rows(&lowered(&by_column).await, "q2"), (300, Some(50)));
+    for binder in [
+        "q1: ($Y, _) := KEYS ~50 SELECT host, count(*) FROM events GROUP BY host REQUIRE EXACT;",
+        "q1: ($Y, _) := SELECT host, count(*) FROM events GROUP BY host REQUIRE EXACT;",
+    ] {
+        let error = lowered_with(
+            &format!("{binder}\n{reader}"),
+            &data(300, 1000, 1000.0),
+            &Default::default(),
+        )
         .await
         .expect_err("no bound on $Y");
-    assert!(
-        matches!(error, IntentError::BindingSizeUnknown { .. }),
-        "{error:?}"
-    );
+        assert!(
+            matches!(error, IntentError::BindingSizeUnknown { .. }),
+            "{binder}: {error:?}"
+        );
+    }
+}
+
+/// C2. `KEYS ~10` over a binder that may return 40 hosts (its `(host,
+/// bytes)` groups have no bound; `host` declares 40) leaves the hole at
+/// most 40 rows, so the reader's failure probability splits over 40
+/// values, not 10.
+#[tokio::test]
+async fn keys_does_not_shrink_the_values_a_failure_probability_splits_over() {
+    let lowered = lowered_with(
+        "q1: ($Y, _, _) := KEYS ~10 SELECT host, bytes, count(*) FROM flows GROUP BY host, bytes REQUIRE EXACT;
+         q2: SELECT host, count(*) FROM auth WHERE host IN $Y GROUP BY host REQUIRE EXACT;",
+        &data(40, 1000, 1000.0),
+        &Default::default(),
+    )
+    .await
+    .expect("the intent lowers");
+    assert_eq!(slot_rows(&lowered, "q2"), (40, Some(10)));
+    let q2 = query_index(&lowered, "q2");
+    let memo = asap_stage0_memo::memo_of_queries(
+        std::slice::from_ref(&lowered.roots[q2]),
+        &[None],
+        &data(40, 1000, 1000.0),
+        &lowered.workload.query_workload.holes,
+    )
+    .expect("a valid memo");
+    assert_eq!(memo.queries()[0].number_of_values_per_query_evaluation, Some(40));
 }
 
 /// q2 is lowered with `$Y` substituted, so its own LIMIT bounds `$U`.
