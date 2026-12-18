@@ -905,7 +905,7 @@ fn a_semi_join_moves_below_an_instant_window_only_by_its_labels() {
         (TimeRangeKind::Instant, value, CompareOpKind::Gt, false),
     ] {
         assert_eq!(
-            below_time_range(kind.clone(), column_read, op, hole_type),
+            below_time_range(kind, column_read, op, hole_type),
             moves,
             "{kind:?} over column {column_read}"
         );

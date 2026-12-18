@@ -495,7 +495,7 @@ async fn group_latency_lowers_to_query_indices() {
         "{Q1_TOP_10_HOSTS}\n{Q2_USERS_OF_Y}\nGROUP (q1, q2) LATENCY <= 15ms;"
     ))
     .await;
-    let bounds = serde_json::to_value(&lowered.parsed.query_workload()).unwrap();
+    let bounds = serde_json::to_value(lowered.parsed.query_workload()).unwrap();
     assert_eq!(
         bounds["group_latency_bounds"],
         serde_json::json!([{"query_indices": [0, 1], "max_latency_ms": 15.0}])
