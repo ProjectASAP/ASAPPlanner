@@ -846,3 +846,68 @@ fn a_cut_whose_static_rows_read_a_hole_is_refused() {
         assert!(key_selections(memo).is_empty(), "{}", describe(memo));
     }
 }
+
+/// C5. Pass 2 computes a hole semi-join below its time range only where
+/// the two commute. Over a range window they always do: each keeps some
+/// rows as they are. An instant window keeps each series' latest row, so
+/// a comparison of a value (`bytes > Y.t`) selects different rows before
+/// and after it (the latest row vs the latest row over the threshold),
+/// while a comparison of a label (`host = Y.host`, the same on every row
+/// of a series) does not. Count by user over `auth ⋉ Y`, the join above
+/// the window.
+#[test]
+fn a_semi_join_moves_below_an_instant_window_only_by_its_labels() {
+    let below_time_range = |kind: TimeRangeKind, column_read: usize, op, hole_type| {
+        let schema = Schema::new(vec![Field::plain("x", hole_type, false)]);
+        let window = Rc::new(
+            OperatorNode::new(Operator::NonASAP(NonASAPOp::TimeRange {
+                range: Slot::Value(Duration::from_secs(600)),
+                kind,
+                child: scan("auth"),
+            }))
+            .expect("a window"),
+        );
+        let selected = join(
+            JoinKind::Semi,
+            compare(column(column_read), op, column(WIDTH)),
+            window,
+            asap_types::test_support::holes::hole_relation("t.Y", &schema),
+        );
+        let root = Rc::new(
+            OperatorNode::new(Operator::NonASAP(NonASAPOp::Aggregate {
+                reduction: Slot::Value(Reduction::by(vec![2])),
+                measures: vec![Slot::Value(AggIntent::Count)],
+                output_names: vec!["c".into()],
+                filters: vec![],
+                having: None,
+                child: selected,
+            }))
+            .expect("a count by user"),
+        );
+        let logical = passes_1_and_2(
+            &[QueryRoot::Operator(root)],
+            &[Some(AccuracyTarget::exact())],
+            &[relation_hole("t.Y", &schema)],
+            &data(),
+            &NoMeasuredGuarantees,
+        );
+        logical.memo.groups().iter().any(|group| {
+            group.candidates.iter().any(|candidate| {
+                candidate.origin == OriginOfCandidateForMemoGroup::SemiJoinBelowTimeRange
+            })
+        })
+    };
+    let (label, value) = ((HOST, DataType::Utf8), (BYTES, DataType::Float64));
+    for (kind, (column_read, hole_type), op, moves) in [
+        (TimeRangeKind::Range, label.clone(), CompareOpKind::Eq, true),
+        (TimeRangeKind::Range, value.clone(), CompareOpKind::Gt, true),
+        (TimeRangeKind::Instant, label, CompareOpKind::Eq, true),
+        (TimeRangeKind::Instant, value, CompareOpKind::Gt, false),
+    ] {
+        assert_eq!(
+            below_time_range(kind.clone(), column_read, op, hole_type),
+            moves,
+            "{kind:?} over column {column_read}"
+        );
+    }
+}
