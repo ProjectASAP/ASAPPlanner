@@ -989,4 +989,59 @@ mod tests {
             assert_eq!(on_top, moves, "column {column}");
         }
     }
+
+    /// C5. Over the series `[ts, value, host]`, a hole join on a label
+    /// (`host = Y.host`) moves above an instant window, and one on the
+    /// sample value (`value > Y.t`) stays below it: the window keeps each
+    /// series' latest row, so the two orders keep different rows
+    /// (`hole_join_commutes_with_window`, which Pass 2 reads too).
+    #[test]
+    fn a_join_moves_above_an_instant_window_only_by_its_labels() {
+        let schema = Schema::with_time_index(
+            vec![
+                Field::plain("ts", DataType::Timestamp, false),
+                Field::plain("value", DataType::Float64, false),
+                Field::plain("host", DataType::Utf8, true),
+            ],
+            0,
+            vec![],
+        );
+        let scan = Rc::new(
+            OperatorNode::new(Operator::NonASAP(NonASAPOp::Scan {
+                source: Source::TimeSeries {
+                    metric: "logins".into(),
+                },
+                predicates: vec![],
+                schema: schema.clone(),
+            }))
+            .unwrap(),
+        );
+        for (column, op, relation, moves) in [
+            (2, CompareOpKind::Eq, Field::plain("host", DataType::Utf8, false), true),
+            (1, CompareOpKind::Gt, Field::plain("t", DataType::Float64, false), false),
+        ] {
+            let join = Rc::new(
+                OperatorNode::new(Operator::NonASAP(NonASAPOp::Join {
+                    kind: JoinKind::Semi,
+                    pred: Predicate(ScalarExpr::Compare {
+                        left: Box::new(ScalarExpr::Column(column)),
+                        op,
+                        right: Box::new(ScalarExpr::Column(3)),
+                        semantics: ExprSemantics::Sql,
+                    }),
+                    left: scan.clone(),
+                    right: hole_relation("t.X", &Schema::new(vec![relation])),
+                }))
+                .unwrap(),
+            );
+            let window = Operator::NonASAP(NonASAPOp::TimeRange {
+                range: asap_types::ir::Slot::Value(Duration::from_secs(300)),
+                kind: TimeRangeKind::Instant,
+                child: join.clone(),
+            });
+            let lowered = above_hole_joins(window, join.schema.clone());
+            let on_top = matches!(lowered.operator, Operator::NonASAP(NonASAPOp::Join { .. }));
+            assert_eq!(on_top, moves, "column {column}");
+        }
+    }
 }
