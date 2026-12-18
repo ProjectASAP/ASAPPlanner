@@ -437,7 +437,7 @@ impl Bounds {
             .collect()
     }
 
-    /// The oracle of best effort (test plan, section 11.2), by
+    /// The oracle of best effort, by
     /// enumeration; `None` when no combination fits the rounds.
     fn best_effort<'c>(&self, all: &'c [Combination]) -> Option<&'c Combination> {
         let rounds_only = Bounds {
