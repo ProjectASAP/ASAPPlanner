@@ -7428,7 +7428,8 @@ fn a_keyed_store_holds_one_series_per_key_value() {
 /// K7. Keyed by `host`, a hole's key selection pushed into the scan
 /// (`Semi(Scan(auth), $Y)` on `host = Y.host`, `$Y` 10 hosts) selects series
 /// as `host IN (10)` does in K2: 10 series, their 6,000 rows, 0.333 ms. Keyed
-/// by `user`, it selects none and the scan reads every row, as in K1.
+/// by `user`, it selects none and the scan reads every row, as in K1. Neither
+/// assumes the hole key's distinct values: `host`'s are declared.
 #[test]
 fn a_hole_selection_on_the_series_key_selects_series() {
     use asap_types::ir::operator::arguments::JoinKind;
@@ -7438,34 +7439,96 @@ fn a_hole_selection_on_the_series_key_selects_series() {
         unreachable!("a join")
     };
     let hole = host_hole_of_10(false);
-    let read = |key: &str| {
-        let settings = measured_scan_keyed(&[key]);
-        let usage = node_resource_usage_and_cost(
-            &scan,
-            &[],
-            (1, 1.0),
-            Some(600_000),
-            None,
-            &auth_data_with_series(100_000),
-            &settings,
-            std::slice::from_ref(&hole),
-            Some(HoleSelectionOfScan {
-                hole: &hole.id,
-                pred: &pred.0,
-            }),
-        )
-        .unwrap();
-        (
-            usage.output_facts.statistics.rows,
-            usage.work_ms_per_execution,
-        )
-    };
-    let (rows, work_ms) = read("host");
+    let (rows, work_ms, facts) = hole_selected_scan(&scan, &pred.0, &hole, "host");
     assert_eq!(rows, 6_000);
     assert_close(work_ms, 0.333, 1e-9, "10 host series");
-    let (rows, work_ms) = read("user");
+    assert!(!assumes_hole_key_values(&facts), "{facts:?}");
+    let (rows, work_ms, facts) = hole_selected_scan(&scan, &pred.0, &hole, "user");
     assert_eq!(rows, 6_000);
     assert_close(work_ms, 1_116.0, 1e-9, "every series and row");
+    assert!(!assumes_hole_key_values(&facts), "{facts:?}");
+}
+
+/// K8. A hole of `(host, user)` pairs, 10 rows, keyed by `host` alone: the
+/// pairs bind at most 10 hosts, so the scan reads those 10 host series (0.333
+/// ms), and the pairs' `user` filters the rows read. The key's distinct
+/// values are declared, so none are assumed.
+#[test]
+fn a_hole_selection_partly_on_the_series_key_selects_by_that_part() {
+    use asap_types::ir::scalar::expr_ir::CompareOpKind;
+    use asap_types::ir::schema::DataType;
+    use asap_types::ir::{HoleId, ScalarExpr};
+    use asap_types::workload::{Hole, HoleDomain, HoleSource};
+    let scan = auth_scan(Vec::new(), ExecutionTiming::QueryTime);
+    let width = auth_schema().fields.len();
+    let equal = |left: usize, right: usize| ScalarExpr::Compare {
+        left: Box::new(ScalarExpr::Column(left)),
+        op: CompareOpKind::Eq,
+        right: Box::new(ScalarExpr::Column(right)),
+        semantics: asap_types::ir::ExprSemantics::Sql,
+    };
+    let pred = ScalarExpr::BoolAnd(vec![equal(HOST, width), equal(USER, width + 1)]);
+    let hole = Hole {
+        id: HoleId::new("triage.Y"),
+        domain: HoleDomain::Relation {
+            schema: Schema::new(vec![
+                Field::plain("host", DataType::Utf8, false),
+                Field::plain("user", DataType::Utf8, false),
+            ]),
+            max_rows: 10,
+            expected_rows: None,
+            holds_heaviest_values: false,
+        },
+        bound_by: HoleSource::Upstream {
+            query_index: 0,
+            output_positions: vec![1, 2],
+        },
+    };
+    let (_, work_ms, facts) = hole_selected_scan(&scan, &pred, &hole, "host");
+    assert_close(work_ms, 0.333, 1e-9, "10 host series");
+    assert!(!assumes_hole_key_values(&facts), "{facts:?}");
+}
+
+/// Whether `facts` assume a hole key's distinct values.
+fn assumes_hole_key_values(facts: &[AssumedDataFact]) -> bool {
+    facts.iter().any(|fact| {
+        matches!(
+            fact.assumption,
+            asap_types::workload::DataFactAssumption::HoleKeyDistinctValues { .. }
+        )
+    })
+}
+
+/// The measured scan of 10 min of `auth` (100,000 series) keyed by `key`,
+/// with `hole`'s key selection `pred` pushed in: (rows out, work ms, assumed
+/// data facts).
+fn hole_selected_scan(
+    scan: &PhysicalASAPDAGNode,
+    pred: &ScalarExpr<PhysicalASAPNodeId>,
+    hole: &asap_types::workload::Hole,
+    key: &str,
+) -> (u64, f64, Vec<AssumedDataFact>) {
+    let settings = measured_scan_keyed(&[key]);
+    let usage = node_resource_usage_and_cost(
+        scan,
+        &[],
+        (1, 1.0),
+        Some(600_000),
+        None,
+        &auth_data_with_series(100_000),
+        &settings,
+        std::slice::from_ref(hole),
+        Some(HoleSelectionOfScan {
+            hole: &hole.id,
+            pred,
+        }),
+    )
+    .unwrap();
+    (
+        usage.output_facts.statistics.rows,
+        usage.work_ms_per_execution,
+        usage.cost.assumed_data_facts,
+    )
 }
 
 /// K4. A table the input does not list keeps today's rule (every label

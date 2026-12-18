@@ -1542,20 +1542,44 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                             declared_values,
                         )
                     });
+                    // A hole's selection selects series by its key columns that
+                    // are series-key columns, alone: `(host, port)` pairs bind
+                    // at most as many hosts. Whatever its distinct values, the
+                    // fact is the selection's above, not assumed again here.
                     let by_hole = selection.and_then(|(selection, hole, bound_rows)| {
+                        let keyed: Vec<&str> =
+                            hole_key_column_names(selection.pred, &schema.fields)
+                                .into_iter()
+                                .filter(|column| key_columns.contains(column))
+                                .collect();
+                        let declared = match keyed.as_slice() {
+                            [] => None,
+                            [column] => declared_values(column),
+                            columns => columns
+                                .iter()
+                                .try_fold(1_u64, |product, column| {
+                                    Some(product.saturating_mul(declared_distinct_values(
+                                        Some(column),
+                                    )?))
+                                })
+                                .map(|distinct| kept_share::DeclaredValues {
+                                    distinct,
+                                    zipf_exponent: None,
+                                }),
+                        }
+                        .filter(|declared| declared.distinct > 0)?;
                         let before = by_predicates
                             .as_ref()
                             .map(|kept| kept.kept_values_per_column.clone())
                             .unwrap_or_default();
-                        share_of_bound_keys(
-                            holds_heaviest_values(hole),
-                            selection.pred,
-                            &schema.fields,
+                        Some(kept_share::share_of_rows_of_bound_keys(
+                            &keyed,
                             bound_rows,
+                            declared,
+                            holds_heaviest_values(hole),
                             false,
-                            &key_columns,
                             &before,
-                        )
+                        ))
                     });
                     match by_hole {
                         Some(selected) => Some(and_selected_by_hole(by_predicates, selected)),
