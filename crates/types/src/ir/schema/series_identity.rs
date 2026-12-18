@@ -420,4 +420,64 @@ mod tests {
         .unwrap();
         assert!(with_promql_series_identity(&root).is_ok());
     }
+
+    /// `rate(m{instance=~"$H"}[5m])` with its hole: a semi-join of the
+    /// scan with the hole relation `web.H` below the range. Realization
+    /// carries the identity through the join (it keeps its left input's
+    /// rows) and moves the predicate's hole column past it: `instance =
+    /// H.instance` reads `Column(2) = Column(3)` before and `Column(2) =
+    /// Column(4)` after.
+    #[test]
+    fn realization_carries_the_identity_through_a_hole_semi_join() {
+        use crate::ir::operator::JoinKind;
+        let scan = node(NonASAPOp::Scan {
+            source: Source::TimeSeries { metric: "m".into() },
+            predicates: vec![],
+            schema: Schema::with_time_index(
+                vec![
+                    Field::plain("ts", DataType::Timestamp, false),
+                    Field::plain("value", DataType::Float64, false),
+                    Field::plain("instance", DataType::Utf8, true),
+                ],
+                0,
+                vec![],
+            ),
+        });
+        let hole = crate::test_support::holes::hole_relation(
+            "web.H",
+            &Schema::new(vec![Field::plain("instance", DataType::Utf8, false)]),
+        );
+        let eq = |hole_column| {
+            Predicate(ScalarExpr::Compare {
+                left: Box::new(ScalarExpr::Column(2)),
+                op: CompareOpKind::Eq,
+                right: Box::new(ScalarExpr::Column(hole_column)),
+                semantics: ExprSemantics::Sql,
+            })
+        };
+        let selected = node(NonASAPOp::Join {
+            kind: JoinKind::Semi,
+            pred: eq(3),
+            left: scan,
+            right: hole,
+        });
+        let root = node(NonASAPOp::TimeRange {
+            range: Slot::Value(Duration::from_secs(300)),
+            kind: TimeRangeKind::Range,
+            child: selected,
+        });
+        let realized = with_promql_series_identity(&root).expect("realizes");
+        assert!(realized.schema.has_promql_series_identity());
+        let Some(NonASAPOp::TimeRange { child, .. }) = realized.non_asap() else {
+            panic!("a range");
+        };
+        let Some(NonASAPOp::Join { pred, left, .. }) = child.non_asap() else {
+            panic!("a semi-join");
+        };
+        assert_eq!(pred, &eq(4));
+        assert_eq!(
+            left.schema.fields.last().unwrap().name,
+            PROMQL_SERIES_IDENTITY
+        );
+    }
 }
