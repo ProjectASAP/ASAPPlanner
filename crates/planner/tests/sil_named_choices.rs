@@ -84,9 +84,10 @@ async fn demands(queries: &str) -> Vec<(Option<String>, Option<usize>, Option<f6
         .await
         .expect("the intent lowers");
     lowered
-        .workload
-        .query_workload
+        .parsed
+        .query_workload()
         .repeating_queries
+        .clone()
         .unwrap()
         .into_iter()
         .map(|entry| match entry.demand {
@@ -154,7 +155,12 @@ q5: ($X) := WITH RATE 0.5 SELECT max(bytes) AS x FROM flows WHERE bytes < $T REQ
     )
     .await
     .expect("the intent lowers");
-    let entries = lowered.workload.query_workload.repeating_queries.unwrap();
+    let entries = lowered
+        .parsed
+        .query_workload()
+        .repeating_queries
+        .clone()
+        .unwrap();
     let fraction = |id: &str| {
         let index = lowered
             .intent_rounds

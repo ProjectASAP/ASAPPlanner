@@ -416,9 +416,7 @@ impl From<InstallableDagError> for InstallablePlanError {
 pub async fn plan_installable(
     input: UserInput<'_>,
 ) -> Result<(InstallablePlan, SelectedPlanReport), PlanError> {
-    input.validate()?;
-    let roots = crate::lower(&input).await?;
-    let parsed = ParsedWorkload::from_roots(input.workload.clone(), roots)?;
+    let parsed = crate::parsed(&input).await?;
     plan_parsed(&parsed, input.models)
 }
 

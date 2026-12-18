@@ -109,7 +109,7 @@ async fn planned_with(
 /// The text query `query_id` lowered to.
 fn text_of<'a>(lowered: &'a IntentsWithHoles, query_id: &str) -> &'a str {
     let index = query_index(lowered, query_id);
-    let entries: Vec<_> = lowered.workload.query_workload.entries().collect();
+    let entries: Vec<_> = lowered.parsed.query_workload().entries().collect();
     // Leak to keep the signature simple in tests.
     Box::leak(entries[index].query.0.clone().into_boxed_str())
 }
@@ -139,8 +139,8 @@ fn hole_read_by<'a>(
     let holes = &round_query(lowered, query_id).holes;
     assert_eq!(holes.len(), 1, "{query_id}: {holes:?}");
     lowered
-        .workload
-        .query_workload
+        .parsed
+        .query_workload()
         .holes
         .iter()
         .find(|hole| hole.id == holes[0])
@@ -160,7 +160,7 @@ fn root_of(
     lowered: &IntentsWithHoles,
     query_id: &str,
 ) -> std::rc::Rc<asap_types::ir::OperatorNode> {
-    match &lowered.roots[query_index(lowered, query_id)] {
+    match &lowered.parsed.roots()[query_index(lowered, query_id)] {
         QueryRoot::Operator(root) => root.clone(),
         QueryRoot::Scalar(_) => panic!("{query_id} has a scalar root"),
     }
@@ -332,10 +332,10 @@ async fn keys_does_not_shrink_the_values_a_failure_probability_splits_over() {
     assert_eq!(slot_rows(&lowered, "q2"), (40, Some(10)));
     let q2 = query_index(&lowered, "q2");
     let memo = asap_stage0_memo::memo_of_queries(
-        std::slice::from_ref(&lowered.roots[q2]),
+        &lowered.parsed.roots()[q2..=q2],
         &[None],
         &data(40, 1000, 1000.0),
-        &lowered.workload.query_workload.holes,
+        &lowered.parsed.query_workload().holes.clone(),
     )
     .expect("a valid memo");
     assert_eq!(
@@ -359,7 +359,7 @@ async fn binding_size_propagates_down_a_chain() {
 
 /// The interval (ms) and requested fraction of `query_id`'s lowered entry.
 fn schedule_of(lowered: &IntentsWithHoles, query_id: &str) -> (u32, Option<f64>) {
-    let entries: Vec<_> = lowered.workload.query_workload.entries().collect();
+    let entries: Vec<_> = lowered.parsed.query_workload().entries().collect();
     match &entries[query_index(lowered, query_id)].recurrence {
         QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
             interval: RepetitionInterval(ms),
@@ -470,7 +470,7 @@ async fn a_hole_names_its_binder_column() {
 #[tokio::test]
 async fn accuracy_and_latency_are_carried_per_query() {
     let lowered = lowered(&format!("{Q1_TOP_10_HOSTS}\n{Q2_USERS_OF_Y}")).await;
-    let entries: Vec<_> = lowered.workload.query_workload.entries().collect();
+    let entries: Vec<_> = lowered.parsed.query_workload().entries().collect();
     let q1 = &entries[query_index(&lowered, "q1")].requirements;
     assert_eq!(
         q1.accuracy,
@@ -495,7 +495,7 @@ async fn group_latency_lowers_to_query_indices() {
         "{Q1_TOP_10_HOSTS}\n{Q2_USERS_OF_Y}\nGROUP (q1, q2) LATENCY <= 15ms;"
     ))
     .await;
-    let bounds = serde_json::to_value(&lowered.workload.query_workload).unwrap();
+    let bounds = serde_json::to_value(&lowered.parsed.query_workload()).unwrap();
     assert_eq!(
         bounds["group_latency_bounds"],
         serde_json::json!([{"query_indices": [0, 1], "max_latency_ms": 15.0}])
@@ -727,7 +727,7 @@ async fn a_plan_of_a_dag_installs_its_holes() {
     let rebuilt = asap_planner::InstallablePlan::of_dag(
         planned.plan.dag.clone(),
         planned.plan.query_texts.clone(),
-        &lowered.workload.query_workload.holes,
+        &lowered.parsed.query_workload().holes.clone(),
     )
     .expect("a valid plan");
     assert_eq!(rebuilt, planned.plan);
@@ -1171,8 +1171,8 @@ fn bound_position(lowered: &IntentsWithHoles, reader: &str, variable: &str) -> u
         "{reader} does not read ${variable}"
     );
     let hole = lowered
-        .workload
-        .query_workload
+        .parsed
+        .query_workload()
         .holes
         .iter()
         .find(|hole| hole.id == id)
@@ -1189,8 +1189,8 @@ fn bound_position(lowered: &IntentsWithHoles, reader: &str, variable: &str) -> u
 fn hole_column_type(lowered: &IntentsWithHoles, variable: &str) -> DataType {
     let id = HoleId::new(format!("t.{variable}"));
     let hole = lowered
-        .workload
-        .query_workload
+        .parsed
+        .query_workload()
         .holes
         .iter()
         .find(|hole| hole.id == id)
@@ -1342,7 +1342,7 @@ fn round_query_of<'a>(
 
 /// The exclusive choice of `query_id`'s lowered entry.
 fn exclusive_choice_of(lowered: &IntentsWithHoles, query_id: &str) -> Option<String> {
-    let entries: Vec<_> = lowered.workload.query_workload.entries().collect();
+    let entries: Vec<_> = lowered.parsed.query_workload().entries().collect();
     match &entries[query_index(lowered, query_id)].recurrence {
         QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
             exclusive_choice, ..
@@ -1397,8 +1397,8 @@ async fn a_choice_lowers_to_exclusive_alternatives() {
         );
     }
     assert!(lowered
-        .workload
-        .query_workload
+        .parsed
+        .query_workload()
         .holes
         .iter()
         .all(|hole| matches!(hole.domain, HoleDomain::Relation { .. })));
@@ -1454,7 +1454,6 @@ async fn intent_full_plans_once_under_every_cost_model() {
         optimize, ClusterLimits, ClusterObjective, CostInputs, CostModel, OptimizationInput,
         Stage1ToStage3Pass,
     };
-    use asap_types::workload::parsed_workload::ParsedWorkload;
     let queries = format!("{Q1_TOP_5_HOSTS_EXACT}\n{Q2_COUNT_BY_USER}");
     let intents = parse_intents(&intent_text(&queries)).unwrap();
     let data = data(20, 50, 10_000.0);
@@ -1494,7 +1493,7 @@ async fn intent_full_plans_once_under_every_cost_model() {
         )
         .await
         .unwrap();
-        let parsed = ParsedWorkload::from_roots(lowered.workload, lowered.roots).unwrap();
+        let parsed = lowered.parsed;
         let direct = optimize(
             &Stage1ToStage3Pass,
             OptimizationInput::new(

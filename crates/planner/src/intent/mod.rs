@@ -487,10 +487,7 @@ pub async fn plan_intents(
     let (plan, mut report) = match options.mode {
         IntentPlanningMode::QueryAtATime => plan_query_at_a_time(&lowered, models)?,
         IntentPlanningMode::IntentOnDemandHoles | IntentPlanningMode::IntentFull => {
-            let parsed =
-                ParsedWorkload::from_roots(lowered.workload.clone(), lowered.roots.clone())
-                    .map_err(PlanError::from)?;
-            plan_parsed(&parsed, models)?
+            plan_parsed(&lowered.parsed, models)?
         }
     };
     for fact in heaviest_values_of_another_source(&lowered) {
@@ -514,8 +511,9 @@ pub async fn plan_intents(
 /// Example: q1 ranks the hosts of `flows`, q2 reads `host IN $Y` over
 /// `auth`.
 fn heaviest_values_of_another_source(lowered: &IntentsWithHoles) -> Vec<AssumedDataFact> {
+    let roots = lowered.parsed.roots();
     let sources_of = |index: usize| -> BTreeSet<String> {
-        lowered.roots[index]
+        roots[index]
             .operator_refs()
             .into_iter()
             .flat_map(|root| sources_read(root))
@@ -530,8 +528,8 @@ fn heaviest_values_of_another_source(lowered: &IntentsWithHoles) -> Vec<AssumedD
         let sources = sources_of(query.query_index);
         for id in &query.holes {
             let Some(hole) = lowered
-                .workload
-                .query_workload
+                .parsed
+                .query_workload()
                 .holes
                 .iter()
                 .find(|h| &h.id == id)
@@ -577,16 +575,17 @@ fn plan_query_at_a_time(
     lowered: &IntentsWithHoles,
     models: PlanningModels<'_>,
 ) -> Result<(InstallablePlan, SelectedPlanReport), IntentError> {
-    let program = &lowered.workload.query_workload;
-    let data = lowered.workload.data_workload.clone().unwrap_or_default();
+    let program = lowered.parsed.query_workload();
+    let data = lowered.parsed.data_workload().cloned().unwrap_or_default();
     let entries: Vec<RepeatingEntry> = program.repeating_queries.clone().unwrap_or_default();
+    let mut read_per_query: Vec<BTreeSet<HoleId>> = vec![BTreeSet::new(); entries.len()];
+    for (index, read) in lowered.parsed.holes_read() {
+        read_per_query[index] = read;
+    }
+    let roots = lowered.parsed.roots();
     let mut dags = Vec::new();
-    for (index, (entry, root)) in entries.iter().zip(&lowered.roots).enumerate() {
-        let read: BTreeSet<HoleId> = root
-            .operator_refs()
-            .into_iter()
-            .flat_map(|node| node.reads_holes())
-            .collect();
+    for (index, ((entry, root), read)) in entries.iter().zip(roots).zip(read_per_query).enumerate()
+    {
         let holes = program
             .holes
             .iter()
@@ -606,13 +605,16 @@ fn plan_query_at_a_time(
             },
             data_workload: Some(data.clone()),
         };
-        let parsed =
-            ParsedWorkload::from_roots(workload, vec![root.clone()]).map_err(PlanError::from)?;
+        let parsed = ParsedWorkload::from_roots(workload, vec![root]).map_err(PlanError::from)?;
         let (plan, _) = plan_parsed(&parsed, models)?;
         if !plan.dag.scalar_roots.is_empty() {
-            return Err(IntentError::ScalarQueryAtATime {
-                query_id: format!("#{index}"),
-            });
+            let query_id = lowered
+                .intent_rounds
+                .iter()
+                .flat_map(|round| &round.queries)
+                .find(|query| query.query_index == index)
+                .map_or_else(|| format!("#{index}"), |query| query.query_id.clone());
+            return Err(IntentError::ScalarQueryAtATime { query_id });
         }
         dags.push(plan.dag);
     }

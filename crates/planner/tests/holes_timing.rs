@@ -993,7 +993,7 @@ async fn a_binding_of_more_than_ten_thousand_rows_plans() {
         lower_intents_with_holes(&intents, &catalog, &data, &IntentPlanningOptions::default())
             .await
             .expect("a binding of 20,000 rows lowers");
-    let hole = &lowered.workload.query_workload.holes[0];
+    let hole = &lowered.parsed.query_workload().holes[0];
     assert!(
         matches!(
             hole.domain,

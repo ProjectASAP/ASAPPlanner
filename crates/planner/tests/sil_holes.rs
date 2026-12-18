@@ -146,7 +146,7 @@ impl From<IntentsWithHoles> for Lowered {
             .iter()
             .flat_map(|round| &round.queries)
             .map(|query| {
-                let root = match &intents.roots[query.query_index] {
+                let root = match &intents.parsed.roots()[query.query_index] {
                     QueryRoot::Operator(root) => root.clone(),
                     QueryRoot::Scalar(_) => panic!("{} has a scalar root", query.query_id),
                 };
@@ -162,7 +162,7 @@ impl From<IntentsWithHoles> for Lowered {
         queries.sort_by_key(|(index, _)| *index);
         Lowered {
             queries: queries.into_iter().map(|(_, query)| query).collect(),
-            holes: intents.workload.query_workload.holes,
+            holes: intents.parsed.query_workload().holes.clone(),
         }
     }
 }

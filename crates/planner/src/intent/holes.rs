@@ -34,7 +34,8 @@ use super::{
     promql_lowering_workload, repeating_entry, top_k_parts, IntentError, IntentPlanningOptions,
     IntentRound, IntentRoundQuery,
 };
-use crate::SqlCatalog;
+use crate::{PlanError, SqlCatalog};
+use asap_types::workload::parsed_workload::ParsedWorkload;
 
 /// The intents lowered with their holes in the IR: the workload
 /// `plan_intents` plans, and how a data plane runs it in rounds.
@@ -42,11 +43,11 @@ use crate::SqlCatalog;
 pub struct IntentsWithHoles {
     /// One entry per planned query (each alternative of a choice), its
     /// text with query parameters (`host IN ($1)`), on its clock's
-    /// interval at its requested fraction, with its requirements;
-    /// `query_workload.holes` is the hole table, `data_workload` the data.
-    pub workload: PlanningWorkload,
-    /// `roots[i]` is entry `i` lowered with its holes.
-    pub roots: Vec<QueryRoot>,
+    /// interval at its requested fraction, with its requirements, and its
+    /// root lowered with its holes (`roots()[i]` answers entry `i`);
+    /// `query_workload().holes` is the hole table, `data_workload()` the
+    /// data.
+    pub parsed: ParsedWorkload,
     pub intent_rounds: Vec<IntentRound>,
 }
 
@@ -478,18 +479,18 @@ pub async fn lower_intents_with_holes(
         }
         intent_rounds.extend(clocks);
     }
-    Ok(IntentsWithHoles {
-        workload: PlanningWorkload {
-            query_workload: QueryWorkload {
-                language,
-                query_batch: None,
-                repeating_queries: Some(entries),
-                group_latency_bounds,
-                holes: hole_table,
-            },
-            data_workload: Some(data.clone()),
+    let workload = PlanningWorkload {
+        query_workload: QueryWorkload {
+            language,
+            query_batch: None,
+            repeating_queries: Some(entries),
+            group_latency_bounds,
+            holes: hole_table,
         },
-        roots,
+        data_workload: Some(data.clone()),
+    };
+    Ok(IntentsWithHoles {
+        parsed: ParsedWorkload::from_roots(workload, roots).map_err(PlanError::from)?,
         intent_rounds,
     })
 }
