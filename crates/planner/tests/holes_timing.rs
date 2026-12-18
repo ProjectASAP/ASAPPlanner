@@ -1022,11 +1022,7 @@ async fn a_binding_of_more_than_ten_thousand_rows_plans() {
 /// bound on demand, the intent in full), so its plan never costs more.
 #[tokio::test]
 async fn an_intent_mode_never_costs_more_than_a_narrower_one() {
-    use asap_frontend_sil::parse_intents;
-    use asap_planner::intent::{plan_intents, IntentPlanningMode, IntentPlanningOptions};
-    use asap_planner::SqlCatalog;
-    use asap_types::ir::schema::{DataType, Field, Schema};
-    let intents = parse_intents(
+    modes_nest(
         "INTENT SB EVERY 10s;
 q1: ($U, _) := SELECT user, count(*) AS v FROM login_fail WHERE ts > $now - INTERVAL '10 minutes' GROUP BY user HAVING count(*) > 20000 ORDER BY v DESC LIMIT 20
     REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
@@ -1035,27 +1031,73 @@ q2: ($A, _) := WITH RATE 0.6 SELECT src, count(*) AS v FROM login_fail WHERE use
 q3: WITH RATE 0.6 SELECT target, count(DISTINCT user) AS v FROM login_fail WHERE src IN $A AND ts > $now - INTERVAL '1 hour' GROUP BY target ORDER BY v DESC LIMIT 20
     REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
 GROUP (q1, q2, q3) LATENCY <= 2000ms;",
-    )
-    .expect("a well-formed intent");
-    let data: DataWorkload = serde_json::from_value(serde_json::json!({
-        "arrival": {"ingesting": {"rows_per_second": 5000, "max_out_of_order_ms": 2000}},
-        "sources": {"login_fail": {
+        "login_fail",
+        &["user", "src", "target"],
+        serde_json::json!({
             "series_count": 18_000_000,
             "sample_interval": 3_600_000,
             "distinct_values_per_label": {"user": 100_000, "src": 50_000, "target": 2000},
             "rows_held": 20_000_000,
             "column_signs": {"value": "non_negative"},
             "column_magnitudes": {"value": {"min_abs": 1.0, "max_abs": 1.0}},
-        }},
+        }),
+    )
+    .await;
+}
+
+/// Mode inversion, error spike: q1 binds the services erring most over a
+/// minute, q2 their top codes, q3 the hosts of both (two holes in one
+/// query); the modes' costs nest as in
+/// [`an_intent_mode_never_costs_more_than_a_narrower_one`].
+#[tokio::test]
+#[ignore = "the intent modes cost more when a dependent query has WITH RATE (#1629)"]
+async fn an_intent_mode_never_costs_more_with_two_holes_in_one_query() {
+    modes_nest(
+        "INTENT errspike EVERY 10s;
+q1: ($S, _) := SELECT service, count(*) AS v FROM errlog WHERE ts > $now - INTERVAL '1 minute' GROUP BY service HAVING count(*) > 40000
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
+q2: ($C, _) := WITH RATE 0.1 SELECT code, count(*) AS v FROM errlog WHERE service IN $S AND ts > $now - INTERVAL '1 minute' GROUP BY code ORDER BY v DESC LIMIT 3
+    REQUIRE EXACT, LATENCY <= 1000ms;
+q3: WITH RATE 0.1 SELECT host, count(DISTINCT value) AS v FROM errlog WHERE service IN $S AND code IN $C AND ts > $now - INTERVAL '1 minute' GROUP BY host ORDER BY v DESC LIMIT 10
+    REQUIRE ERROR rel <= 0.05 DELTA 0.05, LATENCY <= 1000ms;
+GROUP (q1, q2, q3) LATENCY <= 2000ms;",
+        "errlog",
+        &["service", "code", "host"],
+        serde_json::json!({
+            "series_count": 800_000,
+            "sample_interval": 160_000,
+            "distinct_values_per_label": {"service": 2000, "code": 20, "host": 40_000},
+            "rows_held": 20_000_000,
+            "column_signs": {"value": "non_negative"},
+            "distinct_values_per_label_set": [
+                {"labels": ["service", "host"], "distinct_values": 40_000}
+            ],
+            "column_magnitudes": {"value": {"min_abs": 1.0, "max_abs": 100_000_000.0}},
+        }),
+    )
+    .await;
+}
+
+/// Plans `sil` over `table` (`ts`, the Utf8 `labels`, a Float64 `value`)
+/// at 5,000 rows a second with `source` its facts, in the three modes, and
+/// asserts full <= on-demand <= query at a time.
+async fn modes_nest(sil: &str, table: &str, labels: &[&str], source: serde_json::Value) {
+    use asap_frontend_sil::parse_intents;
+    use asap_planner::intent::{plan_intents, IntentPlanningMode, IntentPlanningOptions};
+    use asap_planner::SqlCatalog;
+    use asap_types::ir::schema::{DataType, Field, Schema};
+    let intents = parse_intents(sil).expect("a well-formed intent");
+    let data: DataWorkload = serde_json::from_value(serde_json::json!({
+        "arrival": {"ingesting": {"rows_per_second": 5000, "max_out_of_order_ms": 2000}},
+        "sources": {table: source},
     }))
     .unwrap();
     let mut fields = vec![Field::plain("ts", DataType::Timestamp, false)];
-    for label in ["user", "src", "target"] {
-        fields.push(Field::plain(label, DataType::Utf8, false));
+    for label in labels {
+        fields.push(Field::plain(*label, DataType::Utf8, false));
     }
     fields.push(Field::plain("value", DataType::Float64, false));
-    let catalog =
-        SqlCatalog::new().with_table("login_fail", Schema::with_time_index(fields, 0, vec![]));
+    let catalog = SqlCatalog::new().with_table(table, Schema::with_time_index(fields, 0, vec![]));
     let capabilities = DeploymentCapabilities {
         raw_data_retained: true,
         final_query_results_cached: true,
