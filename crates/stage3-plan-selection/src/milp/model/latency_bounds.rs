@@ -776,13 +776,9 @@ pub(crate) fn latency_bound_rows(
                 .reach
                 .iter()
                 .filter(|&&index| kept[index] && !unread.contains(&index))
-                .map(|&index| {
-                    let read = if has_one_reader[index] {
-                        variables.x[index]
-                    } else {
-                        problem.add(variable().min(0).max(1))
-                    };
-                    (index, read)
+                .map(|&index| match has_one_reader[index] {
+                    true => (index, variables.x[index]),
+                    false => (index, problem.add(variable().min(0).max(1))),
                 })
                 .collect();
             for &index in unread.iter().filter(|&&index| has_one_reader[index]) {
@@ -801,12 +797,9 @@ pub(crate) fn latency_bound_rows(
                     rows.push(constraint!(z <= 0.0));
                 }
             }
-            let runs = |index: usize| {
-                if once_per_request(selection, index) {
-                    1.0
-                } else {
-                    reader.step_rounds
-                }
+            let runs = |index: usize| match once_per_request(selection, index) {
+                true => 1.0,
+                false => reader.step_rounds,
             };
             let mut latency = Expression::from(reader.request_ms);
             let mut edges = BTreeMap::new();
@@ -831,12 +824,13 @@ pub(crate) fn latency_bound_rows(
                     Some(&producer) if !unread_edges.contains(&position) => producer,
                     _ => continue,
                 };
-                let read = if only_reader {
-                    y
-                } else {
-                    let read = problem.add(variable().min(0).max(1));
-                    rows.push(constraint!(read <= y));
-                    read
+                let read = match only_reader {
+                    true => y,
+                    false => {
+                        let read = problem.add(variable().min(0).max(1));
+                        rows.push(constraint!(read <= y));
+                        read
+                    }
                 };
                 // Between an only reader's executions (F) says it already.
                 if !has_one_reader[edge.producer] {
@@ -906,10 +900,9 @@ pub(crate) fn latency_bound_rows(
             work += reader.request_cpu_ms;
             most += reader.request_cpu_ms;
             let mut use_once = |key: (bool, usize), index: usize, cpu_ms: f64, read: Variable| {
-                let runs = if once_per_request(selection, index) {
-                    &[1.0][..]
-                } else {
-                    &steps[..]
+                let runs = match once_per_request(selection, index) {
+                    true => &[1.0][..],
+                    false => &steps[..],
                 };
                 let mut before = 0.0;
                 for (level, &run) in runs.iter().enumerate() {
@@ -923,10 +916,9 @@ pub(crate) fn latency_bound_rows(
                         most += f64::max(cpu_ms * (run - before), 0.0);
                         used
                     });
-                    if cpu_ms < 0.0 {
-                        *reads_of_shares.entry(key).or_insert(-1.0 * used) += read;
-                    } else {
-                        rows.push(constraint!(used >= read));
+                    match cpu_ms < 0.0 {
+                        true => *reads_of_shares.entry(key).or_insert(-1.0 * used) += read,
+                        false => rows.push(constraint!(used >= read)),
                     }
                     before = run;
                 }
@@ -1354,10 +1346,9 @@ impl PlanLatency {
         }
         for _ in 0..100 {
             let middle = 0.5 * (low + high);
-            if measure(middle) >= threshold {
-                high = middle;
-            } else {
-                low = middle;
+            match measure(middle) >= threshold {
+                true => high = middle,
+                false => low = middle,
             }
         }
         Some(high)
@@ -1520,12 +1511,9 @@ pub(super) fn plan_latency(
         .map(|reader| {
             // How often an execution runs: in rounds one after another, and
             // in all.
-            let runs = |index: usize| {
-                if once_per_request(selection, index) {
-                    (1.0, 1.0)
-                } else {
-                    (reader.step_rounds, reader.steps)
-                }
+            let runs = |index: usize| match once_per_request(selection, index) {
+                true => (1.0, 1.0),
+                false => (reader.step_rounds, reader.steps),
             };
             let mut work = WorkRead::new();
             let mut stack: Vec<usize> = solved

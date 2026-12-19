@@ -980,10 +980,9 @@ pub(crate) fn execution_quantities(
                 per_second,
                 ..
             } = at_rate[consumer].as_ref().ok()?;
-            let mut columns = if query_time_scan[u.0] {
-                at_rate[producer].as_ref().ok()?.columns.clone()
-            } else {
-                None
+            let mut columns = match query_time_scan[u.0] {
+                true => at_rate[producer].as_ref().ok()?.columns.clone(),
+                false => None,
             };
             let produced = usage[u.0].as_ref()?.as_ref().ok()?;
             // At the consumer's context grid, as its own cost (`at_rate`).

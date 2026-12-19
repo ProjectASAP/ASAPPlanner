@@ -192,10 +192,9 @@ pub(in crate::operators) fn execute<'a>(
                     }
                 }
             };
-            values.push(if integral {
-                Value::Int64(estimate.round() as i64)
-            } else {
-                Value::Float64(estimate)
+            values.push(match integral {
+                true => Value::Int64(estimate.round() as i64),
+                false => Value::Float64(estimate),
             });
         }
         let batch = Batch::try_new(operator.output.clone(), rows)?;

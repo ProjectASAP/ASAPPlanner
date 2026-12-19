@@ -44,17 +44,18 @@ pub trait DataStore {
         context: RunContext,
     ) -> Result<OutputStream<'_, Batch>, Error>;
 
-    /// The rows bound to hole `hole` for this run: what the hole's upstream
-    /// query returned this round, or the asker's value. The executor reads
-    /// them at query time only, and its `Scan` checks them against the
-    /// `HoleRelation`'s schema. Default: an error, as a store binds no hole
-    /// unless it says so ([`super::BoundHoleRelations`] binds them over
-    /// another store).
+    /// The rows bound to hole `hole` for this run, in `schema` (the
+    /// `HoleRelation`'s): what the hole's upstream query returned this
+    /// round, or the asker's value. The executor reads them at query time
+    /// only. Default: an error, as a store binds no hole unless it says so
+    /// ([`super::BoundHoleRelations`] binds them over another store).
     fn read_hole_relation(
         &self,
         hole: &HoleId,
-        _context: RunContext,
+        schema: &SchemaRef,
+        context: RunContext,
     ) -> Result<OutputStream<'_, Batch>, Error> {
+        let _ = (schema, context);
         Err(Error::Invalid(format!("hole {} is not bound", hole.0)))
     }
 }

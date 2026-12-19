@@ -63,10 +63,9 @@ fn limit_above_least_ms(found_ms: f64) -> f64 {
 /// the most they admit, or half way to it when it is nearer. With many plans that
 /// near, each would need a cut of its own.
 fn counted_above(admitted: f64, margin: f64, value: f64) -> f64 {
-    if value >= admitted + margin {
-        admitted + margin
-    } else {
-        0.5 * (admitted + value)
+    match value >= admitted + margin {
+        true => admitted + margin,
+        false => 0.5 * (admitted + value),
     }
 }
 
@@ -913,10 +912,9 @@ pub(super) fn solve_in_at_most(
             .iter()
             .zip(&unmeetable)
             .map(|(&limit, &unmeetable)| TargetLimit {
-                excess: if unmeetable {
-                    Some(Excess::Unmeetable)
-                } else {
-                    of_meetable
+                excess: match unmeetable {
+                    true => Some(Excess::Unmeetable),
+                    false => of_meetable,
                 },
                 ..limit
             })

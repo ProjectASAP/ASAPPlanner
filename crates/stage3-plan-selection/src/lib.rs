@@ -529,10 +529,9 @@ fn no_plan_on_the_cores(
 ) -> ErrorSelectingPlan {
     let cores = cost_inputs.data_plane_execution.cpu_cores.unwrap_or(0);
     let decode = asap_cost::ingest_decode_cpu_core_seconds_per_second(data, cost_inputs);
-    let decoding = if decode > 0.0 {
-        format!("; decoding arriving samples alone keeps {decode:.2} of them busy")
-    } else {
-        String::new()
+    let decoding = match decode > 0.0 {
+        true => format!("; decoding arriving samples alone keeps {decode:.2} of them busy"),
+        false => String::new(),
     };
     ErrorSelectingPlan::NoValidCandidate(vec![report::Rejection {
         id: "the plan".into(),

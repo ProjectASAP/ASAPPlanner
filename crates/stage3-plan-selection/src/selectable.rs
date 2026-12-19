@@ -327,10 +327,11 @@ pub(crate) fn read_need(
         // shifted by its own offset, which its reader does not read.
         (InputRows::WhatItsReadersRead, None) => {
             let producer = physical.edge(edge).producer_candidate_id;
-            let own_shift_ms = if physical.forwards_what_it_reads(producer) {
-                u64::try_from(physical.input_time_access(producer).shifts_back_ms).unwrap_or(0)
-            } else {
-                0
+            let own_shift_ms = match physical.forwards_what_it_reads(producer) {
+                true => {
+                    u64::try_from(physical.input_time_access(producer).shifts_back_ms).unwrap_or(0)
+                }
+                false => 0,
             };
             let read_ms = edge_scan_read_ms(physical, edge);
             ReadBack::of_ms(read_ms.map(|ms| ms.saturating_sub(own_shift_ms)))
@@ -822,8 +823,8 @@ impl SelectableExecutions {
             return None;
         }
         // Any other result only where every reader is an alternative of
-        // `query`'s choice: with any other reader the result is held or
-        // shared.
+        // `query`'s choice: any other reader keeps the hold-or-share
+        // choice already made.
         let readers =
             self.readers_in_context(entries, context, candidate.logical_candidate_id.group);
         if readers.len() < 2

@@ -1044,10 +1044,9 @@ pub(crate) fn solve_selection_for(
                 .map(|&r| Expression::from(r)),
         )
         .sum();
-    let objective = if minimizes_cost {
-        objective
-    } else {
-        latency_goal
+    let objective = match minimizes_cost {
+        true => objective,
+        false => latency_goal,
     };
     let variable_count = problem.len();
     let column_of = column_of(&problem);
@@ -1202,10 +1201,9 @@ pub(crate) fn solve_selection_for(
         construction_ms,
         solve_ms,
         solve_count,
-        optimum: if minimizes_cost {
-            optimum_per_second
-        } else {
-            optimum_per_second * scale
+        optimum: match minimizes_cost {
+            true => optimum_per_second,
+            false => optimum_per_second * scale,
         },
         ..SolvedSelection::of(inputs, selected, selected_edges, answering)
     })
