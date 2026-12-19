@@ -924,9 +924,8 @@ impl<I: OperatorInput> NonASAPOp<I> {
                     // `left`'s rows as they are (whole states selected by
                     // their keys, or an `Aggregate`'s rows over a `HAVING`
                     // threshold hole), so `left`'s keys stay unique. Other
-                    // semi-joins keep the earlier rule (no keys): only the
-                    // holes' lowering needs the keys, and keeping them for
-                    // every semi-join would change plans of unrelated SQL.
+                    // semi-joins keep no keys: only the holes' lowering
+                    // reads them.
                     let unique_keys = if right.operator().is_hole_relation() {
                         l.unique_keys.clone()
                     } else {
@@ -1230,20 +1229,17 @@ impl<I: OperatorInput> NonASAPOp<I> {
                 right,
                 pred,
             } => {
-                let selects_states = selects_states_by_join(kind, left, right, pred);
-                if !selects_states {
+                if !selects_states_by_join(kind, left, right, pred) {
                     no_state(left, "Join")?;
                 }
                 no_state(right, "Join")?;
                 // A semi- or anti-join with a hole relation keeps the left
-                // input's rows (or series, of a PromQL vector) whose key the
-                // hole holds: its left may be any rows.
+                // input's rows (or series, of a PromQL vector, or states)
+                // whose key the hole holds: its left may be any rows.
                 let selects_by_hole = self
                     .hole_join_where(|right| right.operator().is_hole_relation())
                     .is_some();
-                if !selects_states
-                    && !selects_by_hole
-                    && left.result_kind() != OperatorResultKind::Relation
+                if !selects_by_hole && left.result_kind() != OperatorResultKind::Relation
                     || right.result_kind() != OperatorResultKind::Relation
                 {
                     return Err(invalid("SQL join requires relations"));
