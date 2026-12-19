@@ -56,21 +56,12 @@ impl DataStore for BoundHoleRelations {
     fn read_hole_relation(
         &self,
         hole: &HoleId,
-        schema: &SchemaRef,
         context: RunContext,
     ) -> Result<OutputStream<'_, Batch>, Error> {
         let batches = self
             .relations
             .get(hole)
             .ok_or_else(|| Error::Invalid(format!("hole {} is not bound", hole.0)))?;
-        if let Some(batch) = batches.iter().find(|batch| batch.schema() != schema) {
-            return Err(Error::Invalid(format!(
-                "hole {} is bound to rows of {:?}, not of its relation's {:?}",
-                hole.0,
-                batch.schema().fields,
-                schema.fields
-            )));
-        }
         Ok(memory::stream_batches(
             batches.iter().cloned().map(Ok),
             context,

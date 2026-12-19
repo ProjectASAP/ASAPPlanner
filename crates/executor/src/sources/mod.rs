@@ -197,7 +197,7 @@ impl PhysicalOperator<Batch, SchemaRef> for Scan {
                 cover_reads,
             } => self.start_materialized_view(view, *read_window, cover_reads.as_deref(), context),
             ScanInput::HoleRelation { hole } => {
-                let rows = self.store.read_hole_relation(hole, &self.output, context)?;
+                let rows = self.store.read_hole_relation(hole, context)?;
                 Ok(rows
                     .map(move |batch| batch.and_then(|batch| self.to_output(batch)))
                     .boxed_local())

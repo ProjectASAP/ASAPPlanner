@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::summary_kernels::state_column_updater::item_text;
+use planner_types::ir::scalar::ColumnRef;
 use planner_types::summary_type::{SketchStatistic, StatisticKind};
 
 impl Operator {
@@ -166,13 +167,9 @@ pub(in crate::operators) fn execute<'a>(
                             .estimate(statistic)
                             .map_err(|e| Error::Operator(e.to_string()))
                     };
-                    let total = SketchStatistic::PointCount {
-                        key: planner_types::ir::scalar::ColumnRef::SampleValue,
-                        value: None,
-                    };
                     match query {
                         StatisticKind::ItemFrequency => estimate(&SketchStatistic::PointCount {
-                            key: planner_types::ir::scalar::ColumnRef::SampleValue,
+                            key: ColumnRef::SampleValue,
                             value: Some(item_text(&parameter)?),
                         })?,
                         _ => {
@@ -185,15 +182,20 @@ pub(in crate::operators) fn execute<'a>(
                                     )))
                                 }
                             };
+                            let total = SketchStatistic::PointCount {
+                                key: ColumnRef::SampleValue,
+                                value: None,
+                            };
                             estimate(&total)?
                                 - estimate(&SketchStatistic::Rank { value: threshold })?
                         }
                     }
                 }
             };
-            values.push(match integral {
-                true => Value::Int64(estimate.round() as i64),
-                false => Value::Float64(estimate),
+            values.push(if integral {
+                Value::Int64(estimate.round() as i64)
+            } else {
+                Value::Float64(estimate)
             });
         }
         let batch = Batch::try_new(operator.output.clone(), rows)?;

@@ -514,14 +514,7 @@ pub(crate) fn execution_quantities(
             Ok(QuantityAtRate {
                 own,
                 raw_data,
-                columns: usage
-                    .column_build
-                    .map(|build| {
-                        let built =
-                            columns_quantity(quantity, build.cpu_ms_per_second, cost_inputs);
-                        (build.source.to_string(), built)
-                    })
-                    .filter(|(_, built)| *built > 0.0),
+                columns: columns_built(quantity, &usage, cost_inputs),
                 per_second,
                 kept_result_bytes: usage.kept_result_bytes,
                 output_bytes: usage.output_facts.statistics.bytes as f64,
@@ -987,9 +980,10 @@ pub(crate) fn execution_quantities(
                 per_second,
                 ..
             } = at_rate[consumer].as_ref().ok()?;
-            let mut columns = match query_time_scan[u.0] {
-                true => at_rate[producer].as_ref().ok()?.columns.clone(),
-                false => None,
+            let mut columns = if query_time_scan[u.0] {
+                at_rate[producer].as_ref().ok()?.columns.clone()
+            } else {
+                None
             };
             let produced = usage[u.0].as_ref()?.as_ref().ok()?;
             // At the consumer's context grid, as its own cost (`at_rate`).
@@ -1080,14 +1074,7 @@ pub(crate) fn execution_quantities(
             let scan_read = scan_on_edge.as_ref().map_or(0.0, |(_, read)| *read);
             // The columns the unshared scan's read builds, on this edge.
             if let Some((reading, _)) = &scan_on_edge {
-                columns = reading
-                    .column_build
-                    .map(|build| {
-                        let built =
-                            columns_quantity(quantity, build.cpu_ms_per_second, cost_inputs);
-                        (build.source.to_string(), built)
-                    })
-                    .filter(|(_, built)| *built > 0.0);
+                columns = columns_built(quantity, reading, cost_inputs);
             }
             // Of kept rows the consumer builds them.
             if let Some((source, quantity)) = with_u.columns.or(columns) {
@@ -1597,6 +1584,18 @@ fn quantity_of(
             raw_bytes_in(StorageMedium::Disk),
         ),
     })
+}
+
+/// The source whose columns `usage` builds and what that takes in
+/// `quantity`; `None` when it builds none, or they take nothing.
+fn columns_built(
+    quantity: Quantity,
+    usage: &NodeResourceUsageAndCost<'_>,
+    cost_inputs: &CostInputs,
+) -> Option<(String, f64)> {
+    let build = usage.column_build?;
+    let built = columns_quantity(quantity, build.cpu_ms_per_second, cost_inputs);
+    (built > 0.0).then(|| (build.source.to_string(), built))
 }
 
 /// `ms_per_second` of CPU that builds columns, in `quantity`.
