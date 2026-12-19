@@ -150,7 +150,7 @@ pub(crate) fn priced(
 /// [`table`] at `range_ns` per row filtered, raw rows kept at ingestion time
 /// at 1,000 ns a row and scanned at query time at `scan_ns`, and a shifted
 /// copy at ingestion time too dear to select (1 s a row).
-pub(crate) fn store_table(range_ns: f64, scan_ns: f64) -> Vec<Value> {
+fn store_table(range_ns: f64, scan_ns: f64) -> Vec<Value> {
     let table = priced(
         table(range_ns, 1_000.0, 0.0),
         "Scan",
@@ -164,10 +164,7 @@ pub(crate) fn store_table(range_ns: f64, scan_ns: f64) -> Vec<Value> {
 
 /// `first` and `max` over 5 minutes an hour back, every 10 s, over `m`
 /// holding `rows_held` rows (a day: 86,400,000).
-pub(crate) fn beside_an_hour_back(
-    first: &str,
-    rows_held: Option<u64>,
-) -> asap_planner::PlanningWorkload {
+fn beside_an_hour_back(first: &str, rows_held: Option<u64>) -> asap_planner::PlanningWorkload {
     let entries = vec![
         every(first, 10_000, None),
         every("max_over_time(m[5m] offset 1h)", 10_000, None),
@@ -2046,6 +2043,7 @@ async fn x8_equal_queries_with_different_bounds_may_differ() {
 /// at the 65 minutes the store may have to keep, no plan would.
 #[tokio::test]
 async fn x5_a_store_counts_the_cores_of_the_retention_it_needs() {
+    // The 65 minutes of rows a store read by both would keep.
     let workload = beside_an_hour_back(MIN, Some(86_400_000));
     let mut excluded = single_level();
     excluded.push(json!({"operator": "Scan", "timing": "query_time"}));
@@ -2748,6 +2746,7 @@ impl ThreeQueries {
 #[tokio::test]
 async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
     let cases = [
+        // A plan 57 % over a group's limit taken as within it (all three scan).
         ThreeQueries {
             range_minutes: [5; 3],
             scan_ns: 98.54512159514333,
@@ -2766,6 +2765,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // A plan 0.68 % over a group's limit taken as within it (all three read chains).
         ThreeQueries {
             range_minutes: [5; 3],
             scan_ns: 8510.504948519007,
@@ -2785,6 +2785,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // No plan found after a breakpoint that had just returned one.
         ThreeQueries {
             range_minutes: [5; 3],
             scan_ns: 58.08727059864248,
@@ -2804,6 +2805,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // Chains 1.24e-6 over a group's limit, which the report accepts, cut off by a breakpoint.
         ThreeQueries {
             range_minutes: [5; 3],
             scan_ns: 792.1609168321538,
@@ -2822,6 +2824,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // A breakpoint within the solver's tolerance of a plan: excess 64 taken as none.
         ThreeQueries {
             range_minutes: [5; 3],
             scan_ns: 576.6,
@@ -2837,6 +2840,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             groups: vec![(vec![0, 1], 77.0)],
             ..ThreeQueries::default()
         },
+        // Hundreds of plans tie at a least excess of 2.3e-6, just above what the report accepts.
         ThreeQueries {
             range_minutes: [5; 3],
             scan_ns: 0.024511029499878476,
@@ -2855,6 +2859,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // The same tie at 2.1e-6.
         ThreeQueries {
             range_minutes: [5; 3],
             scan_ns: 0.08421011249638871,
@@ -2874,6 +2879,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // The least latency of `max`'s group: 0.7637 ms meets the limit of 0.7641.
         ThreeQueries {
             range_minutes: [7, 7, 5],
             read_ns: 6.841442776795948,
@@ -2895,6 +2901,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // The least cost: 168.17 cost/s, not the starting plan's 168.69.
         ThreeQueries {
             range_minutes: [7, 7, 20],
             offset_minutes: [0, 60, 60],
@@ -2918,6 +2925,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // A solver error must not fail planning.
         ThreeQueries {
             range_minutes: [7, 4, 5],
             read_ns: 68.0158296195842,
@@ -2939,6 +2947,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // Rows scaled by a tiny limit beside a long read: least excess 1.2e-4, not 9.8e-4.
         ThreeQueries {
             range_minutes: [7, 20, 5],
             offset_minutes: [60, 0, 60],
@@ -2961,6 +2970,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // Limits of microseconds beside reads of seconds (excess 3.8e-3, not 7.6e-3).
         ThreeQueries {
             range_minutes: [7, 20, 5],
             read_ns: 60179.286737464725,
@@ -2982,6 +2992,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // A solver error in a solve already run without its aggregator.
         ThreeQueries {
             range_minutes: [20, 5, 5],
             offset_minutes: [10, 10, 60],
@@ -3004,6 +3015,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // Coefficients of 5e9 on targets the solve neither minimizes nor bounds.
         ThreeQueries {
             range_minutes: [7, 20, 7],
             offset_minutes: [10, 0, 10],
@@ -3026,6 +3038,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // Microsecond limits no plan meets beside reads of 43 s: the cheapest closest plan.
         ThreeQueries {
             range_minutes: [20, 4, 4],
             offset_minutes: [60, 0, 0],
@@ -3048,6 +3061,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // The same as the case before, with other measures.
         ThreeQueries {
             range_minutes: [5, 4, 5],
             offset_minutes: [0, 0, 60],
@@ -3070,6 +3084,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             ],
             ..ThreeQueries::default()
         },
+        // A raw store, three plans tied at the least excess, two of them cut off.
         ThreeQueries {
             range_minutes: [4, 20, 5],
             offset_minutes: [10, 0, 0],
@@ -3105,6 +3120,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             }),
             ..ThreeQueries::default()
         },
+        // Limits of 0.4 to 2.4 ms: least sum of excesses 2.67, not 3.09.
         ThreeQueries {
             matchers: [r#"{a="y"}"#, r#"{a="x"}"#, r#"{a="y"}"#],
             range_minutes: [5, 4, 5],
@@ -3135,6 +3151,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 extra_retention_ms: 9843,
             }),
         },
+        // Many plans 0.002 % above a limit, just above what the rows admit.
         ThreeQueries {
             matchers: [r#"{a="y"}"#, r#"{a="x"}"#, r#"{a="x"}"#],
             range_minutes: [20, 5, 7],
@@ -3168,6 +3185,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             }),
             ..ThreeQueries::default()
         },
+        // Many plans within 0.001 % above a limit of 1.7 ms.
         ThreeQueries {
             matchers: [r#"{a="x"}"#, r#"{a="x"}"#, ""],
             range_minutes: [7, 4, 20],
@@ -3203,6 +3221,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
                 extra_retention_ms: 88302,
             }),
         },
+        // The same above a limit of 36 ms.
         ThreeQueries {
             matchers: ["", r#"{a="x"}"#, r#"{a="x"}"#],
             range_minutes: [7, 5, 7],
@@ -3221,6 +3240,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             groups: vec![(vec![2], 1.2891371392403723), (vec![0], 36.1568070285918)],
             ..ThreeQueries::default()
         },
+        // Least sum of excesses 0.24, which the solver lost with and without a start plan.
         ThreeQueries {
             range_minutes: [4, 20, 4],
             offset_minutes: [0, 0, 60],
@@ -3254,6 +3274,7 @@ async fn v_plans_do_not_depend_on_the_solvers_tolerance() {
             }),
             ..ThreeQueries::default()
         },
+        // A group's limit of 8,262.56 ms that 8,102 ms meets.
         ThreeQueries {
             matchers: [r#"{a="x"}"#, "", r#"{a="x"}"#],
             range_minutes: [7, 5, 4],
@@ -3757,7 +3778,10 @@ async fn s8_a_store_is_costed_for_the_readers_it_has() {
             free <= stored.min(scanned) * (1.0 + 1e-9),
             "range {range_ns}, scan {scan_ns}: {free} stored {stored} scanned {scanned}"
         );
-        stores.insert(stored < scanned);
+        // Only the free-range cases each have the store win somewhere.
+        if range_ns == 0.0 {
+            stores.insert(stored < scanned);
+        }
     }
     assert_eq!(stores.len(), 2, "each wins somewhere");
 }

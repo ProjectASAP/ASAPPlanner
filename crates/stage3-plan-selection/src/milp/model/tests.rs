@@ -316,19 +316,17 @@ fn solve(
     SelectableExecutions,
 ) {
     let (selectable, costs) = selection_inputs(physical, entries, w, edge_costs, retention);
-    let solved = solve_selection(&SelectionInputs {
+    let solved = solve_selection(&uncached_selection_inputs(
         physical,
         entries,
-        selectable: &selectable,
-        costs: &costs,
-        kept_query_time_results: None,
-        answer_cache: None,
-    });
+        &selectable,
+        &costs,
+    ));
     (solved, selectable)
 }
 
 /// The selection over `selectable` and `costs`, without a cache.
-fn inputs<'a>(
+fn uncached_selection_inputs<'a>(
     physical: &'a PhysicalASAPMemoCandidates,
     entries: &'a [QueryWorkloadEntry],
     selectable: &'a SelectableExecutions,
@@ -355,7 +353,7 @@ fn equivalent_context_copies(
     let (selectable, costs) = selection_inputs(physical, entries, w, &[], &[]);
     let executions = selectable.executions().len();
     let shared = copies_in_equivalent_contexts(
-        &inputs(physical, entries, &selectable, &costs),
+        &uncached_selection_inputs(physical, entries, &selectable, &costs),
         &vec![true; executions],
         None,
         &BTreeSet::new(),
@@ -2000,7 +1998,7 @@ fn every_build_of_the_model_orders_its_raw_data_alike() {
         let cost_inputs = asap_cost::CostInputs::default();
         let costs =
             crate::cost::execution_costs(&physical, &selectable, &entries, &data, &cost_inputs);
-        let inputs = inputs(&physical, &entries, &selectable, &costs);
+        let inputs = uncached_selection_inputs(&physical, &entries, &selectable, &costs);
         let kept = vec![true; selectable.executions().len()];
         let mut problem = ProblemVariables::new();
         let model = selection_model(&inputs, &kept, None, &mut problem, &BTreeSet::new());
@@ -3190,7 +3188,7 @@ fn a_cut_keeps_every_plan_of_a_lower_value() {
                 let dear = |chosen: bool| if chosen { 1.0 } else { 100.0 };
                 let w = [1.0, 1.0, dear(a), dear(!a), dear(b), dear(!b), 1.0, 1.0];
                 let (_, costs) = of(&w, &across_timings);
-                let selection = inputs(&physical, &entries, &selectable, &costs);
+                let selection = uncached_selection_inputs(&physical, &entries, &selectable, &costs);
                 let solved = solve_selection(&selection).unwrap();
                 let chosen = candidates(&solved);
                 assert_eq!((chosen.contains(&2), chosen.contains(&4)), (a, b));
@@ -3200,7 +3198,7 @@ fn a_cut_keeps_every_plan_of_a_lower_value() {
             })
             .collect();
         let (_, costs) = of(&[1.0; 8], &across_timings);
-        let selection = inputs(&physical, &entries, &selectable, &costs);
+        let selection = uncached_selection_inputs(&physical, &entries, &selectable, &costs);
         for (plan, value) in &plans {
             let cut = cut_of(&selection, &bounds, plan, &[0], true);
             assert!(cut.cuts_off(plan), "a cut takes its own plan");

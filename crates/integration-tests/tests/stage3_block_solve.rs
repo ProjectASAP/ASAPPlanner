@@ -118,6 +118,7 @@ fn block_solve_matches_whole_solve() {
     );
     let target = AccuracyTarget::max_error(0.01).failure_probability(0.01);
     let quantiles = with_target(with_target(quantiles, 0, target.clone()), 1, target);
+    // Per-series states over `queue_depth` beside a rate over `requests_total`.
     let per_series = over_two_metrics(
         "per_series_states_over_different_labels",
         &[
