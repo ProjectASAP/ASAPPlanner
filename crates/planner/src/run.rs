@@ -179,12 +179,11 @@ pub fn run_planning_until(
     settings: PlanSearchSettings,
     until: RunUntil,
 ) -> Result<PlanningRun, PerComputationCandidateError> {
-    let latency_targets = LatencyTargets::default();
     run_stages(
         roots,
         entries,
         &[],
-        latency_targets,
+        LatencyTargets::default(),
         data,
         models,
         settings,
