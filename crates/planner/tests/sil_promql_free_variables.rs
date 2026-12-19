@@ -1,10 +1,10 @@
-//! SIL free variables in PromQL queries. A query written `PROMQL <text>` is a PromQL query. Its free variables
-//! stand at two positions: a label matcher's value set
-//! (`{host=~"$H"}`, a row hole bound by an upstream query) and a range or
-//! offset duration written as a weighted choice
-//! (`[{5m: 0.6, 1h: 0.4}]`, one query per alternative). The lowering
-//! with holes restores a label value set as the SQL path does: a
-//! semi-join with the hole's `HoleRelation`.
+//! SIL free variables in PromQL queries. A query written `PROMQL <text>` is
+//! a PromQL query. Its free variables stand at two positions: a label
+//! matcher's value set (`{host=~"$H"}`, a row hole bound by an upstream
+//! query) and a range or offset duration written as a weighted choice
+//! (`[{5m: 0.6, 1h: 0.4}]`, one query per alternative). The lowering with
+//! holes restores a label value set as the SQL path does: a semi-join with
+//! the hole's `HoleRelation`.
 //!
 //! Expected values are written by hand from the SIL text, never computed by
 //! the code under test.
@@ -89,8 +89,9 @@ fn operators_of_kind(root: &Rc<OperatorNode>, kind: &str) -> Vec<Value> {
 }
 
 /// `PROMQL` marks a PromQL query, and a weighted choice in a range
-/// selector's brackets is one query per alternative: `q2#0` over 5 minutes, `q2#1` over 1 hour, each reading `$H`
-/// through its semi-join; no choice hole is declared.
+/// selector's brackets is one query per alternative: `q2#0` over 5 minutes,
+/// `q2#1` over 1 hour, each reading `$H` through its semi-join; no choice
+/// hole is declared.
 #[tokio::test]
 async fn a_window_range_choice_is_one_query_per_alternative() {
     let intents = parse_intents(&intent_text(&format!("{Q1_TOP_HOSTS}\n{Q2_LOGINS}")))

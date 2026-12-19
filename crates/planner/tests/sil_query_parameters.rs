@@ -1,7 +1,8 @@
-//! SIL SQL free variables as query parameters. A free variable is written into the SQL text as a query
-//! parameter, as in a prepared statement (`host IN $H` is `host IN ($1)`,
-//! `n > $theta` is `n > $2`), and the lowering with holes maps parameter
-//! `$n` to its hole by number: no sentinel literal, no value matching.
+//! SIL SQL free variables as query parameters. A free variable is written
+//! into the SQL text as a query parameter, as in a prepared statement
+//! (`host IN $H` is `host IN ($1)`, `n > $theta` is `n > $2`), and the
+//! lowering with holes maps parameter `$n` to its hole by number: no
+//! sentinel literal, no value matching.
 //!
 //! Expected values are written by hand from the SIL text, never computed by
 //! the code under test.

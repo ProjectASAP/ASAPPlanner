@@ -1,9 +1,10 @@
 //! Intent-level named choices (`$W := {5m: 0.6, 1h: 0.4};`) and the window
-//! shared by a query with a row hole and one without. A named choice is
-//! one query per alternative (`q1#0`, `q1#1`), every reader of `$W` takes the same alternative in a round, and a
-//! variable bound by an alternative is one hole per alternative
-//! (`ddos.U#0` bound by `q1#0`). A row hole's semi-join sits above the
-//! window, so two readers of one window share its group.
+//! shared by a query with a row hole and one without. A named choice is one
+//! query per alternative (`q1#0`, `q1#1`), every reader of `$W` takes the
+//! same alternative in a round, and a variable bound by an alternative is
+//! one hole per alternative (`ddos.U#0` bound by `q1#0`). A row hole's
+//! semi-join sits above the window, so two readers of one window share its
+//! group.
 
 use std::collections::BTreeSet;
 use std::rc::Rc;

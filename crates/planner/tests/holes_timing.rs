@@ -1,8 +1,9 @@
-//! The planner plans a workload whose queries read holes. Stage 2 takes each group's execution timing from its binding time, the
-//! planning modes differ by which candidates may serve a hole
-//! (`HoleServing`), a hole relation is costed by its declared rows, and the
-//! executor reads a hole relation from the rows bound to it for the run.
-//! The triage tables have 300 hosts and 1000 users (`data()`).
+//! The planner plans a workload whose queries read holes. Stage 2 takes
+//! each group's execution timing from its binding time, the planning modes
+//! differ by which candidates may serve a hole (`HoleServing`), a hole
+//! relation is costed by its declared rows, and the executor reads a hole
+//! relation from the rows bound to it for the run. The triage tables have
+//! 300 hosts and 1000 users (`data()`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -318,8 +319,9 @@ async fn a_static_state_below_a_hole_is_offered_ingestion_time() {
 
 // ── Planning a workload with holes ──────────────────────────────────────
 
-/// A workload whose queries read holes, with its hole table, plans: q2's plan reads `HoleRelation(triage.Y)`, at
-/// query time and not kept across evaluations.
+/// A workload whose queries read holes, with its hole table, plans: q2's
+/// plan reads `HoleRelation(triage.Y)`, at query time and not kept across
+/// evaluations.
 #[tokio::test]
 async fn a_workload_with_holes_plans() {
     let lowered = with_holes("triage", &format!("{TRIAGE_Q1}\n{TRIAGE_Q2}")).await;
