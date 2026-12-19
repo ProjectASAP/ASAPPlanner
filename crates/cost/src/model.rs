@@ -324,7 +324,7 @@ pub struct DataPlaneExecution {
     /// source, for the columns that reads without predicates built before: of rows
     /// kept at ingestion time, and of raw data in memory
     /// (`raw_data_medium`) that scans at query time read. Default 0.
-    #[serde(skip_serializing_if = "crate::measured::is_zero")]
+    #[serde(skip_serializing_if = "crate::measured::is_zero_f64")]
     pub bytes_per_cached_label_column: f64,
     /// How much longer than a plan asks the data plane keeps such raw rows in
     /// memory, in ms. Default 0.

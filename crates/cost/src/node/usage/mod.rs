@@ -3683,7 +3683,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             .map(|rows| rows * bytes_per_row)
     };
     // Raw rows kept at ingestion time: in memory as above where reading them
-    // has a measured price, else at their decoded width.
+    // has a measured cost, else at their decoded width.
     let kept_raw_bytes = || match reading_kept_rows_is_measured {
         true => raw_bytes_in_memory(true).map(|bytes| bytes * share_kept),
         false => retained_raw_bytes(raw_retained_rows),

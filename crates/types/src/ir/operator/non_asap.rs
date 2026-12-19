@@ -925,7 +925,8 @@ impl<I: OperatorInput> NonASAPOp<I> {
                     // their keys, or an `Aggregate`'s rows over a `HAVING`
                     // threshold hole), so `left`'s keys stay unique. Other
                     // semi-joins keep no keys: only the holes' lowering
-                    // reads them.
+                    // reads them, and keeping them would change plans of
+                    // unrelated SQL.
                     let unique_keys = if right.operator().is_hole_relation() {
                         l.unique_keys.clone()
                     } else {
@@ -1592,7 +1593,7 @@ pub fn any_measure_filtered<C>(filters: &[Option<Predicate<C>>]) -> bool {
 }
 
 /// Whether `value` is 0, for `skip_serializing_if`: a cover without an offset
-/// serializes as before the field existed.
+/// leaves the field out of its JSON.
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }
