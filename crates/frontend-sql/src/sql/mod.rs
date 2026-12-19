@@ -167,20 +167,21 @@ impl<'a> SqlLowerer<'a> {
                 })
             })
         })?;
-        let plan = if holds_a_placeholder {
-            plan.transform_up_with_subqueries(|node| {
-                let mut schema = DFSchema::empty();
-                for input in node.inputs() {
-                    schema.merge(input.schema());
-                }
-                node.map_expressions(|expr| {
-                    let (expr, _) = expr.infer_placeholder_types(&schema)?;
-                    Ok(Transformed::yes(expr))
-                })
-            })?
-            .data
-        } else {
-            plan
+        let plan = match holds_a_placeholder {
+            false => plan,
+            true => {
+                plan.transform_up_with_subqueries(|node| {
+                    let mut schema = DFSchema::empty();
+                    for input in node.inputs() {
+                        schema.merge(input.schema());
+                    }
+                    node.map_expressions(|expr| {
+                        let (expr, _) = expr.infer_placeholder_types(&schema)?;
+                        Ok(Transformed::yes(expr))
+                    })
+                })?
+                .data
+            }
         };
         // Output schemas omit predicate and nested-expression types. Check the
         // typed SQL plan before lowering erases fixed-duration units.

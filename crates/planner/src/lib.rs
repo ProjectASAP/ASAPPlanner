@@ -1,5 +1,5 @@
 //! ASAPPlanner's library facade: one call from a prepared workload to the
-//! selected plan (issue #429).
+//! selected plan.
 //!
 //! ```text
 //! PlanningWorkload ──frontends──▶ ParsedWorkload ──optimization pass──▶ PlanOutput
