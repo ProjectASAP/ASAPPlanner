@@ -458,6 +458,17 @@ fn speedups_by_family_validate() {
         inputs.validate().map_err(|error| error.to_string())
     };
     assert_eq!(validate(speedups_by_family()), Ok(()));
+    // A duplicate of entry 0 at the end, past other families of its
+    // operator: each entry is checked against all earlier ones.
+    let mut twice = speedups_by_family();
+    let mut again = twice.query_time_speedups[0].clone();
+    again.speedup = 3.0;
+    twice.query_time_speedups.push(again);
+    let error = validate(twice).expect_err("a duplicate of entry 0 at the end");
+    assert!(
+        error.contains("two entries") || error.contains("duplicate"),
+        "{error}"
+    );
     for (case, speedups, reasons) in [
         (
             "two families",

@@ -870,6 +870,7 @@ fn a_hole_restriction_holds_through_a_subquery_semi_join_above_it() {
         predicates: vec![],
         schema,
     }));
+    // The subquery's rows: a relation of jobs.
     let jobs = memo
         .find_or_add_group(Operator::NonASAP(NonASAPOp::Values {
             rows: vec![],

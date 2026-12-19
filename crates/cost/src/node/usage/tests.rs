@@ -3292,7 +3292,9 @@ fn a_scan_charges_each_row_it_reads_by_a_named_constant() {
 /// 10,000 arriving rows a second, so 10,000 units of `ScanOperationsPerRow`
 /// and `FilterOperationsPerRow`, and 30,000 of
 /// `FilterOperationsPerRowPerComparedValue` (a 10-value IN-list is a hash
-/// lookup charged as 3 compared values, see the filter test below).
+/// lookup charged as 3 compared values, see the filter test below). At
+/// query time a series store reads only the selected series' rows, and the
+/// terms follow those.
 #[test]
 fn a_scan_charges_its_predicates_per_row_and_compared_value() {
     let settings = CostInputs::default();
@@ -6239,12 +6241,11 @@ fn produced_rows<'a>(
     }
 }
 
-/// A key selection with a merge is costed per
-/// selected partition and pane: the HLL states of the last 60 panes of
-/// `auth` kept per `(host, dst)` are 300 × 50 × 60 = 900 000 rows; the
-/// semi-join with `$Y` (3 hosts bound, of the 300 `auth` declares) keeps
-/// 900 000 × 3 / 300 = 9000 of them, not all 900 000, and the merge by `dst` above it merges those
-/// 9000 states into 50.
+/// A key selection with a merge is costed per selected partition and pane:
+/// the HLL states of the last 60 panes of `auth` kept per `(host, dst)` are
+/// 300 × 50 × 60 = 900 000 rows; the semi-join with `$Y` (3 hosts bound, of
+/// the 300 `auth` declares) keeps 900 000 × 3 / 300 = 9000 of them, not all
+/// 900 000, and the merge by `dst` above it merges those 9000 states into 50.
 #[test]
 fn a_key_selection_merge_is_costed_per_selected_partition_and_pane() {
     use asap_types::ir::scalar::expr_ir::CompareOpKind;
