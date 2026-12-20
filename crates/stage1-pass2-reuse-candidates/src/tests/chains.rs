@@ -258,6 +258,27 @@ fn an_offset_enters_the_gcd_of_the_widths() {
     );
 }
 
+/// No chain narrower than a second: `max_over_time(m[10m])` every
+/// 61,001 ms has the gcd 1 ms (61,001 and 600,000 are coprime), and a
+/// 1 ms chain closes 60,000 windows per group for each minute of data.
+/// Read every 60 s too, of the gcd closure {1 ms, 60 s} only 60 s stays.
+#[test]
+fn no_chain_is_narrower_than_a_second() {
+    let mut memo = Memo::new(&DataWorkload::default());
+    let input = scan_group(&mut memo, "m", &["job"], vec![]);
+    let window = group(&mut memo, range(600_000, input));
+    let (state, root) = exact_state(&mut memo, window, ExactKind::Max, Reduction::PerEntity);
+    query(&mut memo, root, Some(AccuracyTarget::exact()));
+    let logical = pass2(memo.clone(), &[entry(61_001)]);
+    assert!(chain_widths_serving(&logical.memo, state).is_empty());
+    query(&mut memo, root, Some(AccuracyTarget::exact()));
+    let logical = pass2(memo, &[entry(61_001), entry(60_000)]);
+    assert_eq!(
+        chain_widths_serving(&logical.memo, state),
+        BTreeSet::from([60_000])
+    );
+}
+
 /// A tumbling-window chain is a group
 /// of its own, `SummaryTumblingWindowChain` over the rows with a width and
 /// no range, offset or window count, so every range and offset of one rows

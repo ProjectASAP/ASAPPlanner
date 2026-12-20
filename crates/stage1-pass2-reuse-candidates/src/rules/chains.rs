@@ -34,7 +34,8 @@ use asap_types::workload::greatest_common_divisor;
 /// The widths are the gcd closure of $\gcd(g_q, W, o_1, \ldots)$ over the
 /// queries reaching S whose evaluation period at S, $g_q$, is known
 /// (`evaluation_period_ms_per_query`: below a subquery, its resolution),
-/// with the offsets $o_j$ on S's path; no query with a period, no chain.
+/// with the offsets $o_j$ on S's path, less those below
+/// [`MIN_CHAIN_WIDTH_MS`]; no query with a period, no chain.
 /// The wider levels (`add_wider_levels`) read S's evaluation grid from
 /// `evaluation_grid_of_group`, each group's grid as
 /// [`evaluation_grids`](crate::evaluation_grids::evaluation_grids)
@@ -98,7 +99,10 @@ pub(crate) fn add_chain_groups(
                 evaluation_period_ms_per_query[state.0 as usize]
                     .values()
                     .filter_map(|&period_ms| Some(greatest_common_divisor(period_ms?, divisor))),
-            ),
+            )
+            .into_iter()
+            .filter(|&width| width >= MIN_CHAIN_WIDTH_MS)
+            .collect(),
         };
         let mut chain_groups = Vec::new();
         for width in widths {
@@ -171,6 +175,12 @@ type ChainsOfState = (
     Vec<MemoGroupId>,
     Vec<Option<SketchParams>>,
 );
+
+/// The narrowest chain width: a gcd below it (a grid or range that is not
+/// whole seconds, e.g. 61,001 ms against 10 min gives 1 ms) gets no chain,
+/// since a chain closes a window per group every width whether or not a
+/// sample arrived, 60,000 per minute at 1 ms.
+const MIN_CHAIN_WIDTH_MS: u64 = 1_000;
 
 /// The widths a wider chain level may take (1 min, 5 min, 15 min, 1 h,
 /// 6 h, 1 d), each a multiple of the one before, so any of them nest.
