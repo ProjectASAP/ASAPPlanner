@@ -140,7 +140,7 @@ impl<'a> SqlLowerer<'a> {
             let mut statement =
                 state.sql_to_statement(sql, &datafusion::config::Dialect::ClickHouse)?;
             if let datafusion::sql::parser::Statement::Statement(ast) = &mut statement {
-                clickhouse_ast::normalize(ast);
+                clickhouse_ast::normalize(ast)?;
             }
             statement
         } else {
@@ -451,13 +451,11 @@ impl<'a> SqlLowerer<'a> {
         };
         let window = trailing_window_of_scan(&input, &residual)
             .filter(|(indices, _)| !other_reads_now(indices))
-            .map(|(indices, width_ms)| {
-                residual = residual
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| !indices.contains(i))
-                    .map(|(_, e)| *e)
-                    .collect();
+            .map(|(mut indices, width_ms)| {
+                indices.sort_unstable();
+                for index in indices.into_iter().rev() {
+                    residual.remove(index);
+                }
                 Duration::from_millis(width_ms)
             });
         let mut node = match conjunction(residual.into_iter().cloned()) {
@@ -2008,7 +2006,10 @@ fn filter_or_fold(pred: Scalar, child: Unresolved) -> Unresolved {
 /// evaluation time, with PromQL's range-selector timing `(T - w, T]`: the
 /// window's start is exclusive, so `>=` and `>` lower alike, and rows later
 /// than `T` have not arrived when the query is evaluated, so an upper bound
-/// `time < now()` (or `<=`) bounds nothing more and is part of the window.
+/// `time <= now()` bounds nothing more and is part of the window. So is
+/// `time < now()`, as half-open windows `[T - w, T)` are written: a row
+/// stamped exactly `T` is outside the SQL window but inside `(T - w, T]`,
+/// the same approximation as `>=` at the start.
 fn trailing_window_of_scan(input: &Unresolved, conjuncts: &[&Expr]) -> Option<(Vec<usize>, u64)> {
     let Unresolved::Scan { schema, .. } = input else {
         return None;
@@ -2032,22 +2033,26 @@ fn trailing_window_of_scan(input: &Unresolved, conjuncts: &[&Expr]) -> Option<(V
 /// Whether `conjunct` is `time < now()` or `time <= now()` (or mirrored).
 fn is_upper_bound_at_now(conjunct: &Expr, time_column: &str) -> bool {
     use logical_expr::Operator as Op;
-    let is_time = |e: &Expr| matches!(without_casts(e), Expr::Column(c) if c.name == time_column);
     let Expr::BinaryExpr(b) = conjunct else {
         return false;
     };
     match b.op {
-        Op::Lt | Op::LtEq => is_time(&b.left) && is_now(&b.right),
-        Op::Gt | Op::GtEq => is_now(&b.left) && is_time(&b.right),
+        Op::Lt | Op::LtEq => is_column_named(&b.left, time_column) && is_now(&b.right),
+        Op::Gt | Op::GtEq => is_now(&b.left) && is_column_named(&b.right, time_column),
         _ => false,
     }
+}
+
+/// Whether `expr` is the column `name`, under any casts.
+fn is_column_named(expr: &Expr, name: &str) -> bool {
+    matches!(without_casts(expr), Expr::Column(c) if c.name == name)
 }
 
 /// The width in ms of the trailing window `conjunct` states on
 /// `time_column` (see [`trailing_window_of_scan`]), or `None`.
 fn trailing_window_ms(conjunct: &Expr, time_column: &str) -> Option<u64> {
     use logical_expr::Operator as Op;
-    let is_time = |e: &Expr| matches!(without_casts(e), Expr::Column(c) if c.name == time_column);
+    let is_time = |e: &Expr| is_column_named(e, time_column);
     match conjunct {
         Expr::BinaryExpr(b) => match b.op {
             Op::GtEq | Op::Gt if is_time(&b.left) => now_minus_interval_ms(&b.right),

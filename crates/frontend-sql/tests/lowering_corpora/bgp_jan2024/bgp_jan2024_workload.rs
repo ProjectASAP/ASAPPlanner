@@ -197,8 +197,7 @@ async fn corpus_lowering_matches_the_pinned_aggregate_tally() {
     // longer fails as `UnsupportedFeature`; one lowers, the other now fails
     // closed as `InvalidRepresentation`.
     // ClickHouse's parametric `quantile(φ)(v)` lowers as
-    // `approx_percentile_cont`: one query that failed at the unknown
-    // `quantile` (`Plan`) now plans far enough to fail closed as
+    // `approx_percentile_cont`; one query using it fails closed later, as
     // `InvalidRepresentation`.
     expect(Category::Lowered, 106);
     expect(Category::InvalidRepresentation, 55);
