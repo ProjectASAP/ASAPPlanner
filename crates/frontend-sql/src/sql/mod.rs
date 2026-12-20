@@ -442,17 +442,22 @@ impl<'a> SqlLowerer<'a> {
         // Only when no other conjunct reads `now()`: such a condition would
         // be evaluated per tumbling window and at ingestion time once the window is a
         // `TimeRange`, and would select other rows there.
-        let other_reads_now = |window: usize| {
+        let other_reads_now = |window: &[usize]| {
             residual
                 .iter()
                 .enumerate()
-                .any(|(i, e)| i != window && reads_now(e))
+                .any(|(i, e)| !window.contains(&i) && reads_now(e))
                 || subqueries.iter().any(|e| reads_now(e))
         };
         let window = trailing_window_of_scan(&input, &residual)
-            .filter(|(index, _)| !other_reads_now(*index))
-            .map(|(index, width_ms)| {
-                residual.remove(index);
+            .filter(|(indices, _)| !other_reads_now(indices))
+            .map(|(indices, width_ms)| {
+                residual = residual
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !indices.contains(i))
+                    .map(|(_, e)| *e)
+                    .collect();
                 Duration::from_millis(width_ms)
             });
         let mut node = match conjunction(residual.into_iter().cloned()) {
@@ -1991,18 +1996,20 @@ fn filter_or_fold(pred: Scalar, child: Unresolved) -> Unresolved {
 }
 
 /// The one conjunct of `conjuncts` that is a trailing window on the time
-/// column of `input`, a bare table `Scan` with a time index, as `(its
-/// position, the window width in ms)`. The caller also requires that no
-/// other conjunct reads `now()`. `None` when `input` is not such a
-/// `Scan`, or when no conjunct or more than one is a trailing window.
+/// column of `input`, a bare table `Scan` with a time index, as `(the
+/// positions of it and of every `time < now()` bound, the window width in
+/// ms)`. The caller also requires that no other conjunct reads `now()`.
+/// `None` when `input` is not such a `Scan`, or when no conjunct or more
+/// than one is a trailing window.
 ///
 /// A trailing window is `time >= now() - INTERVAL 'w'` (or `>`, or the
 /// mirrored `now() - INTERVAL 'w' <= time`), or `time BETWEEN now() -
 /// INTERVAL 'w' AND now()`. It reads the rows of the last `w` before the
 /// evaluation time, with PromQL's range-selector timing `(T - w, T]`: the
 /// window's start is exclusive, so `>=` and `>` lower alike, and rows later
-/// than `T` have not arrived when the query is evaluated.
-fn trailing_window_of_scan(input: &Unresolved, conjuncts: &[&Expr]) -> Option<(usize, u64)> {
+/// than `T` have not arrived when the query is evaluated, so an upper bound
+/// `time < now()` (or `<=`) bounds nothing more and is part of the window.
+fn trailing_window_of_scan(input: &Unresolved, conjuncts: &[&Expr]) -> Option<(Vec<usize>, u64)> {
     let Unresolved::Scan { schema, .. } = input else {
         return None;
     };
@@ -2012,8 +2019,28 @@ fn trailing_window_of_scan(input: &Unresolved, conjuncts: &[&Expr]) -> Option<(u
         .iter()
         .enumerate()
         .filter_map(|(i, e)| Some((i, trailing_window_ms(e, time_column)?)));
-    let window = windows.next()?;
-    windows.next().is_none().then_some(window)
+    let (window, width_ms) = windows.next()?;
+    if windows.next().is_some() {
+        return None;
+    }
+    let mut positions = vec![window];
+    positions
+        .extend((0..conjuncts.len()).filter(|&i| is_upper_bound_at_now(conjuncts[i], time_column)));
+    Some((positions, width_ms))
+}
+
+/// Whether `conjunct` is `time < now()` or `time <= now()` (or mirrored).
+fn is_upper_bound_at_now(conjunct: &Expr, time_column: &str) -> bool {
+    use logical_expr::Operator as Op;
+    let is_time = |e: &Expr| matches!(without_casts(e), Expr::Column(c) if c.name == time_column);
+    let Expr::BinaryExpr(b) = conjunct else {
+        return false;
+    };
+    match b.op {
+        Op::Lt | Op::LtEq => is_time(&b.left) && is_now(&b.right),
+        Op::Gt | Op::GtEq => is_now(&b.left) && is_time(&b.right),
+        _ => false,
+    }
 }
 
 /// The width in ms of the trailing window `conjunct` states on

@@ -1937,6 +1937,74 @@ async fn last_fails_closed_until_an_executable_summary_exists() {
     assert!(format!("{err}").contains("Invalid function 'asap_last'"));
 }
 
+// ClickHouse's parametric `quantile(φ)(v)`, the two-argument `quantile(φ, v)`
+// and `percentile(v, p)` (`p` in percent when above 1) are spellings of
+// `approx_percentile_cont(v, φ)`.
+#[tokio::test]
+async fn quantile_and_percentile_spellings_lower_as_approx_percentile_cont() {
+    let canonical = lower_clickhouse(
+        "SELECT service, approx_percentile_cont(latency, 0.95) AS q FROM metrics GROUP BY service",
+    )
+    .await;
+    for spelling in [
+        "quantile(0.95)(latency)",
+        "QUANTILE(0.95, latency)",
+        "percentile(latency, 95)",
+        "PERCENTILE(latency, 0.95)",
+    ] {
+        let sql = format!("SELECT service, {spelling} AS q FROM metrics GROUP BY service");
+        assert_eq!(lower_clickhouse(&sql).await, canonical, "{sql}");
+    }
+}
+
+// `DATEADD(unit, n, t)` is `t` shifted by `n` units, so a `BETWEEN
+// DATEADD(s, -10, NOW()) AND NOW()` bound is the trailing window `now() -
+// INTERVAL 10 SECOND` states.
+#[tokio::test]
+async fn dateadd_bounds_lower_as_interval_arithmetic() {
+    for (bound, window) in [
+        ("DATEADD(s, -10, NOW())", "INTERVAL 10 SECOND"),
+        ("dateadd(second, -10, now())", "INTERVAL 10 SECOND"),
+        ("DATEADD(mi, -5, NOW())", "INTERVAL 5 MINUTE"),
+        ("DATEADD('hh', -1, NOW())", "INTERVAL 1 HOUR"),
+        ("date_add(dd, -2, NOW())", "INTERVAL 2 DAY"),
+    ] {
+        let sql = format!(
+            "SELECT service, SUM(latency) AS s FROM metrics \
+             WHERE ts BETWEEN {bound} AND NOW() GROUP BY service"
+        );
+        let canonical = format!(
+            "SELECT service, SUM(latency) AS s FROM metrics \
+             WHERE ts BETWEEN now() - {window} AND now() GROUP BY service"
+        );
+        assert_eq!(
+            lower_clickhouse(&sql).await,
+            lower_clickhouse(&canonical).await,
+            "{sql}"
+        );
+    }
+    // A positive shift adds; a datetime string is a timestamp.
+    let shifted = lower_clickhouse(
+        "SELECT COUNT(*) AS c FROM metrics WHERE ts < DATEADD(s, 10, '2026-11-01 00:00:00')",
+    )
+    .await;
+    let canonical = lower_clickhouse(
+        "SELECT COUNT(*) AS c FROM metrics \
+         WHERE ts < CAST('2026-11-01 00:00:00' AS TIMESTAMP) + INTERVAL 10 SECOND",
+    )
+    .await;
+    assert_eq!(shifted, canonical);
+    // `m` is a minute in some dialects and a month in others: refused.
+    let err = lower_sql_dialect(
+        "SELECT COUNT(*) FROM metrics WHERE ts > DATEADD(m, -1, NOW())",
+        &catalog(),
+        SqlDialect::ClickhouseSQL,
+    )
+    .await
+    .expect_err("an ambiguous unit must not guess");
+    assert!(format!("{err}").contains("dateadd"), "{err}");
+}
+
 #[tokio::test]
 async fn temporal_grouping_requires_the_complete_declared_series_identity() {
     let multi_series = SqlCatalog::new().with_table(
@@ -3187,6 +3255,18 @@ async fn trailing_window_on_the_time_column_lowers_to_a_time_range() {
             "SELECT COUNT(*) FROM metrics \
              WHERE ts BETWEEN now() - INTERVAL '90 seconds' AND now()",
             90_000,
+        ),
+        // The half-open `[now() - w, now())`: rows later than the evaluation
+        // time have not arrived, so `< now()` bounds nothing more.
+        (
+            "SELECT COUNT(*) FROM metrics \
+             WHERE ts >= now() - INTERVAL '30 seconds' AND ts < now()",
+            30_000,
+        ),
+        (
+            "SELECT COUNT(*) FROM metrics \
+             WHERE now() > ts AND ts >= now() - INTERVAL '30 seconds'",
+            30_000,
         ),
     ] {
         let qe = lower(sql).await;

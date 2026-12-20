@@ -1,8 +1,10 @@
 //! Structural ClickHouse syntax normalization before DataFusion type inference.
 use datafusion::sql::sqlparser::ast::{
-    visit_expressions, visit_expressions_mut, AccessExpr, BinaryOperator, Expr, Function,
-    FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName,
-    ObjectNamePart, Query, SelectItem, SetExpr, Statement, Subscript, Value, VisitMut, VisitorMut,
+    visit_expressions, visit_expressions_mut, AccessExpr, BinaryOperator, CastKind,
+    DataType as SqlDataType, DateTimeField, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentList, FunctionArguments, Ident, Interval, ObjectName, ObjectNamePart, Query,
+    SelectItem, SetExpr, Statement, Subscript, TimezoneInfo, UnaryOperator, Value, VisitMut,
+    VisitorMut,
 };
 use std::ops::ControlFlow;
 
@@ -65,6 +67,12 @@ pub(super) fn normalize(statement: &mut Statement) {
         let Expr::Function(function) = expr else {
             return ControlFlow::Continue(());
         };
+        if let Some(rewritten) =
+            approx_percentile_call(function).or_else(|| dateadd_as_interval_arithmetic(function))
+        {
+            *expr = rewritten;
+            return ControlFlow::Continue(());
+        }
         if unquoted_name(&function.name).is_some_and(|name| name.eq_ignore_ascii_case("map")) {
             function.name = ObjectName::from(vec![Ident::new(MAP_UDF_NAME)]);
             return ControlFlow::Continue(());
@@ -96,6 +104,173 @@ pub(super) fn normalize(statement: &mut Statement) {
         };
         ControlFlow::Continue(())
     });
+}
+
+/// `quantile(φ)(v)` (ClickHouse's parametric form), `quantile(φ, v)` and
+/// `percentile(v, p)` (`p` in percent when above 1) as
+/// `approx_percentile_cont(v, φ)`; `None` for any other call.
+fn approx_percentile_call(function: &Function) -> Option<Expr> {
+    if !plain_call(function) {
+        return None;
+    }
+    let name = unquoted_name(&function.name)?.to_ascii_lowercase();
+    let args = unnamed_args(&function.args)?;
+    let (value, level) = match (name.as_str(), &function.parameters, args.as_slice()) {
+        ("quantile", FunctionArguments::List(parameters), &[value]) => {
+            let [level] = unnamed_list(parameters)?.try_into().ok()?;
+            (value.clone(), level.clone())
+        }
+        ("quantile", FunctionArguments::None, &[level, value]) => (value.clone(), level.clone()),
+        ("percentile", FunctionArguments::None, &[value, percent]) => {
+            let Expr::Value(literal) = percent else {
+                return None;
+            };
+            let Value::Number(text, _) = &literal.value else {
+                return None;
+            };
+            let percent: f64 = text.parse().ok()?;
+            let level = match percent > 1.0 {
+                true => percent / 100.0,
+                false => percent,
+            };
+            (
+                value.clone(),
+                Expr::value(Value::Number(level.to_string(), false)),
+            )
+        }
+        _ => return None,
+    };
+    Some(call("approx_percentile_cont", vec![value, level]))
+}
+
+/// `DATEADD(unit, n, t)` (or `date_add`) as `t + INTERVAL n UNIT` (`t -
+/// INTERVAL |n| UNIT` for a negative `n`), with a datetime string `t`
+/// cast to a timestamp; `None` for any other call, and for a unit other
+/// than a second, minute, hour or day: `m` is a minute in some dialects and
+/// a month in others.
+fn dateadd_as_interval_arithmetic(function: &Function) -> Option<Expr> {
+    if !plain_call(function)
+        || !matches!(function.parameters, FunctionArguments::None)
+        || !matches!(
+            unquoted_name(&function.name)?.to_ascii_lowercase().as_str(),
+            "dateadd" | "date_add"
+        )
+    {
+        return None;
+    }
+    let [unit, count, time] = unnamed_args(&function.args)?.try_into().ok()?;
+    let unit = match unit {
+        Expr::Identifier(ident) => ident.value.to_ascii_lowercase(),
+        Expr::Value(literal) => match &literal.value {
+            Value::SingleQuotedString(text) => text.to_ascii_lowercase(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let unit = match unit.as_str() {
+        "s" | "ss" | "second" | "seconds" => DateTimeField::Second,
+        "mi" | "n" | "minute" | "minutes" => DateTimeField::Minute,
+        "h" | "hh" | "hour" | "hours" => DateTimeField::Hour,
+        "d" | "dd" | "day" | "days" => DateTimeField::Day,
+        _ => return None,
+    };
+    let (negative, count) = match count {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => (true, expr.as_ref()),
+        count => (false, count),
+    };
+    let Expr::Value(literal) = count else {
+        return None;
+    };
+    let Value::Number(count, _) = &literal.value else {
+        return None;
+    };
+    // A whole number of units only.
+    if count.parse::<u64>().is_err() {
+        return None;
+    }
+    let time = match time {
+        Expr::Value(literal) if matches!(literal.value, Value::SingleQuotedString(_)) => {
+            Expr::Cast {
+                kind: CastKind::Cast,
+                expr: Box::new(time.clone()),
+                data_type: SqlDataType::Timestamp(None, TimezoneInfo::None),
+                array: false,
+                format: None,
+            }
+        }
+        time => time.clone(),
+    };
+    let interval = Expr::Interval(Interval {
+        value: Box::new(Expr::value(Value::Number(count.clone(), false))),
+        leading_field: Some(unit),
+        leading_precision: None,
+        last_field: None,
+        fractional_seconds_precision: None,
+    });
+    Some(Expr::BinaryOp {
+        left: Box::new(time),
+        op: match negative {
+            true => BinaryOperator::Minus,
+            false => BinaryOperator::Plus,
+        },
+        right: Box::new(interval),
+    })
+}
+
+/// Whether `function` is a plain call: no `FILTER`, `OVER`, null treatment
+/// or `WITHIN GROUP`.
+fn plain_call(function: &Function) -> bool {
+    function.filter.is_none()
+        && function.over.is_none()
+        && function.null_treatment.is_none()
+        && function.within_group.is_empty()
+}
+
+/// The arguments of `arguments`, each an unnamed expression, or `None`.
+fn unnamed_args(arguments: &FunctionArguments) -> Option<Vec<&Expr>> {
+    match arguments {
+        FunctionArguments::List(list) => unnamed_list(list),
+        _ => None,
+    }
+}
+
+/// The arguments of `list`, each an unnamed expression, without `DISTINCT`
+/// or clauses, or `None`.
+fn unnamed_list(list: &FunctionArgumentList) -> Option<Vec<&Expr>> {
+    if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+        return None;
+    }
+    list.args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The call `name(args)`.
+fn call(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new(name)]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            clauses: vec![],
+            args: args
+                .into_iter()
+                .map(|arg| FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)))
+                .collect(),
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    })
 }
 
 /// The name of a single-part, unquoted function name such as `modulo`.
