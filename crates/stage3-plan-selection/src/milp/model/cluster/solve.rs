@@ -321,23 +321,6 @@ pub(super) fn build_and_solve(
     }
     let threads = f64::from(execution.precompute_threads);
     let lateness = execution.allowed_lateness_ms as f64;
-    // The selected edges from each group's executions into another's: a
-    // group reads another in the plan when one of them is selected.
-    let mut edges_between: BTreeMap<(usize, usize), Vec<Variable>> = BTreeMap::new();
-    for (&position, &y) in &variables.y {
-        let edge = selectable.edges()[position];
-        if let (Some(&consumer), Some(&producer)) = (
-            groups.of_execution.get(&edge.consumer),
-            groups.of_execution.get(&edge.producer),
-        ) {
-            if consumer != producer {
-                edges_between
-                    .entry((consumer, producer))
-                    .or_default()
-                    .push(y);
-            }
-        }
-    }
     // f_G = lateness + Q_G + P_G. Q_G waits for each group G reads in
     // the plan in full, and for each other group closing at the same
     // instant over the threads, as `plan_cost` does: per group G may read,
@@ -352,10 +335,11 @@ pub(super) fn build_and_solve(
                 continue;
             }
             let read = problem.add(variable().min(0).max(1));
-            for &y in edges_between.get(&(group, other)).into_iter().flatten() {
-                rows.push(constraint!(read >= y));
-            }
             let wait = problem.add(variable().min(0));
+            let edges = groups.read_edges.get(&(group, other)).into_iter().flatten();
+            for y in edges.filter_map(|position| variables.y.get(position)) {
+                rows.push(constraint!(read >= *y));
+            }
             rows.push(constraint!(
                 wait >= refresh[other].clone() - refresh_bound[other] * (1 - read)
             ));
