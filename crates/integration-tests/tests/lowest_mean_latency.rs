@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use crate::lowest_mean_latency_common::{
     assert_close, cluster, cost_inputs, data_plane, every, max_min_table, over_m, plan, planned,
-    usage_over_time,
+    planned_with, usage_over_time,
 };
 
 /// `max_over_time(m[5m])` every 10 s.
@@ -111,7 +111,9 @@ async fn a3_a_tighter_memory_limit_switches_to_a_smaller_state_plan() {
 /// `max_over_time(m[5m] offset 1h)`: the chain's peak memory is the most
 /// windows its reader keeps resident and the one being built, in the
 /// MILP's memory row as in `plan_cost`: a memory limit at that peak keeps
-/// the chain, one byte below it selects the raw read.
+/// the chain, one byte below it selects the raw read. Wider levels are
+/// excluded: with them a 1 min level over the chain, whose cover keeps
+/// fewer windows resident (442,049 bytes against 646,049), is selected.
 #[tokio::test]
 async fn a3_under_a_window_cache_the_memory_limit_counts_resident_windows() {
     let workload = over_m(
@@ -126,12 +128,27 @@ async fn a3_under_a_window_cache_the_memory_limit_counts_resident_windows() {
             data_plane(json!({"view_window_cache": {"idle_ms": 60_000}})),
         )
     };
-    let unlimited = plan(&workload, &settings(None), true).await;
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: true,
+        excluded_candidates: serde_json::from_value(json!([
+            {"operator": "SummaryMergeWindows"},
+            {"operator": "TimeRangeCover"}
+        ]))
+        .unwrap(),
+        ..Default::default()
+    };
+    let unlimited = planned_with(&workload, &settings(None), &capabilities)
+        .await
+        .unwrap();
     assert!(unlimited.has_ingestion_views());
     let peak = unlimited.usage("peak_memory_bytes") as u64;
-    let at_peak = plan(&workload, &settings(Some(peak)), true).await;
+    let at_peak = planned_with(&workload, &settings(Some(peak)), &capabilities)
+        .await
+        .unwrap();
     assert!(at_peak.has_ingestion_views(), "the chain fits at its peak");
-    let selected = plan(&workload, &settings(Some(peak - 1)), true).await;
+    let selected = planned_with(&workload, &settings(Some(peak - 1)), &capabilities)
+        .await
+        .unwrap();
     assert!(!selected.has_ingestion_views(), "the raw read");
     assert!(selected.usage("peak_memory_bytes") <= (peak - 1) as f64);
 }

@@ -30,7 +30,8 @@ use good_lp::{
 use asap_cost::plan::execution_demand::evaluation_rate;
 use asap_cost::plan::kept_results::computed_range;
 use asap_cost::{
-    refresh_queue, request_fixed_cost, requests_per_second, ClusterLimits, CostInputs,
+    close_together, refresh_queue, request_fixed_cost, requests_per_second, ClusterLimits,
+    CostInputs,
 };
 use asap_types::plan::materialized_view::RefreshWindow;
 use asap_types::stages::MemoGroupId;
