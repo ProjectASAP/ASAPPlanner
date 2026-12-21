@@ -285,7 +285,7 @@ fn resolve(tree: &UnresolvedOp, usage_derived_schema: &Schema) -> Result<Bound, 
             sample,
             drop_metric_name,
         } => {
-            let child = promql_series(child)?;
+            let child = float64_sample(promql_series(child)?)?;
             let sample = resolve_expr(sample, &child.schema)?;
             Ok(Bound::unqualified(project_sample(
                 child,
@@ -304,7 +304,7 @@ fn resolve(tree: &UnresolvedOp, usage_derived_schema: &Schema) -> Result<Bound, 
             unqualified(NonASAPOp::PromqlRelabel {
                 dst: dst.clone(),
                 value,
-                child: child.node,
+                child: float64_sample(child.node)?,
             })
         }
 
@@ -650,8 +650,8 @@ fn resolve(tree: &UnresolvedOp, usage_derived_schema: &Schema) -> Result<Bound, 
             unqualified(NonASAPOp::BinaryOp {
                 operator: operator.clone(),
                 return_bool: *return_bool,
-                lhs: resolve_root_with_inherited(lhs, &inherited)?.node,
-                rhs: resolve_root_with_inherited(rhs, &inherited)?.node,
+                lhs: float64_sample(resolve_root_with_inherited(lhs, &inherited)?.node)?,
+                rhs: float64_sample(resolve_root_with_inherited(rhs, &inherited)?.node)?,
             })
         }
     }
@@ -925,6 +925,26 @@ fn lower_scalar_vector(
         }
     };
     project_sample(child, computed, true)
+}
+
+/// `child` with its PromQL sample converted to Float64 when it is Int64, a
+/// count's (`count by (job) (m)`): a vector binary operator, a relabel and a
+/// math function compute on a Float64 sample, as every PromQL sample is.
+/// Any other child, or one without a sample column, is returned as is.
+fn float64_sample(child: Rc<OperatorNode>) -> Result<Rc<OperatorNode>, ResolveDAGError> {
+    use asap_types::ir::schema::DataType;
+    let Ok(value) = resolve_column_ref(&ColumnRef::SampleValue, &child.schema) else {
+        return Ok(child);
+    };
+    if child.schema.fields[value].plain_dtype() != Some(&DataType::Int64) {
+        return Ok(child);
+    }
+    let cast = ScalarExpr::Cast {
+        to: DataType::Float64,
+        try_cast: false,
+        expr: Box::new(ScalarExpr::Column(value)),
+    };
+    project_sample(child, cast, false)
 }
 
 fn project_sample(
