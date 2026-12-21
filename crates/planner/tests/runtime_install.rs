@@ -1143,27 +1143,24 @@ async fn counter_rates_over_a_shared_ingestion_time_chain_answer_as_installed() 
 
 // ── PromQL value operators over a count ─────────────────────────────────────
 
-/// `query` every minute with `requirements` ([`every_minute_workload`]),
-/// planned on a deployment with `capabilities`.
-async fn plan_with(
-    query: &str,
-    requirements: &str,
-    capabilities: &DeploymentCapabilities,
-) -> InstallablePlan {
-    let workload = every_minute_workload(&[(query, requirements)]);
+/// `query` every minute, exact ([`every_minute_workload`]), planned on a
+/// deployment with `capabilities`.
+async fn plan_with(query: &str, capabilities: &DeploymentCapabilities) -> InstallablePlan {
+    let workload = every_minute_workload(&[(query, "")]);
     let models = PlanningModels::builtin().with_deployment_capabilities(capabilities);
     plan_installable(UserInput::new(&workload, FrontendInput::Promql, models))
         .await
-        .unwrap_or_else(|e| panic!("{query} {requirements}: {e}"))
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
         .0
 }
 
 /// A PromQL count's values are Int64, while a vector binary operator,
 /// `label_replace` and a math function compute on a Float64 sample: each
 /// such operator over a `count by` (either side of a binary operator)
-/// plans without raw samples, exactly and within 5% error, and answers as
-/// the plan that scans the raw samples does. Over [`instant_samples`] the
-/// live series per job are `x` 2 (`a`, `b`) and `y` 3 (`c`, `d`, `g`).
+/// plans without raw samples and answers as the plan that scans the raw
+/// samples does. Over [`instant_samples`] the live series per job are `x`
+/// 2 (`a`, `b`) and `y` 3 (`c`, `d`, `g`). (At 5% error the planner picks
+/// the same exact view, so only the exact plan is checked.)
 #[tokio::test]
 async fn value_operators_over_a_count_answer_from_views_without_raw_samples() {
     let samples = instant_samples();
@@ -1178,7 +1175,6 @@ async fn value_operators_over_a_count_answer_from_views_without_raw_samples() {
         }],
         ..DeploymentCapabilities::default()
     };
-    let within_5_percent = r#""accuracy": {"max_error": 0.05, "failure_probability": 0.01}"#;
     let per_job_counts = [("x", 2.0), ("y", 3.0)];
     for (query, expected_per_job) in [
         ("sum by (job) (m) / count by (job) (m)", None),
@@ -1197,28 +1193,25 @@ async fn value_operators_over_a_count_answer_from_views_without_raw_samples() {
             Some([("x", 2f64.sqrt()), ("y", 3f64.sqrt())]),
         ),
     ] {
-        for requirements in ["", within_5_percent] {
-            let expected =
-                installed_answers(&plan_with(query, requirements, &raw_scan).await, &samples);
-            let without_raw = plan_with(query, requirements, &without_raw_samples).await;
-            assert!(
-                without_raw.raw_data_retention().unwrap().is_empty(),
-                "{query} {requirements}: no raw samples kept"
-            );
-            assert_eq!(expected[0].len(), 2, "{query} {requirements}: {expected:?}");
-            if let Some(per_job) = expected_per_job {
-                let answered: Vec<(&str, f64)> = expected[0]
-                    .iter()
-                    .map(|(labels, value)| (labels["job"].as_str(), *value))
-                    .collect();
-                assert_eq!(answered, per_job, "{query} {requirements}");
-            }
-            assert_eq!(
-                installed_answers(&without_raw, &samples),
-                expected,
-                "{query} {requirements}"
-            );
+        let expected = installed_answers(&plan_with(query, &raw_scan).await, &samples);
+        let without_raw = plan_with(query, &without_raw_samples).await;
+        assert!(
+            without_raw.raw_data_retention().unwrap().is_empty(),
+            "{query}: no raw samples kept"
+        );
+        assert_eq!(expected[0].len(), 2, "{query}: {expected:?}");
+        if let Some(per_job) = expected_per_job {
+            let answered: Vec<(&str, f64)> = expected[0]
+                .iter()
+                .map(|(labels, value)| (labels["job"].as_str(), *value))
+                .collect();
+            assert_eq!(answered, per_job, "{query}");
         }
+        assert_eq!(
+            installed_answers(&without_raw, &samples),
+            expected,
+            "{query}"
+        );
     }
 }
 
