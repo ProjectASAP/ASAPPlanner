@@ -155,7 +155,8 @@ pub(super) fn measure_output(
                     // PromQL's `avg` and `avg_over_time` switch to an
                     // incremental mean when the sum overflows, so the
                     // quotient stands in only when operands and result are
-                    // finite; otherwise the original query runs.
+                    // finite, or the sum is NaN (a NaN sample, whose mean
+                    // is NaN too); otherwise the original query runs.
                     checked_finite_division: true,
                     kind: BinaryOpKind::Arithmetic(ArithmeticOpKind::Div),
                     vector_match: None,
