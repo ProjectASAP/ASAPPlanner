@@ -78,7 +78,7 @@ fn write_plan_file_with(
     let installable = InstallablePlan::of_dag(plan, query_texts, &[]).unwrap();
     let json = serde_json::to_string_pretty(&installable).unwrap();
     std::fs::write(plan_file, json + "\n").unwrap();
-    asap_planner::check_compiles(&installable)
+    asap_planner::check_plan_compiles(&installable)
 }
 
 /// [`write_plan_file_with`] under the default deployment capabilities.

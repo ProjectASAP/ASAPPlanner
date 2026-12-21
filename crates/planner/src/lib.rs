@@ -53,7 +53,7 @@ pub mod intent;
 
 mod installable;
 pub use installable::{
-    assumed_data_facts, check_compiles, compile_ingestion_refresh, compile_query_run,
+    assumed_data_facts, check_plan_compiles, compile_ingestion_refresh, compile_query_run,
     installable_plan_of, plan_installable, selected_plan_report, InstallablePlan,
     InstallablePlanError, InstalledFreeVariable, PredictedNodeUsage, PredictedQueryUsage,
     PredictedUsage, SelectedPlanReport, INSTALLABLE_PLAN_WIRE_VERSION,

@@ -268,7 +268,7 @@ impl InstallablePlan {
     /// the DAG's
     /// validity, one text per root, no standalone scalar query, and each
     /// view's and query-time scan's retention, which Stage 3 set. Not
-    /// compiled by the Planner's executor (the planner's `check_compiles` does
+    /// compiled by the Planner's executor (the planner's `check_plan_compiles` does
     /// that), so a runtime other than the Planner's executor gets every plan
     /// Stage 3 selects: e.g. a plan with an `absent_over_time`, which the
     /// Planner's executor has no kernel for.

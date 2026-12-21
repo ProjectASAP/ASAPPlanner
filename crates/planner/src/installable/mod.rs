@@ -45,12 +45,13 @@ use crate::{
     optimize, OptimizationInput, PlanError, PlanningModels, Stage1ToStage3Pass, UserInput,
 };
 
-/// The plan and its checks live in the types crate, so a runtime reads and
-/// derives a plan with the types crate alone; re-exported here under their
-/// old paths.
+// The plan and its checks live in the types crate, so a runtime reads and
+// derives a plan with the types crate alone; re-exported here under their
+// old paths.
 pub use asap_types::plan::installable_plan::{
     InstallablePlan, InstallablePlanError, InstalledFreeVariable,
 };
+
 /// The version of the plan-file format [`InstallablePlan`] serializes to;
 /// defined in the types crate and re-exported here under its old path.
 pub use asap_types::plan::INSTALLABLE_PLAN_WIRE_VERSION;
@@ -327,7 +328,7 @@ pub fn installable_plan_of(
 /// derived. [`plan_installable`] runs the same compiles before it returns a
 /// plan; this checks a plan read from a plan file or built by
 /// [`InstallablePlan::of_dag`].
-pub fn check_compiles(plan: &InstallablePlan) -> Result<(), String> {
+pub fn check_plan_compiles(plan: &InstallablePlan) -> Result<(), String> {
     let views = plan
         .materialized_views()
         .map_err(|error| error.to_string())?;
@@ -369,6 +370,7 @@ pub fn compile_ingestion_refresh(
         false,
     )
 }
+
 /// `declared` with `supported_summaries` set to the executor's families
 /// when the caller left them unrestricted (`None`).
 fn executor_summaries_when_unrestricted(
