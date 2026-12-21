@@ -471,41 +471,17 @@ fn rewritten_identities(
     kind: &VectorMatchKind,
     names: &[String],
 ) -> Result<(Vec<u32>, Vec<String>), Error> {
-    use arrow::array::StringArray;
-    let dictionary =
-        text_dictionary_array(batch.column(identity)).expect("batch text columns are dictionaries");
-    let texts = dictionary
-        .values()
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("dictionaries over strings");
     let keep = |name: &str| match kind {
         VectorMatchKind::On => names.iter().any(|kept| kept == name),
         VectorMatchKind::Ignoring => {
             name != "__name__" && !names.iter().any(|dropped| dropped == name)
         }
     };
-    let keys = dictionary.keys();
-    let mut source_of_entry = ahash::AHashMap::<u32, u32>::new();
-    let mut identities = Vec::new();
-    let mut source_of_row = Vec::with_capacity(batch.num_rows());
-    for row in 0..batch.num_rows() {
-        let entry = keys.value(row);
-        let source = match source_of_entry.get(&entry) {
-            Some(&source) => source,
-            None => {
-                identities.push(series_identity_retain(
-                    texts.value(entry as usize),
-                    keep,
-                    false,
-                )?);
-                let source = (identities.len() - 1) as u32;
-                source_of_entry.insert(entry, source);
-                source
-            }
-        };
-        source_of_row.push(source);
-    }
+    let (source_of_row, sources) = identity_sources(batch, identity);
+    let identities = sources
+        .iter()
+        .map(|text| series_identity_retain(text, keep, false))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok((source_of_row, identities))
 }
 
@@ -832,16 +808,17 @@ fn label_value(pairs: &[LabelPair<'_>], name: &str) -> String {
 /// Texts numbered in the order first seen: equal texts, one id.
 #[derive(Default)]
 struct TextIds {
-    id_of: ahash::AHashMap<String, u32>,
-    texts: Vec<String>,
+    id_of: ahash::AHashMap<Arc<str>, u32>,
+    texts: Vec<Arc<str>>,
 }
 
 impl TextIds {
     fn id(&mut self, text: String) -> u32 {
-        if let Some(&id) = self.id_of.get(&text) {
+        if let Some(&id) = self.id_of.get(text.as_str()) {
             return id;
         }
         let id = self.texts.len() as u32;
+        let text: Arc<str> = text.into();
         self.texts.push(text.clone());
         self.id_of.insert(text, id);
         id
@@ -859,21 +836,36 @@ fn identity_sources(batch: &Batch, identity: usize) -> (Vec<u32>, Vec<&str>) {
         .as_any()
         .downcast_ref::<StringArray>()
         .expect("dictionaries over strings");
-    let mut source_of_entry = vec![u32::MAX; texts.len()];
+    let keys = dictionary.keys().values();
     let mut sources = Vec::new();
-    let source_of_row = dictionary
-        .keys()
-        .values()
-        .iter()
-        .map(|&entry| {
-            let slot = &mut source_of_entry[entry as usize];
-            if *slot == u32::MAX {
-                *slot = sources.len() as u32;
-                sources.push(texts.value(entry as usize));
-            }
-            *slot
-        })
-        .collect();
+    let mut new_source = |entry: u32| {
+        sources.push(texts.value(entry as usize));
+        sources.len() as u32 - 1
+    };
+    // A slot per entry when the dictionary is not much larger than the
+    // batch (a slice of a large batch keeps the whole dictionary), as
+    // `GroupTable` does; otherwise a map.
+    let source_of_row = if crate::values::arrow_columns::dense_dictionary(texts.len(), keys.len()) {
+        let mut source_of_entry = vec![u32::MAX; texts.len()];
+        keys.iter()
+            .map(|&entry| {
+                let slot = &mut source_of_entry[entry as usize];
+                if *slot == u32::MAX {
+                    *slot = new_source(entry);
+                }
+                *slot
+            })
+            .collect()
+    } else {
+        let mut source_of_entry = ahash::AHashMap::<u32, u32>::new();
+        keys.iter()
+            .map(|&entry| {
+                *source_of_entry
+                    .entry(entry)
+                    .or_insert_with(|| new_source(entry))
+            })
+            .collect()
+    };
     (source_of_row, sources)
 }
 
@@ -957,16 +949,6 @@ fn render_identities(
         *code
     }));
     let mut arrays: Vec<Option<arrow::array::ArrayRef>> = vec![None; output.fields.len()];
-    let dictionary =
-        |keys: UInt32Array, values: Vec<String>| -> Result<arrow::array::ArrayRef, Error> {
-            Ok(Arc::new(
-                DictionaryArray::<arrow::datatypes::UInt32Type>::try_new(
-                    keys,
-                    Arc::new(StringArray::from(values)),
-                )
-                .map_err(|e| invalid(&e.to_string()))?,
-            ))
-        };
     if !to.labels.is_empty() {
         let pairs = used
             .iter()
@@ -981,11 +963,11 @@ fn render_identities(
             )?);
         }
     }
-    let texts = used
-        .iter()
-        .map(|&id| outputs.texts[id as usize].clone())
-        .collect();
-    arrays[identity] = Some(dictionary(keys, texts)?);
+    let texts = StringArray::from_iter_values(used.iter().map(|&id| &*outputs.texts[id as usize]));
+    arrays[identity] = Some(Arc::new(
+        DictionaryArray::<arrow::datatypes::UInt32Type>::try_new(keys, Arc::new(texts))
+            .map_err(|e| invalid(&e.to_string()))?,
+    ));
     if let Some(index) = output.time_index {
         arrays[index] = Some(Arc::new(
             rows.iter()
@@ -1077,11 +1059,11 @@ async fn series_binary_on_identities(
                     computed,
                 ));
             }
+            workspace.grow(32)?;
             kept.push(row as u32);
             computed_values.push(computed);
         }
         work.checkpoint_rows(rows.source_of_row.len()).await?;
-        workspace.grow(32 * kept.len())?;
         if drops_name {
             return render_identities(output, &rendered, &outputs);
         }
@@ -1160,18 +1142,19 @@ async fn series_binary_on_identities(
         for row in 0..lens[0] {
             if *set == PromQLVectorSetOpKind::Or || found.contains(&sides[0].signature(row)) == and
             {
+                workspace.grow(32)?;
                 result.push((at(0, row), sides[0].output(row), sides[0].values.value(row)));
             }
         }
         if *set == PromQLVectorSetOpKind::Or {
             for row in 0..lens[1] {
                 if !found.contains(&sides[1].signature(row)) {
+                    workspace.grow(32)?;
                     result.push((at(1, row), sides[1].output(row), sides[1].values.value(row)));
                 }
             }
         }
         work.checkpoint_rows(lens[0] + lens[1]).await?;
-        workspace.grow(32 * result.len())?;
         return render_identities(output, &result, &outputs);
     }
     // Prometheus returns before matching when either side is empty.
@@ -1231,10 +1214,10 @@ async fn series_binary_on_identities(
         } else {
             at(0, row)
         };
+        workspace.grow(32)?;
         result.push((time, metric, computed));
     }
     work.checkpoint_rows(lens[many]).await?;
-    workspace.grow(32 * result.len())?;
     render_identities(output, &result, &outputs)
 }
 
@@ -1882,7 +1865,6 @@ mod columnar_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::physical_planner::promql_rows::series_identity_value;
     use planner_types::ir::schema::Field;
 
     /// Over identities with empty values, escaped names and repeated
@@ -1947,8 +1929,8 @@ mod tests {
                     let set = signature(&kind, &names, sets[source as usize].clone());
                     for name in ["job", "j\"ob", "zone", "instance", "absent"] {
                         assert_eq!(
-                            series_identity_value(&text[row], name).unwrap(),
-                            set.get(name).cloned(),
+                            label_value(&series_identity_pairs(&text[row]).unwrap(), name),
+                            set.get(name).cloned().unwrap_or_default(),
                             "{kind:?} {names:?} {name}"
                         );
                     }
@@ -2175,6 +2157,8 @@ mod wide_vector_tests {
             matching(VectorMatchKind::On, &["__name__", "instance"], None),
             matching(VectorMatchKind::Ignoring, &["instance"], None),
             matching(VectorMatchKind::Ignoring, &["zone", "j\"ob"], None),
+            matching(VectorMatchKind::On, &[], None),
+            matching(VectorMatchKind::Ignoring, &[], None),
             matching(VectorMatchKind::On, &["job"], Some(GroupSide::Left)),
             matching(
                 VectorMatchKind::Ignoring,
@@ -2183,9 +2167,16 @@ mod wide_vector_tests {
             ),
         ];
         let (mut answered, mut failed) = (0, 0);
-        for seed in 0..6 {
-            let left = mixed_vector("m", 6 + seed as usize, seed);
-            let right = mixed_vector("n", 5, seed + 100);
+        // Six random pairs, then an empty side and a one-row side.
+        let sizes = (0..6u64).map(|seed| (seed, 6 + seed as usize, 5)).chain([
+            (6, 0, 5),
+            (7, 5, 0),
+            (8, 1, 5),
+            (9, 5, 1),
+        ]);
+        for (seed, left_rows, right_rows) in sizes {
+            let left = mixed_vector("m", left_rows, seed);
+            let right = mixed_vector("n", right_rows, seed + 100);
             let constant = scalar(2.0);
             for kind in &kinds {
                 for vector_match in &matches {
@@ -2261,6 +2252,51 @@ mod wide_vector_tests {
             answered > 50 && failed > 10,
             "{answered} answered, {failed} failed"
         );
+    }
+
+    // A `group_left(job)` copies a label from the "one" side: `series_binary`
+    // runs it on label sets, and answers as that path does.
+    #[test]
+    fn copied_group_labels_take_the_label_set_path() {
+        use planner_types::ir::operator::{GroupSide, VectorGrouping};
+        use planner_types::ir::scalar::ArithmeticOpKind;
+        let (left, right) = (mixed_vector("m", 8, 3), mixed_vector("n", 5, 103));
+        let binary = binary_operator(
+            BinaryOpKind::Arithmetic(ArithmeticOpKind::Mul),
+            Some(VectorMatch {
+                kind: VectorMatchKind::On,
+                labels: vec!["instance".into()],
+                grouping: Some(VectorGrouping {
+                    side: GroupSide::Left,
+                    labels: vec!["job".into()],
+                }),
+            }),
+        );
+        let operator = Operator::series_binary(
+            left.schema().clone(),
+            right.schema().clone(),
+            binary.clone(),
+            [false, false],
+        )
+        .unwrap();
+        let context = context();
+        let mut work = Cooperative::new(&context);
+        let mut workspace = Workspace::new(&context).unwrap();
+        let rows = |batch: Result<Batch, Error>| {
+            batch
+                .map(|batch| format!("{:?}", batch.to_rows()))
+                .map_err(|e| e.to_string())
+        };
+        let dispatched = rows(run_binary(&binary, [false, false], &left, &right));
+        let label_sets = rows(futures::executor::block_on(series_binary_on_label_sets(
+            &operator,
+            &binary,
+            [false, false],
+            [&left, &right],
+            &mut work,
+            &mut workspace,
+        )));
+        assert_eq!(dispatched, label_sets);
     }
 
     /// Milliseconds per run of `run`, the best of `repeats`.

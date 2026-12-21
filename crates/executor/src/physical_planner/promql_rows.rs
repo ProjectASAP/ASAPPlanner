@@ -259,7 +259,7 @@ pub type LabelPair<'a> = (Cow<'a, str>, Cow<'a, str>);
 /// The labels of the canonical series identity `identity`
 /// ([`encode_series_identity`]) in its order, each name and value
 /// unescaped, borrowed from `identity` when it has no escape: one scan for
-/// every label, where [`series_identity_value`] scans once per label.
+/// every label.
 pub fn series_identity_pairs(identity: &str) -> Result<Vec<LabelPair<'_>>, Error> {
     let not_canonical = || invalid("series identity is not canonically encoded");
     let bytes = identity.as_bytes();
@@ -293,48 +293,6 @@ pub fn series_identity_pairs(identity: &str) -> Result<Vec<LabelPair<'_>>, Error
         match bytes.get(at) {
             Some(b',') => at += 1,
             Some(b'}') if at + 1 == bytes.len() => return Ok(pairs),
-            _ => return Err(not_canonical()),
-        }
-    }
-}
-
-/// The value of label `name` in the canonical series identity `identity`
-/// ([`encode_series_identity`]), unescaped; `None` when it has no such
-/// label. Compares the name tokens in place and unescapes only the value
-/// it returns.
-pub fn series_identity_value(identity: &str, name: &str) -> Result<Option<String>, Error> {
-    let not_canonical = || invalid("series identity is not canonically encoded");
-    let bytes = identity.as_bytes();
-    let string_end = |start: usize| json_string_end(bytes, start);
-    if bytes.first() != Some(&b'{') {
-        return Err(not_canonical());
-    }
-    let mut at = 1;
-    if bytes.get(at) == Some(&b'}') {
-        return Ok(None);
-    }
-    loop {
-        let name_end = string_end(at).ok_or_else(not_canonical)?;
-        let token = &identity[at + 1..name_end - 1];
-        let matches = if token.contains('\\') {
-            let mut probe = at;
-            canonical_json_string(identity, &mut probe).ok_or_else(not_canonical)? == name
-        } else {
-            token == name
-        };
-        if bytes.get(name_end) != Some(&b':') {
-            return Err(not_canonical());
-        }
-        at = name_end + 1;
-        if matches {
-            return canonical_json_string(identity, &mut at)
-                .map(Some)
-                .ok_or_else(not_canonical);
-        }
-        at = string_end(at).ok_or_else(not_canonical)?;
-        match bytes.get(at) {
-            Some(b',') => at += 1,
-            Some(b'}') => return Ok(None),
             _ => return Err(not_canonical()),
         }
     }
