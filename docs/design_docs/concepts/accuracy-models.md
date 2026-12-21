@@ -347,7 +347,9 @@ flips it, `abs` makes it non-negative) and test it with
   (`guarantee/ddsketch.rs`) keeps its metric, relative error, with an unknown
   failure probability, so the readout serves no query with an accuracy target
   (`RootPruneReason::ValuesOfUnknownSign`, which a plan selection refusal
-  turns into the sources whose `column_signs` to declare) and
+  of a query reaching the readout turns into the source columns whose
+  `column_signs` to declare, or notes a computed value no source fact
+  declares) and
   `theoretical_guarantee` returns none.
   `quantile_over_time(0.99, latency[1h])` with `latency` declared
   non-negative holds at α; over a gauge of unknown sign it does not.

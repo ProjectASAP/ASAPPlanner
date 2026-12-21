@@ -124,9 +124,10 @@ async fn without_raw_data_a_quantile_ratio_refusal_names_the_missing_sign_fact()
         .to_string();
     assert!(refused.contains("raw_data_not_retained"), "{refused}");
     assert!(
-        refused.contains("the sign of these sources' values is unknown")
-            && refused.contains("one sign): m;")
-            && refused.contains("column_signs"),
+        refused.contains("the sign of the values they summarize is unknown")
+            && refused.contains("one sign): m.value;")
+            && refused.contains("column_signs")
+            && !refused.contains("computed values"),
         "{refused}"
     );
 
@@ -139,4 +140,82 @@ async fn without_raw_data_a_quantile_ratio_refusal_names_the_missing_sign_fact()
         .filter(|parameters| matches!(parameters, Some(SketchParams::DDSketch { .. })))
         .count();
     assert_eq!(ddsketches, 1);
+}
+
+/// The sign hint is about the refused query only: `rate(c[5m])` refused
+/// because the deployment does not handle counter resets says nothing of
+/// the gauge `g`, whose quantile (answered from raw data) also had its
+/// DDSketch readouts pruned for an unknown sign.
+#[tokio::test]
+async fn a_refusal_names_only_the_refused_querys_unknown_signs() {
+    let workload: PlanningWorkload = serde_json::from_str(
+        r#"{"query_workload": {"language": "promql", "repeating_queries": [
+              {"query": "rate(c[5m])",
+               "demand": {"fixed_interval_at": {"interval": 60000, "evaluation_phase": 0}},
+               "requirements": {},
+               "predictability": {"predictable": {"known_at": null}}},
+              {"query": "quantile_over_time(0.9, g[5m])",
+               "demand": {"fixed_interval_at": {"interval": 60000, "evaluation_phase": 0}},
+               "requirements": {"accuracy": {"max_error": 0.05, "failure_probability": 0.01}},
+               "predictability": {"predictable": {"known_at": null}}}]},
+            "data_workload": {"arrival": {"ingesting": {"rows_per_second": 2.0}},
+              "sources": {"c": {"series_count": 1, "metric_type": "counter", "sample_interval": 1000},
+                          "g": {"series_count": 1, "metric_type": "gauge", "sample_interval": 1000}}}}"#,
+    )
+    .unwrap();
+    let mut capabilities = DeploymentCapabilities::default();
+    capabilities.counter_semantics.reset_handling = false;
+    let models = PlanningModels::builtin().with_deployment_capabilities(&capabilities);
+    let refused = plan_installable(UserInput::new(&workload, FrontendInput::Promql, models))
+        .await
+        .expect_err("rate needs counter reset handling")
+        .to_string();
+    assert!(
+        refused.contains("query 0") && refused.contains("counter_resets_not_handled"),
+        "{refused}"
+    );
+    assert!(!refused.contains("readouts pruned because"), "{refused}");
+}
+
+/// A quantile of `a - b`, both declared non-negative, is over values of
+/// unknown sign that no source fact can declare. With neither raw data nor
+/// subqueries (the exact plan's path), the refusal says so and names
+/// neither source.
+#[tokio::test]
+async fn a_refusal_over_a_computed_value_names_no_source_to_declare() {
+    let workload: PlanningWorkload = serde_json::from_str(
+        r#"{"query_workload": {"language": "promql", "repeating_queries": [
+              {"query": "quantile_over_time(0.9, (a - b)[5m:10s]) / quantile_over_time(0.5, (a - b)[5m:10s])",
+               "demand": {"fixed_interval_at": {"interval": 60000, "evaluation_phase": 0}},
+               "requirements": {"accuracy": {"max_error": 0.05, "failure_probability": 0.01}},
+               "predictability": {"predictable": {"known_at": null}}}]},
+            "data_workload": {"arrival": {"ingesting": {"rows_per_second": 2.0}},
+              "sources": {"a": {"series_count": 1, "metric_type": "gauge", "sample_interval": 1000,
+                                "column_signs": {"value": "non_negative"}},
+                          "b": {"series_count": 1, "metric_type": "gauge", "sample_interval": 1000,
+                                "column_signs": {"value": "non_negative"}}}}}"#,
+    )
+    .unwrap();
+    let without_raw_data_or_subqueries = DeploymentCapabilities {
+        raw_data_retained: false,
+        excluded_candidates: vec![
+            serde_json::from_str(r#"{"operator": "PromqlSubquery"}"#).unwrap()
+        ],
+        ..DeploymentCapabilities::default()
+    };
+    let models =
+        PlanningModels::builtin().with_deployment_capabilities(&without_raw_data_or_subqueries);
+    let refused = plan_installable(UserInput::new(&workload, FrontendInput::Promql, models))
+        .await
+        .expect_err("no plan without raw data or subqueries")
+        .to_string();
+    assert!(
+        refused.contains("one sign): computed values")
+            && refused.contains("no source fact can declare"),
+        "{refused}"
+    );
+    assert!(
+        !refused.contains("a.value") && !refused.contains("b.value"),
+        "{refused}"
+    );
 }

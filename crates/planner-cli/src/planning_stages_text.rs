@@ -1004,7 +1004,8 @@ pub fn root_prune_reason_text(reason: &RootPruneReason) -> String {
         }
         RootPruneReason::ValuesOfUnknownSign { .. } => {
             "the readout's guarantee holds only over values of one sign, and the sign of the \
-             state's values is unknown (no column_signs declared)"
+             state's values is unknown: no column_signs declared for the source column it is \
+             built from, or a computed value whose sign no source fact declares"
                 .to_owned()
         }
         RootPruneReason::ValuesPerEvaluationUnknown { query, .. } => {

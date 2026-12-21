@@ -138,22 +138,26 @@ impl ErrorMetricsOfMemo {
             evidence.measured_guarantee(summary_type, parameters, statistic, failure_probability)
         });
         let allowed = self.error_metrics_allowed_on_input_edge(consumer, input);
+        let state_sign = memo.groups()[summary_input.0 as usize]
+            .group_properties
+            .state_column_sign();
+        let theoretical_over = |sign: Option<ValueSign>| {
+            guarantee_before_failure_probability_check(
+                summary_type,
+                parameters,
+                *kind,
+                failure_probability,
+                sign,
+                memo.max_distinct_per_evaluation(summary_input),
+            )
+        };
+        let failure_probability_known =
+            |guarantee: &AccuracyGuarantee| guarantee.spec.failure_probability.evaluate().is_some();
         // The theoretical guarantee before its failure-probability check,
         // computed once for both checks below, over the sign of the values
         // the read states were updated with.
         let theoretical = (measured.is_none() && (allowed.is_some() || required.is_some()))
-            .then(|| {
-                guarantee_before_failure_probability_check(
-                    summary_type,
-                    parameters,
-                    *kind,
-                    failure_probability,
-                    memo.groups()[summary_input.0 as usize]
-                        .group_properties
-                        .state_column_sign(),
-                    memo.max_distinct_per_evaluation(summary_input),
-                )
-            })
+            .then(|| theoretical_over(state_sign))
             .flatten();
         if let Some(allowed) = allowed {
             // A query with a target reads this readout: its error needs a
@@ -163,36 +167,20 @@ impl ErrorMetricsOfMemo {
                 .readout_error_metric(consumer)
                 .ok_or(no_guarantee.clone())?;
             metric_rule(metric, &allowed)?;
-            let evaluable = measured.is_some()
-                || theoretical.as_ref().is_some_and(|guarantee| {
-                    guarantee.spec.failure_probability.evaluate().is_some()
-                });
+            let evaluable =
+                measured.is_some() || theoretical.as_ref().is_some_and(failure_probability_known);
             if !evaluable {
                 // Name the sign when it is the missing fact: the same
                 // state over values of one sign has a guarantee.
-                let state_sign = memo.groups()[summary_input.0 as usize]
-                    .group_properties
-                    .state_column_sign();
-                let holds_over_one_sign = || {
-                    guarantee_before_failure_probability_check(
-                        summary_type,
-                        parameters,
-                        *kind,
-                        failure_probability,
-                        Some(ValueSign::NonNegative),
-                        memo.max_distinct_per_evaluation(summary_input),
-                    )
-                    .is_some_and(|guarantee| {
-                        guarantee.spec.failure_probability.evaluate().is_some()
-                    })
-                };
-                return match measured.is_none()
-                    && !state_sign.is_some_and(ValueSign::is_one_sign)
-                    && holds_over_one_sign()
-                {
-                    true => Err(RootPruneReason::ValuesOfUnknownSign { consumer, input }),
-                    false => Err(no_guarantee),
-                };
+                let sign_is_missing = !state_sign.is_some_and(ValueSign::is_one_sign)
+                    && theoretical_over(Some(ValueSign::NonNegative))
+                        .as_ref()
+                        .is_some_and(failure_probability_known);
+                return Err(if sign_is_missing {
+                    RootPruneReason::ValuesOfUnknownSign { consumer, input }
+                } else {
+                    no_guarantee
+                });
             }
         }
         let Some(required) = required else {

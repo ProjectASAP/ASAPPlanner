@@ -80,7 +80,10 @@ pub enum RootPruneReason {
     /// one sign, read by a query with an accuracy target, over a state
     /// whose values' sign is unknown: a DDSketch quantile over a gauge
     /// that declares no `column_signs` (its relative error has no bound
-    /// near zero). Declaring the source column's sign gives it one.
+    /// near zero). When the state is built from a source column copied
+    /// unchanged, declaring that column's sign gives it one; a computed
+    /// value's sign (`a - b` of two non-negative sources) no source fact
+    /// declares.
     ValuesOfUnknownSign {
         consumer: CandidateForMemoGroupId,
         input: usize,

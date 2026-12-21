@@ -53,7 +53,7 @@ use crate::milp::model::{
     solve_selection, solve_selection_for, SelectionInputs, SelectionMilpError,
 };
 use crate::plan::plan_of;
-use crate::report::{accepted_accuracy, excluded_by_deployment, infeasible, missing_sign_facts};
+use crate::report::{accepted_accuracy, excluded_by_deployment, infeasible, sign_hint_suffix};
 use crate::selectable::{Execution, QueryId, SelectableExecutions};
 
 pub use milp::model::cluster::{ClusterLimit, ClusterLimitShortfall};
@@ -192,14 +192,14 @@ pub fn select_plan(
         .iter()
         .find(|(_, executions)| executions.is_empty())
     {
-        let missing_sign_facts = missing_sign_facts(&physical.logical_candidates);
+        let sign_hint_suffix = sign_hint_suffix(&physical.logical_candidates, Some(query.0));
         return Err(excluded_by_deployment(
             &physical.pruned_candidates,
             Some(query.0),
             &costs,
-            &missing_sign_facts,
+            &sign_hint_suffix,
         )
-        .unwrap_or_else(|| infeasible(&costs, &missing_sign_facts)));
+        .unwrap_or_else(|| infeasible(&costs, &sign_hint_suffix)));
     }
     let selection_inputs = SelectionInputs {
         physical,
@@ -212,14 +212,9 @@ pub fn select_plan(
     };
     let milp_error = |error| match error {
         SelectionMilpError::Infeasible => {
-            let missing_sign_facts = missing_sign_facts(&physical.logical_candidates);
-            excluded_by_deployment(
-                &physical.pruned_candidates,
-                None,
-                &costs,
-                &missing_sign_facts,
-            )
-            .unwrap_or_else(|| infeasible(&costs, &missing_sign_facts))
+            let sign_hint_suffix = sign_hint_suffix(&physical.logical_candidates, None);
+            excluded_by_deployment(&physical.pruned_candidates, None, &costs, &sign_hint_suffix)
+                .unwrap_or_else(|| infeasible(&costs, &sign_hint_suffix))
         }
         SelectionMilpError::Solver(reason) => ErrorSelectingPlan::Solver(reason),
         SelectionMilpError::TargetBelowSolverPrecision {
