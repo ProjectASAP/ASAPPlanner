@@ -1,7 +1,7 @@
 //! What a materialized view's stored state is, in any plan
 //! (`MaterializedView::view_state_key`): the view's definition, the state
-//! format, its own window and its θ. Refresh mode, retention and storage medium do not
-//! enter, and neither do the nodes below the view. The plan id
+//! format, its own window and its θ. Refresh mode, retention and storage
+//! medium do not enter, and neither do the nodes below the view. The plan id
 //! (`PhysicalASAPDAG::plan_id`) names one installed plan.
 use asap_types::ir::Slot;
 use std::rc::Rc;
