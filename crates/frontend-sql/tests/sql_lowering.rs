@@ -3282,46 +3282,83 @@ fn trailing_window(node: &OperatorNode) -> Option<(std::time::Duration, &Operato
 
 // A trailing window on the table's time column is the query's lookback, the
 // same `TimeRange` a PromQL range selector lowers to, so Pass 2 can build it
-// in tumbling windows and Stage 2 at ingestion time. Other conjuncts stay on the `Scan`.
+// in tumbling windows and Stage 2 at ingestion time. It selects the rows SQL
+// does on both bounds: times are whole milliseconds, so a closed start reads
+// 1 ms more (`BETWEEN`, `>=`), and an open end (`< now()`) is a window ending
+// 1 ms earlier, a `TimeShift` of 1 ms under the range (as PromQL's `m[w]
+// offset 1ms`). Other conjuncts stay on the `Scan`.
 #[tokio::test]
 async fn trailing_window_on_the_time_column_lowers_to_a_time_range() {
-    for (sql, window_ms) in [
+    for (sql, window_ms, end_offset_ms) in [
         (
             "SELECT service, COUNT(DISTINCT bytes) FROM metrics \
              WHERE ts >= now() - INTERVAL '5 minutes' AND service = 'api' GROUP BY service",
-            300_000,
+            300_001,
+            0,
         ),
         (
             "SELECT COUNT(*) FROM metrics WHERE ts > now() - INTERVAL '15 minutes'",
             900_000,
+            0,
         ),
         (
             "SELECT COUNT(*) FROM metrics WHERE now() - INTERVAL '1 hour' <= ts",
-            3_600_000,
+            3_600_001,
+            0,
         ),
+        (
+            "SELECT COUNT(*) FROM metrics WHERE now() - INTERVAL '1 hour' < ts",
+            3_600_000,
+            0,
+        ),
+        // `[T - 90 s, T]`, read as `(T - 90.001 s, T]`.
         (
             "SELECT COUNT(*) FROM metrics \
              WHERE ts BETWEEN now() - INTERVAL '90 seconds' AND now()",
-            90_000,
+            90_001,
+            0,
         ),
-        // The half-open `[now() - w, now())` lowers as `(now() - w, now()]`:
-        // a row stamped exactly at the evaluation time is outside the SQL
-        // window but inside the plan's, as `>=` already is at the start.
+        (
+            "SELECT COUNT(*) FROM metrics \
+             WHERE ts > now() - INTERVAL '10 seconds' AND ts <= now()",
+            10_000,
+            0,
+        ),
+        // The half-open `[T - 30 s, T)`, read as `(T - 30.001 s, T - 1 ms]`.
         (
             "SELECT COUNT(*) FROM metrics \
              WHERE ts >= now() - INTERVAL '30 seconds' AND ts < now()",
             30_000,
+            1,
         ),
         (
             "SELECT COUNT(*) FROM metrics \
              WHERE now() > ts AND ts >= now() - INTERVAL '30 seconds'",
             30_000,
+            1,
+        ),
+        (
+            "SELECT COUNT(*) FROM metrics \
+             WHERE ts > now() - INTERVAL '30 seconds' AND ts < now()",
+            29_999,
+            1,
         ),
     ] {
         let qe = lower(sql).await;
-        let (range, child) =
+        let (range, mut child) =
             trailing_window(&qe).unwrap_or_else(|| panic!("no TimeRange for {sql}: {qe:#?}"));
         assert_eq!(range.as_millis(), window_ms, "{sql}");
+        let mut offset_ms = 0;
+        if let NonASAPOp::TimeShift {
+            shift,
+            child: shifted,
+        } = op(child)
+        {
+            assert_eq!(shift.at, None, "{sql}");
+            offset_ms = shift.offset_ms;
+            child = shifted;
+        }
+        assert_eq!(offset_ms, end_offset_ms, "{sql}");
         let NonASAPOp::Scan { predicates, .. } = op(child) else {
             panic!("TimeRange must sit on the Scan for {sql}: {child:#?}");
         };
@@ -3359,6 +3396,9 @@ async fn other_time_conditions_stay_scan_predicates() {
         "SELECT COUNT(*) FROM metrics \
              WHERE ts >= now() - INTERVAL '5 minutes' AND ts < now() - INTERVAL '1 minute'",
         "SELECT COUNT(*) FROM events WHERE ts >= now() - INTERVAL '5 minutes'",
+        // `(T - 1 ms, T)` holds no whole millisecond.
+        "SELECT COUNT(*) FROM metrics \
+             WHERE ts > now() - INTERVAL '0.001 seconds' AND ts < now()",
     ] {
         let qe = lower_sql(sql, &catalog)
             .await
@@ -3392,7 +3432,7 @@ async fn trailing_window_on_an_aliased_table_and_under_asap_rate() {
     let qe =
         lower("SELECT COUNT(*) FROM metrics m WHERE m.ts >= now() - INTERVAL '5 minutes'").await;
     let (range, _) = trailing_window(&qe).expect("a TimeRange");
-    assert_eq!(range.as_millis(), 300_000);
+    assert_eq!(range.as_millis(), 300_001);
 
     let qe = lower(
         "SELECT service, asap_rate(latency, ts, 60000) AS v FROM metrics \
@@ -3402,7 +3442,7 @@ async fn trailing_window_on_an_aliased_table_and_under_asap_rate() {
     let (rate_range, below) = trailing_window(&qe).expect("the rate's range");
     assert_eq!(rate_range.as_millis(), 60_000);
     let (window, _) = trailing_window(below).expect("the WHERE window below it");
-    assert_eq!(window.as_millis(), 300_000);
+    assert_eq!(window.as_millis(), 300_001);
 }
 
 // An absolute timestamp filter compares the time column with a `Timestamp`

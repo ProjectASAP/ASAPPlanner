@@ -161,7 +161,7 @@ fn shown(value: &Value) -> String {
 }
 
 const DISTINCT_USERS_LAST_5_MINUTES: &str = "SELECT service, COUNT(DISTINCT user_id) AS value \
-     FROM http WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
+     FROM http WHERE ts > now() - INTERVAL '5 minutes' GROUP BY service";
 
 /// The distinct count of each service's users in the last 5 minutes: 7
 /// ids per service (`1000 + i % 7` over every third `i`), none of the
@@ -435,7 +435,7 @@ async fn a_distinct_count_top_k_is_ranked_from_sketches_without_raw_data() {
 #[tokio::test]
 async fn ingestion_time_row_counts_read_each_table_row_once() {
     let five = "SELECT service, COUNT(*) AS value FROM http \
-                WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
+                WHERE ts > now() - INTERVAL '5 minutes' GROUP BY service";
     let fifteen = five.replace("5 minutes", "15 minutes");
     let plan = plan_without_raw_data(&[five, &fifteen], EXACT).await;
     assert!(
@@ -484,7 +484,7 @@ async fn a_window_equal_to_its_interval_is_built_at_ingestion_time_from_table_ro
     );
 
     let row_count = "SELECT service, COUNT(*) AS value FROM http \
-                     WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
+                     WHERE ts > now() - INTERVAL '5 minutes' GROUP BY service";
     let plan = plan_without_raw_data_every(&[row_count], EXACT, five_minutes_ms).await;
     assert!(
         plan.raw_data_retention().unwrap().is_empty(),
@@ -507,9 +507,9 @@ async fn a_window_equal_to_its_interval_is_built_at_ingestion_time_from_table_ro
 #[tokio::test]
 async fn filtered_aggregates_are_built_at_ingestion_time_from_table_rows() {
     let count = "SELECT service, COUNT(*) FILTER (WHERE latency >= 1000) AS value FROM http \
-                 WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
+                 WHERE ts > now() - INTERVAL '5 minutes' GROUP BY service";
     let sum = "SELECT service, SUM(latency) FILTER (WHERE latency >= 1000) AS value FROM http \
-               WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
+               WHERE ts > now() - INTERVAL '5 minutes' GROUP BY service";
     let plan = plan_without_raw_data(&[count, sum], EXACT).await;
     assert!(
         plan.dag.nodes.iter().any(|node| {
@@ -561,7 +561,7 @@ async fn filtered_aggregates_are_built_at_ingestion_time_from_table_rows() {
 /// 900, 901, …, 1199) they are 300 and 314,850.
 #[tokio::test]
 async fn a_global_sql_aggregate_over_no_row_answers_one_row() {
-    let last_5_minutes = "FROM http WHERE ts >= now() - INTERVAL '5 minutes'";
+    let last_5_minutes = "FROM http WHERE ts > now() - INTERVAL '5 minutes'";
     let queries = [
         format!("SELECT count(*) {last_5_minutes} AND false"),
         format!("SELECT sum(latency) {last_5_minutes} AND false"),
@@ -606,7 +606,7 @@ async fn a_global_sql_aggregate_over_no_row_answers_one_row() {
 /// computed from [`rows`].
 #[tokio::test]
 async fn exact_aggregates_of_an_int64_column_are_built_at_ingestion_time() {
-    let last_5_minutes = "FROM http WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
+    let last_5_minutes = "FROM http WHERE ts > now() - INTERVAL '5 minutes' GROUP BY service";
     let queries = ["sum", "min", "max"]
         .map(|f| format!("SELECT service, {f}(user_id) AS value {last_5_minutes}"));
     let plan = plan_without_raw_data(&queries.each_ref().map(String::as_str), EXACT).await;

@@ -453,30 +453,39 @@ impl<'a> SqlLowerer<'a> {
         };
         // Two constant bounds on it are a fixed range `(start, end]`: the
         // same window under `@ end`, as PromQL's `m[w] @ T`, whose result
-        // does not depend on the evaluation time.
+        // does not depend on the evaluation time. A trailing window ending
+        // before `now()` is shifted back, as PromQL's `m[w] offset d`.
         let window = match trailing_window_of_scan(&input, &residual) {
-            Some((indices, width_ms)) => Some((indices, width_ms, None)),
+            Some((indices, window)) => Some((
+                indices,
+                window.range_ms,
+                TimeShift {
+                    offset_ms: window.end_offset_ms as i64,
+                    at: None,
+                },
+            )),
             None => fixed_range_of_scan(&input, &residual).map(|(indices, (start_ms, end_ms))| {
                 let width_ms = end_ms.abs_diff(start_ms);
-                (indices, width_ms, Some(AtModifier::Timestamp(end_ms)))
+                let at = Some(AtModifier::Timestamp(end_ms));
+                (indices, width_ms, TimeShift { offset_ms: 0, at })
             }),
         }
         .filter(|(indices, _, _)| !other_reads_now(indices))
-        .map(|(mut indices, width_ms, at)| {
+        .map(|(mut indices, width_ms, shift)| {
             indices.sort_unstable();
             for index in indices.into_iter().rev() {
                 residual.remove(index);
             }
-            (Duration::from_millis(width_ms), at)
+            (Duration::from_millis(width_ms), shift)
         });
         let mut node = match conjunction(residual.into_iter().cloned()) {
             Some(pred) => filter_or_fold(self.lower_expr(&pred)?, input),
             None => input,
         };
-        if let Some((range, at)) = window {
-            if at.is_some() {
+        if let Some((range, shift)) = window {
+            if !shift.is_identity() {
                 node = Unresolved::TimeShift {
-                    shift: TimeShift { offset_ms: 0, at },
+                    shift,
                     child: Rc::new(node),
                 };
             }
@@ -2010,37 +2019,60 @@ fn filter_or_fold(pred: Scalar, child: Unresolved) -> Unresolved {
     }
 }
 
+/// The rows a trailing window selects at evaluation time `T`, as a
+/// `TimeRange` reads them: `(T - end_offset_ms - range_ms, T -
+/// end_offset_ms]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrailingWindow {
+    range_ms: u64,
+    end_offset_ms: u64,
+}
+
 /// The one conjunct of `conjuncts` that is a trailing window on the time
 /// column of `input`, a bare table `Scan` with a time index, as `(the
-/// positions of it and of every `time < now()` bound, the window width in
-/// ms)`. The caller also requires that no other conjunct reads `now()`.
-/// `None` when `input` is not such a `Scan`, or when no conjunct or more
-/// than one is a trailing window.
+/// positions of it and of every `time < now()` or `time <= now()` bound,
+/// the window)`. The caller also requires that no other conjunct reads
+/// `now()`. `None` when `input` is not such a `Scan`, when no conjunct or
+/// more than one is a trailing window, or when the bounds select no row.
 ///
 /// A trailing window is `time >= now() - INTERVAL 'w'` (or `>`, or the
 /// mirrored `now() - INTERVAL 'w' <= time`), or `time BETWEEN now() -
-/// INTERVAL 'w' AND now()`. It reads the rows of the last `w` before the
-/// evaluation time, with PromQL's range-selector timing `(T - w, T]`: the
-/// window's start is exclusive, so `>=` and `>` lower alike, and rows later
-/// than `T` have not arrived when the query is evaluated, so an upper bound
-/// `time <= now()` bounds nothing more and is part of the window. So is
-/// `time < now()`, as half-open windows `[T - w, T)` are written: a row
-/// stamped exactly `T` is outside the SQL window but inside `(T - w, T]`,
-/// the same approximation as `>=` at the start.
-fn trailing_window_of_scan(input: &Unresolved, conjuncts: &[&Expr]) -> Option<(Vec<usize>, u64)> {
+/// INTERVAL 'w' AND now()`, optionally with an upper bound `time < now()`
+/// or `time <= now()`. Its rows are those SQL selects, bound by bound:
+/// times are whole milliseconds, so a closed start `T - w` is the open
+/// start `T - w - 1 ms` (`BETWEEN` and `>=` read `w + 1 ms`), and an open
+/// end `T` is the closed end `T - 1 ms` (`< now()` shifts the window back
+/// 1 ms). Without an upper bound the window ends at `T`: rows later than
+/// `T` have not arrived when the query is evaluated.
+fn trailing_window_of_scan(
+    input: &Unresolved,
+    conjuncts: &[&Expr],
+) -> Option<(Vec<usize>, TrailingWindow)> {
     let time_column = time_column_of_scan(input)?;
     let mut windows = conjuncts
         .iter()
         .enumerate()
-        .filter_map(|(i, e)| Some((i, trailing_window_ms(e, time_column)?)));
-    let (window, width_ms) = windows.next()?;
+        .filter_map(|(i, e)| Some((i, trailing_window_start(e, time_column)?)));
+    let (window, (width_ms, start_closed)) = windows.next()?;
     if windows.next().is_some() {
         return None;
     }
     let mut positions = vec![window];
-    positions
-        .extend((0..conjuncts.len()).filter(|&i| is_upper_bound_at_now(conjuncts[i], time_column)));
-    Some((positions, width_ms))
+    let mut end_open = false;
+    for (i, conjunct) in conjuncts.iter().enumerate() {
+        if let Some(open) = upper_bound_at_now(conjunct, time_column) {
+            positions.push(i);
+            end_open |= open;
+        }
+    }
+    let range_ms = width_ms + u64::from(start_closed) - u64::from(end_open);
+    (range_ms > 0).then_some((
+        positions,
+        TrailingWindow {
+            range_ms,
+            end_offset_ms: u64::from(end_open),
+        },
+    ))
 }
 
 /// The name of the time column of `input` when it is a bare table `Scan`
@@ -2192,17 +2224,19 @@ fn whole_ms(value: &DfScalarValue) -> Option<i64> {
     }
 }
 
-/// Whether `conjunct` is `time < now()` or `time <= now()` (or mirrored).
-fn is_upper_bound_at_now(conjunct: &Expr, time_column: &str) -> bool {
+/// For `time < now()` (or the mirrored `now() > time`), `Some(true)`: the
+/// bound is open; for `time <= now()`, `Some(false)`; otherwise `None`.
+fn upper_bound_at_now(conjunct: &Expr, time_column: &str) -> Option<bool> {
     use logical_expr::Operator as Op;
     let Expr::BinaryExpr(b) = conjunct else {
-        return false;
+        return None;
     };
-    match b.op {
+    let bounds = match b.op {
         Op::Lt | Op::LtEq => is_column_named(&b.left, time_column) && is_now(&b.right),
         Op::Gt | Op::GtEq => is_now(&b.left) && is_column_named(&b.right, time_column),
         _ => false,
-    }
+    };
+    bounds.then_some(matches!(b.op, Op::Lt | Op::Gt))
 }
 
 /// Whether `expr` is the column `name`, under any casts.
@@ -2210,19 +2244,24 @@ fn is_column_named(expr: &Expr, name: &str) -> bool {
     matches!(without_casts(expr), Expr::Column(c) if c.name == name)
 }
 
-/// The width in ms of the trailing window `conjunct` states on
-/// `time_column` (see [`trailing_window_of_scan`]), or `None`.
-fn trailing_window_ms(conjunct: &Expr, time_column: &str) -> Option<u64> {
+/// The width in ms of the trailing window `conjunct` starts on
+/// `time_column` (see [`trailing_window_of_scan`]), and whether its start
+/// is closed (`>=`, `BETWEEN`); `None` when it is not one.
+fn trailing_window_start(conjunct: &Expr, time_column: &str) -> Option<(u64, bool)> {
     use logical_expr::Operator as Op;
     let is_time = |e: &Expr| is_column_named(e, time_column);
     match conjunct {
         Expr::BinaryExpr(b) => match b.op {
-            Op::GtEq | Op::Gt if is_time(&b.left) => now_minus_interval_ms(&b.right),
-            Op::LtEq | Op::Lt if is_time(&b.right) => now_minus_interval_ms(&b.left),
+            Op::GtEq | Op::Gt if is_time(&b.left) => {
+                Some((now_minus_interval_ms(&b.right)?, b.op == Op::GtEq))
+            }
+            Op::LtEq | Op::Lt if is_time(&b.right) => {
+                Some((now_minus_interval_ms(&b.left)?, b.op == Op::LtEq))
+            }
             _ => None,
         },
         Expr::Between(b) if !b.negated && is_time(&b.expr) && is_now(&b.high) => {
-            now_minus_interval_ms(&b.low)
+            Some((now_minus_interval_ms(&b.low)?, true))
         }
         _ => None,
     }
