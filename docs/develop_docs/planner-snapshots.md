@@ -46,8 +46,9 @@ corpus snapshot, with `queries` (every query's text) in place of `query`. The te
 `sketch_plans_match_snapshots`, is in the same `corpus_snapshots` binary and
 runs nightly with it (the two tests never run at once), and also, strict, in
 every PR's `Rust CI` (job `sketch-plan-snapshots`, which uploads the
-regenerated files as the `sketch-plan-snapshots` artifact): planning the
-sketch workloads takes seconds in a release build. Regenerate with:
+regenerated files as the `sketch-plan-snapshots` artifact and also runs
+`pruning_keeps_every_snapshot_optimum`): planning the sketch workloads takes
+seconds in a release build. Regenerate with:
 
 ```sh
 UPDATE_SNAPSHOTS=1 cargo test --release -p asap-planner-cli --test corpus_snapshots -- --ignored sketch_plans_match_snapshots

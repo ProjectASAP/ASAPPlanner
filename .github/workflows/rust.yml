@@ -64,6 +64,8 @@ jobs:
   sketch-plan-snapshots:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    # A cold release build takes about 15 minutes, planning seconds.
+    timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
 
@@ -75,8 +77,16 @@ jobs:
     # Caches the registry and compiled dependencies, keyed per job.
     - uses: Swatinem/rust-cache@v2
 
+    # Also checks that the search-space pruning keeps every optimum. A
+    # renamed test would match no filter and pass with 0 tests run, so the
+    # count is checked.
     - name: Check sketch plan snapshots
-      run: cargo test --release --locked -p asap-planner-cli --test corpus_snapshots -- --ignored --exact sketch_plan_snapshots::sketch_plans_match_snapshots
+      shell: bash
+      run: |
+        cargo test --release --locked -p asap-planner-cli --test corpus_snapshots -- --ignored --exact \
+          sketch_plan_snapshots::sketch_plans_match_snapshots \
+          sketch_plan_snapshots::pruning_keeps_every_snapshot_optimum 2>&1 | tee "$RUNNER_TEMP/sketch-plan-snapshots.log"
+        grep -q "test result: ok. 2 passed" "$RUNNER_TEMP/sketch-plan-snapshots.log"
       env:
         STRICT_SNAPSHOTS: 1
 
