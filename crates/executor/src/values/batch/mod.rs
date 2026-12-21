@@ -30,6 +30,9 @@ pub struct Batch {
     /// Per Planner field, the states of a summary field; `None` for a plain
     /// field.
     state_columns: Arc<[Option<Arc<StateColumn>>]>,
+    /// Whether the dictionaries of its text columns are held outside the
+    /// run ([`Self::held_outside_run`]), so the run is not charged for them.
+    texts_held_outside_run: bool,
 }
 
 impl std::fmt::Debug for Batch {
@@ -275,6 +278,7 @@ impl Batch {
             schema,
             record_batch,
             state_columns: state_columns.into(),
+            texts_held_outside_run: false,
         })
     }
 
@@ -301,6 +305,7 @@ impl Batch {
             schema: self.schema.clone(),
             record_batch: self.record_batch.slice(offset, length),
             state_columns: self.state_columns.clone(),
+            texts_held_outside_run: self.texts_held_outside_run,
         }
     }
 
@@ -316,6 +321,7 @@ impl Batch {
             schema: self.schema.clone(),
             record_batch,
             state_columns: self.state_columns.clone(),
+            texts_held_outside_run: self.texts_held_outside_run,
         }
         .compacted()
     }
@@ -394,7 +400,11 @@ impl Batch {
             return Ok(self);
         }
         let rows = self.num_rows();
-        Self::from_parts(self.schema, arrays, states, rows)
+        let texts_held_outside_run = self.texts_held_outside_run;
+        Ok(Self {
+            texts_held_outside_run,
+            ..Self::from_parts(self.schema, arrays, states, rows)?
+        })
     }
 
     /// The rows `indices` (in that order, repeats allowed), sharing the
@@ -714,13 +724,36 @@ impl Batch {
         }
     }
 
+    /// This batch as read from what something outside the run holds (a
+    /// store of tumbling windows, the caller of a plan): its states and its
+    /// text columns' dictionaries are not charged to the run. A store
+    /// shares one dictionary among its windows (the texts of every series
+    /// it holds), so charging it per batch would count it once per window:
+    /// a day of one-minute windows of one series under a 2 MB dictionary
+    /// would be charged 3 GB.
+    pub(crate) fn held_outside_run(mut self) -> Self {
+        self.mark_states_held_outside_run();
+        self.texts_held_outside_run = true;
+        self
+    }
+
     /// Memory the batch holds, for execution memory reservations: its
     /// column buffers, a fixed slot per row, and each state column once,
-    /// except states held outside the run (see
-    /// `Self::mark_states_held_outside_run`). Constant time in the number
-    /// of rows.
+    /// except states and text dictionaries held outside the run (see
+    /// `Self::held_outside_run`). Constant time in the number of rows.
     pub fn memory_bytes(&self) -> usize {
+        let held_texts: usize = match self.texts_held_outside_run {
+            true => self
+                .record_batch
+                .columns()
+                .iter()
+                .filter_map(|column| text_dictionary_array(&**column))
+                .map(|dictionary| dictionary.values().get_array_memory_size())
+                .sum(),
+            false => 0,
+        };
         self.bytes(StateColumn::charged_state_bytes)
+            .saturating_sub(held_texts)
     }
 
     /// Memory the batch holds, counting every state column in full: what a
