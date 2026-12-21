@@ -366,8 +366,8 @@ async fn ddos_plan_summary(mode: IntentPlanningMode) -> Value {
     })
 }
 
-/// The ddos intent plans its free variables in each mode: each free variable a free variable relation
-/// under a semi-join (`$theta` above q1's aggregate), no placeholder
+/// The ddos intent plans its free variables in each mode: each free variable a
+/// free variable relation under a semi-join (`$theta` above q1's aggregate), no placeholder
 /// IN-list; the summary equals the committed fixture
 /// (`UPDATE_SNAPSHOTS=1` regenerates it).
 #[tokio::test]

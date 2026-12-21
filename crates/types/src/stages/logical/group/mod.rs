@@ -275,8 +275,8 @@ pub(super) fn derive_group_properties(
 /// input group's properties), and its binding time (rule R0): `Ingestion`
 /// for a `Scan`, else `Planning`, raised to `Round` by a free variable an upstream
 /// query binds, to `Ask` by a free variable the asker binds, and to every input's
-/// binding time. Fails when an own free variable is not in `free_variables` (the memo's free variable
-/// table), or is declared with a domain of another kind than its use.
+/// binding time. Fails when an own free variable is not in `free_variables`
+/// (the memo's free variable table), or is declared with a domain of another kind than its use.
 fn free_variables_and_binding_time(
     scan: bool,
     free_variable_uses: Vec<(&FreeVariableId, FreeVariableUse<'_>)>,

@@ -136,7 +136,8 @@ pub enum WorkloadError {
         free_variable: String,
         query_index: usize,
     },
-    /// Bad input: the free variable table declares free variable `free_variable`, which no query reads.
+    /// Bad input: the free variable table declares free variable
+    /// `free_variable`, which no query reads.
     #[error("free variable {free_variable} is declared but no query reads it")]
     UnreadFreeVariable { free_variable: String },
     /// Bad input: free variable `free_variable`'s domain or source is invalid (a

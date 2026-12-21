@@ -20,6 +20,16 @@ fn a_plan_file_of_an_older_wire_version_is_refused_by_version() {
         Err(InstallablePlanError::UnsupportedWireVersion(None))
     ));
     let mut other: Value = serde_json::from_str(&old).unwrap();
+    other["wire_version"] = serde_json::json!(INSTALLABLE_PLAN_WIRE_VERSION - 1);
+    assert_eq!(
+        InstallablePlan::from_json(&other.to_string())
+            .unwrap_err()
+            .to_string(),
+        format!(
+            "unsupported installable plan wire version {} (expected {INSTALLABLE_PLAN_WIRE_VERSION})",
+            INSTALLABLE_PLAN_WIRE_VERSION - 1
+        )
+    );
     other["wire_version"] = serde_json::json!(INSTALLABLE_PLAN_WIRE_VERSION + 1);
     assert!(matches!(
         InstallablePlan::from_json(&other.to_string()),

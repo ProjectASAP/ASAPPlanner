@@ -270,7 +270,8 @@ pub async fn lower_intents_with_free_variables(
                 };
                 row_free_variables.push(row_free_variable);
             }
-            // Parameter `$n`'s free variable is `row_free_variables[free_variable_of_parameter[n - 1]]`.
+            // Parameter `$n`'s free variable is
+            // `row_free_variables[free_variable_of_parameter[n - 1]]`.
             let free_variable_of_parameter: Vec<usize> = parameters
                 .iter()
                 .map(|variable| {
@@ -668,8 +669,8 @@ fn rederived(operator: Operator, lowered: &Schema) -> Rc<OperatorNode> {
 }
 
 /// `window` (a `TimeRange` or `TimeShift` of schema `schema`) with the free variable
-/// joins directly below it moved above it: `TimeRange(Semi(x, H))` is
-/// `Semi(TimeRange(x), H)`. A semi- or anti-join with a free variable relation only
+/// joins directly below it moved above it: `TimeRange(Semi(x, F))` is
+/// `Semi(TimeRange(x), F)`. A semi- or anti-join with a free variable relation only
 /// drops rows, by columns the window keeps, and the window only drops or
 /// shifts rows by time, so they commute; a join reading the time index
 /// stays below.

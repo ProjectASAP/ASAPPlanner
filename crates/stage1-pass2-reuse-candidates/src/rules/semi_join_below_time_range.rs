@@ -1,6 +1,6 @@
 //! A semi-join with a free variable relation over a `TimeRange` of a `Scan`, computed
-//! below the time range: `Semi(TimeRange(Scan), H)` as
-//! `TimeRange(Semi(Scan, H))`. A semi-join keeps some of its left input's
+//! below the time range: `Semi(TimeRange(Scan), F)` as
+//! `TimeRange(Semi(Scan, F))`. A semi-join keeps some of its left input's
 //! rows as they are, each with its time, so selecting rows and selecting a
 //! window commute. The scan's consumer is then the semi-join, which a data
 //! plane pushes into the scan as it does `key IN (the bound values)`: the
@@ -15,9 +15,9 @@ use asap_types::ir::operator::{free_variable_join_commutes_with_window, FreeVari
 use asap_types::ir::{NonASAPOp, Operator};
 use asap_types::stages::{Memo, MemoGroupId, OriginOfCandidateForMemoGroup};
 
-/// Adds to each group `Join { Semi, pred }(TimeRange(S), H)`, `S` a `Scan`
-/// group and `H` a free variable relation's, the candidate `TimeRange(Join { Semi,
-/// pred }(S, H))`; the join's predicate reads the same columns, as the
+/// Adds to each group `Join { Semi, pred }(TimeRange(S), F)`, `S` a `Scan`
+/// group and `F` a free variable relation's, the candidate `TimeRange(Join { Semi,
+/// pred }(S, F))`; the join's predicate reads the same columns, as the
 /// time range keeps its input's. Only where the two commute
 /// ([`free_variable_join_commutes_with_window`], which the lowering reads too when
 /// it puts free variable joins above windows): below an instant window, the join

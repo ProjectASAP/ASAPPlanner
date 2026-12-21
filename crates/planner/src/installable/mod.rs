@@ -96,8 +96,9 @@ pub struct InstalledFreeVariable {
     pub reader_node_ids: Vec<PhysicalASAPNodeId>,
 }
 
-/// The installed free variables of `dag` for free variable table `free_variables`: each free variable with the
-/// nodes whose own expression reads it, in table order.
+/// The installed free variables of `dag` for free variable table
+/// `free_variables`: each free variable with the nodes whose own expression
+/// reads it, in table order.
 fn installed_free_variables(
     dag: &PhysicalASAPDAG,
     free_variables: &[FreeVariable],
@@ -348,7 +349,10 @@ pub struct PredictedQueryUsage {
 pub enum InstallablePlanError {
     /// Bad input (a plan file): written for another plan-file format; `None`
     /// for a file without `wire_version`, written before version 11.
-    #[error("unsupported installable plan wire version {0:?}")]
+    #[error(
+        "unsupported installable plan wire version {} (expected {INSTALLABLE_PLAN_WIRE_VERSION})",
+        .0.map_or_else(|| "none".to_string(), |version| version.to_string())
+    )]
     UnsupportedWireVersion(Option<u32>),
     /// Bad input (a plan file): not JSON of an [`InstallablePlan`].
     #[error("plan file: {0}")]

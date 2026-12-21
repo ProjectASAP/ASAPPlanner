@@ -170,9 +170,10 @@ impl ParsedWorkload {
         operator_roots.chain(scalar_roots)
     }
 
-    /// Checks the free variables the queries read against the free variable table: each read
-    /// free variable is declared, each declared free variable is read, and a free variable an upstream
-    /// query binds is read only after that query.
+    /// Checks the free variables the queries read against the free variable
+    /// table: each read free variable is declared, each declared free variable
+    /// is read, and a free variable an upstream query binds is read only after
+    /// that query.
     fn validate_free_variables(&self) -> Result<(), WorkloadError> {
         let table = &self.workload.query_workload.free_variables;
         let mut read = BTreeSet::new();

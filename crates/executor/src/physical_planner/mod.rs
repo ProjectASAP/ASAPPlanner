@@ -65,7 +65,8 @@ mod row_values;
 /// Compile computation without opening or retaining deployment readers.
 /// Every reachable `Scan` leaf is a raw data slot, read by its `Source`; its
 /// predicates must compile over its schema. Every reachable `FreeVariableRelation`
-/// leaf is a free variable relation slot, read by its free variable from the run's bindings. Each of `views`
+/// leaf is a free variable relation slot, read by its free variable from the
+/// run's bindings. Each of `views`
 /// ([`PhysicalASAPDAG::materialized_views`]) is a materialized view slot,
 /// read by its `MaterializedView`, with its node's `output_schema`; nothing
 /// below it is compiled.

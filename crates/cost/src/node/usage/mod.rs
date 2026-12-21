@@ -947,9 +947,10 @@ pub fn output_interval_ms<C>(payload: &Operator<C>, window_ms: Option<u64>) -> u
 ///
 /// [`executions_per_second`]: crate::plan::execution_demand::executions_per_second
 ///
-/// `free_variables` is the workload's free variable table (`QueryWorkload::free_variables`): a free variable
-/// relation returns the rows its declaration expects (`expected_rows`,
-/// else `max_rows`), as no producer feeds the leaf.
+/// `free_variables` is the workload's free variable table
+/// (`QueryWorkload::free_variables`): a free variable relation returns the
+/// rows its declaration expects (`expected_rows`, else `max_rows`), as no
+/// producer feeds the leaf.
 ///
 /// `free_variable_selection`, for a query-time `Scan` that is not materialized and
 /// whose one consumer is a semi-join with a free variable relation
