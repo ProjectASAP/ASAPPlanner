@@ -81,6 +81,11 @@ pub(crate) struct SelectionInputs<'a> {
     /// what a query's request computes and the answers it keeps
     /// (`super::kept_results`); `None` without one.
     pub(crate) answer_cache: Option<AnswerCache>,
+    /// Whether θ-families another does as well as are left out
+    /// (`LatencySelectionChecks::theta_dominance`): on, the selection among
+    /// plans of equal cost is [`dominated_theta_families`]' tie order; off
+    /// (to check that the optimum's cost does not change), the solver's.
+    pub(crate) theta_dominance: bool,
 }
 
 /// The variables (sections 3 and 5). Executions are by position in
@@ -938,16 +943,19 @@ pub(crate) fn solve_selection_for(
     // θ-families another does as well as, in the cost and in what the
     // latency rows read: of plans of equal cost, the one with the more
     // accurate θ is selected, whatever the solver's search path.
-    let latency_quantities: Vec<&ExecutionCosts> = latency.map_or_else(Vec::new, |model| {
-        vec![
-            model.bounds.query_ms,
-            model.bounds.query_cpu_ms,
-            model.bounds.cpu,
-        ]
-    });
-    let dominated = dominated_theta_families(inputs, &latency_quantities, &kept, rules.as_ref());
-    for (kept, dominated) in kept.iter_mut().zip(dominated) {
-        *kept &= !dominated;
+    if inputs.theta_dominance {
+        let latency_quantities: Vec<&ExecutionCosts> = latency.map_or_else(Vec::new, |model| {
+            vec![
+                model.bounds.query_ms,
+                model.bounds.query_cpu_ms,
+                model.bounds.cpu,
+            ]
+        });
+        let dominated =
+            dominated_theta_families(inputs, &latency_quantities, &kept, rules.as_ref());
+        for (kept, dominated) in kept.iter_mut().zip(dominated) {
+            *kept &= !dominated;
+        }
     }
     let mut problem = ProblemVariables::new();
     // (K), only when some query has an accuracy target.
