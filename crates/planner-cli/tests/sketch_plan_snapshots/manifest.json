@@ -131,7 +131,7 @@
     },
     {
       "id": "avg-nested-labels-raw-retained",
-      "covers": "avg by (job, host), by (job) and avg: rollups for avg as Sum / Count",
+      "covers": "avg by (job, host), by (job) and avg: rollups of one sum-and-count (Avg) state",
       "workload": "crates/planner-cli/tests/sketch_plan_snapshots/workloads/avg-nested-labels.json",
       "deployment": "raw_retained"
     },

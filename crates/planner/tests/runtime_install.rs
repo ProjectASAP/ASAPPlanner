@@ -1799,6 +1799,10 @@ async fn a_mean_over_time_reads_one_sum_and_count_state() {
             .filter(|node| matches!(node.payload, Operator::NonASAP(NonASAPOp::BinaryOp { .. })))
             .count();
         assert_eq!(binary_operators, 0, "{query}: {:#?}", plan.dag.nodes);
-        assert_eq!(installed_answers(&plan, &samples), vec![expected.clone()], "{query}");
+        assert_eq!(
+            installed_answers(&plan, &samples),
+            vec![expected.clone()],
+            "{query}"
+        );
     }
 }

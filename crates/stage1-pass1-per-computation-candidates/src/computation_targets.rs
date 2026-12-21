@@ -109,12 +109,21 @@ pub(crate) fn ways_to_compute_intent(intent: &AggIntent) -> Vec<HowToComputeAggr
         AggIntent::Rate | AggIntent::Increase => vec![ExactKind::Counter],
         AggIntent::IRate => vec![ExactKind::IRate],
         AggIntent::LastOverTime => vec![ExactKind::Last],
-        AggIntent::Avg { .. } => vec![ExactKind::Sum, ExactKind::Count],
+        // One state keeping the sum and count together, then a sum state
+        // and a count state divided (the sum state can be shared with a
+        // `sum` of the same input).
+        AggIntent::Avg { .. } => vec![ExactKind::Avg],
         _ => vec![],
     };
     let mut choices = Vec::new();
     if !states.is_empty() {
         choices.push(HowToComputeAggregateMeasure::ExactAccumulator(states));
+    }
+    if matches!(intent, AggIntent::Avg { .. }) {
+        choices.push(HowToComputeAggregateMeasure::ExactAccumulator(vec![
+            ExactKind::Sum,
+            ExactKind::Count,
+        ]));
     }
     let quantile_outside_unit_interval =
         matches!(intent, AggIntent::Quantile { q, .. } if !(0.0..=1.0).contains(q.expect_value()));

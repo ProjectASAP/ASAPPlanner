@@ -28,6 +28,10 @@ pub enum ExactKind {
     /// merge by keeping the later one. It answers PromQL `last_over_time`,
     /// and so an instant selector's sample of each series.
     Last,
+    /// A mean's sum and count, kept together (mergeable by adding both):
+    /// it answers `avg` and `avg_over_time` from one state, where a `Sum`
+    /// and a `Count` state are read apart and divided.
+    Avg,
 }
 
 impl ExactKind {
@@ -39,7 +43,7 @@ impl ExactKind {
     /// count (8); min and max: the value and a validity bit (9); a counter:
     /// its two samples, increase and sample count, and a validity bit (49);
     /// irate: the last two samples (48); last: the latest sample and a
-    /// validity bit (17).
+    /// validity bit (17); avg: the compensated sum and the count (24).
     pub fn sealed_state_bytes(self) -> u64 {
         match self {
             ExactKind::Sum => 24,
@@ -48,6 +52,7 @@ impl ExactKind {
             ExactKind::Counter => 49,
             ExactKind::IRate => 48,
             ExactKind::Last => 17,
+            ExactKind::Avg => 24,
         }
     }
 }
@@ -109,6 +114,7 @@ impl ExactKind {
             (ExactKind::Count, None) => Some(AggIntent::Count),
             (ExactKind::IRate, None) => Some(AggIntent::IRate),
             (ExactKind::Last, None) => Some(AggIntent::LastOverTime),
+            (ExactKind::Avg, None) => Some(AggIntent::Avg { col: column }),
         }
     }
 
@@ -121,7 +127,7 @@ impl ExactKind {
     pub fn tracks_counter_increase(&self) -> bool {
         match self {
             Self::Counter | Self::IRate => true,
-            Self::Sum | Self::Min | Self::Max | Self::Count | Self::Last => false,
+            Self::Sum | Self::Min | Self::Max | Self::Count | Self::Last | Self::Avg => false,
         }
     }
 }
@@ -139,6 +145,7 @@ pub enum ExactParams {
     Counter,
     IRate,
     Last,
+    Avg,
 }
 
 /// The largest KLL `k` `asap_sketchlib` builds: it silently caps a larger

@@ -29,6 +29,13 @@ pub(crate) enum ScalarState {
     /// samples at one time, the first updated or merged, as Prometheus
     /// keeps a series' first sample at a time and drops the others.
     LastSample(Option<(i64, f64)>),
+    /// PromQL `avg` and `avg_over_time`: the compensated sum and the count
+    /// of the values.
+    SumAndCount {
+        sum: f64,
+        compensation: f64,
+        count: u64,
+    },
 }
 
 /// Both the family and population layout survive persistence. One counter
@@ -184,6 +191,11 @@ impl ExactAccumulator {
                 ScalarState::LastTwoSamples([None; 2])
             }
             SummaryFamilyType::ExactAggregate(K::Last, P::Last) => ScalarState::LastSample(None),
+            SummaryFamilyType::ExactAggregate(K::Avg, P::Avg) => ScalarState::SumAndCount {
+                sum: 0.0,
+                compensation: 0.0,
+                count: 0,
+            },
             _ => return Err(format!("unsupported exact Planner family: {family:?}")),
         };
         Ok(Self {
@@ -301,6 +313,14 @@ impl ScalarState {
                     *last = Some((timestamp_ms, value));
                 }
             }
+            ScalarState::SumAndCount {
+                sum,
+                compensation,
+                count,
+            } => {
+                compensated_add(sum, compensation, value);
+                *count = count.checked_add(1).expect("exact count overflow");
+            }
         }
     }
 
@@ -331,6 +351,23 @@ impl ScalarState {
             }
             ScalarState::LastTwoSamples(_) => Err("irate population lacks two samples".into()),
             ScalarState::LastSample(last) => Ok(last.map(|(_, value)| value)),
+            ScalarState::SumAndCount { count: 0, .. } => Ok(None),
+            ScalarState::SumAndCount {
+                sum,
+                compensation,
+                count,
+            } => {
+                // PromQL switches to an incremental mean once the sum
+                // overflows, so an infinite sum (an overflow or an
+                // infinite sample, which the state cannot tell apart) has
+                // no mean here. A NaN sum is the mean's too: a NaN sample,
+                // or +Inf and -Inf samples, make both NaN.
+                let sum = sum + compensation;
+                if sum.is_infinite() {
+                    return Err("a mean whose sum is infinite".into());
+                }
+                Ok(Some(sum / *count as f64))
+            }
         }
     }
 
@@ -441,6 +478,29 @@ fn merge_scalar(left: &ScalarState, right: &ScalarState) -> Result<ScalarState, 
         (ScalarState::LastTwoSamples(_), ScalarState::LastTwoSamples(_)) => {
             return Err("irate states do not merge".into())
         }
+        (
+            ScalarState::SumAndCount {
+                sum: a,
+                compensation: ac,
+                count: a_count,
+            },
+            ScalarState::SumAndCount {
+                sum: b,
+                compensation: bc,
+                count: b_count,
+            },
+        ) => {
+            let (mut sum, mut compensation) = (*a, *ac);
+            compensated_add(&mut sum, &mut compensation, *b);
+            compensated_add(&mut sum, &mut compensation, *bc);
+            ScalarState::SumAndCount {
+                sum,
+                compensation,
+                count: a_count
+                    .checked_add(*b_count)
+                    .ok_or("exact count overflow")?,
+            }
+        }
         (ScalarState::LastSample(a), ScalarState::LastSample(b)) => {
             ScalarState::LastSample(match (a, b) {
                 (Some((a_time, _)), Some((b_time, _))) if b_time > a_time => *b,
@@ -528,6 +588,67 @@ mod tests {
             .unwrap()
             .unwrap()
             .is_nan());
+    }
+
+    // An `Avg` state answers what a `Sum` and a `Count` state over the same
+    // samples answer divided as a mean (`checked_finite_division`): the
+    // mean, NaN for a NaN sum, and an error for an infinite sum (an overflow
+    // or an infinite sample); also over windows merged in either order.
+    #[test]
+    fn avg_state_answers_the_sum_and_count_states_divided() {
+        use crate::expressions::arithmetic::evaluate_binary;
+        use crate::expressions::binary::{BinaryOpKind, BinaryOperator};
+        use crate::values::Value;
+        use planner_types::ir::scalar::ArithmeticOpKind;
+        let mean = BinaryOperator {
+            kind: BinaryOpKind::Arithmetic(ArithmeticOpKind::Div),
+            vector_match: None,
+            checked_relative_division: false,
+            checked_finite_division: true,
+        };
+        let window = |kind: ExactKind, samples: &[f64]| {
+            let mut state = ExactAccumulator::new(SummaryFamilyType::exact(kind), false).unwrap();
+            for &value in samples {
+                state.update(None, value, 0);
+            }
+            state
+        };
+        let read = |kind: ExactKind, windows: &[&[f64]]| {
+            let mut merged = window(kind, windows[0]);
+            for samples in &windows[1..] {
+                merged.merge_from(&window(kind, samples)).unwrap();
+            }
+            merged.evaluation(kind, None, None, None)
+        };
+        for windows in [
+            vec![&[1.0, 2.0, 4.0][..]],
+            vec![&[0.1, 0.2][..], &[0.3][..]],
+            vec![&[0.3][..], &[0.1, 0.2][..]],
+            vec![&[1e16, 1.0, -1e16][..]],
+            vec![&[1.0, f64::NAN][..]],
+            vec![&[f64::INFINITY, f64::NEG_INFINITY][..]],
+            vec![&[1.0, f64::INFINITY][..]],
+            vec![&[1e308, 1e308][..]],
+            vec![&[1e308][..], &[1e308, 0.0][..]],
+        ] {
+            let sum = read(ExactKind::Sum, &windows).unwrap().unwrap();
+            let count = read(ExactKind::Count, &windows).unwrap().unwrap();
+            let expected = evaluate_binary(&mean, sum, count)
+                .ok()
+                .map(|value| match value {
+                    Value::Float64(value) => value,
+                    other => panic!("a mean {other:?}"),
+                });
+            let answered = read(ExactKind::Avg, &windows)
+                .ok()
+                .map(|value| value.unwrap());
+            assert_eq!(
+                answered.map(f64::to_bits),
+                expected.map(f64::to_bits),
+                "{windows:?}"
+            );
+        }
+        assert_eq!(read(ExactKind::Avg, &[&[]]).unwrap(), None);
     }
 
     // A `Last` state answers the latest sample it saw; merged windows answer
