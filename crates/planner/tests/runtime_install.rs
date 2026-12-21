@@ -356,7 +356,7 @@ fn counter_topk_workload(function: &str) -> PlanningWorkload {
     .unwrap()
 }
 
-/// `InstallablePlan::check_compiles` reports what the Planner's executor
+/// `asap_planner::check_compiles` reports what the Planner's executor
 /// refuses: the counter top-k plan with its answer column's type changed
 /// from Float64 to Utf8 does not compile, with the executor's reason.
 #[tokio::test]
@@ -372,7 +372,7 @@ async fn check_compiles_reports_the_executors_error() {
     ))
     .await
     .unwrap();
-    plan.check_compiles().unwrap();
+    asap_planner::check_compiles(&plan).unwrap();
     let root = plan.dag.roots[0];
     let node = plan
         .dag
@@ -389,7 +389,7 @@ async fn check_compiles_reports_the_executors_error() {
     answer.dtype = asap_executor::planner::ir::schema::FieldDataType::Plain(
         asap_executor::planner::ir::schema::DataType::Utf8,
     );
-    let error = plan.check_compiles().unwrap_err();
+    let error = asap_planner::check_compiles(&plan).unwrap_err();
     assert!(
         error.starts_with("the executor cannot compile the plan's query run: "),
         "{error}"
