@@ -1759,3 +1759,46 @@ async fn measure_ninety_day_increase_query_runs() {
         );
     }
 }
+
+/// A mean reads one state that keeps its sum and count together, not a sum
+/// state and a count state joined by a division: `avg_over_time` and an
+/// `avg by` over it plan with no binary operator on a deployment that keeps
+/// no raw samples, and answer each mean exactly, from views built at
+/// ingestion time. Over [`m_samples`], series `a`..`d` hold
+/// `10 (k + 1) + step`, 20 samples in the 5-minute window.
+#[tokio::test]
+async fn a_mean_over_time_reads_one_sum_and_count_state() {
+    let samples = m_samples();
+    let without_raw_samples = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    // Per `labels(sample)`, the mean of the samples' values in the 5-minute
+    // window ending at T.
+    let means = |labels: &dyn Fn(&RawDataSample) -> BTreeMap<String, String>| -> Vec<Answer> {
+        let sums = exact_over_window(&samples, 0, 300_000, labels, |sample| sample.value);
+        let counts = exact_over_window(&samples, 0, 300_000, labels, |_| 1.0);
+        sums.into_iter()
+            .zip(counts)
+            .map(|((labels, sum), (_, count))| (labels, sum / count))
+            .collect()
+    };
+    let per_series = means(&labels_without_name);
+    let per_job = means(&|sample| labels(&[("job", &sample.labels["job"])]));
+    // Per job, the mean of its series' means: each series has 20 samples,
+    // so it equals the mean of the job's samples.
+    for (query, expected) in [
+        ("avg_over_time(m[5m])", &per_series),
+        ("avg by (job) (avg_over_time(m[5m]))", &per_job),
+    ] {
+        let plan = plan_with(query, &without_raw_samples).await;
+        let binary_operators = plan
+            .dag
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.payload, Operator::NonASAP(NonASAPOp::BinaryOp { .. })))
+            .count();
+        assert_eq!(binary_operators, 0, "{query}: {:#?}", plan.dag.nodes);
+        assert_eq!(installed_answers(&plan, &samples), vec![expected.clone()], "{query}");
+    }
+}
