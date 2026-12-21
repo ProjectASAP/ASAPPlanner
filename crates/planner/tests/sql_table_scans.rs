@@ -687,7 +687,7 @@ async fn a_fixed_range_with_literal_bounds_reads_the_rows_of_that_range() {
         EVALUATION_MS - 5 * MINUTE_MS,
     );
     // Each query, with whether a row's time lies in the range it states.
-    let queries: [(String, InRange); 3] = [
+    let queries: [(String, InRange); 5] = [
         (
             format!("WHERE ts BETWEEN '{start}' AND '{end}'"),
             |ts, start, end| start <= ts && ts <= end,
@@ -699,6 +699,14 @@ async fn a_fixed_range_with_literal_bounds_reads_the_rows_of_that_range() {
         (
             format!("WHERE ts >= '{start}' AND '{end}' >= ts"),
             |ts, start, end| start <= ts && ts <= end,
+        ),
+        (
+            format!("WHERE ts >= '{start}' AND ts < '{end}'"),
+            |ts, start, end| start <= ts && ts < end,
+        ),
+        (
+            format!("WHERE ts > '{start}' AND ts <= '{end}'"),
+            |ts, start, end| start < ts && ts <= end,
         ),
     ];
     let texts = queries.each_ref().map(|(bounds, _)| {

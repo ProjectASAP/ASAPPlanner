@@ -2068,6 +2068,11 @@ fn time_column_of_scan(input: &Unresolved) -> Option<&str> {
 /// grid timestamps are stored on ([`constant_time_bounds`]), so the range
 /// selects exactly the rows SQL does: `BETWEEN a AND b` is `(a - 1 ms, b]`,
 /// `time >= a AND time < b` is `(a - 1 ms, b - 1 ms]`.
+///
+/// Time is UTC: a datetime string without an offset is read as UTC (one
+/// with an offset, `+02:00`, is converted), and a day of `INTERVAL` or
+/// `DATEADD` is a fixed 86,400,000 ms, with no time-zone or daylight-saving
+/// shift.
 fn fixed_range_of_scan(
     input: &Unresolved,
     conjuncts: &[&Expr],
@@ -2131,22 +2136,24 @@ fn constant_time_bounds(conjunct: &Expr, time_column: &str) -> Option<(Option<i6
     }
 }
 
-/// `expr` as ms since the epoch when it is a constant timestamp: a
-/// timestamp literal, a constant cast to a timestamp (a datetime string),
-/// or one of them plus or minus a fixed-length interval
-/// ([`fixed_interval_ms`]), as `DATEADD(s, -10, '…')` lowers.
+/// `expr` as ms since the epoch when it is a constant timestamp on the ms
+/// grid: a timestamp literal, a constant cast to a timestamp (a datetime
+/// string), or one of them plus or minus a fixed-length interval
+/// ([`fixed_interval_ms`]), as `DATEADD(s, -10, '…')` lowers. A literal
+/// with a part of a ms is `None`: truncated, it would move the bound.
 fn constant_timestamp_ms(expr: &Expr) -> Option<i64> {
     match expr {
-        Expr::Literal(value, _) => match types::scalar_value_to_asap(value).ok()? {
-            ScalarValue::Timestamp(ms) => Some(ms),
-            _ => None,
-        },
+        Expr::Literal(value, _) => whole_ms(value),
         Expr::Cast(cast) if matches!(cast.field.data_type(), ArrowDataType::Timestamp(..)) => {
             match cast.expr.as_ref() {
-                Expr::Literal(value, _) => {
-                    let to = types::dtype_to_arrow(&DataType::Timestamp);
-                    constant_timestamp_ms(&Expr::Literal(value.cast_to(&to).ok()?, None))
-                }
+                Expr::Literal(value, _) => whole_ms(
+                    &value
+                        .cast_to(&ArrowDataType::Timestamp(
+                            datafusion::arrow::datatypes::TimeUnit::Nanosecond,
+                            None,
+                        ))
+                        .ok()?,
+                ),
                 other => constant_timestamp_ms(other),
             }
         }
@@ -2166,6 +2173,20 @@ fn constant_timestamp_ms(expr: &Expr) -> Option<i64> {
                 logical_expr::Operator::Minus => time.checked_sub(interval_ms),
                 _ => None,
             }
+        }
+        _ => None,
+    }
+}
+
+/// A timestamp scalar as ms since the epoch, when it is a whole number of
+/// ms; `None` for any other scalar.
+fn whole_ms(value: &DfScalarValue) -> Option<i64> {
+    match value {
+        DfScalarValue::TimestampSecond(Some(s), _) => s.checked_mul(1_000),
+        DfScalarValue::TimestampMillisecond(Some(ms), _) => Some(*ms),
+        DfScalarValue::TimestampMicrosecond(Some(us), _) => (us % 1_000 == 0).then(|| us / 1_000),
+        DfScalarValue::TimestampNanosecond(Some(ns), _) => {
+            (ns % 1_000_000 == 0).then(|| ns / 1_000_000)
         }
         _ => None,
     }

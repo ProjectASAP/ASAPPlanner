@@ -57,14 +57,17 @@ impl Operator {
         })
     }
 
-    /// This range window read under `@ at_ms`: in a query run its window
-    /// ends `end_offset_ms` before `at_ms`, whatever the evaluation time
-    /// (an ingestion run keeps the window ending at its `window_end_ms`, as
-    /// for any range). Example: `m[10s] @ 1000 offset 5s`, at 1,000,000 ms
-    /// with an end offset of 5,000 ms, keeps `(985,000, 995,000]`.
+    /// This range window, or this range function over one, read under `@
+    /// at_ms`: in a query run its window ends its offset before `at_ms`,
+    /// whatever the evaluation time (an ingestion run keeps the window
+    /// ending at its `window_end_ms`, as for any range). Example: `m[10s] @
+    /// 1000 offset 5s`, at 1,000,000 ms with an end offset of 5,000 ms,
+    /// keeps `(985,000, 995,000]`.
     pub fn anchored_at(mut self, at_ms: i64) -> Result<Self, Error> {
-        let Kind::TimeRange { anchored_at_ms, .. } = &mut self.kind else {
-            return Err(invalid("only a time range is anchored"));
+        let (Kind::TimeRange { anchored_at_ms, .. } | Kind::Window { anchored_at_ms, .. }) =
+            &mut self.kind
+        else {
+            return Err(invalid("only a time range or a range function is anchored"));
         };
         *anchored_at_ms = Some(at_ms);
         Ok(self)

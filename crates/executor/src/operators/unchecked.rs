@@ -179,7 +179,15 @@ impl TryFrom<UncheckedOperator> for Operator {
                 value,
                 groups,
                 window,
-            } => Operator::window(input(0)?, *intent, coordinate, value, groups, window)?,
+                anchored_at_ms,
+            } => {
+                let operator =
+                    Operator::window(input(0)?, *intent, coordinate, value, groups, window)?;
+                match anchored_at_ms {
+                    Some(at_ms) => operator.anchored_at(at_ms)?,
+                    None => operator,
+                }
+            }
             Kind::Aggregate {
                 groups,
                 measures,

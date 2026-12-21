@@ -1111,6 +1111,96 @@ async fn per_series_time_functions_install_and_answer_from_raw_samples() {
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
 
+/// `query` over [`counter_samples`] at rest (every sample stored, none
+/// arriving), every 10 s within relative error 0.01, on a deployment that
+/// keeps raw data: the plan, or the error planning gives.
+async fn plan_counter_query_at_rest(query: &str) -> Result<InstallablePlan, String> {
+    let workload: PlanningWorkload = serde_json::from_str(&format!(
+        r#"{{"query_workload": {{"language": "promql", "repeating_queries": [{{"query": {query:?},
+              "demand": {{"fixed_interval_at": {{"interval": 10000, "evaluation_phase": 0}}}},
+              "requirements": {{"accuracy": {{"max_error": 0.01}}}},
+              "predictability": {{"predictable": {{"known_at": null}}}}}}]}},
+            "data_workload": {{"arrival": "at_rest",
+              "sources": {{"requests_total": {{"series_count": 1000, "rows_held": 132,
+                  "metric_type": "counter", "sample_interval": 1000}}}}}}}}"#
+    ))
+    .unwrap();
+    plan_installable(UserInput::new(
+        &workload,
+        FrontendInput::Promql,
+        PlanningModels::builtin(),
+    ))
+    .await
+    .map(|(plan, _)| plan)
+    .map_err(|error| error.to_string())
+}
+
+/// Counter functions over a range under an absolute `@` read the window
+/// ending at the anchor, not at the evaluation time, as Prometheus does.
+/// With the anchor at 3420 s, 3 minutes before the evaluation, `[2m]` holds
+/// the 8 samples of steps 13..=20 of [`counter_samples`] (T - 285 s ..
+/// T - 180 s), `7 (i + 1)` apart over 105 s; the 15 s gap to the window's
+/// start is within 1.1 sample intervals, so Prometheus extrapolates the
+/// increase to the whole 120 s: `8 (i + 1)`, a rate of `(i + 1) / 15`. The
+/// last two samples are `i + 1` apart over 15 s, so `irate` is `(i + 1) /
+/// 15` too, and the last sample is `20 (i + 1)`. On the previous head,
+/// `rate` and `increase` measured the counter window back from the
+/// evaluation time (`rate` answered -0.029 for series `a`).
+#[tokio::test]
+async fn counter_functions_under_an_absolute_anchor_read_the_window_ending_there() {
+    let samples = counter_samples();
+    let per_series = |value: fn(f64) -> f64| -> Vec<Answer> {
+        [("a", "j1"), ("b", "j1"), ("c", "j2"), ("d", "j2")]
+            .iter()
+            .enumerate()
+            .map(|(i, (instance, job))| {
+                (
+                    labels(&[("instance", instance), ("job", job)]),
+                    value(i as f64 + 1.0),
+                )
+            })
+            .collect()
+    };
+    let mut mismatches = Vec::new();
+    for (query, expected) in [
+        (
+            "increase(requests_total[2m] @ 3420)",
+            per_series(|n| 8.0 * n),
+        ),
+        ("rate(requests_total[2m] @ 3420)", per_series(|n| n / 15.0)),
+        ("irate(requests_total[2m] @ 3420)", per_series(|n| n / 15.0)),
+        // `last_over_time` keeps `__name__`, as Prometheus does.
+        (
+            "last_over_time(requests_total[2m] @ 3420)",
+            per_series(|n| 20.0 * n)
+                .into_iter()
+                .map(|(mut labels, value)| {
+                    labels.insert("__name__".into(), "requests_total".into());
+                    (labels, value)
+                })
+                .collect(),
+        ),
+    ] {
+        let plan = match plan_counter_query_at_rest(query).await {
+            Ok(plan) => plan,
+            Err(error) => {
+                mismatches.push(format!("{query}: {error}"));
+                continue;
+            }
+        };
+        let answered = query_answers(&plan, &samples).remove(0);
+        let matches = answered.len() == expected.len()
+            && answered.iter().zip(&expected).all(|(answer, expected)| {
+                answer.0 == expected.0
+                    && (answer.1 - expected.1).abs() <= 1e-9 * expected.1.abs().max(1.0)
+            });
+        if !matches {
+            mismatches.push(format!("{query}: {answered:?}, expected {expected:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
 /// Counter samples that arrive out of order within the data's declared
 /// `max_out_of_order_ms` (20 s) answer as in-order samples do. The
 /// deployment keeps no raw samples, so `rate(requests_total[5m])` is

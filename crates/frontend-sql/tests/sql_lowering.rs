@@ -3535,7 +3535,8 @@ async fn a_fixed_range_on_the_time_column_lowers_to_an_anchored_time_range() {
 }
 
 // Bounds that are not a fixed range on the time column stay `Scan`
-// predicates: one bound alone, an empty or reversed range, a bound that
+// predicates: one bound alone, an empty or reversed range, a bound with a
+// part of a ms (truncated, it would move the bound), a bound that
 // reads `now()` (next to a constant one), a month (no fixed length), a
 // range on another column, two lower bounds, and a range on a table
 // without a time index.
@@ -3552,6 +3553,7 @@ async fn other_constant_time_bounds_stay_scan_predicates() {
     for sql in [
         format!("SELECT COUNT(*) FROM metrics WHERE ts >= {b}"),
         format!("SELECT COUNT(*) FROM metrics WHERE ts > {b} AND ts < {b}"),
+        format!("SELECT COUNT(*) FROM metrics WHERE ts > '2025-10-01 00:00:00.0005' AND ts <= {b}"),
         format!("SELECT COUNT(*) FROM metrics WHERE ts BETWEEN {b} AND '2025-10-01 00:00:00'"),
         format!("SELECT COUNT(*) FROM metrics WHERE ts >= {b} AND ts < now()"),
         format!(
