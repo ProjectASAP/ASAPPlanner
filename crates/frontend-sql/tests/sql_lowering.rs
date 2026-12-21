@@ -3458,29 +3458,35 @@ fn fixed_range(node: &OperatorNode) -> Option<(u128, i64, &OperatorNode)> {
 /// 2025-10-01 00:00:10 UTC in ms since the epoch.
 const OCT_1_2025_00_00_10_MS: i64 = 1_759_276_810_000;
 
-// Two constant bounds on the table's time column are a fixed range `(a, b]`:
-// the same `TimeRange(b - a)` under `@ b` that PromQL's `m[w] @ T` lowers
-// to, so the range can be built once from the rows of exactly that range.
-// The bounds are literals, cast datetime strings or either shifted by a
-// fixed interval (`DATEADD` under the ClickHouse dialect). As for a trailing
-// window, `>=` and `>` lower alike, and so do `<=` and `<`. Other conjuncts
-// stay on the `Scan`.
+// Two constant bounds on the table's time column are a fixed range
+// `(start, end]`: the same `TimeRange(end - start)` under `@ end` that
+// PromQL's `m[w] @ T` lowers to, so the range can be built once from the
+// rows of exactly that range. The bounds are literals, cast datetime strings
+// or either shifted by a fixed interval (`DATEADD` under the ClickHouse
+// dialect). Each bound keeps its openness on the ms grid, so the range holds
+// exactly the rows SQL selects: `>= a` starts it at `a - 1 ms`, `> a` at `a`,
+// `<= b` ends it at `b`, `< b` at `b - 1 ms`, and `BETWEEN` is inclusive on
+// both ends. Other conjuncts stay on the `Scan`.
 #[tokio::test]
 async fn a_fixed_range_on_the_time_column_lowers_to_an_anchored_time_range() {
     let b = "'2025-10-01 00:00:10'";
-    for (sql, window_ms) in [
+    const B: i64 = OCT_1_2025_00_00_10_MS;
+    // (the query, the range's width and end in ms)
+    for (sql, window_ms, end_ms) in [
         (
             format!(
                 "SELECT service, SUM(latency) AS s FROM metrics \
                  WHERE ts BETWEEN DATEADD(s, -10, {b}) AND {b} GROUP BY service"
             ),
-            10_000,
+            10_001,
+            B,
         ),
         (
             "SELECT COUNT(*) FROM metrics \
              WHERE ts BETWEEN '2025-10-01 00:00:00' AND '2025-10-01 00:00:10'"
                 .to_string(),
-            10_000,
+            10_001,
+            B,
         ),
         (
             format!(
@@ -3488,6 +3494,7 @@ async fn a_fixed_range_on_the_time_column_lowers_to_an_anchored_time_range() {
                  WHERE ts >= CAST({b} AS TIMESTAMP) - INTERVAL 1 MINUTE AND ts < {b}"
             ),
             60_000,
+            B - 1,
         ),
         (
             format!(
@@ -3495,6 +3502,7 @@ async fn a_fixed_range_on_the_time_column_lowers_to_an_anchored_time_range() {
                  WHERE ts > TIMESTAMP '2025-10-01 00:00:00' AND ts <= {b} AND service = 'api'"
             ),
             10_000,
+            B,
         ),
         (
             format!(
@@ -3502,16 +3510,18 @@ async fn a_fixed_range_on_the_time_column_lowers_to_an_anchored_time_range() {
                  WHERE {b} >= ts AND service = 'api' AND DATEADD(hh, -1, {b}) < ts"
             ),
             3_600_000,
+            B,
+        ),
+        (
+            format!("SELECT COUNT(*) FROM metrics WHERE ts BETWEEN {b} AND {b}"),
+            1,
+            B,
         ),
     ] {
         let qe = lower_clickhouse(&sql).await;
         let (range_ms, at_ms, scan) =
             fixed_range(&qe).unwrap_or_else(|| panic!("no fixed range for {sql}: {qe:#?}"));
-        assert_eq!(
-            (range_ms, at_ms),
-            (window_ms, OCT_1_2025_00_00_10_MS),
-            "{sql}"
-        );
+        assert_eq!((range_ms, at_ms), (window_ms, end_ms), "{sql}");
         let NonASAPOp::Scan { predicates, .. } = op(scan) else {
             panic!("the anchor must sit on the Scan for {sql}: {scan:#?}");
         };
@@ -3541,7 +3551,7 @@ async fn other_constant_time_bounds_stay_scan_predicates() {
     let b = "'2025-10-01 00:00:10'";
     for sql in [
         format!("SELECT COUNT(*) FROM metrics WHERE ts >= {b}"),
-        format!("SELECT COUNT(*) FROM metrics WHERE ts BETWEEN {b} AND {b}"),
+        format!("SELECT COUNT(*) FROM metrics WHERE ts > {b} AND ts < {b}"),
         format!("SELECT COUNT(*) FROM metrics WHERE ts BETWEEN {b} AND '2025-10-01 00:00:00'"),
         format!("SELECT COUNT(*) FROM metrics WHERE ts >= {b} AND ts < now()"),
         format!(

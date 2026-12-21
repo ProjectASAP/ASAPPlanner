@@ -451,9 +451,9 @@ impl<'a> SqlLowerer<'a> {
                 .any(|(i, e)| !window.contains(&i) && reads_now(e))
                 || subqueries.iter().any(|e| reads_now(e))
         };
-        // Two constant bounds on it are a fixed range `(a, b]`: the same
-        // window under `@ b`, as PromQL's `m[w] @ T`, whose result does not
-        // depend on the evaluation time.
+        // Two constant bounds on it are a fixed range `(start, end]`: the
+        // same window under `@ end`, as PromQL's `m[w] @ T`, whose result
+        // does not depend on the evaluation time.
         let window = match trailing_window_of_scan(&input, &residual) {
             Some((indices, width_ms)) => Some((indices, width_ms, None)),
             None => fixed_range_of_scan(&input, &residual).map(|(indices, (start_ms, end_ms))| {
@@ -2055,17 +2055,19 @@ fn time_column_of_scan(input: &Unresolved) -> Option<&str> {
 
 /// The fixed range two constant bounds in `conjuncts` state on the time
 /// column of `input`, a bare table `Scan` with a time index, as `(the
-/// positions of the bounding conjuncts, (start_ms, end_ms))`, in ms since
-/// the epoch. `None` when `input` is not such a `Scan`, when the conjuncts
-/// hold no lower or no upper constant bound on the time column or more
-/// than one of either, or when `start_ms >= end_ms`.
+/// positions of the bounding conjuncts, (start_ms, end_ms))`: the rows with
+/// time in `(start_ms, end_ms]`, in ms since the epoch. `None` when `input`
+/// is not such a `Scan`, when the conjuncts hold no lower or no upper
+/// constant bound on the time column or more than one of either, or when
+/// the range is empty.
 ///
 /// The bounds are `time BETWEEN a AND b`, or one lower bound (`time >= a`,
 /// `time > a`) and one upper bound (`time <= b`, `time < b`), each possibly
 /// mirrored (`a <= time`), with `a` and `b` constant timestamps
-/// ([`constant_timestamp_ms`]). The range has PromQL's range-selector
-/// timing `(a, b]`, as a trailing window ([`trailing_window_of_scan`]) has:
-/// `>=` and `>` lower alike, and so do `<=` and `<`.
+/// ([`constant_timestamp_ms`]). Each bound keeps its openness on the ms
+/// grid timestamps are stored on ([`constant_time_bounds`]), so the range
+/// selects exactly the rows SQL does: `BETWEEN a AND b` is `(a - 1 ms, b]`,
+/// `time >= a AND time < b` is `(a - 1 ms, b - 1 ms]`.
 fn fixed_range_of_scan(
     input: &Unresolved,
     conjuncts: &[&Expr],
@@ -2091,32 +2093,39 @@ fn fixed_range_of_scan(
     Some((positions, (start_ms, end_ms)))
 }
 
-/// The constant bounds `conjunct` puts on `time_column`, as `(lower,
-/// upper)` in ms since the epoch: `Some((None, None))` for a conjunct that
-/// bounds neither, `None` for one that compares the time column with an
-/// expression that is not a constant timestamp, so the range is not fixed.
+/// The constant bounds `conjunct` puts on `time_column` on the `(start,
+/// end]` grid of a range, in ms since the epoch: `time > a` starts the range
+/// at `a`, `time >= a` at `a - 1 ms`; `time <= b` ends it at `b`, `time < b`
+/// at `b - 1 ms` (timestamps are whole ms). `BETWEEN a AND b` is inclusive
+/// on both ends. `Some((None, None))` for a conjunct that bounds neither,
+/// `None` for one that compares the time column with an expression that is
+/// not a constant timestamp, so the range is not fixed.
 fn constant_time_bounds(conjunct: &Expr, time_column: &str) -> Option<(Option<i64>, Option<i64>)> {
     use logical_expr::Operator as Op;
     let is_time = |e: &Expr| is_column_named(e, time_column);
     let neither = Some((None, None));
+    // Where an inclusive or exclusive bound at `ms` starts or ends `(start, end]`.
+    let start = |ms: i64, inclusive: bool| ms.checked_sub(i64::from(inclusive));
+    let end = |ms: i64, inclusive: bool| ms.checked_sub(i64::from(!inclusive));
     match conjunct {
         Expr::BinaryExpr(b) => {
-            let (bound, lower) = match b.op {
-                Op::GtEq | Op::Gt if is_time(&b.left) => (&b.right, true),
-                Op::LtEq | Op::Lt if is_time(&b.left) => (&b.right, false),
-                Op::LtEq | Op::Lt if is_time(&b.right) => (&b.left, true),
-                Op::GtEq | Op::Gt if is_time(&b.right) => (&b.left, false),
+            // (the bound, whether it is the lower one, whether it is inclusive)
+            let (bound, lower, inclusive) = match b.op {
+                Op::GtEq | Op::Gt if is_time(&b.left) => (&b.right, true, b.op == Op::GtEq),
+                Op::LtEq | Op::Lt if is_time(&b.left) => (&b.right, false, b.op == Op::LtEq),
+                Op::LtEq | Op::Lt if is_time(&b.right) => (&b.left, true, b.op == Op::LtEq),
+                Op::GtEq | Op::Gt if is_time(&b.right) => (&b.left, false, b.op == Op::GtEq),
                 _ => return neither,
             };
             let ms = constant_timestamp_ms(bound)?;
             Some(match lower {
-                true => (Some(ms), None),
-                false => (None, Some(ms)),
+                true => (Some(start(ms, inclusive)?), None),
+                false => (None, Some(end(ms, inclusive)?)),
             })
         }
         Expr::Between(b) if !b.negated && is_time(&b.expr) => Some((
-            Some(constant_timestamp_ms(&b.low)?),
-            Some(constant_timestamp_ms(&b.high)?),
+            Some(start(constant_timestamp_ms(&b.low)?, true)?),
+            Some(end(constant_timestamp_ms(&b.high)?, true)?),
         )),
         _ => neither,
     }
