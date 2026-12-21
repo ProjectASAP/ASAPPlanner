@@ -1499,3 +1499,252 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod wide_vector_tests {
+    //! Wide vectors: 10,000 series of 15 labels each (identities of ~400
+    //! bytes), as a deployment's views hold them.
+    use super::*;
+    use crate::runtime::{Limits, Scope};
+    use planner_types::ir::operator::VectorMatch;
+    use planner_types::ir::schema::Field;
+
+    /// Label names of the wide series, `__name__` first.
+    const LABELS: [&str; 15] = [
+        "__name__",
+        "a_zone",
+        "b_rack",
+        "c_team",
+        "d_group",
+        "e_image",
+        "f_owner",
+        "g_env",
+        "h_owner",
+        "i_project",
+        "j_app",
+        "k_cost",
+        "l_pod",
+        "instance",
+        "job",
+    ];
+
+    fn context() -> RunContext {
+        RunContext::new(
+            Scope::Query {
+                evaluation_time_ms: 0,
+            },
+            Limits::default(),
+        )
+        .unwrap()
+    }
+
+    fn vector_schema(label_columns: &[&str]) -> SchemaRef {
+        let mut fields = vec![
+            Field::plain("ts", DataType::Timestamp, false),
+            Field::plain(PROMQL_SERIES_IDENTITY, DataType::Utf8, false),
+            Field::plain("value", DataType::Float64, false),
+        ];
+        fields.extend(
+            label_columns
+                .iter()
+                .map(|name| Field::plain(*name, DataType::Utf8, true)),
+        );
+        Arc::new(Schema::with_time_index(fields, 0, vec![]))
+    }
+
+    /// Series `0..series` of `metric`, value `value(series)`; label `k` of
+    /// series `i` is `"value-{i * (k + 3) % 997}"`, and `instance` makes
+    /// each series unique.
+    fn wide_vector(metric: &str, series: usize, value: impl Fn(usize) -> f64) -> Batch {
+        let schema = vector_schema(&[]);
+        let rows = (0..series)
+            .map(|i| {
+                let labels: Labels = LABELS
+                    .iter()
+                    .enumerate()
+                    .map(|(k, name)| {
+                        let value = match *name {
+                            "__name__" => metric.to_string(),
+                            "instance" => format!("host-{i:05}.c1:9100"),
+                            "job" => "node".to_string(),
+                            _ => format!("{name}-value-{:04}", i * (k + 3) % 997),
+                        };
+                        (name.to_string(), value)
+                    })
+                    .collect();
+                vec![
+                    Value::Timestamp(0),
+                    Value::Utf8(encode_series_identity(&labels).unwrap().into()),
+                    Value::Float64(value(i)),
+                ]
+            })
+            .collect();
+        Batch::try_new(schema, rows).unwrap()
+    }
+
+    fn binary_operator(kind: BinaryOpKind, vector_match: Option<VectorMatch>) -> BinaryOperator {
+        BinaryOperator {
+            kind,
+            vector_match,
+            checked_relative_division: false,
+            checked_finite_division: false,
+        }
+    }
+
+    fn run_binary(
+        binary: &BinaryOperator,
+        scalars: [bool; 2],
+        left: &Batch,
+        right: &Batch,
+    ) -> Result<Batch, Error> {
+        let operator = Operator::series_binary(
+            left.schema().clone(),
+            right.schema().clone(),
+            binary.clone(),
+            scalars,
+        )?;
+        let context = context();
+        let mut work = Cooperative::new(&context);
+        let mut workspace = Workspace::new(&context)?;
+        futures::executor::block_on(series_binary(
+            &operator,
+            binary,
+            scalars,
+            [left, right],
+            &mut work,
+            &mut workspace,
+        ))
+    }
+
+    fn scalar(value: f64) -> Batch {
+        let schema = Arc::new(Schema {
+            fields: vec![Field::plain("value", DataType::Float64, false)],
+            time_index: None,
+            unique_keys: vec![],
+            closed: false,
+        });
+        Batch::try_new(schema, vec![vec![Value::Float64(value)]]).unwrap()
+    }
+
+    fn on(names: &[&str]) -> Option<VectorMatch> {
+        Some(VectorMatch {
+            kind: VectorMatchKind::On,
+            labels: names.iter().map(|name| name.to_string()).collect(),
+            grouping: None,
+        })
+    }
+
+    /// Milliseconds per run of `run`, the best of `repeats`.
+    fn best_ms(repeats: usize, mut run: impl FnMut()) -> f64 {
+        (0..repeats)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                run();
+                start.elapsed().as_secs_f64() * 1e3
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    // Timings of the wide shapes, for the PR bodies:
+    // `cargo test --release -p asap-executor --lib wide_vector_timings -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing, run by hand in release"]
+    fn wide_vector_timings() {
+        let series = 10_000;
+        let left = wide_vector("a", series, |i| i as f64 + 1.0);
+        let right = wide_vector("b", series, |i| (i % 7) as f64 + 1.0);
+        let divide = BinaryOpKind::Arithmetic(planner_types::ir::scalar::ArithmeticOpKind::Div);
+        let thirteen: Vec<&str> = LABELS[1..14].to_vec();
+        for (name, binary, scalars, rhs) in [
+            (
+                "a / on(13 labels) b",
+                binary_operator(divide.clone(), on(&thirteen)),
+                [false, false],
+                &right,
+            ),
+            (
+                "a / b",
+                binary_operator(divide.clone(), None),
+                [false, false],
+                &right,
+            ),
+            (
+                "a > bool 0",
+                binary_operator(
+                    BinaryOpKind::CompareBool(planner_types::ir::scalar::CompareOpKind::Gt),
+                    None,
+                ),
+                [false, true],
+                &scalar(0.0),
+            ),
+        ] {
+            let ms = best_ms(5, || {
+                run_binary(&binary, scalars, &left, rhs).unwrap();
+            });
+            println!("{series} series: {name}: {ms:.1} ms");
+        }
+        // Dropping the name, and `by (13 labels)` into 13 label columns.
+        let schema = left.schema().clone();
+        for (name, kind, names, label_columns) in [
+            ("drop __name__", VectorMatchKind::Ignoring, vec![], vec![]),
+            (
+                "on(13 labels) into 13 label columns",
+                VectorMatchKind::On,
+                thirteen.iter().map(|n| n.to_string()).collect(),
+                thirteen.clone(),
+            ),
+        ] {
+            let mut input = schema.clone();
+            let mut batch = left.clone();
+            if !label_columns.is_empty() {
+                input = vector_schema(&label_columns);
+                let rows = left
+                    .to_rows()
+                    .into_iter()
+                    .map(|mut row| {
+                        row.extend(label_columns.iter().map(|_| Value::Utf8("".into())));
+                        row
+                    })
+                    .collect();
+                batch = Batch::try_new(input.clone(), rows).unwrap();
+            }
+            let operator = match names.is_empty() {
+                true => Operator::series_without_name(input.clone()).unwrap(),
+                false => Operator::series_labels(input.clone(), kind, names).unwrap(),
+            };
+            let ms = best_ms(5, || {
+                let mut dag = crate::plan::PhysicalDAG::default();
+                dag.add(
+                    0,
+                    vec![],
+                    Operator::source(input.clone(), vec![batch.clone()]).unwrap(),
+                    planner_types::stages::Lifetime::None,
+                )
+                .unwrap();
+                dag.add(
+                    1,
+                    vec![0],
+                    operator.clone(),
+                    planner_types::stages::Lifetime::None,
+                )
+                .unwrap();
+                futures::executor::block_on(async {
+                    let mut output = dag.execute(&[1], context()).unwrap().remove(0);
+                    while let Some(batch) = output.next().await {
+                        batch.unwrap();
+                    }
+                });
+            });
+            println!("{series} series: {name}: {ms:.1} ms");
+        }
+        // A merge's grouping: 60 windows of the series, one shared dictionary.
+        let windows: Vec<Batch> = (0..60).map(|_| left.clone()).collect();
+        let ms = best_ms(5, || {
+            let mut table = super::super::group_table::GroupTable::new(vec![1]);
+            for window in &windows {
+                table.group_ids(window).unwrap();
+            }
+        });
+        println!("{series} series x 60 windows, one dictionary: grouping {ms:.1} ms");
+    }
+}
