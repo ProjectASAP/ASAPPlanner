@@ -1155,12 +1155,13 @@ async fn plan_with(query: &str, capabilities: &DeploymentCapabilities) -> Instal
 }
 
 /// A PromQL count's values are Int64, while a vector binary operator,
-/// `label_replace` and a math function compute on a Float64 sample: each
-/// such operator over a `count by` (either side of a binary operator)
-/// plans without raw samples and answers as the plan that scans the raw
-/// samples does. Over [`instant_samples`] the live series per job are `x`
-/// 2 (`a`, `b`) and `y` 3 (`c`, `d`, `g`). (At 5% error the planner picks
-/// the same exact view, so only the exact plan is checked.)
+/// `label_replace`, a math function and `histogram_quantile` compute on a
+/// Float64 sample: each such operator over a `count by` or a `count
+/// without` (either side of a binary operator) plans without raw samples,
+/// answers the values computed by hand, and answers as the plan that scans
+/// the raw samples does. Over [`instant_samples`] the live series per job
+/// are `x` 2 (`a`, `b`) and `y` 3 (`c`, `d`, `g`). (At 5% error the
+/// planner picks the same exact view, so only the exact plan is checked.)
 #[tokio::test]
 async fn value_operators_over_a_count_answer_from_views_without_raw_samples() {
     let samples = instant_samples();
@@ -1175,22 +1176,42 @@ async fn value_operators_over_a_count_answer_from_views_without_raw_samples() {
         }],
         ..DeploymentCapabilities::default()
     };
-    let per_job_counts = [("x", 2.0), ("y", 3.0)];
-    for (query, expected_per_job) in [
-        ("sum by (job) (m) / count by (job) (m)", None),
-        ("count by (job) (m) / sum by (job) (m)", None),
+    // Each job's sum of its live series' latest samples ([`instant_samples`]).
+    let (x_sum, y_sum) = (16.0 + 25.0, 34.0 + 43.0 + 50.0);
+    for (query, per_job) in [
         (
-            "count by (job) (m) + count by (job) (m)",
-            Some([("x", 4.0), ("y", 6.0)]),
+            "sum by (job) (m) / count by (job) (m)",
+            [x_sum / 2.0, y_sum / 3.0],
         ),
+        (
+            "count by (job) (m) / sum by (job) (m)",
+            [2.0 / x_sum, 3.0 / y_sum],
+        ),
+        ("count by (job) (m) + count by (job) (m)", [4.0, 6.0]),
+        ("sum by (job) (m) and count by (job) (m)", [x_sum, y_sum]),
         (
             r#"label_replace(count by (job) (m), "j", "$1", "job", "(.*)")"#,
-            Some(per_job_counts),
+            [2.0, 3.0],
         ),
-        ("abs(count by (job) (m))", Some(per_job_counts)),
+        ("abs(count by (job) (m))", [2.0, 3.0]),
+        ("sqrt(count by (job) (m))", [2f64.sqrt(), 3f64.sqrt()]),
+        ("timestamp(count by (job) (m))", [3_600.0, 3_600.0]),
+        // `without` keeps every label but `instance`: here `job`.
         (
-            "sqrt(count by (job) (m))",
-            Some([("x", 2f64.sqrt()), ("y", 3f64.sqrt())]),
+            "count without (instance) (m) / sum without (instance) (m)",
+            [2.0 / x_sum, 3.0 / y_sum],
+        ),
+        (
+            "count without (instance) (m) * on (job) group_left sum by (job) (m)",
+            [2.0 * x_sum, 3.0 * y_sum],
+        ),
+        (
+            "count without (instance) (m) + count without (instance) (m)",
+            [4.0, 6.0],
+        ),
+        (
+            r#"label_replace(count without (instance) (m), "j", "$1", "job", "(.*)")"#,
+            [2.0, 3.0],
         ),
     ] {
         let expected = installed_answers(&plan_with(query, &raw_scan).await, &samples);
@@ -1199,20 +1220,23 @@ async fn value_operators_over_a_count_answer_from_views_without_raw_samples() {
             without_raw.raw_data_retention().unwrap().is_empty(),
             "{query}: no raw samples kept"
         );
-        assert_eq!(expected[0].len(), 2, "{query}: {expected:?}");
-        if let Some(per_job) = expected_per_job {
-            let answered: Vec<(&str, f64)> = expected[0]
-                .iter()
-                .map(|(labels, value)| (labels["job"].as_str(), *value))
-                .collect();
-            assert_eq!(answered, per_job, "{query}");
-        }
+        let answered: Vec<(&str, f64)> = expected[0]
+            .iter()
+            .map(|(labels, value)| (labels["job"].as_str(), *value))
+            .collect();
+        assert_eq!(answered, [("x", per_job[0]), ("y", per_job[1])], "{query}");
         assert_eq!(
             installed_answers(&without_raw, &samples),
             expected,
             "{query}"
         );
     }
+    // No series of `m` has an `le` label, so no bucket answers; the plan
+    // installs and runs as the raw-scan one does.
+    let query = "histogram_quantile(0.9, count by (le) (m))";
+    let expected = installed_answers(&plan_with(query, &raw_scan).await, &samples);
+    let without_raw = plan_with(query, &without_raw_samples).await;
+    assert_eq!(installed_answers(&without_raw, &samples), expected);
 }
 
 // ── Global aggregates over an aggregate's output ─────────────────────────────

@@ -285,8 +285,16 @@ fn resolve(tree: &UnresolvedOp, usage_derived_schema: &Schema) -> Result<Bound, 
             sample,
             drop_metric_name,
         } => {
-            let child = float64_sample(promql_series(child)?)?;
+            let child = promql_series(child)?;
             let sample = resolve_expr(sample, &child.schema)?;
+            // `timestamp(v)` reads the time, not the sample. The cast keeps
+            // every column in place, so `sample` resolves over it too.
+            let reads_value = resolve_column_ref(&ColumnRef::SampleValue, &child.schema)
+                .is_ok_and(|value| sample.columns_referenced().contains(&value));
+            let child = match reads_value {
+                true => float64_sample(child)?,
+                false => child,
+            };
             Ok(Bound::unqualified(project_sample(
                 child,
                 sample,
@@ -377,7 +385,13 @@ fn resolve(tree: &UnresolvedOp, usage_derived_schema: &Schema) -> Result<Bound, 
             having,
             child,
         } => {
-            let child = resolve(child, usage_derived_schema)?;
+            let mut child = resolve(child, usage_derived_schema)?;
+            if measures
+                .iter()
+                .any(|m| matches!(m, AggIntent::HistogramQuantile { .. }))
+            {
+                child = Bound::unqualified(float64_sample(child.node)?);
+            }
             let scope = child.scope();
             let reduction = resolve_reduction(reduction, &child)?;
             let measures = measures
@@ -928,9 +942,12 @@ fn lower_scalar_vector(
 }
 
 /// `child` with its PromQL sample converted to Float64 when it is Int64, a
-/// count's (`count by (job) (m)`): a vector binary operator, a relabel and a
-/// math function compute on a Float64 sample, as every PromQL sample is.
-/// Any other child, or one without a sample column, is returned as is.
+/// count's (`count by (job) (m)`): a vector binary operator, a relabel, a
+/// math function and `histogram_quantile` compute on a Float64 sample, as
+/// every PromQL sample is. Any other child, or one without a sample
+/// column, is returned as is. A child over an open schema (`count without
+/// (instance) (m)`) first gets its series identity, so the cast keeps the
+/// series' labels.
 fn float64_sample(child: Rc<OperatorNode>) -> Result<Rc<OperatorNode>, ResolveDAGError> {
     use asap_types::ir::schema::DataType;
     let Ok(value) = resolve_column_ref(&ColumnRef::SampleValue, &child.schema) else {
@@ -939,6 +956,12 @@ fn float64_sample(child: Rc<OperatorNode>) -> Result<Rc<OperatorNode>, ResolveDA
     if child.schema.fields[value].plain_dtype() != Some(&DataType::Int64) {
         return Ok(child);
     }
+    let child = match child.schema.closed {
+        true => child,
+        false => asap_types::ir::schema::series_identity::with_promql_series_identity(&child)
+            .map_err(|e| SchemaDerivationError::InvalidScalarSignature(e.to_string()))?,
+    };
+    let value = resolve_column_ref(&ColumnRef::SampleValue, &child.schema)?;
     let cast = ScalarExpr::Cast {
         to: DataType::Float64,
         try_cast: false,
