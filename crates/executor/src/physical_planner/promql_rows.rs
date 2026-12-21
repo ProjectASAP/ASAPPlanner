@@ -1,6 +1,7 @@
 //! A bounded PromQL source row carries the entire label set, not just labels
 //! mentioned by the query. The source adapter owns this lossless encoding.
 use super::*;
+use std::borrow::Cow;
 
 /// Not a legal PromQL label name, so it cannot shadow a user label.
 pub use planner_types::ir::schema::PROMQL_SERIES_IDENTITY as SERIES_IDENTITY_COLUMN;
@@ -252,6 +253,51 @@ fn json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// One label of a series identity, name and value unescaped.
+pub type LabelPair<'a> = (Cow<'a, str>, Cow<'a, str>);
+
+/// The labels of the canonical series identity `identity`
+/// ([`encode_series_identity`]) in its order, each name and value
+/// unescaped, borrowed from `identity` when it has no escape: one scan for
+/// every label, where [`series_identity_value`] scans once per label.
+pub fn series_identity_pairs(identity: &str) -> Result<Vec<LabelPair<'_>>, Error> {
+    let not_canonical = || invalid("series identity is not canonically encoded");
+    let bytes = identity.as_bytes();
+    // The JSON string token from `at`, unescaped; `at` moves past it.
+    let token = |at: &mut usize| -> Result<Cow<'_, str>, Error> {
+        let end = json_string_end(bytes, *at).ok_or_else(not_canonical)?;
+        let text = &identity[*at + 1..end - 1];
+        if text.contains('\\') {
+            return canonical_json_string(identity, at)
+                .map(Cow::Owned)
+                .ok_or_else(not_canonical);
+        }
+        *at = end;
+        Ok(Cow::Borrowed(text))
+    };
+    if bytes.first() != Some(&b'{') {
+        return Err(not_canonical());
+    }
+    let mut pairs = Vec::new();
+    let mut at = 1;
+    if bytes.get(at) == Some(&b'}') && at + 1 == bytes.len() {
+        return Ok(pairs);
+    }
+    loop {
+        let name = token(&mut at)?;
+        if bytes.get(at) != Some(&b':') {
+            return Err(not_canonical());
+        }
+        at += 1;
+        pairs.push((name, token(&mut at)?));
+        match bytes.get(at) {
+            Some(b',') => at += 1,
+            Some(b'}') if at + 1 == bytes.len() => return Ok(pairs),
+            _ => return Err(not_canonical()),
+        }
+    }
+}
+
 /// The value of label `name` in the canonical series identity `identity`
 /// ([`encode_series_identity`]), unescaped; `None` when it has no such
 /// label. Compares the name tokens in place and unescapes only the value
@@ -422,6 +468,20 @@ mod tests {
             }
             assert_eq!(series_identity_without(identity, &every).unwrap(), "{}");
             assert_eq!(series_identity_without(identity, &[]).unwrap(), *identity);
+            // Every label in one scan, as decoding reads them.
+            let pairs: Vec<(String, String)> = series_identity_pairs(identity)
+                .unwrap()
+                .into_iter()
+                .map(|(name, value)| (name.into_owned(), value.into_owned()))
+                .collect();
+            let decoded: Vec<(String, String)> = decode_series_identity(identity)
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert_eq!(pairs, decoded, "{identity}");
+        }
+        for malformed in ["", "{", "{\"a\"}", "{\"a\":\"b\"", "{\"a\":\"b\"}x", "[]"] {
+            assert!(series_identity_pairs(malformed).is_err(), "{malformed}");
         }
     }
 
