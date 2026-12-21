@@ -293,7 +293,10 @@ impl Batch {
         let mut state_columns = self.state_columns.to_vec();
         arrays.push(column);
         state_columns.push(None);
-        Self::from_parts(schema, arrays, state_columns, self.num_rows())
+        Ok(Self {
+            texts_held_outside_run: self.texts_held_outside_run,
+            ..Self::from_parts(schema, arrays, state_columns, self.num_rows())?
+        })
     }
 
     /// Rows `offset..offset + length`, sharing the column buffers.
@@ -434,15 +437,18 @@ impl Batch {
     /// The columns `columns` of this batch (shared, not copied), as a batch
     /// of `schema`.
     pub(crate) fn project(&self, schema: SchemaRef, columns: &[usize]) -> Result<Self, Error> {
-        Self::from_parts(
-            schema,
-            columns.iter().map(|&c| self.column(c).clone()).collect(),
-            columns
-                .iter()
-                .map(|&c| self.state_column(c).cloned())
-                .collect(),
-            self.num_rows(),
-        )
+        Ok(Self {
+            texts_held_outside_run: self.texts_held_outside_run,
+            ..Self::from_parts(
+                schema,
+                columns.iter().map(|&c| self.column(c).clone()).collect(),
+                columns
+                    .iter()
+                    .map(|&c| self.state_column(c).cloned())
+                    .collect(),
+                self.num_rows(),
+            )?
+        })
     }
 
     /// This batch with column `index` replaced by `array` (a plain column
@@ -731,6 +737,12 @@ impl Batch {
     /// it holds), so charging it per batch would count it once per window:
     /// a day of one-minute windows of one series under a 2 MB dictionary
     /// would be charged 3 GB.
+    ///
+    /// Batches that share this batch's columns keep the mark: `slice`,
+    /// `filter`, `compacted`, `project` and `with_appended_column`. Batches
+    /// with a column the run built drop it and are charged in full:
+    /// `with_plain_column`, `take`, `concat` and every batch built from
+    /// rows or new columns.
     pub(crate) fn held_outside_run(mut self) -> Self {
         self.mark_states_held_outside_run();
         self.texts_held_outside_run = true;
