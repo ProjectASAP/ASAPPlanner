@@ -202,6 +202,17 @@ fn topk_without_ranks_within_each_group_of_the_other_labels() {
         promql("topk without (instance) (1, m)", &m),
         promql("topk by (job) (1, m)", &m)
     );
+    // Over an aggregate: one row per job, not every row.
+    let summed = |job: &str, instance: &str, value: f64| {
+        sample(&[("job", job), ("instance", instance)], value)
+    };
+    assert_eq!(
+        promql(
+            "topk without (instance) (1, sum by (job, instance) (m))",
+            &m
+        ),
+        [summed("api", "b", 3.0), summed("worker", "c", 5.0)]
+    );
 }
 
 // `v op scalar(w)` reads `w`'s one sample, NaN unless it has exactly

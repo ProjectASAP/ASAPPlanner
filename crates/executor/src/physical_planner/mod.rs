@@ -104,6 +104,11 @@ fn helper_id(node: NodeId, index: u64) -> Result<NodeId, Error> {
 /// 0.
 const WITHOUT_PROJECTION_HELPER: u64 = (1 << 16) - 1;
 
+/// The helper index of a `Sort` or `Limit` partitioned `without` over a
+/// series identity: it runs over the partition columns the projection
+/// appends, and the node itself drops them ([`resolve_without`]).
+const WITHOUT_RANKING_HELPER: u64 = 0;
+
 fn compile_internal(
     dag: &PhysicalASAPDAG,
     views: &[MaterializedView],
@@ -348,10 +353,11 @@ fn compile_internal(
                         let columns = (0..kept)
                             .map(|i| (ranked_schema.fields[i].name.clone(), Expression::Column(i)))
                             .collect();
-                        physical_dag.add(helper_id(id, 0)?, inputs, ranked)?;
+                        let ranking = helper_id(id, WITHOUT_RANKING_HELPER)?;
+                        physical_dag.add(ranking, inputs, ranked)?;
                         physical_dag.add(
                             id,
-                            vec![helper_id(id, 0)?],
+                            vec![ranking],
                             Operator::project(ranked_schema, columns)?
                                 .with_output_schema(output)?,
                         )?;

@@ -355,6 +355,9 @@ fn without_on_topk_partitions_the_ranking_by_the_other_labels() {
     for query in [
         "topk without (job) (3, http_requests_total)",
         "bottomk without (job) (3, http_requests_total)",
+        // An additive ranking stays a `without` ranking: the heavy-hitter
+        // `TopK` groups `by` keys only.
+        "topk without (instance) (3, sum by (job, instance) (http_requests_total))",
     ] {
         let qe = ok(query);
         let Some(NonASAPOp::Limit {
