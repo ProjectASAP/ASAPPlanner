@@ -1434,15 +1434,18 @@ async fn merge_summary_streaming(
     grouped_states(&table, states, input_schema, output)
 }
 
-/// The seed of group `group`'s KLL accumulator: a hash of its key values,
-/// so the same group merges the same way on every run.
+/// The seed of group `group`'s KLL accumulator: FNV-1a over its key
+/// columns' [`Value::key`] bytes, so the same group merges the same way on
+/// every run and machine, whichever of its rows came first.
 fn group_seed(table: &GroupTable, group: u32, key_columns: usize) -> u64 {
     (0..key_columns).fold(0xcbf2_9ce4_8422_2325u64, |hash, column| {
-        format!("{:?}", table.label(group, column))
-            .bytes()
-            .fold(hash, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-            })
+        let key = table
+            .label(group, column)
+            .key()
+            .expect("group values are plain");
+        key.iter().fold(hash, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
     })
 }
 
@@ -1710,5 +1713,56 @@ fn keyed_weight(value: &Value) -> Result<f64, Error> {
             "keyed summary weight {v} has no exact Float64"
         ))),
         _ => Err(Error::Operator("keyed summary weight type".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use planner_types::ir::schema::{Field, FieldDataType, Schema};
+
+    fn table_of(rows: Vec<Vec<Value>>, dtypes: &[DataType]) -> GroupTable {
+        let schema = Arc::new(Schema {
+            fields: dtypes
+                .iter()
+                .enumerate()
+                .map(|(index, dtype)| Field {
+                    name: format!("c{index}"),
+                    dtype: FieldDataType::Plain(dtype.clone()),
+                    nullable: true,
+                })
+                .collect(),
+            time_index: None,
+            unique_keys: vec![],
+            closed: false,
+        });
+        let mut table = GroupTable::new((0..dtypes.len()).collect());
+        table
+            .group_ids(&Batch::try_new(schema, rows).unwrap())
+            .unwrap();
+        table
+    }
+
+    // The seed is the same on every machine and run: FNV-1a over each key
+    // column's `Value::key` bytes (a series identity's text as it is, not
+    // its `Debug` rendering), pinned here.
+    #[test]
+    fn group_seed_is_pinned_fnv1a_of_the_key_bytes() {
+        let identity = r#"{"instance":"host-1","job":"node"}"#;
+        let table = table_of(
+            vec![vec![Value::Utf8(identity.into()), Value::Int64(7)]],
+            &[DataType::Utf8, DataType::Int64],
+        );
+        let mut expected = 0xcbf2_9ce4_8422_2325u64;
+        for key in [
+            Value::Utf8(identity.into()).key().unwrap(),
+            Value::Int64(7).key().unwrap(),
+        ] {
+            for byte in key {
+                expected = (expected ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        assert_eq!(group_seed(&table, 0, 2), expected);
+        assert_eq!(expected, 0x5d12_e5ce_392d_304a);
     }
 }
