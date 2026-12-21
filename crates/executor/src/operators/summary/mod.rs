@@ -1,5 +1,6 @@
 use super::group_table::GroupTable;
 use super::*;
+use crate::summary_kernels::datasketches_kll::ranked_nan;
 use crate::values::arrow_columns::ColumnDepth;
 use crate::values::arrow_columns::{float64_array, timestamp_array};
 use crate::values::StateColumn;
@@ -293,10 +294,25 @@ impl Operator {
                 groups,
                 filter: None,
                 emit_empty_global: false,
+                nan_ranked_last: false,
             },
             inputs: vec![input],
             output: schema(fields),
         })
+    }
+    /// With `nan_ranked_last`, a per-group build ranks a NaN value above
+    /// every number in a quantile sketch, as SQL's `percentile_cont` ranks
+    /// it over a relation's rows; otherwise below every number, as PromQL
+    /// does. Any other operator is returned as it is.
+    pub fn with_nan_ranked_last(mut self, nan_ranked_last: bool) -> Self {
+        if let Kind::PerGroupSummaryBuild {
+            nan_ranked_last: slot,
+            ..
+        } = &mut self.kind
+        {
+            *slot = nan_ranked_last;
+        }
+        self
     }
     pub fn summary_merge(
         input: SchemaRef,
@@ -479,6 +495,7 @@ pub(super) fn execute<'a>(
             groups,
             filter,
             emit_empty_global,
+            nan_ranked_last,
         } => Ok(futures::stream::once(async move {
             build_per_group_summary(
                 input,
@@ -490,6 +507,7 @@ pub(super) fn execute<'a>(
                     groups,
                     filter: filter.as_deref(),
                     emit_empty_global: *emit_empty_global,
+                    nan_ranked_last: *nan_ranked_last,
                 },
                 &input_schema,
                 &output,
@@ -640,6 +658,8 @@ struct PerGroupBuild<'a> {
     /// Whether an empty input still has the global group (SQL; not PromQL):
     /// the kind's `emit_empty_global`.
     emit_empty_global: bool,
+    /// The kind's `nan_ranked_last`.
+    nan_ranked_last: bool,
 }
 
 /// One state per group, updated row by row through the family's
@@ -692,7 +712,17 @@ async fn build_per_group_summary(
                     if !kept(&mask, row) || values.is_null(row) {
                         continue;
                     }
-                    updater.update(group, values.value(row), time_at(row))?;
+                    // A NaN takes the sign that ranks it where the
+                    // language does in a quantile sketch (any sign is NaN
+                    // to every other state); a stale marker stays one, for
+                    // the states to refuse.
+                    let value = match values.value(row) {
+                        nan if nan.is_nan() && !crate::values::is_stale_marker(nan) => {
+                            ranked_nan(build.nan_ranked_last)
+                        }
+                        value => value,
+                    };
+                    updater.update(group, value, time_at(row))?;
                 }
             } else if let Some(values) = values.as_any().downcast_ref::<arrow::array::Int64Array>()
             {

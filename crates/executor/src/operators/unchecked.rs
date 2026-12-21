@@ -220,6 +220,7 @@ impl TryFrom<UncheckedOperator> for Operator {
                 groups,
                 filter,
                 emit_empty_global,
+                nan_ranked_last,
             } => with_filter(
                 Operator::per_group_summary_build(
                     input(0)?,
@@ -231,7 +232,8 @@ impl TryFrom<UncheckedOperator> for Operator {
                 )?,
                 filter,
             )?
-            .with_emit_empty_global(emit_empty_global, None)?,
+            .with_emit_empty_global(emit_empty_global, None)?
+            .with_nan_ranked_last(nan_ranked_last),
             Kind::PerGroupKeyedSummaryBuild {
                 family,
                 parameters,
