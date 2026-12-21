@@ -1082,10 +1082,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // (else passed on below).
     let mut read_raw_rows_span_ms: Option<u64> = None;
     let ingestion = node.output_state.timing == ExecutionTiming::IngestionTime;
-    // A result kept at ingestion time other than a chain (whose rows are
-    // its tumbling windows) or raw rows.
-    let kept_at_ingestion =
-        ingestion && node.is_view() && node.payload.chain_tumbling_window_width_ms().is_none();
+    // The window of a result kept at ingestion time, other than a chain
+    // (whose rows are its tumbling windows) or raw rows: each of its rows
+    // holds that window, not one second of arriving rows.
+    let window_kept_at_ingestion_ms = window_ms.filter(|_| {
+        ingestion && node.is_view() && node.payload.chain_tumbling_window_width_ms().is_none()
+    });
     // The outputs a node retains: its `retention_ms` over the time between
     // two outputs, at least one. A chain's outputs are its tumbling
     // windows; any other view materialized at ingestion time has one output
@@ -2148,11 +2150,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 // A result kept at ingestion time holds its whole window:
                 // each of its rows folds the window's rows, not one
                 // second's.
-                let source_rows = match (kept_at_ingestion, window_ms) {
-                    (true, Some(window_ms)) => {
-                        source_rows_in_window(source_rows_input, window_ms, true, 1)
-                    }
-                    _ => source_rows_input.source_rows_read(),
+                let source_rows = match window_kept_at_ingestion_ms {
+                    Some(window_ms) => source_rows_in_window(source_rows_input, window_ms, true, 1),
+                    None => source_rows_input.source_rows_read(),
                 };
                 built_folded_per_row = Some(StateInputRows {
                     folded_rows_per_state: Some(source_rows / exact_groups(group_count.max(1))),
@@ -3991,10 +3991,11 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // keeping each row's window pass on their input's.
     // A projection computing a column (`-x`) keeps the rows' count but not
     // their sign fact: it is passed on only through columns left as they are.
-    // A finalized accumulator's row folds what its state folded, so a
-    // reader of finalized results kept at ingestion time counts the rows
-    // of their window.
-    if let Payload::ASAP(ASAPOp::FinalizeExactAccumulator { .. }) = &node.payload {
+    // A finalized accumulator kept at ingestion time: each row folds what
+    // its state folded, the rows of its window.
+    if let (Payload::ASAP(ASAPOp::FinalizeExactAccumulator { .. }), Some(_)) =
+        (&node.payload, window_kept_at_ingestion_ms)
+    {
         built_folded_per_row = built_folded_per_row.or_else(|| {
             producers
                 .first()

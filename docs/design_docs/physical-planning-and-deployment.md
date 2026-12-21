@@ -479,7 +479,7 @@ pub struct IngestionRefreshGroup {
 pub enum IngestionRefresh {
     Periodic(RefreshWindow),          // one ingestion run per window
     Once(AbsoluteWindow),             // one ingestion run over this window, never refreshed again
-    Unbounded,                        // an unbounded or empty window: a group of its own
+    NoWindow,                         // unbounded, empty, or under different anchors: a group of its own
 }
 pub struct AbsoluteWindow {
     pub start_ms: i64,                // (start_ms, end_ms], ms since the Unix epoch
@@ -760,15 +760,19 @@ time bounds) has no periodic refresh window: its window `(start, end]` is
 fixed. It is refreshed once (`IngestionRefresh::Once`): one ingestion run
 over exactly that window, once ingestion has sealed its end, whose state is
 never refreshed again and is kept until the plan is removed
-(`ViewRetention::UntilPlanRemoved`). Every evaluation reads that one state,
+(`ViewRetention::UntilPlanRemoved`; its JSON has `retention_ms: null`, and a
+runtime ignores the node's `retention_ms`, the one output Stage 3 costs).
+Every evaluation reads that one state,
 whatever its time; before it is built an evaluation is not ready. Views
 refreshed once over one window form one group. A runtime refuses the plan
 at install when the window starts before the rows it ingests and no raw
 data covering the window is kept, since no ingestion run would see those
-rows. The cost model charges such a view as one window of its width, as a
-periodic view of that width, and keeps one output (`retention_ms` is that
-one output). A view reading windows under an anchor beside windows relative
-to the evaluation time is refused (`IngestionBuildReadsAnchoredAndRelativeWindows`).
+rows. The cost model keeps one output of such a view, but charges its build as
+one window of its width every window, as a periodic view of that width:
+an overcharge of a build that runs once, until the one-time build is
+reported apart from the cost per second. A view reading windows under an anchor beside windows relative
+to the evaluation time, or under two anchors or offsets, is refused
+(`IngestionBuildReadsWindowsOfDifferentAnchors`).
 
 Stage 3's cost assumes this grouping (`asap_cost::plan::execution_demand::computations`):
 a stateless ingestion-time node is charged once per refresh window of the

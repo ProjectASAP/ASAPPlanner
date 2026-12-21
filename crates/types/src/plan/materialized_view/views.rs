@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     IngestionRefresh, IngestionRefreshGroup, InstallableDagError, MaterializedView,
-    MaterializedViewInputs, MaterializedViewRefresh, RefreshWindow, ViewRetention, ViewStateKey,
+    MaterializedViewInputs, MaterializedViewRefresh, RefreshWindow, ViewStateKey,
 };
 use crate::ir::operator::asap::ASAPOp;
 use crate::ir::operator::free_variable_join::FreeVariableJoin;
@@ -40,7 +40,7 @@ impl PhysicalASAPDAG {
             // A view read at a time not relative to the evaluation (`@`) is
             // read unbounded, which no retention covers; it is not checked.
             // A view refreshed once is kept until the plan is removed.
-            let ViewRetention::BackFromNewestEvaluationMs(retention_ms) = view.retention else {
+            let Some(retention_ms) = view.retention_ms else {
                 continue;
             };
             if index
@@ -58,7 +58,7 @@ impl PhysicalASAPDAG {
     /// The views refreshed at ingestion, by refresh group: the views with
     /// one [`IngestionRefresh`] ([`Self::ingestion_refresh`]) form one
     /// group, which a runtime refreshes with one ingestion run per window,
-    /// or once ([`IngestionRefreshGroup`]); an `Unbounded` view is a group
+    /// or once ([`IngestionRefreshGroup`]); a `NoWindow` view is a group
     /// of its own. Each group lists its views in dependency
     /// order and comes after the groups whose views it reads. Errs as
     /// [`Self::materialized_views`].
@@ -85,7 +85,7 @@ impl PhysicalASAPDAG {
         let mut group_by_view: HashMap<PhysicalASAPNodeId, usize> = HashMap::new();
         for view in views {
             let refresh = self.ingestion_refresh(view.node_id);
-            let shared = refresh != IngestionRefresh::Unbounded;
+            let shared = refresh != IngestionRefresh::NoWindow;
             let group = match group_by_refresh.get(&refresh).filter(|_| shared) {
                 Some(&group) => group,
                 None => {
@@ -145,19 +145,10 @@ impl PhysicalASAPDAG {
         RefreshWindow::computed_from(self, node)
     }
 
-    /// The ingestion runs that refresh `node`: one per window of its
-    /// refresh window ([`Self::refresh_window`]), or one over the absolute
-    /// window it is computed from when every window below it is read under
-    /// one `@ <t>` ([`time_window::absolute_window_computed_from`]).
+    /// The ingestion runs that refresh `node`
+    /// ([`IngestionRefresh::computed_from`] over this DAG).
     pub fn ingestion_refresh(&self, node: PhysicalASAPNodeId) -> IngestionRefresh {
-        match (
-            self.refresh_window(node),
-            time_window::absolute_window_computed_from(self, node),
-        ) {
-            (Some(window), _) => IngestionRefresh::Periodic(window),
-            (None, Some(window)) if window.width_ms() > 0 => IngestionRefresh::Once(window),
-            (None, _) => IngestionRefresh::Unbounded,
-        }
+        IngestionRefresh::computed_from(self, node)
     }
 }
 
@@ -298,11 +289,11 @@ impl<'a> ViewIndex<'a> {
             let inputs = self.inputs_of_view(id, &views)?;
             let refreshed_at_ingestion = node.output_state.timing == ExecutionTiming::IngestionTime;
             if refreshed_at_ingestion
-                && self.dag.ingestion_refresh(id) == IngestionRefresh::Unbounded
+                && self.dag.ingestion_refresh(id) == IngestionRefresh::NoWindow
                 && time_window::anchor_below_any(self.dag, id)
             {
                 return Err(
-                    InstallableDagError::IngestionBuildReadsAnchoredAndRelativeWindows {
+                    InstallableDagError::IngestionBuildReadsWindowsOfDifferentAnchors {
                         node_id: id,
                     },
                 );
@@ -343,11 +334,10 @@ impl<'a> ViewIndex<'a> {
                 } else {
                     MaterializedViewRefresh::OnFirstRead
                 },
-                retention: match self.dag.ingestion_refresh(id) {
-                    IngestionRefresh::Once(_) if refreshed_at_ingestion => {
-                        ViewRetention::UntilPlanRemoved
-                    }
-                    _ => ViewRetention::BackFromNewestEvaluationMs(node.retention_ms.unwrap_or(0)),
+                // A view refreshed once is kept until the plan is removed.
+                retention_ms: match self.dag.ingestion_refresh(id) {
+                    IngestionRefresh::Once(_) if refreshed_at_ingestion => None,
+                    _ => Some(node.retention_ms.unwrap_or(0)),
                 },
                 coverage,
                 inputs,

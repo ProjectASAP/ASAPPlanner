@@ -306,7 +306,7 @@ fn run_data_plane_at(
                     }
                     .bounds_ms(EVALUATION_MS),
                 ),
-                IngestionRefresh::Unbounded => None,
+                IngestionRefresh::NoWindow => None,
             }
             .into_iter()
             .chain(
@@ -796,6 +796,43 @@ async fn a_fixed_range_is_built_once_and_answered_without_raw_data() {
         let answer = run_data_plane_at(&plan, rows(), evaluation_ms).remove(0);
         assert_eq!(by_key(answer), expected, "at {evaluation_ms}");
     }
+    // Before its one ingestion run the view holds no state: the query run
+    // finds none for the range and fails (a runtime answers not ready).
+    let views = plan.materialized_views().unwrap();
+    let roots: Vec<u64> = plan.dag.roots.iter().map(|&root| root as u64).collect();
+    let compiled = compile(&plan.dag, &views, &roots).unwrap();
+    let schema = Arc::new(http_schema());
+    let table = Batch::try_new(schema.clone(), rows()).unwrap();
+    let store = InMemoryDataStore::default()
+        .with_raw_data(
+            Source::Table {
+                table_ref: "http".into(),
+            },
+            schema,
+            vec![table],
+        )
+        .unwrap();
+    let instance = compiled.instantiate(Arc::new(store)).unwrap();
+    let context = RunContext::new(
+        Scope::Query {
+            evaluation_time_ms: EVALUATION_MS,
+        },
+        Limits::default(),
+    )
+    .unwrap();
+    let before = instance
+        .execute(compiled.roots(), context)
+        .map(|outputs| {
+            outputs
+                .into_iter()
+                .map(|output| block_on(output.try_collect::<Vec<_>>()))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .and_then(|outputs| outputs);
+    let Err(error) = before else {
+        panic!("no state before the view is built");
+    };
+    assert!(error.to_string().contains("has no rows"), "{error}");
 }
 
 /// A tumbling-window chain view's retention: how far back from the newest

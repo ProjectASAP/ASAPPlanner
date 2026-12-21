@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use crate::ir::properties::ExecutionTiming;
 use crate::ir::{NonASAPOp, Operator};
-use crate::plan::materialized_view::RefreshWindow;
-use crate::plan::time_window::{absolute_window_computed_from, InputTimeAccess, TimeIndexedPlan};
+use crate::plan::materialized_view::{IngestionRefresh, RefreshWindow};
+use crate::plan::time_window::{InputTimeAccess, TimeIndexedPlan};
 use crate::stages::{
     EvaluationGrid, ExecutionContext, Lifetime, LogicalASAPMemoCandidates, MemoGroupId,
     PhysicalCandidate, PhysicalCandidateId, PhysicalEdge, PhysicalEdgeId, PrunedCandidate,
@@ -204,8 +204,10 @@ impl PhysicalASAPMemoCandidates {
                 // run reads its unstored form, computed there.
                 let refreshed_once = producer.physical_properties.timing()
                     == ExecutionTiming::IngestionTime
-                    && RefreshWindow::computed_from(self, v).is_none()
-                    && absolute_window_computed_from(self, v).is_some();
+                    && matches!(
+                        IngestionRefresh::computed_from(self, v),
+                        IngestionRefresh::Once(_)
+                    );
                 if refreshed_once {
                     return matches!(context, ExecutionContext::Evaluation { .. });
                 }

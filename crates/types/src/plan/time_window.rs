@@ -516,7 +516,7 @@ pub fn windows_computed_from<P: TimeIndexedPlan>(
 ///
 /// Example: `TimeRange(2m)` over `TimeShift(offset 1m, @ 3420)` over
 /// `TimeShift(30s)`: `(3_420_000, 90_000)`.
-pub fn anchor_below<P: TimeIndexedPlan>(plan: &P, node: P::Node) -> Option<(i64, i64)> {
+pub(crate) fn anchor_below<P: TimeIndexedPlan>(plan: &P, node: P::Node) -> Option<(i64, i64)> {
     let mut anchor: Option<(i64, i64)> = None;
     let mut seen = std::collections::BTreeSet::new();
     // (a node, the anchor met so far, the offsets counted toward it)
@@ -554,7 +554,7 @@ pub fn anchor_below<P: TimeIndexedPlan>(plan: &P, node: P::Node) -> Option<(i64,
 /// Down: whether some window below `node` (each `TimeRange`, and each
 /// chain reached without passing one) is read through a `TimeShift`
 /// anchored with `@`.
-pub fn anchor_below_any<P: TimeIndexedPlan>(plan: &P, node: P::Node) -> bool {
+pub(crate) fn anchor_below_any<P: TimeIndexedPlan>(plan: &P, node: P::Node) -> bool {
     let mut seen = std::collections::BTreeSet::new();
     let mut pending = vec![node];
     while let Some(id) = pending.pop() {
@@ -582,8 +582,10 @@ pub fn anchor_below_any<P: TimeIndexedPlan>(plan: &P, node: P::Node) -> bool {
 /// Down: the absolute window of input rows `node`'s result is computed
 /// from when every window below it ([`windows_computed_from`]: each
 /// `TimeRange`, and each chain reached without passing one) is read under
-/// one `@ <t>` ([`anchor_below`]): their union, at `t`. `None` when no
-/// window is below it, or one is not read under such an anchor.
+/// one `@ <t>` with one offset ([`anchor_below`]): their union, ending at
+/// `t` minus that offset. `None` when no window is below it, one is not
+/// read under such an anchor, or two are read under different anchors or
+/// offsets (no one ingestion run builds them).
 ///
 /// Example: `sum(TimeRange(2m))` over `TimeShift(@ 3420)`: `(3_300_000,
 /// 3_420_000]`.
@@ -592,6 +594,7 @@ pub fn absolute_window_computed_from<P: TimeIndexedPlan>(
     node: P::Node,
 ) -> Option<AbsoluteWindow> {
     let mut window: Option<AbsoluteWindow> = None;
+    let mut anchor: Option<(i64, i64)> = None;
     let mut seen = std::collections::BTreeSet::new();
     let mut pending = vec![node];
     while let Some(id) = pending.pop() {
@@ -603,6 +606,12 @@ pub fn absolute_window_computed_from<P: TimeIndexedPlan>(
             continue;
         };
         let (at_ms, offset_ms) = anchor_below(plan, id)?;
+        if anchor
+            .replace((at_ms, offset_ms))
+            .is_some_and(|met| met != (at_ms, offset_ms))
+        {
+            return None;
+        }
         let end_ms = at_ms.checked_sub(offset_ms)?;
         let read = AbsoluteWindow {
             start_ms: end_ms.checked_sub(i64::try_from(length_ms).ok()?)?,
