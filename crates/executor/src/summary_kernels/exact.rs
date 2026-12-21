@@ -26,7 +26,8 @@ pub(crate) enum ScalarState {
     /// second. Samples arrive in increasing time.
     LastTwoSamples([Option<(i64, f64)>; 2]),
     /// PromQL `last_over_time`: the latest sample, `(time, value)`; of
-    /// samples at one time, the last updated or merged.
+    /// samples at one time, the first updated or merged, as Prometheus
+    /// keeps a series' first sample at a time and drops the others.
     LastSample(Option<(i64, f64)>),
 }
 
@@ -289,7 +290,7 @@ impl ScalarState {
                 }
             }
             ScalarState::LastSample(last) => {
-                if last.is_none_or(|(latest, _)| timestamp_ms >= latest) {
+                if last.is_none_or(|(latest, _)| timestamp_ms > latest) {
                     *last = Some((timestamp_ms, value));
                 }
             }
@@ -435,8 +436,8 @@ fn merge_scalar(left: &ScalarState, right: &ScalarState) -> Result<ScalarState, 
         }
         (ScalarState::LastSample(a), ScalarState::LastSample(b)) => {
             ScalarState::LastSample(match (a, b) {
-                (Some((a_time, _)), Some((b_time, _))) if a_time > b_time => *a,
-                _ => b.or(*a),
+                (Some((a_time, _)), Some((b_time, _))) if b_time > a_time => *b,
+                _ => a.or(*b),
             })
         }
         _ => return Err("exact scalar state families differ".into()),
@@ -524,7 +525,8 @@ mod tests {
 
     // A `Last` state answers the latest sample it saw; merged windows answer
     // the later window's latest whichever merges first, and an empty window
-    // changes nothing. Of samples at one time, the last one updated counts.
+    // changes nothing. Of samples at one time, the first one updated or
+    // merged counts, as Prometheus keeps a series' first sample at a time.
     #[test]
     fn last_state_answers_the_latest_sample_in_any_merge_order() {
         let family = SummaryFamilyType::ExactAggregate(ExactKind::Last, ExactParams::Last);
@@ -539,7 +541,7 @@ mod tests {
             |state: &ExactAccumulator| state.evaluation(ExactKind::Last, None, None, None).unwrap();
         assert_eq!(last(&window(&[])), None);
         assert_eq!(last(&window(&[(1_000, 1.0), (2_000, 2.0)])), Some(2.0));
-        assert_eq!(last(&window(&[(2_000, 1.0), (2_000, 3.0)])), Some(3.0));
+        assert_eq!(last(&window(&[(2_000, 1.0), (2_000, 3.0)])), Some(1.0));
         let (older, newer) = (window(&[(1_000, 5.0)]), window(&[(3_000, 7.0)]));
         for (first, second) in [(&older, &newer), (&newer, &older)] {
             let mut merged = first.clone();
@@ -547,6 +549,12 @@ mod tests {
             merged.merge_from(&window(&[])).unwrap();
             assert_eq!(last(&merged), Some(7.0));
         }
+        // A window holding a sample sent again at the latest time (a
+        // sender's retry, merged late) keeps the one merged first.
+        let (first, retry) = (window(&[(3_000, 7.0)]), window(&[(3_000, 8.0)]));
+        let mut merged = first.clone();
+        merged.merge_from(&retry).unwrap();
+        assert_eq!(last(&merged), Some(7.0));
     }
 
     // A persisted exact state decodes back to the same family, layout and evaluation.

@@ -17,7 +17,7 @@ impl Operator {
     /// With `sample_value`, a time series' value column, a stale marker is
     /// not a row. With `latest_per_series` (an instant window), only each
     /// series' latest row in the window is kept (of rows at one time, the
-    /// last), and none when that row is a stale marker; a series is the
+    /// first, as Prometheus keeps), and none when that row is a stale marker; a series is the
     /// values of those columns (its labels).
     pub fn time_range(
         input: SchemaRef,
@@ -385,11 +385,11 @@ pub(super) fn execute<'a>(
         let mut workspace = Workspace::new(&context)?;
         let series_of_row =
             chunked_group_ids(&mut table, &in_window, &mut workspace, 0, &mut work).await?;
-        // Each series' latest row; of rows at one time, the last.
+        // Each series' latest row; of rows at one time, the first.
         let mut latest: Vec<Option<u32>> = vec![None; table.len()];
         for (row, &series) in series_of_row.iter().enumerate() {
             let slot = &mut latest[series as usize];
-            if slot.is_none_or(|previous| times.value(row) >= times.value(previous as usize)) {
+            if slot.is_none_or(|previous| times.value(row) > times.value(previous as usize)) {
                 *slot = Some(row as u32);
             }
         }
