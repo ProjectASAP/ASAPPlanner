@@ -49,6 +49,10 @@ fn rows_bounded_by_a_hole_relation(memo: &Memo, group: MemoGroupId) -> Option<f6
 /// (concepts doc, section 4, "Local propagation"):
 /// - value-preserving (`Sort`, `TimeRange`, `TimeShift`, `TimeRangeCover`, `Concat`, a
 ///   readout, a finalize, a `SummaryMerge`): $\beta = 1$ in any metric; a
+///   `Limit` too, as each value it keeps is an input value, while which
+///   rows it keeps may be chosen by estimates (an `ORDER BY` an estimate):
+///   it reads its input whole and chooses its values by estimate
+///   ([`crate::estimate_dependence::values_chosen_by_estimate`]); a
 ///   per-binding readout (`SummaryJoin`): 1 on its states, 0 on its
 ///   binding rows;
 /// - PromQL `and`, `unless` and `or`, which copy values and choose series
@@ -83,7 +87,7 @@ fn rows_bounded_by_a_hole_relation(memo: &Memo, group: MemoGroupId) -> Option<f6
 ///   ($(1+x)(1+y)-1 \le (1+b)\,x + y$ for $y \le b$), with $b$ =
 ///   [`RELATIVE_OPERAND_VALIDITY_CAP`].
 ///
-/// Every other operator (a filter comparing a computed value, a ranking,
+/// Every other operator (a filter comparing a computed value, a top-k `Aggregate`,
 /// a `sum` of values of unknown sign or in absolute error, a comparison,
 /// another function) has none.
 pub(crate) fn error_contract(
@@ -103,6 +107,7 @@ pub(crate) fn error_contract(
             NonASAPOp::Scan { .. }
             | NonASAPOp::Values { .. }
             | NonASAPOp::Sort { .. }
+            | NonASAPOp::Limit { .. }
             | NonASAPOp::TimeRange { .. }
             | NonASAPOp::TimeShift { .. }
             | NonASAPOp::TimeRangeCover { .. }

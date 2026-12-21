@@ -372,6 +372,28 @@ async fn ingestion_time_tumbling_windows_built_from_table_rows_answer_exactly() 
     assert_eq!(by_key(answers[1].clone()), expected);
 }
 
+/// The 2 services with the most distinct users in the last 5 minutes
+/// (`ORDER BY value DESC LIMIT 2` over a distinct count), for a deployment
+/// that keeps no raw data: the per-service distinct counts are read from
+/// sketches kept at ingestion time, and the top 2 are ranked by them. Each
+/// returned value is an estimate within the target (here exact: the sketch
+/// is exact below its capacity); every service has 7 users, so any 2 of
+/// them are a correct answer.
+#[tokio::test]
+async fn a_distinct_count_top_k_is_ranked_from_sketches_without_raw_data() {
+    let top_two = format!("{DISTINCT_USERS_LAST_5_MINUTES} ORDER BY value DESC LIMIT 2");
+    let plan = plan_without_raw_data(&[&top_two], APPROXIMATE).await;
+    assert!(
+        plan.raw_data_retention().unwrap().is_empty(),
+        "no raw data at query time"
+    );
+    let answer = by_key(run_data_plane(&plan).remove(0));
+    assert_eq!(answer.len(), 2, "{answer:?}");
+    for (service, value) in &answer {
+        assert_eq!(expected_distinct_users()[service], *value, "{service}");
+    }
+}
+
 /// Exact row counts over 5 and 15 minutes from ingestion-time state: each
 /// window's table rows are read once, 100 and 300 per service.
 #[tokio::test]
