@@ -1064,7 +1064,7 @@ async fn merge_summary(
         let (states, index) = state_of(entry);
         // Counter states are records or objects, never mapped sketches: no
         // KLL accumulator is seeded here.
-        merger.add(states, index, entry.2 as usize, table.len(), &|| 0)?;
+        merger.add(states, index, entry.2 as usize, table.len(), &|| Ok(0))?;
     }
     grouped_states(
         &table,
@@ -1152,7 +1152,7 @@ impl ObjectMerger {
         index: usize,
         group: usize,
         group_count: usize,
-        seed: &dyn Fn() -> u64,
+        seed: &dyn Fn() -> Result<u64, Error>,
     ) -> Result<(), Error> {
         use crate::summary_kernels::HydraCmsGroup;
         use crate::values::StateStorage;
@@ -1164,7 +1164,7 @@ impl ObjectMerger {
         if let StateStorage::Mapped(mapped) = states.storage() {
             let slot = &mut self.merged[group];
             let Some((existing, existing_held_outside_run)) = slot else {
-                let accumulator = mapped.accumulator(index, seed());
+                let accumulator = mapped.accumulator(index, seed()?);
                 self.retained = self
                     .retained
                     .checked_add(accumulator.approx_memory_bytes() + 64)
@@ -1434,18 +1434,19 @@ async fn merge_summary_streaming(
     grouped_states(&table, states, input_schema, output)
 }
 
-/// The seed of group `group`'s KLL accumulator: FNV-1a over its key
-/// columns' [`Value::key`] bytes, so the same group merges the same way on
+/// The seed of group `group`'s KLL accumulator: FNV-1a over each key
+/// column's [`Value::key`] bytes, each after its length (so bytes moving
+/// between columns change it), so the same group merges the same way on
 /// every run and machine, whichever of its rows came first.
-fn group_seed(table: &GroupTable, group: u32, key_columns: usize) -> u64 {
-    (0..key_columns).fold(0xcbf2_9ce4_8422_2325u64, |hash, column| {
-        let key = table
-            .label(group, column)
-            .key()
-            .expect("group values are plain");
-        key.iter().fold(hash, |hash, &byte| {
+fn group_seed(table: &GroupTable, group: u32, key_columns: usize) -> Result<u64, Error> {
+    let fnv = |hash: u64, bytes: &[u8]| {
+        bytes.iter().fold(hash, |hash, &byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         })
+    };
+    (0..key_columns).try_fold(0xcbf2_9ce4_8422_2325u64, |hash, column| {
+        let key = table.label(group, column).key()?;
+        Ok(fnv(fnv(hash, &(key.len() as u64).to_le_bytes()), &key))
     })
 }
 
@@ -1744,8 +1745,8 @@ mod tests {
     }
 
     // The seed is the same on every machine and run: FNV-1a over each key
-    // column's `Value::key` bytes (a series identity's text as it is, not
-    // its `Debug` rendering), pinned here.
+    // column's length and `Value::key` bytes (a series identity's text as
+    // it is, not its `Debug` rendering), pinned here.
     #[test]
     fn group_seed_is_pinned_fnv1a_of_the_key_bytes() {
         let identity = r#"{"instance":"host-1","job":"node"}"#;
@@ -1758,11 +1759,11 @@ mod tests {
             Value::Utf8(identity.into()).key().unwrap(),
             Value::Int64(7).key().unwrap(),
         ] {
-            for byte in key {
+            for byte in (key.len() as u64).to_le_bytes().into_iter().chain(key) {
                 expected = (expected ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
             }
         }
-        assert_eq!(group_seed(&table, 0, 2), expected);
-        assert_eq!(expected, 0x5d12_e5ce_392d_304a);
+        assert_eq!(group_seed(&table, 0, 2).unwrap(), expected);
+        assert_eq!(expected, 0xb45a_db8f_fc85_ac3e);
     }
 }
