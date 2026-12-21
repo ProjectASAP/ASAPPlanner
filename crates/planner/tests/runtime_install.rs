@@ -602,11 +602,16 @@ async fn grouped_and_per_series_counts_over_a_shared_query_time_chain_install_an
 
 // ── Instant selectors without raw samples ───────────────────────────────────
 
-/// `query` every minute, exact, over 1,000 ingesting gauge series `m`
-/// sampled every second (so an instant selector looks back 1 s), planned
-/// on a deployment with `capabilities`.
-async fn plan_instant_query(query: &str, capabilities: &DeploymentCapabilities) -> InstallablePlan {
-    let workload = every_minute_workload(&[(query, "")]);
+/// `query` every minute with `requirements` ([`every_minute_workload`]),
+/// over 1,000 ingesting gauge series `m` sampled every second (so an
+/// instant selector looks back 1 s), planned on a deployment with
+/// `capabilities`.
+async fn plan_instant_query(
+    query: &str,
+    requirements: &str,
+    capabilities: &DeploymentCapabilities,
+) -> InstallablePlan {
+    let workload = every_minute_workload(&[(query, requirements)]);
     let models = PlanningModels::builtin().with_deployment_capabilities(capabilities);
     plan_installable(UserInput::new(&workload, FrontendInput::Promql, models))
         .await
@@ -699,8 +704,8 @@ async fn instant_selector_shapes_answer_from_views_without_raw_samples() {
         // The same state over a range of its own.
         "last_over_time(m[5s])",
     ] {
-        let expected = installed_answers(&plan_instant_query(query, &raw_scan).await, &samples);
-        let without_raw = plan_instant_query(query, &without_raw_samples).await;
+        let expected = installed_answers(&plan_instant_query(query, "", &raw_scan).await, &samples);
+        let without_raw = plan_instant_query(query, "", &without_raw_samples).await;
         assert!(
             without_raw.raw_data_retention().unwrap().is_empty(),
             "{query}: no raw samples kept"
@@ -728,6 +733,64 @@ async fn instant_selector_shapes_answer_from_views_without_raw_samples() {
             expected,
             "{query}"
         );
+    }
+}
+
+/// A PromQL count's values are Int64: the aggregations and rankings over
+/// a `count by`, and its arithmetic with a scalar, plan without raw
+/// samples, exactly and within 5% error, and answer as the plan that
+/// scans the raw samples does. Over [`instant_samples`], the live series
+/// per job are `x` 2 (`a`, `b`) and `y` 3 (`c`, `d`, `g`).
+#[tokio::test]
+async fn aggregations_over_a_count_answer_from_views_without_raw_samples() {
+    let samples = instant_samples();
+    let without_raw_samples = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let raw_scan = DeploymentCapabilities {
+        excluded_candidates: vec![CandidateExclusion {
+            summary_family: Some(SummaryFamily::Exact(ExactKind::Last)),
+            ..Default::default()
+        }],
+        ..DeploymentCapabilities::default()
+    };
+    let within_5_percent = r#""accuracy": {"max_error": 0.05, "failure_probability": 0.01}"#;
+    for query in [
+        "quantile by (job) (0.5, count by (job) (sum by (job, instance) (m)))",
+        "quantile(0.75, count by (job) (m))",
+        "sum(count by (job) (m))",
+        "avg(count by (job) (m))",
+        "min(count by (job) (m))",
+        "max(count by (job) (m))",
+        "stddev(count by (job) (m))",
+        "topk(1, count by (job) (m))",
+        "count by (job) (m) * 2",
+    ] {
+        for requirements in ["", within_5_percent] {
+            let expected = installed_answers(
+                &plan_instant_query(query, requirements, &raw_scan).await,
+                &samples,
+            );
+            let without_raw = plan_instant_query(query, requirements, &without_raw_samples).await;
+            assert!(
+                without_raw.raw_data_retention().unwrap().is_empty(),
+                "{query} {requirements}: no raw samples kept"
+            );
+            if query.starts_with("quantile by (job)") {
+                let per_job: Vec<(&str, f64)> = expected[0]
+                    .iter()
+                    .map(|(labels, value)| (labels["job"].as_str(), *value))
+                    .collect();
+                assert_eq!(per_job, [("x", 2.0), ("y", 3.0)], "{requirements}");
+            }
+            assert!(!expected[0].is_empty(), "{query} {requirements}: answers");
+            assert_eq!(
+                installed_answers(&without_raw, &samples),
+                expected,
+                "{query} {requirements}"
+            );
+        }
     }
 }
 
