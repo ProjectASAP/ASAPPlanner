@@ -181,7 +181,7 @@ fn a_shifted_range_window_ends_its_offset_before_the_evaluation() {
 }
 
 // An instant window keeps each series' latest sample in its lookback, and of
-// two samples at that time the first, as Prometheus keeps.
+// two samples at that time the first, which Prometheus keeps.
 #[test]
 fn an_instant_window_keeps_each_series_latest_sample() {
     let dag = window_over(1_000, TimeRangeKind::Instant, 0);

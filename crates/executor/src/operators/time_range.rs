@@ -17,8 +17,10 @@ impl Operator {
     /// With `sample_value`, a time series' value column, a stale marker is
     /// not a row. With `latest_per_series` (an instant window), only each
     /// series' latest row in the window is kept (of rows at one time, the
-    /// first, as Prometheus keeps), and none when that row is a stale marker; a series is the
-    /// values of those columns (its labels).
+    /// first, which Prometheus keeps: in input order, so a series comes from
+    /// one ordered input, not a `Union`, whose order is the order its
+    /// inputs are polled), and none when that row is a stale marker; a
+    /// series is the values of those columns (its labels).
     pub fn time_range(
         input: SchemaRef,
         time: usize,
