@@ -615,9 +615,11 @@ async fn plan_instant_query(query: &str, capabilities: &DeploymentCapabilities) 
 }
 
 /// Series `a`..`d` of `m` (jobs `x` and `y`) sampled every 500 ms over the
-/// last 10 s before [`EVALUATION_MS`], their values changing every sample,
-/// and a series `e` whose last sample is 30 s old: past the 1 s lookback,
-/// so no instant selector at T reads it.
+/// last 10 s before [`EVALUATION_MS`] (T), their values changing every
+/// sample; a series `e` whose last sample is 30 s old, past the 1 s
+/// lookback `(T - 1 s, T]`; at its edge, a series `f` whose one sample is
+/// at T - 1 s (outside it) and a sparse series `g` whose one sample is at
+/// T - 999 ms (inside it).
 fn instant_samples() -> Vec<RawDataSample> {
     let mut samples = Vec::new();
     for (index, (instance, job)) in [("a", "x"), ("b", "x"), ("c", "y"), ("d", "y")]
@@ -640,6 +642,17 @@ fn instant_samples() -> Vec<RawDataSample> {
         EVALUATION_MS - 30_000,
         1_000.0,
     ));
+    for (instance, timestamp_ms, value) in [
+        ("f", EVALUATION_MS - 1_000, 500.0),
+        ("g", EVALUATION_MS - 999, 50.0),
+    ] {
+        samples.push(sample(
+            "m",
+            &[("instance", instance), ("job", "y")],
+            timestamp_ms,
+            value,
+        ));
+    }
     samples
 }
 
@@ -648,7 +661,8 @@ fn instant_samples() -> Vec<RawDataSample> {
 /// from views kept at ingestion time (no raw data retention), and answer
 /// as the plan that scans the raw samples does (raw samples kept, no `Last`
 /// state): each series' latest sample in the 1 s lookback (5 s for
-/// `last_over_time`), without the stale series `e`.
+/// `last_over_time`), without the stale series `e`, and at the lookback's
+/// edge without `f` and with `g`.
 #[tokio::test]
 async fn instant_selector_shapes_answer_from_views_without_raw_samples() {
     let samples = instant_samples();
@@ -672,6 +686,7 @@ async fn instant_selector_shapes_answer_from_views_without_raw_samples() {
         "quantile by (job) (0.5, m)",
         "quantile(0.9, m)",
         "topk(2, m)",
+        "topk(10, m)",
         "topk by (job) (1, m)",
         "bottomk(1, m)",
         "max(sum by (job) (m))",
@@ -701,6 +716,13 @@ async fn instant_selector_shapes_answer_from_views_without_raw_samples() {
                 .all(|(labels, _)| labels.get("instance").map(String::as_str) != Some("e")),
             "{query}: the stale series answers: {expected:?}"
         );
+        if query == "topk(10, m)" {
+            let instances: Vec<&str> = expected[0]
+                .iter()
+                .map(|(labels, _)| labels["instance"].as_str())
+                .collect();
+            assert_eq!(instances, ["a", "b", "c", "d", "g"], "{expected:?}");
+        }
         assert_eq!(
             installed_answers(&without_raw, &samples),
             expected,

@@ -178,6 +178,9 @@ fn add_latest_sample_candidate(
     else {
         return Ok(());
     };
+    // The selector's group is shared by every reader of the same selector,
+    // so one `timestamp(m)` anywhere in the workload removes this candidate
+    // for all of them (`sum(m)` too): conservative, never wrong.
     let reads_sample_times = memo.groups()[group.0 as usize]
         .parent_groups()
         .iter()
