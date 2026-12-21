@@ -2349,15 +2349,18 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     });
                     Some(rows)
                 });
-                let estimate = estimate_operator_with_terms(
-                    PhysicalOperator::TimeRange,
-                    OperatorStatistics::PassThrough {
-                        edges: UnaryEdgeStatistics {
-                            input: out,
-                            output: out,
-                            promql: None,
+                let estimate = with_windows_read(
+                    estimate_operator_with_terms(
+                        PhysicalOperator::TimeRange,
+                        OperatorStatistics::PassThrough {
+                            edges: UnaryEdgeStatistics {
+                                input: out,
+                                output: out,
+                                promql: None,
+                            },
                         },
-                    },
+                    ),
+                    per_level.iter().sum(),
                 );
                 let windows_text = per_level
                     .iter()
@@ -2405,15 +2408,18 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         }),
                 );
                 // It reads those windows' states from the chain's store.
-                let estimate = estimate_operator_with_terms(
-                    PhysicalOperator::TimeRange,
-                    OperatorStatistics::PassThrough {
-                        edges: UnaryEdgeStatistics {
-                            input: out,
-                            output: out,
-                            promql: None,
+                let estimate = with_windows_read(
+                    estimate_operator_with_terms(
+                        PhysicalOperator::TimeRange,
+                        OperatorStatistics::PassThrough {
+                            edges: UnaryEdgeStatistics {
+                                input: out,
+                                output: out,
+                                promql: None,
+                            },
                         },
-                    },
+                    ),
+                    windows as f64,
                 );
                 (
                     out,
@@ -4100,6 +4106,23 @@ struct SummaryStateBuild {
 
 /// A formula estimate whose CPU operations are `terms` at the built-in
 /// values, holding `peak_memory_bytes` and scanning `scan_bytes`.
+/// A time range's or cover's `estimate` with the `windows` it reads from a
+/// chain's store charged per window
+/// ([`TimeRangeOperationsPerWindow`](CostConstant::TimeRangeOperationsPerWindow)):
+/// each window is a batch of its own, whatever states it holds.
+fn with_windows_read(
+    estimate: Result<(ResourceEstimate, NodeCostTerms), AnalyticalCostError>,
+    windows: f64,
+) -> Result<(ResourceEstimate, NodeCostTerms), AnalyticalCostError> {
+    let (estimate, terms) = estimate?;
+    let terms = terms.plus(CostConstant::TimeRangeOperationsPerWindow, windows);
+    Ok(charged(
+        terms,
+        estimate.peak_memory_bytes(),
+        estimate.scan_bytes(),
+    ))
+}
+
 fn charged(
     terms: NodeCostTerms,
     peak_memory_bytes: u64,
