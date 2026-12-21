@@ -544,9 +544,12 @@ mod tests {
     // An `Avg` state answers Prometheus' `avg_over_time` of its samples
     // (`promql_avg`: a compensated sum, then an incremental mean once the
     // sum would overflow; an infinite sample gives an infinite mean, +Inf
-    // and -Inf NaN). One window answers it bit for bit; windows merged in
-    // either order answer it to rounding (the overflow switches at a merge,
-    // not at a sample), with the same infinities and NaN.
+    // and -Inf NaN). One window answers it bit for bit. Windows merged in
+    // either order give the same infinities and NaN, and a finite mean
+    // within a few roundings of the largest magnitude averaged (not of the
+    // mean): once the sum overflows, the mean switches at a merge, not at
+    // a sample, and `[1e308, 1e308]` with `[-1e308, -1e308, 1]` gives
+    // about 5e291 where the samples in order give 0.2.
     #[test]
     fn avg_state_answers_prometheus_avg_over_time() {
         use crate::operators::aggregate::promql_avg;
@@ -568,7 +571,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        let cases: [&[&[f64]]; 9] = [
+        let cases: [&[&[f64]]; 10] = [
             &[&[1.0, 2.0, 4.0]],
             &[&[0.1, 0.2], &[0.3]],
             &[&[1e16, 1.0, -1e16]],
@@ -578,6 +581,7 @@ mod tests {
             &[&[1e308, 1e308, 1e308], &[1e308]],
             &[&[1e308], &[1e308, 0.0]],
             &[&[-1e308, -1e308], &[f64::INFINITY]],
+            &[&[1e308, 1e308], &[-1e308, -1e308, 1.0]],
         ];
         for windows in cases {
             let samples: Vec<f64> = windows.concat();
@@ -586,8 +590,9 @@ mod tests {
             for order in [windows.to_vec(), windows.iter().rev().copied().collect()] {
                 let answered_in_order = read(&order);
                 if expected.is_finite() {
+                    let largest = samples.iter().fold(0f64, |m, x| m.max(x.abs()));
                     assert!(
-                        (answered_in_order - expected).abs() <= 1e-12 * expected.abs(),
+                        (answered_in_order - expected).abs() <= 16.0 * f64::EPSILON * largest,
                         "{windows:?}: {answered_in_order} vs {expected}"
                     );
                 } else {

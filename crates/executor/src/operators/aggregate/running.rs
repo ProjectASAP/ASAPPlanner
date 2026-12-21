@@ -84,6 +84,35 @@ impl RunningAvg {
         }
     }
 
+    /// The state as three words, as a state column and a view record keep
+    /// it: the sum (or, once incremental, the mean), its compensation, and
+    /// the count with the top bit set once incremental. A sum and a mean
+    /// are never both in use.
+    pub(crate) fn to_words(self) -> (f64, f64, u64) {
+        let value = if self.incremental {
+            self.mean
+        } else {
+            self.sum
+        };
+        (
+            value,
+            self.compensation,
+            self.count | u64::from(self.incremental) << 63,
+        )
+    }
+
+    /// The state [`Self::to_words`] wrote.
+    pub(crate) fn from_words((value, compensation, count): (f64, f64, u64)) -> Self {
+        let incremental = count >> 63 == 1;
+        Self {
+            sum: if incremental { 0. } else { value },
+            mean: if incremental { value } else { 0. },
+            compensation,
+            incremental,
+            count: count & !(1 << 63),
+        }
+    }
+
     pub(crate) fn value(&self) -> f64 {
         if self.count == 0 {
             return f64::NAN;

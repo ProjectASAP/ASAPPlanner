@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 /// An exact, mergeable accumulator family — zero approximation error. The
 /// partial state built for one of these *is* the answer; no
 /// `SummaryEstimate` evaluation is needed to get a value out of it.
+///
+/// A float state (`Sum`, `Avg`) is exact up to rounding, and its rounding
+/// depends on the order its windows merge, as a raw-sample sum's depends
+/// on the samples' order. Once an `Avg` turns into an incremental mean
+/// (its sum would overflow), that error is relative to the largest
+/// magnitude it averaged, not to the mean: `[1e308, 1e308]` merged with
+/// `[-1e308, -1e308, 1]` gives about 5e291 where the samples in order
+/// give 0.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ExactKind {
     /// Exact sum accumulator (mergeable by addition).
@@ -31,9 +39,10 @@ pub enum ExactKind {
     /// A mean's running state, as Prometheus keeps it: a compensated sum
     /// and count, switching to an incremental mean once the sum would
     /// overflow (or meets an infinite value); two merge by adding their
-    /// sums, or as a count-weighted mean of their means. It answers `avg`
-    /// and `avg_over_time` from one state, where a `Sum` and a `Count`
-    /// state are read apart and divided.
+    /// sums, or as a count-weighted mean of their means (see the type's
+    /// note on rounding). It answers `avg` and `avg_over_time` from one
+    /// state, where a `Sum` and a `Count` state are read apart and
+    /// divided.
     Avg,
 }
 
@@ -46,8 +55,8 @@ impl ExactKind {
     /// count (8); min and max: the value and a validity bit (9); a counter:
     /// its two samples, increase and sample count, and a validity bit (49);
     /// irate: the last two samples (48); last: the latest sample and a
-    /// validity bit (17); avg: the compensated sum, the incremental mean,
-    /// the count and whether the mean is incremental (40, as laid out).
+    /// validity bit (17); avg: the compensated sum (or, once incremental,
+    /// the mean) and the count, whose top bit marks an incremental mean (24).
     pub fn sealed_state_bytes(self) -> u64 {
         match self {
             ExactKind::Sum => 24,
@@ -56,7 +65,7 @@ impl ExactKind {
             ExactKind::Counter => 49,
             ExactKind::IRate => 48,
             ExactKind::Last => 17,
-            ExactKind::Avg => 40,
+            ExactKind::Avg => 24,
         }
     }
 }

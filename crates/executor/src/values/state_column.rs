@@ -74,7 +74,7 @@ pub(crate) enum ExactRecords {
     /// empty.
     LastSample(Optional<(i64, f64)>),
     /// avg: Prometheus' running mean.
-    Avg(Box<[RunningAvg]>),
+    Avg(Box<[(f64, f64, u64)]>),
     /// Records of any exact kind in their view layout, in bytes something
     /// outside the run holds ([`StateColumn::from_views`]).
     Mapped(MappedRecords),
@@ -190,7 +190,7 @@ impl ExactRecords {
                 states
                     .into_iter()
                     .map(|state| match state {
-                        ScalarState::Avg(average) => average,
+                        ScalarState::Avg(average) => average.to_words(),
                         _ => wrong(),
                     })
                     .collect(),
@@ -215,7 +215,7 @@ impl ExactRecords {
             Self::Counter(records) => ScalarState::Counter(records.get(index)),
             Self::LastTwoSamples(records) => ScalarState::LastTwoSamples(records[index]),
             Self::LastSample(records) => ScalarState::LastSample(records.get(index)),
-            Self::Avg(records) => ScalarState::Avg(records[index]),
+            Self::Avg(records) => ScalarState::Avg(RunningAvg::from_words(records[index])),
             Self::Mapped(records) => records.get(index),
         }
     }
