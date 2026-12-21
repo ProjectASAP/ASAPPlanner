@@ -156,7 +156,8 @@ pub(super) fn measure_output(
                     // incremental mean when the sum overflows, so the
                     // quotient stands in only when operands and result are
                     // finite, or the sum is NaN (a NaN sample, whose mean
-                    // is NaN too); otherwise the original query runs.
+                    // is NaN too); otherwise the executor fails the query
+                    // rather than answer a wrong mean.
                     checked_finite_division: true,
                     kind: BinaryOpKind::Arithmetic(ArithmeticOpKind::Div),
                     vector_match: None,

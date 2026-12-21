@@ -14,7 +14,9 @@ pub struct IncreaseAccumulator {
     /// one before it), which Prometheus adds to `last - first`. A NaN
     /// sample compares false, so it is never a reset: as in Prometheus, a
     /// NaN between the first and last samples leaves the increase finite.
-    #[serde(default)]
+    /// Required when decoding: a state that holds an increase in its place
+    /// instead (field `total_increase`) is refused, not read as a
+    /// correction of 0.
     pub reset_correction: f64,
     #[serde(default)]
     pub sample_count: u64,
@@ -283,6 +285,8 @@ mod tests {
             ([nan, 80., 90., 100., 110., 120.], nan),
             ([nan; 6], nan),
             ([70., 80., 90., 5., 15., 25.], 54.),
+            // +Inf then 100 is a reset adding +Inf; Prometheus answers +Inf.
+            ([70., 80., f64::INFINITY, 100., 110., 120.], f64::INFINITY),
         ] {
             let samples: Vec<(i64, f64)> = (1..=6).map(|i| 10_000 * i).zip(values).collect();
             let whole = counter(&samples);
