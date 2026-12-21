@@ -91,7 +91,7 @@ pub(crate) fn distinct_item(value: &crate::values::Value) -> Result<DistinctItem
 /// every rank by up to the NaN count. So the update fails rather than
 /// answer outside the accuracy target. A KLL ranks NaN and takes it
 /// ([`KllAccumulatorUpdater`]); a Hydra-KLL, whose cells colliding keys
-/// share, still refuses it (#1645).
+/// share, still refuses it.
 pub(crate) fn finite_input(value: f64) -> Result<(), String> {
     if value.is_finite() {
         Ok(())

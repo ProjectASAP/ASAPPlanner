@@ -1,6 +1,5 @@
 use super::group_table::GroupTable;
 use super::*;
-use crate::summary_kernels::datasketches_kll::ranked_nan;
 use crate::values::arrow_columns::ColumnDepth;
 use crate::values::arrow_columns::{float64_array, timestamp_array};
 use crate::values::StateColumn;
@@ -676,7 +675,8 @@ async fn build_per_group_summary(
         .filter
         .map(|filter| filter.at_evaluation_time(context));
     let mut table = GroupTable::new(build.groups.to_vec());
-    let mut updater = StateColumnUpdater::new(build.family, build.parameters)?;
+    let mut updater = StateColumnUpdater::new(build.family, build.parameters)?
+        .with_nan_ranked_last(build.nan_ranked_last);
     if let Some(max_out_of_order_ms) = context.max_out_of_order_ms() {
         updater = updater.with_max_out_of_order_ms(max_out_of_order_ms);
     }
@@ -712,17 +712,7 @@ async fn build_per_group_summary(
                     if !kept(&mask, row) || values.is_null(row) {
                         continue;
                     }
-                    // A NaN takes the sign that ranks it where the
-                    // language does in a quantile sketch (any sign is NaN
-                    // to every other state); a stale marker stays one, for
-                    // the states to refuse.
-                    let value = match values.value(row) {
-                        nan if nan.is_nan() && !crate::values::is_stale_marker(nan) => {
-                            ranked_nan(build.nan_ranked_last)
-                        }
-                        value => value,
-                    };
-                    updater.update(group, value, time_at(row))?;
+                    updater.update(group, values.value(row), time_at(row))?;
                 }
             } else if let Some(values) = values.as_any().downcast_ref::<arrow::array::Int64Array>()
             {
