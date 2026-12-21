@@ -537,14 +537,9 @@ async fn lowest_mean_latency_reads_wider_levels_for_a_seven_day_range() {
 
 /// `increase(m[90d])` over one counter series sampled every 70 s, read
 /// every 10 minutes within relative error 0.05, on a deployment that keeps
-/// no raw data. Each window a time range reads from a chain's store is
-/// charged its own read, not only its states: with one series per window,
-/// the 12,960 windows of the 10 min chain cost about 2.4 µs each per
-/// evaluation (31 ms), which outweighs keeping 1 h, 6 h and 1 d levels for
-/// 90 days, so the plan reads a cover over them.
-#[tokio::test]
-async fn a_ninety_day_range_read_every_ten_minutes_reads_wider_levels() {
-    let workload: PlanningWorkload = serde_json::from_str(
+/// no raw data.
+fn ninety_day_increase_workload() -> PlanningWorkload {
+    serde_json::from_str(
         r#"{"data_workload": {"arrival": {"ingesting": {"rows_per_second": 0.0142857}},
               "sources": {"m": {"metric_type": "counter", "sample_interval": 70000, "series_count": 1}}},
             "query_workload": {"language": "promql", "repeating_queries": [
@@ -553,21 +548,46 @@ async fn a_ninety_day_range_read_every_ten_minutes_reads_wider_levels() {
                "query": "increase(m[90d])",
                "requirements": {"accuracy": {"max_error": 0.05, "failure_probability": 0.01}}}]}}"#,
     )
-    .unwrap();
-    let planned = |excluded_candidates| {
-        let capabilities = asap_planner::DeploymentCapabilities {
-            raw_data_retained: false,
-            excluded_candidates,
-            ..Default::default()
-        };
-        let workload = &workload;
-        async move {
-            planned_with(workload, &serde_json::json!({}), &capabilities)
-                .await
-                .unwrap()
-                .plan
-        }
+    .unwrap()
+}
+
+/// [`ninety_day_increase_workload`] planned under `cost_inputs`, with
+/// wider levels or without.
+async fn ninety_day_increase_planned(
+    cost_inputs: &serde_json::Value,
+    levels: bool,
+) -> crate::lowest_mean_latency_common::Planned {
+    let capabilities = asap_planner::DeploymentCapabilities {
+        raw_data_retained: false,
+        excluded_candidates: match levels {
+            true => Vec::new(),
+            false => without_wider_levels(),
+        },
+        ..Default::default()
     };
+    planned_with(&ninety_day_increase_workload(), cost_inputs, &capabilities)
+        .await
+        .unwrap()
+}
+
+/// The chain widths of `plan`, narrowest first.
+fn chain_widths(plan: &InstallablePlan) -> Vec<u64> {
+    plan.dag
+        .nodes
+        .iter()
+        .filter_map(|node| node.payload.chain_tumbling_window_width_ms())
+        .collect()
+}
+
+/// [`ninety_day_increase_workload`] under cost model 1. Each window a time
+/// range reads from a chain's store is charged its own read, not only its
+/// states: with one series per window, the 12,960 windows of the 10 min
+/// chain cost about 2.4 µs each per evaluation (31 ms), which outweighs
+/// keeping 1 h, 6 h and 1 d levels for 90 days, so the plan reads a cover
+/// over them.
+#[tokio::test]
+async fn a_ninety_day_range_read_every_ten_minutes_reads_wider_levels() {
+    let workload = ninety_day_increase_workload();
     let cost_of = |plan: &InstallablePlan| {
         plan_cost(
             &plan.dag,
@@ -579,8 +599,12 @@ async fn a_ninety_day_range_read_every_ten_minutes_reads_wider_levels() {
         .unwrap()
         .0
     };
-    let selected = planned(Vec::new()).await;
-    let single_chain = planned(without_wider_levels()).await;
+    let selected = ninety_day_increase_planned(&serde_json::json!({}), true)
+        .await
+        .plan;
+    let single_chain = ninety_day_increase_planned(&serde_json::json!({}), false)
+        .await
+        .plan;
     // The single chain's time range reads 12,960 windows per evaluation,
     // each charged its read and its one state's: 31 ms of CPU.
     let single_chain_cost = cost_of(&single_chain);
@@ -599,14 +623,12 @@ async fn a_ninety_day_range_read_every_ten_minutes_reads_wider_levels() {
         "{cpu_ms_per_evaluation} ms"
     );
     // The plan reads a cover over the 1 h, 6 h and 1 d levels, cheaper.
-    let widths: Vec<u64> = selected
-        .dag
-        .nodes
-        .iter()
-        .filter_map(|node| node.payload.chain_tumbling_window_width_ms())
-        .collect();
-    assert_eq!(widths, [600_000, 3_600_000, 21_600_000, 86_400_000]);
+    assert_eq!(
+        chain_widths(&selected),
+        [600_000, 3_600_000, 21_600_000, 86_400_000]
+    );
     let selected_cost = cost_of(&selected);
+    // The merge's states, as the other tests here read them.
     let merge = nodes_where(&selected, |operator| {
         matches!(operator, Operator::ASAP(ASAPOp::SummaryMerge { .. }))
     })[0];
@@ -623,5 +645,40 @@ async fn a_ninety_day_range_read_every_ten_minutes_reads_wider_levels() {
         "{:?} vs {:?}",
         selected_cost.cost_per_second,
         single_chain_cost.cost_per_second
+    );
+}
+
+/// [`ninety_day_increase_workload`] under cost model 1 with a measured
+/// time range entry, priced per state at 0 ns as the shipped
+/// measured-cost files price it: the windows read from the chain's store
+/// keep the formula's charge beside the entry, and the plan still reads a
+/// cover over the levels.
+#[tokio::test]
+async fn a_measured_time_range_entry_keeps_the_window_read_charge() {
+    let cost_inputs = serde_json::json!({"measured_operation_costs": {"operators": [
+        {"operator": "TimeRange", "phase": "query_time", "ns_per_unit": 0.0}]}});
+    let single_chain = ninety_day_increase_planned(&cost_inputs, false).await.plan;
+    let workload = ninety_day_increase_workload();
+    let cost = plan_cost(
+        &single_chain.dag,
+        &workload.query_workload.entries().collect::<Vec<_>>(),
+        workload.data_workload.as_ref().unwrap(),
+        &serde_json::from_value(cost_inputs.clone()).unwrap(),
+        &[],
+    )
+    .unwrap()
+    .0;
+    let time_range = nodes_where(&single_chain, |operator| {
+        matches!(operator, Operator::NonASAP(NonASAPOp::TimeRange { .. }))
+    })[0];
+    let detail = &cost.per_node[&time_range].detail;
+    assert!(
+        detail.contains("12960.00 windows read (formula)"),
+        "{detail}"
+    );
+    let selected = ninety_day_increase_planned(&cost_inputs, true).await.plan;
+    assert_eq!(
+        chain_widths(&selected),
+        [600_000, 3_600_000, 21_600_000, 86_400_000]
     );
 }

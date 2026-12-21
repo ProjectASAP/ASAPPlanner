@@ -234,7 +234,7 @@ fn the_measured_workloads_keep_their_optimum_in_a_bounded_model() {
             TYPICAL_DASHBOARD.to_string(),
             "mvp",
             false,
-            801.76921875,
+            801.89921875,
             TYPICAL_VARIABLES,
             TYPICAL_ROWS,
         ),

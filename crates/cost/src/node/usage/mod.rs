@@ -505,6 +505,11 @@ pub struct OutputFacts<'a> {
     /// `Filter`, `Project`), so a `TimeRange` over them selects windows;
     /// `None` for any other node.
     pub chain_tumbling_window_width_ms: Option<u64>,
+    /// Whether that chain's windows are read from its store, one batch per
+    /// window: a chain or window merge run at ingestion time, passed on
+    /// as [`Self::chain_tumbling_window_width_ms`] is. A query-time chain
+    /// builds its windows in one pass into one batch.
+    pub chain_windows_stored: bool,
     /// What each summary state it outputs folds: the rows a `SummaryAgg`
     /// or chain folds per state, a `SummaryMerge`'s input rows times the
     /// states it merges per group, passed on by a `TimeRange` and the
@@ -1313,6 +1318,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // and the formula's CPU operations per second for emitting them.
     let mut states_emitted_per_second = 0.0;
     let mut formula_emit_ops_per_second = 0.0;
+    // A time range's or cover's windows read from a chain's store, charged
+    // by the formula whether or not the node has a measured entry.
+    let mut stored_windows_read = 0.0;
     let input = inputs
         .first()
         .copied()
@@ -2349,6 +2357,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     });
                     Some(rows)
                 });
+                stored_windows_read = producers
+                    .iter()
+                    .zip(&per_level)
+                    .filter(|(level, _)| level.output_facts.chain_windows_stored)
+                    .map(|(_, windows)| windows)
+                    .sum();
                 let estimate = with_windows_read(
                     estimate_operator_with_terms(
                         PhysicalOperator::TimeRange,
@@ -2360,7 +2374,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                             },
                         },
                     ),
-                    per_level.iter().sum(),
+                    stored_windows_read,
                 );
                 let windows_text = per_level
                     .iter()
@@ -2407,7 +2421,14 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                             )
                         }),
                 );
-                // It reads those windows' states from the chain's store.
+                // It reads those windows' states from the chain's store, a
+                // batch per window; a query-time chain's are one batch.
+                if producers
+                    .first()
+                    .is_some_and(|chain| chain.output_facts.chain_windows_stored)
+                {
+                    stored_windows_read = windows as f64;
+                }
                 let estimate = with_windows_read(
                     estimate_operator_with_terms(
                         PhysicalOperator::TimeRange,
@@ -2419,7 +2440,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                             },
                         },
                     ),
-                    windows as f64,
+                    stored_windows_read,
                 );
                 (
                     out,
@@ -3211,6 +3232,10 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // adds to it).
     let formula_emit_ms_per_execution =
         formula_emit_ops_per_second * speed.ms_per_cpu_op * formula_scale;
+    let formula_windows_read_ms = stored_windows_read
+        * CostConstant::TimeRangeOperationsPerWindow.operations_per_unit()
+        * speed.ms_per_cpu_op
+        * formula_scale;
     let formula_ms = estimate.cpu_ops() * speed.ms_per_cpu_op
         + estimate.scan_bytes() as f64 * speed.ms_per_scanned_byte;
     // What the prices of keeping and of reading raw rows are measured with.
@@ -3407,12 +3432,15 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             cost_source = NodeCostSource::Measured;
             // At ingestion time, the states emitted at window closes too:
             // the formula's emit term, plus the measured cost per state.
+            // The windows read from a chain's store keep the formula's
+            // charge: an entry is measured per state.
             let measured_ms = (units as f64 * unit.ns_per_unit
                 + series_visited as f64 * unit.ns_per_series
                 + unit.ns_per_invocation
                 + states_emitted_per_second * unit.ns_per_state_emitted)
                 * 1e-6
-                + formula_emit_ms_per_execution;
+                + formula_emit_ms_per_execution
+                + formula_windows_read_ms;
             fit.record(measured_ms * per_second, formula_ms * per_second);
             detail += &format!(
                 "; measured {units} x {:.3} ns + {:.3} ns",
@@ -3420,6 +3448,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             );
             if unit.ns_per_series > 0.0 {
                 detail += &format!(" + {series_visited} series x {:.3} ns", unit.ns_per_series);
+            }
+            if stored_windows_read > 0.0 {
+                detail += &format!(" + {stored_windows_read:.2} windows read (formula)");
             }
             ResourceEstimate::new(
                 measured_ms / speed.ms_per_cpu_op,
@@ -3801,6 +3832,15 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 .then(|| chain_tumbling_window_width_ms(producers))
                 .flatten()
         });
+    let chain_windows_stored = match node.payload.chain_tumbling_window_width_ms() {
+        Some(_) => node.output_state.timing == ExecutionTiming::IngestionTime,
+        None => {
+            node.payload.keeps_input_window()
+                && producers
+                    .first()
+                    .is_some_and(|producer| producer.output_facts.chain_windows_stored)
+        }
+    };
     // A chain's; its first input's for a node passing windows of states
     // on (a cover's levels share their chain's keys; a semi-join's second
     // input selects keys).
@@ -3981,6 +4021,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
             unchanged_columns,
             tumbling_windows,
             chain_tumbling_window_width_ms,
+            chain_windows_stored,
             state_input_rows,
             states_last_merged,
             raw_rows_span_ms,
@@ -4104,8 +4145,6 @@ struct SummaryStateBuild {
     magnitude_range_fact: Option<AssumedDataFact>,
 }
 
-/// A formula estimate whose CPU operations are `terms` at the built-in
-/// values, holding `peak_memory_bytes` and scanning `scan_bytes`.
 /// A time range's or cover's `estimate` with the `windows` it reads from a
 /// chain's store charged per window
 /// ([`TimeRangeOperationsPerWindow`](CostConstant::TimeRangeOperationsPerWindow)):
@@ -4123,6 +4162,8 @@ fn with_windows_read(
     ))
 }
 
+/// A formula estimate whose CPU operations are `terms` at the built-in
+/// values, holding `peak_memory_bytes` and scanning `scan_bytes`.
 fn charged(
     terms: NodeCostTerms,
     peak_memory_bytes: u64,
