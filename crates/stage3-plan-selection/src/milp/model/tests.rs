@@ -27,7 +27,7 @@ use asap_types::stages::{
 };
 use asap_types::stages::{Lifetime, PhysicalProperties, StorageMedium, ValueSign};
 use asap_types::summary_type::{
-    ExactKind, ExactParams, SketchAlgorithm, SketchStatistic, SummaryUpdate,
+    ExactKind, ExactParams, SketchAlgorithm, SketchParams, SketchStatistic, SummaryUpdate,
 };
 use asap_types::test_support::memo_builders::{
     group, own_candidate, quantile_over_time_readouts, query, scan_group, sketch_state,
@@ -1618,6 +1618,46 @@ fn a_one_evaluation_execution_read_at_most_once_is_left_out_for_its_cheaper_none
     };
     assert_eq!(left_out_and_selected(false), (vec![1], vec![0, 2, 3]));
     assert_eq!(left_out_and_selected(true), (vec![], vec![1, 2, 3, 4]));
+}
+
+/// A distinct count of `m[1m]` per series at relative 0.05 over a KMV state
+/// whose four listed `k`s (1118, 4323, 26656, 106263) all meet it at cost 1,
+/// as when every state holds fewer distinct values than the smallest `k`:
+/// every plan costs the same, and the selection reads the largest `k`, the
+/// most accurate, whichever order the candidates are offered in.
+#[test]
+fn at_equal_cost_the_most_accurate_theta_is_selected_in_any_candidate_order() {
+    let mut memo = empty_memo();
+    let (readout, _) = readouts_of(
+        &mut memo,
+        "m",
+        SketchAlgorithm::KMV,
+        SketchStatistic::Cardinality,
+        AccuracyMetric::Relative,
+        &[(0.05, 1e-3)],
+    );
+    add_query(&mut memo, readout, relative(0.05), None);
+    let mut offered = every_candidate(&memo);
+    for order in ["listed", "reversed"] {
+        let physical = physical(memo.clone(), &offered);
+        let w = vec![1.0; physical.physical_candidates.len()];
+        let (solved, _) = solve(&physical, &every_10s(1), &w, &[], &[]);
+        let thetas: Vec<SketchParams> = solved
+            .unwrap()
+            .executions
+            .iter()
+            .filter_map(|execution| {
+                let id = physical.physical_candidates[execution.candidate.0].logical_candidate_id;
+                memo.candidate(id).logical_properties.parameters().cloned()
+            })
+            .collect();
+        assert_eq!(
+            thetas,
+            [SketchParams::Kmv { k: 106_263 }],
+            "candidates {order}"
+        );
+        offered.reverse();
+    }
 }
 
 /// The same query `m[5m]` every 10 s and every 20 s: two evaluation

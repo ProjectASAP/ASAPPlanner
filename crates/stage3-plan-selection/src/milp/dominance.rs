@@ -7,10 +7,12 @@
 //! ([`dominated_in_every_quantity`]), and whole θ-families another
 //! θ-family does as well as are left out ([`dominated_theta_families`]).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use asap_types::ir::properties::ExecutionTiming;
 use asap_types::stages::Lifetime;
+use asap_types::summary_type::{parameter_list, SketchAlgorithm, SketchParams};
 
 use super::accuracy::AccuracyRules;
 use super::model::SelectionInputs;
@@ -234,8 +236,10 @@ pub(crate) fn dominated_in_every_quantity(
 /// family) has a counterpart at no more of every quantity. A plan using the
 /// dominated family uses the dominating one in its place at no more of any
 /// quantity, meeting every accuracy target the other met: every optimum is
-/// kept. Among families equal both ways the first dominates, so each
-/// dominated family has an undominated dominator. Pruning single
+/// kept. Among families equal both ways the one with the more accurate θ
+/// dominates, then the first ([`tie_order`]), so each dominated family has
+/// an undominated dominator and the selection among plans of equal cost
+/// does not depend on the solver's search path. Pruning single
 /// executions by θ instead is not safe: a readout's more accurate chain
 /// is a family, not one execution. Families with $h_v$ or raw data kept
 /// are never left out.
@@ -251,12 +255,11 @@ pub(crate) fn dominated_theta_families(
     let executions = selectable.executions();
     let edges = selectable.edges();
     let count = executions.len();
-    let theta = |index: usize| -> Option<String> {
+    let theta = |index: usize| -> Option<&SketchParams> {
         let candidate = &physical.physical_candidates[executions[index].candidate.0];
         memo.candidate(candidate.logical_candidate_id)
             .logical_properties
             .parameters()
-            .map(|theta| format!("{theta:?}"))
     };
     let slot = |index: usize| -> String {
         let execution = executions[index];
@@ -271,7 +274,7 @@ pub(crate) fn dominated_theta_families(
             candidate.physical_properties
         )
     };
-    let thetas: Vec<Option<String>> = (0..count)
+    let thetas: Vec<Option<&SketchParams>> = (0..count)
         .map(|index| if kept[index] { theta(index) } else { None })
         .collect();
     // The families: union-find over edges between executions of one θ.
@@ -307,8 +310,8 @@ pub(crate) fn dominated_theta_families(
                     || costs.raw_data_source.contains_key(&v)
             })
     };
-    // Families by their slots.
-    type Family = (BTreeMap<String, usize>, usize);
+    // Families by their slots, each with its tie order.
+    type Family = (BTreeMap<String, usize>, (Option<usize>, Reverse<usize>));
     let mut by_slots: HashMap<Vec<String>, Vec<Family>> = HashMap::new();
     for (&root, members) in &families {
         let by_slot: BTreeMap<String, usize> = members.iter().map(|&i| (slot(i), i)).collect();
@@ -318,7 +321,10 @@ pub(crate) fn dominated_theta_families(
         by_slots
             .entry(by_slot.keys().cloned().collect())
             .or_default()
-            .push((by_slot, root));
+            .push((
+                by_slot,
+                tie_order(thetas[root].expect("a family's θ"), root),
+            ));
     }
     let all_quantities: Vec<&ExecutionCosts> =
         quantities.iter().copied().chain([inputs.costs]).collect();
@@ -374,9 +380,9 @@ pub(crate) fn dominated_theta_families(
     };
     let mut dominated = vec![false; count];
     for families in by_slots.values() {
-        for (position, (a, a_root)) in families.iter().enumerate() {
-            let is_dominated = families.iter().enumerate().any(|(other, (b, b_root))| {
-                other != position && dominates(b, a) && (!dominates(a, b) || b_root < a_root)
+        for (position, (a, a_order)) in families.iter().enumerate() {
+            let is_dominated = families.iter().enumerate().any(|(other, (b, b_order))| {
+                other != position && dominates(b, a) && (!dominates(a, b) || b_order > a_order)
             });
             if is_dominated {
                 for &index in a.values() {
@@ -386,6 +392,36 @@ pub(crate) fn dominated_theta_families(
         }
     }
     dominated
+}
+
+/// Which of two θ-families equal both ways is kept: the greater. First the
+/// position of `theta` in its algorithm's list (`parameter_list`), which
+/// runs from the smallest structure to the largest, the larger being no
+/// less accurate; then the lower `root` (the family's union-find root, a
+/// position in `SelectableExecutions::executions`). A total order, so
+/// exactly one family of a class equal both ways is kept.
+///
+/// Example: two KMV states over 20 samples per series, `k` = 26656 and
+/// 106263, each holding every distinct value (KMV keeps min(k, distinct)
+/// hashes) at the same cost: `k` = 106263 (listed fourth) is kept.
+fn tie_order(theta: &SketchParams, root: usize) -> (Option<usize>, Reverse<usize>) {
+    let algorithm = match theta {
+        SketchParams::Kll { .. } => SketchAlgorithm::KLL,
+        SketchParams::DDSketch { .. } => SketchAlgorithm::DDSketch,
+        SketchParams::Hll { .. } => SketchAlgorithm::HLL,
+        SketchParams::Kmv { .. } => SketchAlgorithm::KMV,
+        SketchParams::Cms { .. } => SketchAlgorithm::CountMinSketch,
+        SketchParams::CountSketch { .. } => SketchAlgorithm::CountSketch,
+        SketchParams::CmsWithHeap { .. } => SketchAlgorithm::CountMinSketchWithHeap,
+        SketchParams::CountSketchWithHeap { .. } => SketchAlgorithm::CountSketchWithHeap,
+        SketchParams::UnivMon { .. } => SketchAlgorithm::UnivMon,
+        // The Hydra algorithms list no θ.
+        SketchParams::Hydra(_) => return (None, Reverse(root)),
+    };
+    let position = parameter_list(algorithm)
+        .iter()
+        .position(|listed| listed == theta);
+    (position, Reverse(root))
 }
 
 /// The root of `index` in the union-find forest `parent` (each entry its
