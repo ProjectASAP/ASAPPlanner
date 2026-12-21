@@ -293,10 +293,7 @@ impl Batch {
         let mut state_columns = self.state_columns.to_vec();
         arrays.push(column);
         state_columns.push(None);
-        Ok(Self {
-            texts_held_outside_run: self.texts_held_outside_run,
-            ..Self::from_parts(schema, arrays, state_columns, self.num_rows())?
-        })
+        Self::from_parts(schema, arrays, state_columns, self.num_rows())
     }
 
     /// Rows `offset..offset + length`, sharing the column buffers.
@@ -738,11 +735,12 @@ impl Batch {
     /// a day of one-minute windows of one series under a 2 MB dictionary
     /// would be charged 3 GB.
     ///
-    /// Batches that share this batch's columns keep the mark: `slice`,
-    /// `filter`, `compacted`, `project` and `with_appended_column`. Batches
-    /// with a column the run built drop it and are charged in full:
-    /// `with_plain_column`, `take`, `concat` and every batch built from
-    /// rows or new columns.
+    /// Batches made only of this batch's columns keep the mark: `slice`,
+    /// `filter`, `compacted` and `project`. Batches with a column the run
+    /// built drop it and are charged in full, since under-charging is worse
+    /// than charging a shared dictionary again: `with_appended_column`,
+    /// `with_plain_column`, `take`, `concat` and every batch built from rows
+    /// or new columns.
     pub(crate) fn held_outside_run(mut self) -> Self {
         self.mark_states_held_outside_run();
         self.texts_held_outside_run = true;
