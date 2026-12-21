@@ -160,6 +160,9 @@ enum Kind {
         /// Set by [`Operator::with_cover_level`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cover_level: Option<time_range::CoverLevelSelection>,
+        /// Set by [`Operator::anchored_at`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchored_at_ms: Option<i64>,
     },
     Limit {
         n: u64,

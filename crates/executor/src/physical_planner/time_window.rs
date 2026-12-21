@@ -6,6 +6,7 @@
 //! ([`CompileGraph`]).
 
 use super::*;
+use planner_types::ir::operator::AtModifier;
 use planner_types::ir::properties::ExecutionTiming;
 use planner_types::plan::time_window::{
     shift_back_ms_below, windows_computed_from, windows_readers_need, InputRows, InputTimeAccess,
@@ -95,7 +96,10 @@ impl TimeIndexedPlan for CompileGraph<'_> {
 /// whose `window_end` lies there, `w / c` of them: `c` must divide `w` and
 /// `s`, and the window must be a range. A `TimeShift` only moves the window
 /// its `TimeRange` reads (the range above applies its offset), so it passes
-/// the rows through. An instant window over a table is refused.
+/// the rows through. A `TimeRange` over a `Scan` may also read through one
+/// shift anchored at `@ <t>` ([`anchored_below_shifts`]): its window then
+/// ends at `t` minus the offsets at and below the anchor in a query run
+/// ([`Operator::anchored_at`]). An instant window over a table is refused.
 pub(super) fn time_window_operator(
     id: NodeId,
     graph: &CompileGraph<'_>,
@@ -121,8 +125,18 @@ pub(super) fn time_window_operator(
         }
         below = below.and_then(|node| first_input(node, dependencies));
     }
-    let Some(below) = node_below_shifts(below, nodes, dependencies) else {
-        return Ok(None);
+    // A range under one `@ <t>` reads a window that ends at a fixed time.
+    let is_range = matches!(
+        &nodes[&id].payload,
+        Payload::NonASAP(NonASAPOp::TimeRange { .. })
+    );
+    let (below, anchor) = match node_below_shifts(below, nodes, dependencies) {
+        Some(below) => (below, None),
+        None if is_range => match anchored_below_shifts(below, nodes, dependencies) {
+            Some((below, at_ms, end_offset_ms)) => (below, Some((at_ms, end_offset_ms))),
+            None => return Ok(None),
+        },
+        None => return Ok(None),
     };
     let chain_width_ms = match &nodes[&below].payload {
         Payload::NonASAP(NonASAPOp::Scan { .. }) => None,
@@ -154,14 +168,31 @@ pub(super) fn time_window_operator(
             .collect();
         return Operator::project(input.clone(), columns).map(Some);
     };
-    let Some(window) = time_range_window(id, graph) else {
-        return Ok(None);
-    };
     let millis = |ms: u64| i64::try_from(ms).map_err(|_| invalid("a time window overflows Int64"));
-    let (end_offset_ms, width_ms) = (
-        millis(window.ends_before_evaluation_ms)?,
-        millis(window.length_ms)?,
-    );
+    let (end_offset_ms, width_ms) = match anchor {
+        Some((_, end_offset_ms)) => {
+            if chain_width_ms.is_some() {
+                return Err(invalid(
+                    "a range over a tumbling-window chain under an @ anchor",
+                ));
+            }
+            let Payload::NonASAP(NonASAPOp::TimeRange { range, .. }) = &nodes[&id].payload else {
+                unreachable!("only a range is anchored")
+            };
+            let width_ms = i64::try_from(range.expect_value().as_millis())
+                .map_err(|_| invalid("a time window overflows Int64"))?;
+            (end_offset_ms, width_ms)
+        }
+        None => {
+            let Some(window) = time_range_window(id, graph) else {
+                return Ok(None);
+            };
+            (
+                millis(window.ends_before_evaluation_ms)?,
+                millis(window.length_ms)?,
+            )
+        }
+    };
     let time = input
         .time_index
         .ok_or_else(|| invalid("a time range needs its input's time column"))?;
@@ -204,15 +235,18 @@ pub(super) fn time_window_operator(
             (Some(value), series)
         }
     };
-    Operator::time_range(
+    let operator = Operator::time_range(
         input.clone(),
         time,
         end_offset_ms,
         width_ms,
         sample_value,
         latest_per_series,
-    )
-    .map(Some)
+    )?;
+    match anchor {
+        Some((at_ms, _)) => operator.anchored_at(at_ms).map(Some),
+        None => Ok(Some(operator)),
+    }
 }
 
 /// The window the `TimeRange` `id` reads, its range over the `TimeShift`s
@@ -294,6 +328,38 @@ pub(super) fn node_below_shifts(
         if shift.at.is_some() {
             return None;
         }
+        below = first_input(node, dependencies);
+    }
+    None
+}
+
+/// Below a range: the first node under `start` and the `TimeShift`s below
+/// it when exactly one of them is anchored at `@ <t>`, with `t` and the sum
+/// of the offsets of that shift and those below it, the range's end before
+/// `t` (a shift above the anchor does not move it). `None` with no anchor,
+/// several, or one at `@ start()` or `@ end()`.
+///
+/// Example: `TimeShift(offset 5s, @ 1000)` over `TimeShift(1m)` over a
+/// `Scan`: the `Scan`, 1,000,000 and 65,000.
+fn anchored_below_shifts(
+    start: Option<NodeId>,
+    nodes: &BTreeMap<NodeId, &PhysicalASAPDAGNode>,
+    dependencies: &BTreeMap<NodeId, Vec<NodeId>>,
+) -> Option<(NodeId, i64, i64)> {
+    let (mut below, mut anchor) = (start, None::<(i64, i64)>);
+    while let Some(node) = below {
+        let Payload::NonASAP(NonASAPOp::TimeShift { shift, .. }) = &nodes[&node].payload else {
+            let (at_ms, end_offset_ms) = anchor?;
+            return Some((node, at_ms, end_offset_ms));
+        };
+        anchor = match (shift.at, anchor) {
+            (None, None) => None,
+            (None, Some((at_ms, end_offset_ms))) => {
+                Some((at_ms, end_offset_ms.checked_add(shift.offset_ms)?))
+            }
+            (Some(AtModifier::Timestamp(at_ms)), None) => Some((at_ms, shift.offset_ms)),
+            (Some(_), _) => return None,
+        };
         below = first_input(node, dependencies);
     }
     None

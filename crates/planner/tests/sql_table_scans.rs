@@ -666,3 +666,49 @@ async fn a_distinct_count_over_the_whole_table_is_answered_from_the_raw_rows_hel
         "{refused}"
     );
 }
+
+/// A SUM per service over a fixed range of [`rows`], `(T - 10 min, T - 5
+/// min]` with `T` the evaluation time, written with literal bounds: the
+/// plan reads the raw rows of exactly that range, at an evaluation time
+/// after it, whichever comparison writes each bound (`>=` and `>` lower
+/// alike, as the window's start is exclusive; so do `<=` and `<`).
+#[tokio::test]
+async fn a_fixed_range_with_literal_bounds_reads_the_rows_of_that_range() {
+    // T - 10 min and T - 5 min, with T = EVALUATION_MS = 2027-01-15 08:00:00 UTC.
+    let (start, end) = ("2027-01-15 07:50:00", "2027-01-15 07:55:00");
+    let queries = [
+        format!(
+            "SELECT service, SUM(latency) AS value FROM http \
+             WHERE ts BETWEEN '{start}' AND '{end}' GROUP BY service"
+        ),
+        format!(
+            "SELECT service, SUM(latency) AS value FROM http \
+             WHERE ts > TIMESTAMP '{start}' AND ts < TIMESTAMP '{end}' GROUP BY service"
+        ),
+    ];
+    let plan = plan_for(
+        &queries.each_ref().map(String::as_str),
+        EXACT,
+        MINUTE_MS as u64,
+        &DeploymentCapabilities::default(),
+    )
+    .await;
+    let mut sums: BTreeMap<String, f64> = BTreeMap::new();
+    for row in rows() {
+        let (Value::Timestamp(ts), Value::Utf8(service), Value::Float64(latency)) =
+            (&row[0], &row[1], &row[3])
+        else {
+            unreachable!()
+        };
+        if *ts > EVALUATION_MS - 10 * MINUTE_MS && *ts <= EVALUATION_MS - 5 * MINUTE_MS {
+            *sums.entry(service.to_string()).or_default() += latency;
+        }
+    }
+    let expected: BTreeMap<String, String> = sums
+        .into_iter()
+        .map(|(service, sum)| (service, shown(&Value::Float64(sum))))
+        .collect();
+    for answer in run_data_plane(&plan) {
+        assert_eq!(by_key(answer), expected);
+    }
+}

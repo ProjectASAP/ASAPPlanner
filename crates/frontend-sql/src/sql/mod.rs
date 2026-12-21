@@ -61,8 +61,8 @@ use asap_frontend_common::{
 use asap_sql_function_catalog::{AggSemantic, Arity, RewriteKind};
 use asap_types::ir::operator::agg_intent::AggIntent;
 use asap_types::ir::operator::arguments::{
-    GroupKeys, Reduction, Source, WindowFrame, WindowFrameBound, WindowFrameOffset,
-    WindowFrameUnits,
+    AtModifier, GroupKeys, Reduction, Source, TimeShift, WindowFrame, WindowFrameBound,
+    WindowFrameOffset, WindowFrameUnits,
 };
 use asap_types::ir::schema::{DataType, FieldDataType, Schema};
 use asap_types::ir::TimeRangeKind;
@@ -417,6 +417,8 @@ impl<'a> SqlLowerer<'a> {
     ///
     /// A trailing window on a bare table `Scan`'s time index
     /// ([`trailing_window_of_scan`]) becomes a range `TimeRange` over that
+    /// `Scan`; a fixed range on it ([`fixed_range_of_scan`]) a range
+    /// `TimeRange` over a `TimeShift` anchored at the range's end, over that
     /// `Scan`. The other ordinary conjuncts stay one predicate, folded onto a
     /// bare `Scan` (`filter_or_fold`). A subquery conjunct — `c IN (SELECT …)`, `EXISTS
     /// (…)`, `x > (SELECT …)` — is a row filter whose predicate reads another
@@ -449,20 +451,35 @@ impl<'a> SqlLowerer<'a> {
                 .any(|(i, e)| !window.contains(&i) && reads_now(e))
                 || subqueries.iter().any(|e| reads_now(e))
         };
-        let window = trailing_window_of_scan(&input, &residual)
-            .filter(|(indices, _)| !other_reads_now(indices))
-            .map(|(mut indices, width_ms)| {
-                indices.sort_unstable();
-                for index in indices.into_iter().rev() {
-                    residual.remove(index);
-                }
-                Duration::from_millis(width_ms)
-            });
+        // Two constant bounds on it are a fixed range `(a, b]`: the same
+        // window under `@ b`, as PromQL's `m[w] @ T`, whose result does not
+        // depend on the evaluation time.
+        let window = match trailing_window_of_scan(&input, &residual) {
+            Some((indices, width_ms)) => Some((indices, width_ms, None)),
+            None => fixed_range_of_scan(&input, &residual).map(|(indices, (start_ms, end_ms))| {
+                let width_ms = end_ms.abs_diff(start_ms);
+                (indices, width_ms, Some(AtModifier::Timestamp(end_ms)))
+            }),
+        }
+        .filter(|(indices, _, _)| !other_reads_now(indices))
+        .map(|(mut indices, width_ms, at)| {
+            indices.sort_unstable();
+            for index in indices.into_iter().rev() {
+                residual.remove(index);
+            }
+            (Duration::from_millis(width_ms), at)
+        });
         let mut node = match conjunction(residual.into_iter().cloned()) {
             Some(pred) => filter_or_fold(self.lower_expr(&pred)?, input),
             None => input,
         };
-        if let Some(range) = window {
+        if let Some((range, at)) = window {
+            if at.is_some() {
+                node = Unresolved::TimeShift {
+                    shift: TimeShift { offset_ms: 0, at },
+                    child: Rc::new(node),
+                };
+            }
             node = Unresolved::TimeRange {
                 range,
                 kind: TimeRangeKind::Range,
@@ -2011,11 +2028,7 @@ fn filter_or_fold(pred: Scalar, child: Unresolved) -> Unresolved {
 /// stamped exactly `T` is outside the SQL window but inside `(T - w, T]`,
 /// the same approximation as `>=` at the start.
 fn trailing_window_of_scan(input: &Unresolved, conjuncts: &[&Expr]) -> Option<(Vec<usize>, u64)> {
-    let Unresolved::Scan { schema, .. } = input else {
-        return None;
-    };
-    let schema = schema.as_ref()?;
-    let time_column = &schema.fields.get(schema.time_index?)?.name;
+    let time_column = time_column_of_scan(input)?;
     let mut windows = conjuncts
         .iter()
         .enumerate()
@@ -2028,6 +2041,125 @@ fn trailing_window_of_scan(input: &Unresolved, conjuncts: &[&Expr]) -> Option<(V
     positions
         .extend((0..conjuncts.len()).filter(|&i| is_upper_bound_at_now(conjuncts[i], time_column)));
     Some((positions, width_ms))
+}
+
+/// The name of the time column of `input` when it is a bare table `Scan`
+/// with a time index.
+fn time_column_of_scan(input: &Unresolved) -> Option<&str> {
+    let Unresolved::Scan { schema, .. } = input else {
+        return None;
+    };
+    let schema = schema.as_ref()?;
+    Some(&schema.fields.get(schema.time_index?)?.name)
+}
+
+/// The fixed range two constant bounds in `conjuncts` state on the time
+/// column of `input`, a bare table `Scan` with a time index, as `(the
+/// positions of the bounding conjuncts, (start_ms, end_ms))`, in ms since
+/// the epoch. `None` when `input` is not such a `Scan`, when the conjuncts
+/// hold no lower or no upper constant bound on the time column or more
+/// than one of either, or when `start_ms >= end_ms`.
+///
+/// The bounds are `time BETWEEN a AND b`, or one lower bound (`time >= a`,
+/// `time > a`) and one upper bound (`time <= b`, `time < b`), each possibly
+/// mirrored (`a <= time`), with `a` and `b` constant timestamps
+/// ([`constant_timestamp_ms`]). The range has PromQL's range-selector
+/// timing `(a, b]`, as a trailing window ([`trailing_window_of_scan`]) has:
+/// `>=` and `>` lower alike, and so do `<=` and `<`.
+fn fixed_range_of_scan(
+    input: &Unresolved,
+    conjuncts: &[&Expr],
+) -> Option<(Vec<usize>, (i64, i64))> {
+    let time_column = time_column_of_scan(input)?;
+    let (mut lower, mut upper) = (None, None);
+    for (position, conjunct) in conjuncts.iter().enumerate() {
+        let (start_ms, end_ms) = constant_time_bounds(conjunct, time_column)?;
+        for (bound, ms) in [(&mut lower, start_ms), (&mut upper, end_ms)] {
+            if let Some(ms) = ms {
+                if bound.replace((position, ms)).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    let ((lower_position, start_ms), (upper_position, end_ms)) = (lower?, upper?);
+    if start_ms >= end_ms {
+        return None;
+    }
+    let mut positions = vec![lower_position, upper_position];
+    positions.dedup();
+    Some((positions, (start_ms, end_ms)))
+}
+
+/// The constant bounds `conjunct` puts on `time_column`, as `(lower,
+/// upper)` in ms since the epoch: `Some((None, None))` for a conjunct that
+/// bounds neither, `None` for one that compares the time column with an
+/// expression that is not a constant timestamp, so the range is not fixed.
+fn constant_time_bounds(conjunct: &Expr, time_column: &str) -> Option<(Option<i64>, Option<i64>)> {
+    use logical_expr::Operator as Op;
+    let is_time = |e: &Expr| is_column_named(e, time_column);
+    let neither = Some((None, None));
+    match conjunct {
+        Expr::BinaryExpr(b) => {
+            let (bound, lower) = match b.op {
+                Op::GtEq | Op::Gt if is_time(&b.left) => (&b.right, true),
+                Op::LtEq | Op::Lt if is_time(&b.left) => (&b.right, false),
+                Op::LtEq | Op::Lt if is_time(&b.right) => (&b.left, true),
+                Op::GtEq | Op::Gt if is_time(&b.right) => (&b.left, false),
+                _ => return neither,
+            };
+            let ms = constant_timestamp_ms(bound)?;
+            Some(match lower {
+                true => (Some(ms), None),
+                false => (None, Some(ms)),
+            })
+        }
+        Expr::Between(b) if !b.negated && is_time(&b.expr) => Some((
+            Some(constant_timestamp_ms(&b.low)?),
+            Some(constant_timestamp_ms(&b.high)?),
+        )),
+        _ => neither,
+    }
+}
+
+/// `expr` as ms since the epoch when it is a constant timestamp: a
+/// timestamp literal, a constant cast to a timestamp (a datetime string),
+/// or one of them plus or minus a fixed-length interval
+/// ([`fixed_interval_ms`]), as `DATEADD(s, -10, '…')` lowers.
+fn constant_timestamp_ms(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Literal(value, _) => match types::scalar_value_to_asap(value).ok()? {
+            ScalarValue::Timestamp(ms) => Some(ms),
+            _ => None,
+        },
+        Expr::Cast(cast) if matches!(cast.field.data_type(), ArrowDataType::Timestamp(..)) => {
+            match cast.expr.as_ref() {
+                Expr::Literal(value, _) => {
+                    let to = types::dtype_to_arrow(&DataType::Timestamp);
+                    constant_timestamp_ms(&Expr::Literal(value.cast_to(&to).ok()?, None))
+                }
+                other => constant_timestamp_ms(other),
+            }
+        }
+        Expr::BinaryExpr(b) => {
+            let (time, interval_ms) = match (
+                constant_timestamp_ms(&b.left),
+                constant_timestamp_ms(&b.right),
+            ) {
+                (Some(time), None) => (time, fixed_interval_ms(&b.right)?),
+                (None, Some(time)) if b.op == logical_expr::Operator::Plus => {
+                    (time, fixed_interval_ms(&b.left)?)
+                }
+                _ => return None,
+            };
+            match b.op {
+                logical_expr::Operator::Plus => time.checked_add(interval_ms),
+                logical_expr::Operator::Minus => time.checked_sub(interval_ms),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Whether `conjunct` is `time < now()` or `time <= now()` (or mirrored).
@@ -2075,7 +2207,15 @@ fn now_minus_interval_ms(expr: &Expr) -> Option<u64> {
     if b.op != logical_expr::Operator::Minus || !is_now(&b.left) {
         return None;
     }
-    let Expr::Literal(interval, _) = without_casts(&b.right) else {
+    u64::try_from(fixed_interval_ms(&b.right)?)
+        .ok()
+        .filter(|&ms| ms > 0)
+}
+
+/// An interval literal's length in ms, when it is fixed: a month or year
+/// has no fixed length, so it is `None`, as is a fraction of a ms.
+fn fixed_interval_ms(expr: &Expr) -> Option<i64> {
+    let Expr::Literal(interval, _) = without_casts(expr) else {
         return None;
     };
     const DAY_MS: i64 = 86_400_000;
@@ -2092,7 +2232,7 @@ fn now_minus_interval_ms(expr: &Expr) -> Option<u64> {
             .checked_add(i64::from(v.milliseconds))?,
         _ => return None,
     };
-    u64::try_from(ms).ok().filter(|&ms| ms > 0)
+    Some(ms)
 }
 
 /// Whether `now()` / `CURRENT_TIMESTAMP` appears anywhere in `expr`.

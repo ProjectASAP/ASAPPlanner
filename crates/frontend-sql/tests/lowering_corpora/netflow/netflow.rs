@@ -8,7 +8,7 @@ use asap_types::ir::Slot;
 use std::rc::Rc;
 
 use asap_frontend_sql::{lower_sql, SqlCatalog};
-use asap_types::ir::operator::{AggIntent, GroupKeys};
+use asap_types::ir::operator::{AggIntent, AtModifier, GroupKeys};
 use asap_types::ir::schema::{DataType, Field, Schema};
 use asap_types::ir::{NonASAPOp, OperatorNode};
 
@@ -117,8 +117,8 @@ async fn netflow_sql_corpus_lowers_to_expected_intents() {
             .await
             .unwrap_or_else(|err| panic!("q{} failed to lower:\n{query}\n{err}", idx + 1));
         assert!(
-            has_scan_predicate(&qe),
-            "q{} should retain the netflow time predicate on the Scan: {qe:?}",
+            has_fixed_range(&qe),
+            "q{} should read the netflow time bounds as a fixed range: {qe:?}",
             idx + 1
         );
         assert_expected(&qe, *expected, idx + 1);
@@ -214,11 +214,17 @@ fn first_aggregate(node: &OperatorNode) -> Option<(&GroupKeys, &Vec<Slot<AggInte
     }
 }
 
-fn has_scan_predicate(qe: &Rc<OperatorNode>) -> bool {
-    any_node(
-        qe,
-        |node| matches!(op(node), NonASAPOp::Scan { predicates, .. } if !predicates.is_empty()),
-    )
+/// Whether the query reads a `TimeRange` over a `TimeShift` anchored at a
+/// timestamp: two constant bounds on the time column, lowered as `m[w] @ T`.
+fn has_fixed_range(qe: &Rc<OperatorNode>) -> bool {
+    any_node(qe, |node| match op(node) {
+        NonASAPOp::TimeRange { child, .. } => matches!(
+            op(child),
+            NonASAPOp::TimeShift { shift, .. }
+                if matches!(shift.at, Some(AtModifier::Timestamp(_)))
+        ),
+        _ => false,
+    })
 }
 
 fn has_topk(qe: &Rc<OperatorNode>, k: usize) -> bool {

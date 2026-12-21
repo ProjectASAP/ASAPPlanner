@@ -570,6 +570,44 @@ async fn shifted_and_unshifted_sums_over_a_shared_query_time_chain_install_and_a
     );
 }
 
+/// `sum_over_time(m[2m] @ 3420)` and the same with `offset 1m`, every
+/// minute over `m` at rest (8 minutes of rows held): a range under an
+/// absolute `@` reads the raw rows of the window ending at the anchor
+/// (minus the offset), whatever the evaluation time, so the plan installs
+/// and both answer the exact sums of `(3300 s, 3420 s]` and `(3240 s, 3360
+/// s]` at an evaluation 3 minutes later.
+#[tokio::test]
+async fn ranges_under_an_absolute_anchor_read_the_window_ending_there() {
+    let mut workload = every_minute_workload(&[
+        ("sum_over_time(m[2m] @ 3420)", ""),
+        ("sum_over_time(m[2m] @ 3420 offset 1m)", ""),
+    ]);
+    let data = workload.data_workload.as_mut().unwrap();
+    data.arrival = asap_types::workload::DataArrival::AtRest;
+    data.sources.get_mut("m").unwrap().rows_held = Some(480_000);
+    let plan = plan_installable(UserInput::new(
+        &workload,
+        FrontendInput::Promql,
+        PlanningModels::builtin(),
+    ))
+    .await
+    .unwrap()
+    .0;
+    let samples = m_samples();
+    let answered = query_answers(&plan, &samples);
+    let value = |sample: &RawDataSample| sample.value;
+    assert_answers_near(
+        &answered[0],
+        &exact_over_window(&samples, 180_000, 120_000, labels_without_name, value),
+        1e-9,
+    );
+    assert_answers_near(
+        &answered[1],
+        &exact_over_window(&samples, 240_000, 120_000, labels_without_name, value),
+        1e-9,
+    );
+}
+
 /// `sum by (job) (count_over_time(m[1m]))` and `count_over_time(m[1m])`,
 /// every minute within absolute error 0.05, may share one tumbling-window
 /// chain of `m` built at query time: the plan installs and both queries
