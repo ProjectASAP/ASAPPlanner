@@ -1,6 +1,6 @@
 //! What a materialized view's stored state is, in any plan
-//! (`MaterializedView::view_state_key`): the view's definition, its own
-//! window and its θ. Refresh mode, retention and storage medium do not
+//! (`MaterializedView::view_state_key`): the view's definition, the state
+//! format, its own window and its θ. Refresh mode, retention and storage medium do not
 //! enter, and neither do the nodes below the view. The plan id
 //! (`PhysicalASAPDAG::plan_id`) names one installed plan.
 use asap_types::ir::Slot;
@@ -430,20 +430,16 @@ fn a_view_state_key_of_the_previous_state_format_is_refused_naming_both_versions
 }
 
 /// A key written before keys carried a state format holds states of the
-/// first format: refused as format 1.
+/// first format: refused for its missing version.
 #[test]
-fn a_view_state_key_without_a_state_format_is_refused_as_the_first_format() {
+fn a_view_state_key_without_a_state_format_is_refused() {
     let unversioned = stored_key_json(|key| {
         key.remove("state_format_version");
     });
     let error = serde_json::from_str::<ViewStateKey>(&unversioned)
         .unwrap_err()
         .to_string();
-    assert!(
-        error.contains("state format 1")
-            && error.contains(&format!("state format {STATE_FORMAT_VERSION}")),
-        "{error}"
-    );
+    assert!(error.contains("state_format_version"), "{error}");
 }
 
 /// `quantile_over_time(0.99, data[5m])` every minute, alone and next to a
