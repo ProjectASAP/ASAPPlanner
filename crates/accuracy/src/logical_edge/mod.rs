@@ -7,7 +7,7 @@ use asap_types::accuracy::{AccuracyGuarantee, AccuracyMetric};
 use asap_types::ir::schema::FieldDataType;
 use asap_types::ir::{ASAPOp, Operator};
 use asap_types::stages::{
-    CandidateForMemoGroupId, Memo, MemoGroupId, RequiredAccuracy, RootPruneReason,
+    CandidateForMemoGroupId, Memo, MemoGroupId, RequiredAccuracy, RootPruneReason, ValueSign,
 };
 use asap_types::summary_type::{
     MergedError, Readout, SketchParams, SketchStatistic, StatisticKind, SummaryTypeCapability,
@@ -168,7 +168,31 @@ impl ErrorMetricsOfMemo {
                     guarantee.spec.failure_probability.evaluate().is_some()
                 });
             if !evaluable {
-                return Err(no_guarantee);
+                // Name the sign when it is the missing fact: the same
+                // state over values of one sign has a guarantee.
+                let state_sign = memo.groups()[summary_input.0 as usize]
+                    .group_properties
+                    .state_column_sign();
+                let holds_over_one_sign = || {
+                    guarantee_before_failure_probability_check(
+                        summary_type,
+                        parameters,
+                        *kind,
+                        failure_probability,
+                        Some(ValueSign::NonNegative),
+                        memo.max_distinct_per_evaluation(summary_input),
+                    )
+                    .is_some_and(|guarantee| {
+                        guarantee.spec.failure_probability.evaluate().is_some()
+                    })
+                };
+                return match measured.is_none()
+                    && !state_sign.is_some_and(ValueSign::is_one_sign)
+                    && holds_over_one_sign()
+                {
+                    true => Err(RootPruneReason::ValuesOfUnknownSign { consumer, input }),
+                    false => Err(no_guarantee),
+                };
             }
         }
         let Some(required) = required else {

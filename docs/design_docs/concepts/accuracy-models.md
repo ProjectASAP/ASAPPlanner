@@ -346,7 +346,9 @@ flips it, `abs` makes it non-negative) and test it with
   were updated with) must be one sign; otherwise the guarantee
   (`guarantee/ddsketch.rs`) keeps its metric, relative error, with an unknown
   failure probability, so the readout serves no query with an accuracy target
-  (`RootPruneReason::NoGuarantee`) and `theoretical_guarantee` returns none.
+  (`RootPruneReason::ValuesOfUnknownSign`, which a plan selection refusal
+  turns into the sources whose `column_signs` to declare) and
+  `theoretical_guarantee` returns none.
   `quantile_over_time(0.99, latency[1h])` with `latency` declared
   non-negative holds at α; over a gauge of unknown sign it does not.
 - A sum's or an average's relative error (the contracts table): the input

@@ -53,7 +53,7 @@ use crate::milp::model::{
     solve_selection, solve_selection_for, SelectionInputs, SelectionMilpError,
 };
 use crate::plan::plan_of;
-use crate::report::{accepted_accuracy, excluded_by_deployment, infeasible};
+use crate::report::{accepted_accuracy, excluded_by_deployment, infeasible, missing_sign_facts};
 use crate::selectable::{Execution, QueryId, SelectableExecutions};
 
 pub use milp::model::cluster::{ClusterLimit, ClusterLimitShortfall};
@@ -192,10 +192,14 @@ pub fn select_plan(
         .iter()
         .find(|(_, executions)| executions.is_empty())
     {
-        return Err(
-            excluded_by_deployment(&physical.pruned_candidates, Some(query.0), &costs)
-                .unwrap_or_else(|| infeasible(&costs)),
-        );
+        let missing_sign_facts = missing_sign_facts(&physical.logical_candidates);
+        return Err(excluded_by_deployment(
+            &physical.pruned_candidates,
+            Some(query.0),
+            &costs,
+            &missing_sign_facts,
+        )
+        .unwrap_or_else(|| infeasible(&costs, &missing_sign_facts)));
     }
     let selection_inputs = SelectionInputs {
         physical,
@@ -208,8 +212,14 @@ pub fn select_plan(
     };
     let milp_error = |error| match error {
         SelectionMilpError::Infeasible => {
-            excluded_by_deployment(&physical.pruned_candidates, None, &costs)
-                .unwrap_or_else(|| infeasible(&costs))
+            let missing_sign_facts = missing_sign_facts(&physical.logical_candidates);
+            excluded_by_deployment(
+                &physical.pruned_candidates,
+                None,
+                &costs,
+                &missing_sign_facts,
+            )
+            .unwrap_or_else(|| infeasible(&costs, &missing_sign_facts))
         }
         SelectionMilpError::Solver(reason) => ErrorSelectingPlan::Solver(reason),
         SelectionMilpError::TargetBelowSolverPrecision {

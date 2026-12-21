@@ -14,8 +14,10 @@ use asap_types::plan::physical_asap_dag::{
     PhysicalASAPDAG, PhysicalASAPDAGNode, PhysicalASAPNodeId,
 };
 use asap_types::stages::{
-    PhysicalASAPMemoCandidates, PhysicalCandidate, PruneReason, PrunedCandidate,
+    LogicalASAPMemoCandidates, PhysicalASAPMemoCandidates, PhysicalCandidate, PruneReason,
+    PrunedCandidate, RootPruneReason,
 };
+use asap_types::workload::bounds::source_name;
 use thiserror::Error;
 
 use crate::cost::ExecutionCosts;
@@ -339,11 +341,11 @@ fn failure_probability_bound_in_words(bound: &Option<FailureProbabilityBound>) -
 }
 
 /// The selection MILP is infeasible, with the reasons executions could not
-/// be costed.
-pub(crate) fn infeasible(costs: &ExecutionCosts) -> ErrorSelectingPlan {
+/// be costed and `missing_sign_facts` ([`missing_sign_facts`]).
+pub(crate) fn infeasible(costs: &ExecutionCosts, missing_sign_facts: &str) -> ErrorSelectingPlan {
     let reason = format!(
         "no plan gives every query output a candidate whose every input has an admissible \
-         producer that delivers on its context (the selection MILP is infeasible){}",
+         producer that delivers on its context (the selection MILP is infeasible){}{missing_sign_facts}",
         costing_failures(costs)
     );
     ErrorSelectingPlan::NoValidCandidate(vec![Rejection {
@@ -377,6 +379,45 @@ fn costing_failures(costs: &ExecutionCosts) -> String {
     )
 }
 
+/// The sources whose values' unknown sign left a readout without a
+/// guarantee (Pass 2's [`RootPruneReason::ValuesOfUnknownSign`]), as a
+/// suffix of a rejection's reason that says which fact to declare:
+/// "; readouts pruned because the sign of these sources' values is unknown
+/// (a quantile's relative error bound holds only over values of one sign):
+/// m; if a source's values are never negative, declare it in its facts'
+/// column_signs, e.g. "column_signs": {"value": "non_negative"} for a
+/// PromQL metric". Empty when Pass 2 pruned
+/// none for that cause.
+pub(crate) fn missing_sign_facts(logical: &LogicalASAPMemoCandidates) -> String {
+    let memo = &logical.memo;
+    let mut sources: BTreeSet<&str> = BTreeSet::new();
+    for cause in logical.pruned.iter().flat_map(|pruned| &pruned.causes) {
+        let RootPruneReason::ValuesOfUnknownSign { consumer, input } = cause.root else {
+            continue;
+        };
+        let operator = &memo.candidate(consumer).expression.operator;
+        if let Some(state_group) = operator.children().get(input) {
+            sources.extend(
+                memo.groups()[state_group.0 as usize]
+                    .group_properties
+                    .scanned_sources
+                    .iter()
+                    .map(source_name),
+            );
+        }
+    }
+    if sources.is_empty() {
+        return String::new();
+    }
+    format!(
+        "; readouts pruned because the sign of these sources' values is unknown (a quantile's \
+         relative error bound holds only over values of one sign): {}; if a source's values \
+         are never negative, declare it in its facts' column_signs, e.g. \"column_signs\": \
+         {{\"value\": \"non_negative\"}} for a PromQL metric",
+        sources.into_iter().collect::<Vec<_>>().join(", ")
+    )
+}
+
 /// When Stage 2 pruned some candidate as excluded by the deployment
 /// (`PruneReason::ExcludedByDeployment`) for a source the default
 /// deployment does not have, why no plan is left: one
@@ -396,6 +437,7 @@ pub(crate) fn excluded_by_deployment(
     stage2_pruned_candidates: &[PrunedCandidate<PhysicalCandidate>],
     query: Option<usize>,
     costs: &ExecutionCosts,
+    missing_sign_facts: &str,
 ) -> Option<ErrorSelectingPlan> {
     let mut pruned_per_source: Vec<(ExclusionSource, usize)> = Vec::new();
     for pruned in stage2_pruned_candidates {
@@ -439,7 +481,7 @@ pub(crate) fn excluded_by_deployment(
         cause: RejectionCause::ExcludedByDeployment,
         reason: format!(
             "{what}; excluded by the deployment: {}; the workload may be infeasible without \
-             these exclusions too{}",
+             these exclusions too{}{missing_sign_facts}",
             sources.join(", "),
             costing_failures(costs)
         ),

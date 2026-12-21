@@ -87,3 +87,56 @@ async fn exclusions_reach_stage2_through_plan_installable() {
         vec![Some(SketchParams::Kll { k: 547 })]
     );
 }
+
+/// `quantile_over_time(0.9, m[5m]) / quantile_over_time(0.5, m[5m])`
+/// every 60 s within relative 0.05 over three series of `m`, a gauge with
+/// `extra_facts` (JSON members of its source facts).
+fn quantile_ratio_workload(extra_facts: &str) -> PlanningWorkload {
+    serde_json::from_str(&format!(
+        r#"{{"query_workload": {{"language": "promql", "repeating_queries": [
+              {{"query": "quantile_over_time(0.9, m[5m]) / quantile_over_time(0.5, m[5m])",
+               "demand": {{"fixed_interval_at": {{"interval": 60000, "evaluation_phase": 0}}}},
+               "requirements": {{"accuracy": {{"max_error": 0.05, "failure_probability": 0.01}}}},
+               "predictability": {{"predictable": {{"known_at": null}}}}}}]}},
+            "data_workload": {{"arrival": {{"ingesting": {{"rows_per_second": 3.0}}}},
+              "sources": {{"m": {{"series_count": 3, "metric_type": "gauge",
+                "sample_interval": 1000{extra_facts}}}}}}}}}"#
+    ))
+    .unwrap()
+}
+
+/// Without raw data, a ratio of quantiles needs a relative error bound on
+/// each quantile, which DDSketch gives only over values of one sign. Over a
+/// gauge that declares no sign, planning is refused, and the refusal says
+/// so and names `column_signs`, not only the excluded raw scans; declared
+/// non-negative, it is planned over one DDSketch.
+#[tokio::test]
+async fn without_raw_data_a_quantile_ratio_refusal_names_the_missing_sign_fact() {
+    let without_raw_data = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let models = PlanningModels::builtin().with_deployment_capabilities(&without_raw_data);
+    let unknown_sign = quantile_ratio_workload("");
+    let refused = plan_installable(UserInput::new(&unknown_sign, FrontendInput::Promql, models))
+        .await
+        .expect_err("no plan without raw data or a declared sign")
+        .to_string();
+    assert!(refused.contains("raw_data_not_retained"), "{refused}");
+    assert!(
+        refused.contains("the sign of these sources' values is unknown")
+            && refused.contains("one sign): m;")
+            && refused.contains("column_signs"),
+        "{refused}"
+    );
+
+    let non_negative = quantile_ratio_workload(r#", "column_signs": {"value": "non_negative"}"#);
+    let (plan, _) = plan_installable(UserInput::new(&non_negative, FrontendInput::Promql, models))
+        .await
+        .expect("plans");
+    let ddsketches = build_parameters(&plan.dag)
+        .into_iter()
+        .filter(|parameters| matches!(parameters, Some(SketchParams::DDSketch { .. })))
+        .count();
+    assert_eq!(ddsketches, 1);
+}
