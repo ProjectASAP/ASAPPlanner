@@ -34,17 +34,6 @@ pub(super) fn measure_output(
 ) -> Result<Operator<MemoGroupId>, PerComputationCandidateError> {
     Ok(match way {
         HowToComputeAggregateMeasure::ExactAccumulator(kinds) if kinds.len() == 1 => {
-            // SQL's `AVG` reads a sum and a count ([`sql_avg`]).
-            if kinds[0] == ExactKind::Avg
-                && memo.groups()[measure.unfiltered_input.0 as usize]
-                    .group_properties
-                    .result_kind
-                    == OperatorResultKind::Relation
-            {
-                return Err(PerComputationCandidateError::Unsupported(
-                    "a SQL AVG from one sum-and-count state",
-                ));
-            }
             let read = measure_input(
                 measure.intent,
                 memo,

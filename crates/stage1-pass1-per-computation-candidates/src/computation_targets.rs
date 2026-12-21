@@ -194,6 +194,16 @@ pub(crate) fn computation_targets(
                     !matches!(choice, HowToComputeAggregateMeasure::ExactAccumulator(_))
                 });
             }
+            // SQL's `AVG` reads a sum and a count (its NULL rules), never
+            // the PromQL running mean.
+            if matches!(intent, AggIntent::Avg { .. })
+                && memo.groups()[child.0 as usize].group_properties.result_kind
+                    == OperatorResultKind::Relation
+            {
+                choices.retain(|choice| {
+                    choice != &HowToComputeAggregateMeasure::ExactAccumulator(vec![ExactKind::Avg])
+                });
+            }
             if matches!(intent, AggIntent::Count)
                 && memo.groups()[child.0 as usize].group_properties.result_kind
                     == OperatorResultKind::Relation

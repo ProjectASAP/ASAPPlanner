@@ -25,7 +25,7 @@
       }
     ],
     "cost": {
-      "cost_per_second": 5.20288492596e-9,
+      "cost_per_second": 5.20289103049e-9,
       "cpu_core_seconds_per_second": 0.000461090833333,
       "per_node": {
         "0": {
@@ -57,10 +57,10 @@
           "timing": "query_time"
         },
         "2": {
-          "cost_per_second": 5.48238722432e-11,
+          "cost_per_second": 5.48238731405e-11,
           "cost_source": "analytical",
           "cpu_core_seconds_per_second": 4.87583333333e-6,
-          "detail": "build exact Avg accumulator into 10 states: 10000 rows x 29 ops, 15 group visits; x 0.0167/s; holds 400 bytes for 0.293 ms",
+          "detail": "build exact Avg accumulator into 10 states: 10000 rows x 29 ops, 15 group visits; x 0.0167/s; holds 560 bytes for 0.293 ms",
           "ingest_cpu_core_seconds_per_second": 0.0,
           "multiplier": 1,
           "operator": "SummaryAgg",
@@ -71,10 +71,10 @@
           "timing": "query_time"
         },
         "3": {
-          "cost_per_second": 6.37160001564e-13,
+          "cost_per_second": 6.37160002607e-13,
           "cost_source": "analytical",
           "cpu_core_seconds_per_second": 5.66666666667e-8,
-          "detail": "merge 10 states into 1; x 0.0167/s; holds 24 bytes for 0.003 ms",
+          "detail": "merge 10 states into 1; x 0.0167/s; holds 40 bytes for 0.003 ms",
           "ingest_cpu_core_seconds_per_second": 0.0,
           "multiplier": 1,
           "operator": "SummaryMerge",
@@ -141,10 +141,10 @@
           "timing": "query_time"
         },
         "8": {
-          "cost_per_second": 3.72947362739e-10,
+          "cost_per_second": 3.72953466379e-10,
           "cost_source": "analytical",
           "cpu_core_seconds_per_second": 0.0000331666666667,
-          "detail": "build exact Avg accumulator into 10000 states: 10000 rows x 29 ops, 10000 group visits; x 0.0167/s; holds 560000 bytes for 1.990 ms",
+          "detail": "build exact Avg accumulator into 10000 states: 10000 rows x 29 ops, 10000 group visits; x 0.0167/s; holds 720000 bytes for 1.990 ms",
           "ingest_cpu_core_seconds_per_second": 0.0,
           "multiplier": 1,
           "operator": "SummaryAgg",
@@ -171,7 +171,7 @@
       },
       "source": "analytical-cost-v2 (illustrative statistics)",
       "usage": {
-        "average_memory_bytes": 18.5756156933,
+        "average_memory_bytes": 23.8830634,
         "cpu_ops_per_second": 459224.166667,
         "disk_bytes": 640000,
         "latency_per_query": [
@@ -201,7 +201,7 @@
           }
         ],
         "peak_cpu_cores": 3,
-        "peak_memory_bytes": 560648,
+        "peak_memory_bytes": 720824,
         "precompute_load": -0.0,
         "recommended_configuration": {
           "ingest": {

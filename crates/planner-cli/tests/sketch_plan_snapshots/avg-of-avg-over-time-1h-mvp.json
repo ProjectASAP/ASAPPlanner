@@ -14,7 +14,7 @@
         "materialized_views": []
       },
       "node_id": 1,
-      "plan_id": "26a89591065c0b810c8a5297cb6f92a8",
+      "plan_id": "fe183a7980ad92505d9bca9c6385d8a1",
       "refresh": "at_ingestion",
       "retention_ms": 3600000,
       "view_state_key": {
@@ -45,7 +45,7 @@
         ]
       },
       "node_id": 2,
-      "plan_id": "26a89591065c0b810c8a5297cb6f92a8",
+      "plan_id": "fe183a7980ad92505d9bca9c6385d8a1",
       "refresh": "at_ingestion",
       "retention_ms": 3600000,
       "view_state_key": {
@@ -57,37 +57,6 @@
         "window": {
           "tumbling": {
             "width_ms": 300000
-          }
-        }
-      }
-    },
-    {
-      "coverage": {
-        "definition_id": "b9a279587832bc039192453141b3395a",
-        "selection": [
-          {
-            "columns": []
-          }
-        ]
-      },
-      "inputs": {
-        "materialized_views": [
-          2
-        ]
-      },
-      "node_id": 3,
-      "plan_id": "26a89591065c0b810c8a5297cb6f92a8",
-      "refresh": "at_ingestion",
-      "retention_ms": 3600000,
-      "view_state_key": {
-        "definition_id": "b9a279587832bc039192453141b3395a",
-        "logical_properties": {
-          "parameters": null
-        },
-        "state_format_version": 2,
-        "window": {
-          "tumbling": {
-            "width_ms": 900000
           }
         }
       }
@@ -105,8 +74,8 @@
       }
     ],
     "cost": {
-      "cost_per_second": 4.95954860735e-8,
-      "cpu_core_seconds_per_second": 0.00150160538333,
+      "cost_per_second": 6.36427268638e-8,
+      "cpu_core_seconds_per_second": 0.0017238716,
       "per_node": {
         "0": {
           "cost_per_second": 4.34985384e-11,
@@ -123,10 +92,10 @@
           "timing": "ingestion_time"
         },
         "1": {
-          "cost_per_second": 2.99439640171e-8,
+          "cost_per_second": 4.11697538025e-8,
           "cost_source": "analytical",
           "cpu_core_seconds_per_second": 0.00041675,
-          "detail": "build exact Avg accumulator in tumbling windows of 60000 ms for 10000 groups: 667 rows x 66 ops, 667 group visits, 166.7 states emitted; x 1.0000/s; keeps 21960000 bytes",
+          "detail": "build exact Avg accumulator in tumbling windows of 60000 ms for 10000 groups: 667 rows x 66 ops, 667 group visits, 166.7 states emitted; x 1.0000/s; keeps 31720000 bytes",
           "ingest_cpu_core_seconds_per_second": 0.00016675,
           "multiplier": 1,
           "operator": "SummaryTumblingWindowChain",
@@ -137,10 +106,10 @@
           "timing": "ingestion_time"
         },
         "2": {
-          "cost_per_second": 6.37607821676e-9,
+          "cost_per_second": 8.76845964643e-9,
           "cost_source": "analytical",
           "cpu_core_seconds_per_second": 0.0000883333333333,
-          "detail": "merge tumbling windows of 60000 ms into 300000 ms for 10000 groups: 166.7 states merged, 33.3 states emitted; x 1.0000/s; keeps 4680000 bytes",
+          "detail": "merge tumbling windows of 60000 ms into 300000 ms for 10000 groups: 166.7 states merged, 33.3 states emitted; x 1.0000/s; keeps 6760000 bytes",
           "ingest_cpu_core_seconds_per_second": 0.0,
           "multiplier": 1,
           "operator": "SummaryMergeWindows",
@@ -151,48 +120,34 @@
           "timing": "ingestion_time"
         },
         "3": {
-          "cost_per_second": 2.34393408337e-9,
+          "cost_per_second": 3.20169153703e-10,
           "cost_source": "analytical",
-          "cpu_core_seconds_per_second": 0.0000243333333333,
-          "detail": "merge tumbling windows of 300000 ms into 900000 ms for 10000 groups: 33.3 states merged, 11.1 states emitted; x 1.0000/s; keeps 1800000 bytes",
-          "ingest_cpu_core_seconds_per_second": 0.0,
-          "multiplier": 1,
-          "operator": "SummaryMergeWindows",
-          "priced_outside_measured_scale": false,
-          "query_ms_per_step": 0.0,
-          "refresh_cpu_ms_per_window": 21.9,
-          "refresh_wall_ms_per_window": 21.9,
-          "timing": "ingestion_time"
-        },
-        "4": {
-          "cost_per_second": 1.90978778503e-10,
-          "cost_source": "analytical",
-          "cpu_core_seconds_per_second": 0.00001698495,
-          "detail": "time range cover 3600s: 3.07 + 2.00 + 4.00 tumbling windows of states per level; x 0.0167/s; holds 36 bytes for 1.019 ms",
+          "cpu_core_seconds_per_second": 0.0000284746666667,
+          "detail": "time range cover 3600s: 11.20 + 4.00 tumbling windows of states per level; x 0.0167/s; holds 52 bytes for 1.708 ms",
           "ingest_cpu_core_seconds_per_second": 0.0,
           "multiplier": 1,
           "operator": "TimeRangeCover",
           "priced_outside_measured_scale": false,
-          "query_ms_per_step": 1.019097,
+          "query_ms_per_step": 1.70848,
+          "refresh_cpu_ms_per_window": 0.0,
+          "refresh_wall_ms_per_window": 0.0,
+          "timing": "query_time"
+        },
+        "4": {
+          "cost_per_second": 8.61336214104e-9,
+          "cost_source": "analytical",
+          "cpu_core_seconds_per_second": 0.000766,
+          "detail": "merge 152000 states into 10000; x 0.0167/s; holds 520000 bytes for 45.960 ms",
+          "ingest_cpu_core_seconds_per_second": 0.0,
+          "multiplier": 1,
+          "operator": "SummaryMerge",
+          "priced_outside_measured_scale": false,
+          "query_ms_per_step": 45.96,
           "refresh_cpu_ms_per_window": 0.0,
           "refresh_wall_ms_per_window": 0.0,
           "timing": "query_time"
         },
         "5": {
-          "cost_per_second": 5.96954885758e-9,
-          "cost_source": "analytical",
-          "cpu_core_seconds_per_second": 0.000530890166667,
-          "detail": "merge 90667 states into 10000; x 0.0167/s; holds 360000 bytes for 31.853 ms",
-          "ingest_cpu_core_seconds_per_second": 0.0,
-          "multiplier": 1,
-          "operator": "SummaryMerge",
-          "priced_outside_measured_scale": false,
-          "query_ms_per_step": 31.85341,
-          "refresh_cpu_ms_per_window": 0.0,
-          "refresh_wall_ms_per_window": 0.0,
-          "timing": "query_time"
-        },
-        "6": {
           "cost_per_second": 4.685e-9,
           "cost_source": "analytical",
           "cpu_core_seconds_per_second": 0.000416666666667,
@@ -206,7 +161,7 @@
           "refresh_wall_ms_per_window": 0.0,
           "timing": "query_time"
         },
-        "7": {
+        "6": {
           "cost_per_second": 4.24835817383e-11,
           "cost_source": "analytical",
           "cpu_core_seconds_per_second": 3.77833333333e-6,
@@ -223,33 +178,33 @@
       },
       "source": "analytical-cost-v2 (illustrative statistics)",
       "usage": {
-        "average_memory_bytes": 28440191.1226,
-        "cpu_ops_per_second": 1498403.78333,
+        "average_memory_bytes": 38480398.323,
+        "cpu_ops_per_second": 1720670.0,
         "disk_bytes": 0,
         "latency_per_query": [
           {
             "allowed_lateness_ms": 0.0,
             "evaluations_per_second": 0.0166666666667,
-            "latency_ms": 121.499207,
-            "precompute_execution_ms": 26.5,
-            "precompute_queueing_ms": 36.9,
-            "query_execution_ms": 58.099207
+            "latency_ms": 114.39518,
+            "precompute_execution_ms": 15.0,
+            "precompute_queueing_ms": 26.5,
+            "query_execution_ms": 72.89518
           }
         ],
         "peak_cpu_cores": 2,
-        "peak_memory_bytes": 28800484,
-        "precompute_load": 0.000362666666667,
+        "peak_memory_bytes": 39000500,
+        "precompute_load": 0.000338333333333,
         "recommended_configuration": {
           "ingest": {
             "predicted_busy_thread_seconds_per_second": 0.0001706186,
             "recommended_threads": 1
           },
           "precompute": {
-            "predicted_busy_thread_seconds_per_second": 0.000362666666667,
+            "predicted_busy_thread_seconds_per_second": 0.000338333333333,
             "recommended_threads": 1
           },
           "query": {
-            "predicted_busy_thread_seconds_per_second": 0.000968320116667,
+            "predicted_busy_thread_seconds_per_second": 0.00121491966667,
             "recommended_threads": 1
           }
         },
@@ -420,117 +375,7 @@
           "window": "NotApplicable"
         },
         {
-          "consumer": 4,
-          "data_state": {
-            "primitive": "SummaryState",
-            "timing": "ingestion_time"
-          },
-          "grouping": "NotApplicable",
-          "intermediate_schema": {
-            "closed": true,
-            "fields": [
-              {
-                "dtype": {
-                  "Plain": "timestamp"
-                },
-                "name": "window_end",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "ExactAggregate": [
-                    "Avg",
-                    "Avg"
-                  ]
-                },
-                "name": "state",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "Plain": "utf8"
-                },
-                "name": "job",
-                "nullable": true
-              },
-              {
-                "dtype": {
-                  "Plain": "utf8"
-                },
-                "name": "$promql_series_identity",
-                "nullable": false
-              }
-            ],
-            "time_index": 0,
-            "unique_keys": [
-              [
-                0,
-                2,
-                3
-              ]
-            ]
-          },
-          "producer": 3,
-          "role": "Input",
-          "window": "NotApplicable"
-        },
-        {
-          "consumer": 4,
-          "data_state": {
-            "primitive": "SummaryState",
-            "timing": "ingestion_time"
-          },
-          "grouping": "NotApplicable",
-          "intermediate_schema": {
-            "closed": true,
-            "fields": [
-              {
-                "dtype": {
-                  "Plain": "timestamp"
-                },
-                "name": "window_end",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "ExactAggregate": [
-                    "Avg",
-                    "Avg"
-                  ]
-                },
-                "name": "state",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "Plain": "utf8"
-                },
-                "name": "job",
-                "nullable": true
-              },
-              {
-                "dtype": {
-                  "Plain": "utf8"
-                },
-                "name": "$promql_series_identity",
-                "nullable": false
-              }
-            ],
-            "time_index": 0,
-            "unique_keys": [
-              [
-                0,
-                2,
-                3
-              ]
-            ]
-          },
-          "producer": 2,
-          "role": "Input",
-          "window": "NotApplicable"
-        },
-        {
-          "consumer": 4,
+          "consumer": 3,
           "data_state": {
             "primitive": "SummaryState",
             "timing": "ingestion_time"
@@ -585,7 +430,7 @@
           "window": "NotApplicable"
         },
         {
-          "consumer": 5,
+          "consumer": 4,
           "data_state": {
             "primitive": "SummaryState",
             "timing": "query_time"
@@ -635,12 +480,12 @@
               ]
             ]
           },
-          "producer": 4,
+          "producer": 3,
           "role": "Input",
           "window": "NotApplicable"
         },
         {
-          "consumer": 6,
+          "consumer": 5,
           "data_state": {
             "primitive": "SummaryState",
             "timing": "query_time"
@@ -689,12 +534,12 @@
               ]
             ]
           },
-          "producer": 5,
+          "producer": 4,
           "role": "Input",
           "window": "NotApplicable"
         },
         {
-          "consumer": 7,
+          "consumer": 6,
           "data_state": {
             "primitive": "Raw",
             "timing": "query_time"
@@ -740,7 +585,7 @@
               ]
             ]
           },
-          "producer": 6,
+          "producer": 5,
           "role": "Input",
           "window": "NotApplicable"
         }
@@ -1004,77 +849,6 @@
         },
         {
           "id": 3,
-          "lifetime": {
-            "AcrossEvaluations": "Memory"
-          },
-          "output_schema": {
-            "closed": true,
-            "fields": [
-              {
-                "dtype": {
-                  "Plain": "timestamp"
-                },
-                "name": "window_end",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "ExactAggregate": [
-                    "Avg",
-                    "Avg"
-                  ]
-                },
-                "name": "state",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "Plain": "utf8"
-                },
-                "name": "job",
-                "nullable": true
-              },
-              {
-                "dtype": {
-                  "Plain": "utf8"
-                },
-                "name": "$promql_series_identity",
-                "nullable": false
-              }
-            ],
-            "time_index": 0,
-            "unique_keys": [
-              [
-                0,
-                2,
-                3
-              ]
-            ]
-          },
-          "output_state": {
-            "primitive": "SummaryState",
-            "timing": "ingestion_time"
-          },
-          "payload": {
-            "ASAP": {
-              "SummaryMergeWindows": {
-                "child": 2,
-                "tumbling_window_width_ms": 900000
-              }
-            }
-          },
-          "retention_ms": 3600000,
-          "view_coverage": {
-            "definition_id": "b9a279587832bc039192453141b3395a",
-            "selection": [
-              {
-                "columns": []
-              }
-            ]
-          }
-        },
-        {
-          "id": 4,
           "lifetime": "None",
           "output_schema": {
             "closed": true,
@@ -1128,7 +902,6 @@
             "NonASAP": {
               "TimeRangeCover": {
                 "levels": [
-                  3,
                   2,
                   1
                 ],
@@ -1141,7 +914,7 @@
           }
         },
         {
-          "id": 5,
+          "id": 4,
           "lifetime": "None",
           "output_schema": {
             "closed": true,
@@ -1194,14 +967,14 @@
             "ASAP": {
               "SummaryMerge": {
                 "children": [
-                  4
+                  3
                 ]
               }
             }
           }
         },
         {
-          "id": 6,
+          "id": 5,
           "lifetime": "None",
           "output_schema": {
             "closed": true,
@@ -1250,13 +1023,13 @@
           "payload": {
             "ASAP": {
               "FinalizeExactAccumulator": {
-                "child": 5
+                "child": 4
               }
             }
           }
         },
         {
-          "id": 7,
+          "id": 6,
           "lifetime": "None",
           "output_schema": {
             "closed": true,
@@ -1290,7 +1063,7 @@
           "payload": {
             "NonASAP": {
               "Aggregate": {
-                "child": 6,
+                "child": 5,
                 "filters": [],
                 "having": null,
                 "measures": [
@@ -1313,7 +1086,7 @@
         }
       ],
       "roots": [
-        7
+        6
       ],
       "scalar_roots": []
     }

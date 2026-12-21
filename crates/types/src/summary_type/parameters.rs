@@ -28,9 +28,12 @@ pub enum ExactKind {
     /// merge by keeping the later one. It answers PromQL `last_over_time`,
     /// and so an instant selector's sample of each series.
     Last,
-    /// A mean's sum and count, kept together (mergeable by adding both):
-    /// it answers `avg` and `avg_over_time` from one state, where a `Sum`
-    /// and a `Count` state are read apart and divided.
+    /// A mean's running state, as Prometheus keeps it: a compensated sum
+    /// and count, switching to an incremental mean once the sum would
+    /// overflow (or meets an infinite value); two merge by adding their
+    /// sums, or as a count-weighted mean of their means. It answers `avg`
+    /// and `avg_over_time` from one state, where a `Sum` and a `Count`
+    /// state are read apart and divided.
     Avg,
 }
 
@@ -43,7 +46,8 @@ impl ExactKind {
     /// count (8); min and max: the value and a validity bit (9); a counter:
     /// its two samples, increase and sample count, and a validity bit (49);
     /// irate: the last two samples (48); last: the latest sample and a
-    /// validity bit (17); avg: the compensated sum and the count (24).
+    /// validity bit (17); avg: the compensated sum, the incremental mean,
+    /// the count and whether the mean is incremental (40, as laid out).
     pub fn sealed_state_bytes(self) -> u64 {
         match self {
             ExactKind::Sum => 24,
@@ -52,7 +56,7 @@ impl ExactKind {
             ExactKind::Counter => 49,
             ExactKind::IRate => 48,
             ExactKind::Last => 17,
-            ExactKind::Avg => 24,
+            ExactKind::Avg => 40,
         }
     }
 }
