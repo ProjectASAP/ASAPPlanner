@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use crate::ir::properties::ExecutionTiming;
 use crate::ir::{NonASAPOp, Operator};
 use crate::plan::materialized_view::RefreshWindow;
-use crate::plan::time_window::{InputTimeAccess, TimeIndexedPlan};
+use crate::plan::time_window::{absolute_window_computed_from, InputTimeAccess, TimeIndexedPlan};
 use crate::stages::{
     EvaluationGrid, ExecutionContext, Lifetime, LogicalASAPMemoCandidates, MemoGroupId,
     PhysicalCandidate, PhysicalCandidateId, PhysicalEdge, PhysicalEdgeId, PrunedCandidate,
@@ -198,6 +198,17 @@ impl PhysicalASAPMemoCandidates {
                     && (producer.physical_properties.timing() == ExecutionTiming::IngestionTime
                         || memo.data_arrival() == DataArrival::AtRest
                         || group_properties.scanned_sources.is_empty());
+                // A result refreshed once over an absolute window is read
+                // only by evaluations: the one ingestion run that builds it
+                // would read it before it is stored, and a consumer in that
+                // run reads its unstored form, computed there.
+                let refreshed_once = producer.physical_properties.timing()
+                    == ExecutionTiming::IngestionTime
+                    && RefreshWindow::computed_from(self, v).is_none()
+                    && absolute_window_computed_from(self, v).is_some();
+                if refreshed_once {
+                    return matches!(context, ExecutionContext::Evaluation { .. });
+                }
                 if self.operator(v).chain_tumbling_window_width_ms().is_none()
                     && final_at_every_time
                 {

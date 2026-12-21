@@ -1,6 +1,7 @@
 use super::*;
 use asap_types::ir::Slot;
 use asap_types::plan::materialized_view::InstallableDagError;
+use asap_types::plan::materialized_view::ViewRetention;
 use asap_types::summary_type::{SketchAlgorithm, StatisticKind, SupportedSummary};
 use std::rc::Rc;
 
@@ -203,14 +204,19 @@ fn a_chain_is_installed_as_one_view() {
     let views = plan.materialized_views().unwrap();
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].node_id, chain);
-    assert_eq!(views[0].retention_ms(), 3_600_000);
+    assert_eq!(
+        views[0].retention(),
+        ViewRetention::BackFromNewestEvaluationMs(3_600_000)
+    );
     let groups = plan.ingestion_refresh_groups().unwrap();
     assert_eq!(
-        groups[0].refresh_window,
-        Some(asap_types::plan::materialized_view::RefreshWindow {
-            width_ms: 600_000,
-            phase_ms: 0
-        })
+        groups[0].refresh,
+        asap_types::plan::materialized_view::IngestionRefresh::Periodic(
+            asap_types::plan::materialized_view::RefreshWindow {
+                width_ms: 600_000,
+                phase_ms: 0
+            }
+        )
     );
     assert!(plan.raw_data_retention().unwrap().is_empty());
     check_plan_compiles(&plan).unwrap();
@@ -258,9 +264,9 @@ fn a_time_shift_view_keeps_its_offset_more() {
     assert_eq!(
         views
             .iter()
-            .map(|view| view.retention_ms())
+            .map(|view| view.retention())
             .collect::<Vec<_>>(),
-        [600_000, 7_200_000]
+        [600_000, 7_200_000].map(ViewRetention::BackFromNewestEvaluationMs)
     );
 }
 

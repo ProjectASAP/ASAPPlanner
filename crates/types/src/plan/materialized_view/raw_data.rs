@@ -192,15 +192,16 @@ impl ViewIndex<'_> {
         {
             return Err(unsupported("a subquery or a TimeShift above the range"));
         }
-        // A query run evaluates a range under `@ <t>` at `t`, so its window
-        // is fixed and no offset below it ends it after the evaluation; an
-        // ingestion run has no anchor time. The `Scan` below still reads and
-        // keeps every row of its source, not only the window (#1249).
-        // A subquery or a shift above the range evaluates it at other times,
-        // which the executor does not run under an anchor.
-        let anchor_evaluated = node.output_state.timing == ExecutionTiming::QueryTime
-            && matches!(node.payload, Operator::NonASAP(NonASAPOp::TimeRange { .. }))
-            && !self.re_timed_from_above.contains(&time_range);
+        // A range under `@ <t>` reads a fixed window, and no offset below
+        // it ends it after the evaluation: a query run evaluates it at `t`,
+        // and an ingestion run refreshes it once, over exactly that window
+        // (`IngestionRefresh::Once`). At query time the `Scan` below still
+        // reads and keeps every row of its source, not only the window
+        // (#1249). A subquery or a shift above the range evaluates it at
+        // other times, which the executor does not run under an anchor.
+        let anchor_evaluated =
+            matches!(node.payload, Operator::NonASAP(NonASAPOp::TimeRange { .. }))
+                && !self.re_timed_from_above.contains(&time_range);
         let mut anchored = false;
         let mut end_offset_ms = 0i64;
         let mut current = time_range;
