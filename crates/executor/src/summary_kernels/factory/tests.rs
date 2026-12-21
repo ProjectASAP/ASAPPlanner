@@ -157,3 +157,53 @@ fn exact_accumulators_take_non_finite_values_as_promql_does() {
         assert!(finalized(kind, &[1.0, stale]).is_err(), "{kind:?}");
     }
 }
+
+/// A KLL takes a NaN sample as PromQL's `quantile_over_time` ranks it,
+/// below every number, instead of failing the run (and with it every
+/// other series' state): over `70, 80, NaN, 100, 110, 120`, rank 0 is NaN
+/// and the median the sketch's order statistic next to Prometheus' 90 (80
+/// or 100), whether built at once or merged from two windows split at any
+/// sample, owned or read from its view bytes. A stale marker is still
+/// refused, and DDSketch still refuses NaN.
+#[test]
+fn a_kll_ranks_a_nan_sample_below_every_number() {
+    use crate::values::Value;
+    use asap_sketchlib::KllView;
+    use planner_types::summary_type::SketchStatistic;
+    let samples = [70.0, 80.0, f64::NAN, 100.0, 110.0, 120.0];
+    let build = |values: &[f64]| {
+        let mut updater = KllAccumulatorUpdater::new(200);
+        for value in values {
+            updater.update_value(&Value::Float64(*value), 0).unwrap();
+        }
+        updater.take_accumulator()
+    };
+    let quantile =
+        |state: &dyn AggregateCore, q| state.estimate(&SketchStatistic::Quantile { q }).unwrap();
+    for split in 0..=samples.len() {
+        let state = build(&samples[..split])
+            .merge_with(build(&samples[split..]).as_ref())
+            .unwrap();
+        assert!(quantile(state.as_ref(), 0.0).is_nan(), "split {split}");
+        assert!(
+            [80.0, 100.0].contains(&quantile(state.as_ref(), 0.5)),
+            "split {split}"
+        );
+        assert_eq!(quantile(state.as_ref(), 1.0), 120.0, "split {split}");
+        let kll = state
+            .as_any()
+            .downcast_ref::<crate::summary_kernels::DatasketchesKLLAccumulator>()
+            .unwrap();
+        let view_bytes = kll.sketch().to_view_bytes();
+        let view = KllView::from_bytes(&view_bytes).unwrap();
+        assert!(view.quantile(0.0).is_nan());
+        assert_eq!(view.quantile(1.0), 120.0);
+    }
+    let stale = f64::from_bits(crate::values::STALE_MARKER);
+    assert!(KllAccumulatorUpdater::new(200)
+        .validate_single_input(stale)
+        .is_err());
+    assert!(DDSketchAccumulatorUpdater::new(0.01)
+        .validate_single_input(f64::NAN)
+        .is_err());
+}

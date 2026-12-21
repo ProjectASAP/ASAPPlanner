@@ -340,7 +340,7 @@ impl StateColumnUpdater {
     /// Add one sample to `group`'s state: `value` observed at
     /// `timestamp_ms` (read only by counters). Bad input for a group never
     /// added; an operator error when the state cannot take the value (not
-    /// finite for a sketch or a counter, outside a DDSketch's domain, a
+    /// finite for a sketch but KLL, a stale marker, outside a DDSketch's domain, a
     /// counter sample not after the group's last applied one, or at the time
     /// of a held one ([`Self::with_max_out_of_order_ms`])) or the family is
     /// keyed. The state is then unchanged.

@@ -31,7 +31,11 @@ impl DatasketchesKLLAccumulator {
         Ok(Self { inner: sketch })
     }
 
+    /// Adds `value`; a NaN is held as a NaN with its sign bit set, which
+    /// the sketch's `total_cmp` order ranks below every number, where
+    /// PromQL's `quantile_over_time` ranks NaN.
     pub fn update(&mut self, value: f64) {
+        let value = if value.is_nan() { -f64::NAN } else { value };
         self.inner.update(&value);
     }
 
