@@ -295,7 +295,7 @@ within its validity cap `b_i` (`ErrorContract::error_factor_per_input` and
 | `+`, `-` | Absolute error, `β = 1` |
 | `/` | Relative error, `β = 1/(1 − b)` on both operands, the denominator capped at `b` |
 | `*` | Relative error, `β = (1 + b, 1)`, the right operand capped at `b` |
-| Sum in absolute error or of values of unknown sign, comparison, a top-k `Aggregate` (PromQL `topk`), counter rate or increase, any other function | No contract: the edge of an approximate input fails |
+| Sum in absolute error or of values of unknown sign, comparison, a top-k `Aggregate` (a count-ranked top-k, which a heavy-hitter readout answers), counter rate or increase, any other function | No contract: the edge of an approximate input fails |
 | Top-k over a sketch | Checked: the heap size is at least `k`, and the readout's value guarantee meets the requirement; membership has no check of its own |
 | `LIMIT` (after an `ORDER BY`, also of an estimate) | `β = 1` in any metric: each value it keeps is an input value; it reads its input whole and its values count as chosen by estimate, as a top-k readout's; membership has no check of its own |
 
