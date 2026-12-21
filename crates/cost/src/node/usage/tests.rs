@@ -7886,3 +7886,51 @@ fn a_state_refreshed_once_keeps_one_window() {
         "{once_peak} vs {two_windows_peak}"
     );
 }
+
+/// A finalized `sum` accumulator kept at ingestion time with a 120 s
+/// window: each of its rows folds what its state folded (120 rows of its
+/// series), as the kept aggregate does; the same finalize not kept passes
+/// on no fold of its own.
+#[test]
+fn a_finalized_accumulator_kept_at_ingestion_folds_its_state_s_rows() {
+    use asap_types::stages::StorageMedium;
+    let settings = CostInputs::default();
+    let sum = FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum);
+    let state = PhysicalASAPDAGNode {
+        output_schema: per_series_carrying_job(Some(sum.clone())),
+        ..node(Payload::ASAP(ASAPOp::SummaryAgg {
+            child: 0,
+            summary_type: sum,
+            input: SummaryUpdate::column(ColumnRef::SampleValue),
+            reduction: Reduction::PerEntity,
+            filter: None,
+        }))
+    };
+    let mut states = raw_rows(&state, "latency", 1_000, 1_000);
+    states.output_facts.state_input_rows = Some(StateInputRows {
+        folded_rows_per_state: Some(120.0),
+        ..StateInputRows::UNKNOWN
+    });
+    let not_kept = PhysicalASAPDAGNode {
+        output_state: ExecutionDataState::INGESTION_ROWS,
+        output_schema: per_series_carrying_job(None),
+        ..node(Payload::ASAP(ASAPOp::FinalizeExactAccumulator {
+            child: 0,
+            counter_readout: None,
+        }))
+    };
+    let kept = PhysicalASAPDAGNode {
+        lifetime: Lifetime::AcrossEvaluations(StorageMedium::Memory),
+        retention_ms: Some(120_000),
+        ..not_kept.clone()
+    };
+    let data = thousand_series_sampled_every(1_000);
+    let folded = |finalize: &PhysicalASAPDAGNode| {
+        usage_and_cost(finalize, &[states.clone()], Some(120_000), &data, &settings)
+            .output_facts
+            .folded_per_row
+            .and_then(|folded| folded.folded_rows_per_state)
+    };
+    assert_eq!(folded(&kept), Some(120.0));
+    assert_eq!(folded(&not_kept), None);
+}

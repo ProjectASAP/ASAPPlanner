@@ -2041,6 +2041,10 @@ async fn a_mean_over_an_infinite_or_overflowing_sum_answers_as_the_raw_samples()
                 &expected,
                 &format!("{query}, {deployment}"),
             );
+        }
+    }
+}
+
 /// A tumbling-window chain view's retention: how far back from the newest
 /// evaluation its windows are kept (a chain is never refreshed once).
 fn chain_retention_ms(view: &asap_planner::MaterializedView) -> u64 {
