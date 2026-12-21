@@ -51,7 +51,8 @@ impl Operator {
                         nullable,
                     )
                 }
-                // Over Int64 too: a PromQL `count`'s values are Int64.
+                // Quantile and percentile read Int64 too: a count's values
+                // (PromQL `count`, SQL `COUNT`) are Int64.
                 Reduction::Quantile { column, .. } => {
                     // A NaN q is allowed: Prometheus answers it with NaN.
                     if !matches!(
