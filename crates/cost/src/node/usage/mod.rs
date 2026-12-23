@@ -124,6 +124,12 @@ pub struct NodeCost {
     pub priced_outside_measured_scale: bool,
     /// Its memory, disk and disk traffic ([`NodeMemoryAndDisk`]).
     pub memory_and_disk: NodeMemoryAndDisk,
+    /// CPU ms, once, of an ingestion-time node run only in the one
+    /// ingestion run of views refreshed once (`IngestionRefresh::Once`),
+    /// which no cost per second counts: its work per second of arriving
+    /// rows over each such run's window, set by
+    /// [`plan_cost`](crate::plan_cost); 0 for any other node.
+    pub one_time_build_cpu_ms: f64,
 }
 
 /// One node's memory, disk and disk traffic, per second of wall time
@@ -3576,6 +3582,12 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // build holds while it runs, and the newest window an ingestion-time
     // view keeps besides its sealed ones.
     let open_state = open_output_bytes.map_or(state, |open| state.max(reached(open)));
+    // An ingestion-time view run no time per second is refreshed once
+    // (`IngestionRefresh::Once`, [`executions_per_second`]): once built it
+    // keeps its one output, with none being built and none written per
+    // second; its build is a one-time cost.
+    let refreshed_once = ingestion && per_second == 0.0;
+    let building_state = if refreshed_once { 0 } else { open_state };
     // One output's bytes in a stored view's files: the states its rows
     // reach at the measured file bytes per state's row, else its decoded
     // bytes (`state`). Only an output of states has them; raw rows kept at
@@ -3659,7 +3671,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
         (true, Lifetime::AcrossEvaluations(medium), _) => (
             state
                 .checked_mul(retained_output_count)
-                .and_then(|sealed| sealed.checked_add(open_state))
+                .and_then(|sealed| sealed.checked_add(building_state))
                 .ok_or(AnalyticalCostError::Overflow)?,
             medium,
         ),
@@ -3717,11 +3729,11 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                     * (average_kept_ms / output_interval_ms as f64)
                         .max(retained_output_count as f64),
             );
-            average_memory_bytes = open_state as f64;
-            peak_memory_bytes = open_state;
+            average_memory_bytes = building_state as f64;
+            peak_memory_bytes = building_state;
             detail += &format!(
                 "; keeps {windows_on_disk} windows of {stored_output_bytes} bytes on disk \
-                 ({retained_output_count} retained), {open_state} bytes building in memory"
+                 ({retained_output_count} retained), {building_state} bytes building in memory"
             );
             cached_windows = Some(CachedViewWindows {
                 bytes_per_window: state,
@@ -4121,8 +4133,9 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 // Each window is written to disk when it closes: a view on
                 // disk, or one under the window cache, which keeps every
                 // window in its file.
-                disk_written_bytes_per_second: match cached_windows.is_some()
-                    || node.lifetime == Lifetime::AcrossEvaluations(StorageMedium::Disk)
+                disk_written_bytes_per_second: match !refreshed_once
+                    && (cached_windows.is_some()
+                        || node.lifetime == Lifetime::AcrossEvaluations(StorageMedium::Disk))
                 {
                     true => {
                         view_stored_bytes_per_window as f64 * 1_000.0 / output_interval_ms as f64
@@ -4131,6 +4144,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 },
                 disk_read_bytes_per_second: 0.0,
             },
+            one_time_build_cpu_ms: 0.0,
         },
     };
     Ok((usage, terms))

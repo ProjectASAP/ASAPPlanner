@@ -687,11 +687,18 @@ async fn a_range_under_an_absolute_anchor_answers_from_its_one_state_beside_a_tr
 /// built once over `(3300 s, 3420 s]`. Each series `i` has the 8 samples
 /// `10 (i + 1) + k`, k = 13..=20, there, whose median (Prometheus
 /// interpolates) is `10 (i + 1) + 16.5`; rank error 0.01 of 8 samples
-/// allows at most one sample of rank, 1 apart in value.
+/// allows at most one sample of rank, 1 apart in value. (The exact
+/// median kept at ingestion, one value per series, costs less than the
+/// sketch once its build is a one-time cost, so it is excluded here.)
 #[tokio::test]
 async fn a_sketch_under_an_absolute_anchor_answers_within_its_bound_without_raw_data() {
     let capabilities = DeploymentCapabilities {
         raw_data_retained: false,
+        excluded_candidates: vec![CandidateExclusion {
+            timing: Some(ExecutionTiming::IngestionTime),
+            operator: Some(OperatorKind::Aggregate),
+            ..Default::default()
+        }],
         ..DeploymentCapabilities::default()
     };
     let workload = every_minute_workload(&[(
@@ -2134,5 +2141,67 @@ fn chain_retention_ms(view: &asap_planner::MaterializedView) -> u64 {
         asap_planner::ViewRetention::UntilPlanRemoved => {
             panic!("a chain is refreshed periodically")
         }
+    }
+}
+
+/// `sum by (job) (sum_over_time(m[2m] @ 3420))` every minute on a
+/// deployment that keeps no raw data: its state is built once, in one
+/// ingestion run over `(3300 s, 3420 s]` (`IngestionRefresh::Once`), so
+/// after that run its ingestion-time nodes use no CPU per second, and the
+/// plan's cost per second is its view's one stored output, not also one
+/// being built. Its one build is reported apart, once. (Costed as a
+/// periodic view of 120 s, the scan, range and sum used 62.8 us of CPU per
+/// second, the view kept 80,000 bytes for its 40,000-byte output, and the
+/// plan cost 0.1145 per second.)
+#[tokio::test]
+async fn a_view_refreshed_once_costs_no_ingestion_cpu_per_second_and_keeps_one_output() {
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let workload = every_minute_workload(&[("sum by (job) (sum_over_time(m[2m] @ 3420))", "")]);
+    let models = PlanningModels::builtin().with_deployment_capabilities(&capabilities);
+    let (plan, report) = plan_installable(UserInput::new(&workload, FrontendInput::Promql, models))
+        .await
+        .unwrap();
+    let views = plan.materialized_views().unwrap();
+    assert_eq!(views.len(), 1, "{views:?}");
+    assert!(matches!(
+        plan.dag.ingestion_refresh(views[0].node_id),
+        IngestionRefresh::Once(_)
+    ));
+    let per_node = &report.predicted_usage.per_node;
+    assert!(
+        per_node
+            .iter()
+            .all(|node| node.timing == ExecutionTiming::IngestionTime),
+        "{per_node:?}"
+    );
+    for node in per_node {
+        assert_eq!(node.cpu_core_seconds_per_second, 0.0, "{node:?}");
+        assert_eq!(node.ingest_cpu_core_seconds_per_second, 0.0, "{node:?}");
+    }
+    let view = per_node
+        .iter()
+        .find(|node| node.node_id == views[0].node_id)
+        .unwrap();
+    assert!(view.bytes_per_window > 0);
+    assert_eq!(view.average_memory_bytes, view.bytes_per_window as f64);
+    // The plan's cost per second is that output's memory alone, at the
+    // illustrative 1.25e-7 per byte-second.
+    let cost = report.cost_per_second.unwrap();
+    let memory_cost = view.average_memory_bytes * 1.25e-7;
+    assert!(
+        (cost - memory_cost).abs() <= 1e-12,
+        "{cost} != {memory_cost}"
+    );
+    // The one build: the scan's and the view's work over the run's 120 s.
+    for built in [OperatorKind::Scan, view.operator] {
+        assert!(
+            per_node
+                .iter()
+                .any(|node| node.operator == built && node.one_time_build_cpu_ms > 0.0),
+            "{built:?}: {per_node:?}"
+        );
     }
 }

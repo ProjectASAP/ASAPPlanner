@@ -13,7 +13,9 @@ use crate::node::operations_per_unit::merge_terms_per_state;
 use crate::node::operator_statistics::EdgeStatistics;
 use crate::node::state_bytes::{sketch_state_bytes, state_bytes_per_row, StateInputRows};
 use crate::node::usage::{cost_source, reads_one_batch_of};
-use crate::plan::execution_demand::{computations, evaluation_rate, query_starts};
+use crate::plan::execution_demand::{
+    computations, consumers, evaluation_rate, query_starts, Consumer,
+};
 use crate::plan::kept_results::{answers_kept, computed_range, held_by_bounded_cache};
 use crate::plan::resident_windows::{
     reader_window_reads_per_second, view_resident_windows, ChainReader, ReadTimes, WindowRead,
@@ -32,11 +34,12 @@ use asap_types::ir::operator::tumbling_window_chain::CoverLevel;
 use asap_types::ir::operator::Source;
 use asap_types::ir::properties::ExecutionTiming;
 use asap_types::ir::NonASAPOp;
-use asap_types::plan::materialized_view::{ingestion_window_ms, RefreshWindow};
+use asap_types::plan::materialized_view::{ingestion_window_ms, IngestionRefresh, RefreshWindow};
 use asap_types::plan::physical_asap_dag::{
     PhysicalASAPDAG, PhysicalASAPDAGNode, PhysicalASAPNodeId,
     PhysicalASAPOperatorPayload as Payload,
 };
+use asap_types::plan::time_window::AbsoluteWindow;
 use asap_types::plan::time_window::{read_back_ms, windows_readers_need, TimeIndexedPlan};
 use asap_types::stages::{anchor_is_evaluation_time, Lifetime, StorageMedium};
 use asap_types::summary_type::SketchParams;
@@ -378,6 +381,45 @@ pub fn plan_cost(
             }
         }
         per_node.insert(node.id, node_costed.cost.clone());
+    }
+    // The one build of the views refreshed once and of the ingestion-time
+    // nodes only they read (run no time per second, [`computations`]): each
+    // node's work per second of arriving rows over the window of each
+    // distinct one ingestion run it is in, a cost apart from the cost per
+    // second.
+    let consumers_of_node = consumers(dag, entries);
+    for node in &dag.nodes {
+        if node.output_state.timing != ExecutionTiming::IngestionTime
+            || multipliers[&node.id].1 != 0.0
+        {
+            continue;
+        }
+        let once_window = |id: PhysicalASAPNodeId| match IngestionRefresh::computed_from(dag, id) {
+            IngestionRefresh::Once(window) => Some(window),
+            IngestionRefresh::Periodic(_) | IngestionRefresh::NoWindow => None,
+        };
+        let windows: BTreeSet<AbsoluteWindow> = match once_window(node.id) {
+            Some(window) => [window].into(),
+            None => consumers_of_node
+                .get(&node.id)
+                .into_iter()
+                .flatten()
+                .filter_map(|consumer| match consumer {
+                    Consumer::Materialized(view) => once_window(*view),
+                    Consumer::Query(_) | Consumer::QueryRequest { .. } => None,
+                })
+                .collect(),
+        };
+        let seconds: f64 = windows
+            .iter()
+            .map(|window| window.width_ms() as f64 / 1_000.0)
+            .sum();
+        let node_cost = per_node.get_mut(&node.id).expect("every node is measured");
+        node_cost.one_time_build_cpu_ms = work_ms[&node.id] * seconds;
+        node_cost.detail += &format!(
+            "; one-time build {:.3} CPU ms",
+            node_cost.one_time_build_cpu_ms
+        );
     }
     // The runtime's fixed cost per query request, charged to the node the
     // query reads first and added to its latency below.

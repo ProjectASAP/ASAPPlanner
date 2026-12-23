@@ -54,7 +54,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use asap_cost::node::analytical::AnalyticalCostError;
 use asap_cost::plan::execution_demand::{
-    context_executions_per_second, executions_per_second as rate_of_materialized,
+    context_executions_per_second, executions_per_second as rate_of_materialized, refreshed_once,
 };
 use asap_cost::{
     free_variable_selection_of_scan, keep_columns_restricted_in, node_resource_usage_and_cost,
@@ -1207,8 +1207,10 @@ pub(crate) fn execution_quantities(
 /// through every candidate of a group, so a query reading a group through
 /// one candidate counts for its other candidates too;
 /// in `Materialized(m)`, as often as $m$ runs
-/// ([`asap_cost::plan::execution_demand::executions_per_second`]); in the
-/// ingestion pipeline, once per second of arriving rows.
+/// ([`asap_cost::plan::execution_demand::executions_per_second`]: never per
+/// second for a view refreshed once, whose inputs run in its one ingestion
+/// run, in that context); in the ingestion pipeline, once per second of
+/// arriving rows.
 ///
 /// In a context streaming for one query alone
 /// (`SelectableExecutions::streamed_for_query`), as often as that query
@@ -1274,6 +1276,8 @@ pub(crate) fn executions_per_second(
             rate_of_materialized(
                 properties.timing(),
                 properties.lifetime(),
+                properties.timing() == ExecutionTiming::IngestionTime
+                    && refreshed_once(physical, m),
                 entries_of(reaching(m).collect()),
                 answer_cache,
                 non_repeating_query_horizon_seconds,

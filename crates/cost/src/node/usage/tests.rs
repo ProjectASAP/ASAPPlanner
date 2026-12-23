@@ -7838,9 +7838,8 @@ fn an_aggregate_kept_at_ingestion_folds_its_window_s_rows() {
 /// A per-series `sum_over_time` state refreshed once over a 120 s window
 /// (Stage 3 sets its `retention_ms` to the window, one output) keeps one
 /// state per series: its peak memory is one window's bytes, where the
-/// same state kept for two windows holds two. Its CPU is charged as one
-/// build of the window every window, as a periodic state of that width,
-/// an overcharge of a build that runs once.
+/// same state kept for two windows holds two. (Its rate is 0 per second in
+/// a plan, `execution_demand::computations`; here it is costed at 1.)
 #[test]
 fn a_state_refreshed_once_keeps_one_window() {
     use asap_types::stages::StorageMedium;

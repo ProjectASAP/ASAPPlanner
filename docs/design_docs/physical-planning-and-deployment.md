@@ -770,10 +770,14 @@ whatever its time; before it is built an evaluation is not ready. Views
 refreshed once over one window form one group. A runtime refuses the plan
 at install when the window starts before the rows it ingests and no raw
 data covering the window is kept, since no ingestion run would see those
-rows. The cost model keeps one output of such a view, but charges its build as
-one window of its width every window, as a periodic view of that width:
-an overcharge of a build that runs once, until the one-time build is
-reported apart from the cost per second. A view reading windows under an anchor beside windows relative
+rows. The cost model keeps one output of such a view, and its build runs
+no time per second (`execution_demand::refreshed_once`): the view and the
+ingestion-time nodes only such views read are charged no CPU per second, in
+Stage 3 (their executions run in the view's own context,
+`Materialized(v)`, at rate 0) and in `plan_cost` alike. The build is a
+one-time cost, reported apart (`one_time_build_cpu_ms` per node: its work
+per second of arriving rows over the window of each one ingestion run it
+is in). A view reading windows under an anchor beside windows relative
 to the evaluation time, or under two anchors or offsets, is refused
 (`IngestionBuildReadsWindowsOfDifferentAnchors`).
 

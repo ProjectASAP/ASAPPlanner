@@ -581,6 +581,7 @@ fn a_query_time_node_runs_at_the_steps_a_request_computes() {
         executions_per_second(
             ExecutionTiming::QueryTime,
             lifetime,
+            false,
             &entries,
             answer_cache,
             3600.0,
