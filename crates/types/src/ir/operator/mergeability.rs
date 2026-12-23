@@ -1233,6 +1233,18 @@ mod tests {
                 by_time: C,
             },
             Row {
+                example: "`[1h] offset 1h` cover over 5m and 15s chains",
+                why: "by time, the offset reads windows an hour before the copy's own range",
+                operator: Operator::NonASAP(NonASAPOp::TimeRangeCover {
+                    range: Duration::from_secs(3600),
+                    offset_ms: 3_600_000,
+                    levels: vec![0, 1],
+                }),
+                output_schema: state_schema(kll()),
+                by_series: C,
+                by_time: N(Why::MovesRowsInTime),
+            },
+            Row {
                 example: "`vector(1)`",
                 why: "a constant row is not series data",
                 operator: Operator::NonASAP(NonASAPOp::PromqlVectorFromScalar(one(1.0))),
