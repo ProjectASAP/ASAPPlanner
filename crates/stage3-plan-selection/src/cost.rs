@@ -54,7 +54,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use asap_cost::node::analytical::AnalyticalCostError;
 use asap_cost::plan::execution_demand::{
-    context_executions_per_second, executions_per_second as rate_of_materialized, refreshed_once,
+    context_executions_per_second, executions_per_second as rate_of_materialized,
+    refreshed_once_window_ms,
 };
 use asap_cost::{
     free_variable_selection_of_scan, keep_columns_restricted_in, node_resource_usage_and_cost,
@@ -710,6 +711,7 @@ pub(crate) fn execution_quantities(
                 execution,
                 cost_inputs.data_plane_execution.answer_cache,
                 cost_inputs.non_repeating_query_horizon_seconds,
+                cost_inputs.plan_lifetime_seconds,
             )?;
             // A context on one grid charges a cover its windows there.
             let evaluation_grid = context_grid(execution.context);
@@ -1225,6 +1227,7 @@ pub(crate) fn executions_per_second(
     execution: Execution,
     answer_cache: Option<AnswerCache>,
     non_repeating_query_horizon_seconds: f64,
+    plan_lifetime_seconds: f64,
 ) -> Result<f64, String> {
     let memo = &physical.logical_candidates.memo;
     let group_of =
@@ -1276,11 +1279,13 @@ pub(crate) fn executions_per_second(
             rate_of_materialized(
                 properties.timing(),
                 properties.lifetime(),
-                properties.timing() == ExecutionTiming::IngestionTime
-                    && refreshed_once(physical, m),
+                (properties.timing() == ExecutionTiming::IngestionTime)
+                    .then(|| refreshed_once_window_ms(physical, m))
+                    .flatten(),
                 entries_of(reaching(m).collect()),
                 answer_cache,
                 non_repeating_query_horizon_seconds,
+                plan_lifetime_seconds,
             )
         }
         // Each arriving row once.
@@ -1482,7 +1487,7 @@ fn cost_node<'a>(
     // An ingestion-time view refreshed once, as `plan_cost` decides it.
     let view_refreshed_once = node.output_state.timing == ExecutionTiming::IngestionTime
         && matches!(node.lifetime, Lifetime::AcrossEvaluations(_))
-        && refreshed_once(physical, v);
+        && refreshed_once_window_ms(physical, v).is_some();
     node_resource_usage_and_cost(
         node,
         inputs,

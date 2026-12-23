@@ -479,7 +479,8 @@ fn anchored_shift_runs_per_second(
 ) -> Vec<(PhysicalASAPNodeId, f64)> {
     let entries: Vec<_> = workload.query_workload.entries().collect();
     let runs =
-        asap_cost::plan::execution_demand::computations(plan, &entries, None, 3600.0).unwrap();
+        asap_cost::plan::execution_demand::computations(plan, &entries, None, 3600.0, 86_400.0)
+            .unwrap();
     plan.nodes
         .iter()
         .filter(|node| node.payload.request_anchor().is_some())

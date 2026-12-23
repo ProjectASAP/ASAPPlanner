@@ -124,11 +124,11 @@ pub struct NodeCost {
     pub priced_outside_measured_scale: bool,
     /// Its memory, disk and disk traffic ([`NodeMemoryAndDisk`]).
     pub memory_and_disk: NodeMemoryAndDisk,
-    /// CPU ms, once, of an ingestion-time node run only in the one
-    /// ingestion run of views refreshed once (`IngestionRefresh::Once`),
-    /// which no cost per second counts: its work per second of arriving
-    /// rows over each such run's window, set by
-    /// [`plan_cost`](crate::plan_cost); 0 for any other node.
+    /// CPU ms of the one build of the views refreshed once
+    /// (`IngestionRefresh::Once`) an ingestion-time node runs in: its work
+    /// per second of arriving rows over each such view's window, set by
+    /// [`plan_cost`](crate::plan_cost); the cost per second counts it
+    /// divided by `CostInputs::plan_lifetime_seconds`. 0 for any other node.
     pub one_time_build_cpu_ms: f64,
 }
 
@@ -934,7 +934,7 @@ pub fn output_interval_ms<C>(payload: &Operator<C>, window_ms: Option<u64>) -> u
 /// its `(multiplier, per_second)` ([`computations`],
 /// [`executions_per_second`]), `refreshed_once` whether it is an
 /// ingestion-time view refreshed once (`IngestionRefresh::Once`,
-/// [`refreshed_once`](crate::plan::execution_demand::refreshed_once)),
+/// [`refreshed_once_window_ms`](crate::plan::execution_demand::refreshed_once_window_ms)),
 /// and `window_ms` the time
 /// window one execution covers: an ingestion-time node's refresh window
 /// width (`RefreshWindow::computed_from`, the rule the installed plan
@@ -3589,8 +3589,8 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // view keeps besides its sealed ones.
     let open_state = open_output_bytes.map_or(state, |open| state.max(reached(open)));
     // A view refreshed once (`IngestionRefresh::Once`): once built it
-    // keeps its one output, with none being built and none written per
-    // second, so its average holds no open state. Its one build still
+    // keeps its one output, with none being built, so its average holds
+    // no open state but while its one build runs (below). That build
     // holds the open state, so its peak does (`build_peak_extra_bytes`).
     let refreshed_once = refreshed_once && ingestion;
     let building_state = if refreshed_once { 0 } else { open_state };
@@ -3854,6 +3854,14 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     if let Some(bytes) = held_bytes {
         average_memory_bytes += bytes as f64 * node_ms / 1_000.0 * per_second;
         detail += &format!("; holds {bytes} bytes for {node_ms:.3} ms");
+    }
+    // A view refreshed once holds its open state while its one build
+    // runs: its work per second of rows at its executions per second (its
+    // window's rows once per plan lifetime), as a query-time node holds
+    // its memory while it computes.
+    if build_peak_extra_bytes > 0 {
+        average_memory_bytes += build_peak_extra_bytes as f64 * node_ms / 1_000.0 * per_second;
+        detail += &format!("; holds {build_peak_extra_bytes} bytes while its one build runs");
     }
     // A query-time `OneEvaluation` output the data plane keeps after its
     // evaluation time (`DataPlaneExecution::kept_query_time_results`): one
@@ -4148,10 +4156,14 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 // Each window is written to disk when it closes: a view on
                 // disk, or one under the window cache, which keeps every
                 // window in its file.
-                disk_written_bytes_per_second: match !refreshed_once
-                    && (cached_windows.is_some()
-                        || node.lifetime == Lifetime::AcrossEvaluations(StorageMedium::Disk))
+                // A view refreshed once writes its one window once per
+                // plan lifetime.
+                disk_written_bytes_per_second: match cached_windows.is_some()
+                    || node.lifetime == Lifetime::AcrossEvaluations(StorageMedium::Disk)
                 {
+                    true if refreshed_once => {
+                        view_stored_bytes_per_window as f64 / settings.plan_lifetime_seconds
+                    }
                     true => {
                         view_stored_bytes_per_window as f64 * 1_000.0 / output_interval_ms as f64
                     }

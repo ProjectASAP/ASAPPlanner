@@ -71,7 +71,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use good_lp::Variable;
 
-use asap_cost::plan::execution_demand::refreshed_once;
+use asap_cost::plan::execution_demand::refreshed_once_window_ms;
 
 use asap_types::deployment_capabilities::FinalResultsCache;
 
@@ -846,8 +846,8 @@ impl SelectableExecutions {
 
     /// Whether `context` is the one ingestion run of a view refreshed once
     /// (`Materialized(m)`, `m` an ingestion-time view refreshed once,
-    /// `asap_cost::plan::execution_demand::refreshed_once`), which runs no
-    /// execution per second.
+    /// `asap_cost::plan::execution_demand::refreshed_once_window_ms`), which
+    /// runs once per plan lifetime.
     fn runs_once(
         &self,
         physical: &PhysicalASAPMemoCandidates,
@@ -860,7 +860,7 @@ impl SelectableExecutions {
             .physical_properties
             .timing()
             == ExecutionTiming::IngestionTime
-            && refreshed_once(physical, m)
+            && refreshed_once_window_ms(physical, m).is_some()
     }
 
     /// The execution of producer `u` a consumer whose inputs run in

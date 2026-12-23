@@ -205,10 +205,10 @@ pub struct PredictedNodeUsage {
     /// Bytes it reads back from disk per second.
     #[serde(default)]
     pub disk_read_bytes_per_second: f64,
-    /// At ingestion time, for a view refreshed once and the nodes only
-    /// such views read: CPU ms of its one build, once, which no cost per
-    /// second counts (`asap_cost::NodeCost::one_time_build_cpu_ms`);
-    /// omitted when 0.
+    /// At ingestion time, for a view refreshed once and the nodes it
+    /// reads: CPU ms of its one build, which the cost per second counts
+    /// spread over the plan lifetime
+    /// (`asap_cost::NodeCost::one_time_build_cpu_ms`); omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub one_time_build_cpu_ms: f64,
 }
