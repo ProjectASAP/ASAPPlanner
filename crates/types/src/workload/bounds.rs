@@ -247,10 +247,11 @@ fn at_most_one_row(node: &OperatorNode) -> bool {
 /// The sign `data` declares for `source`'s `column`: its
 /// [`SourceFacts::column_signs`] entry (a histogram or summary family's
 /// applies to its series, [`DataWorkload::series_facts`]), else
-/// `NonNegative` for a counter's `value`, else `Unknown`. The memo signs a
-/// `Scan`'s columns by this rule, and DDSketch costing reads it. E.g. a
-/// counter `requests_total` gives `NonNegative` for `value`, or `Unknown`
-/// when it declares `{"value": "unknown"}`; a SQL table declaring
+/// `NonNegative` for a counter's `value` (a family's `_count` is a counter,
+/// its `_sum` is not: observations may be negative), else `Unknown`. The
+/// memo signs a `Scan`'s columns by this rule, and DDSketch costing reads
+/// it. E.g. a counter `requests_total` gives `NonNegative` for `value`, or
+/// `Unknown` when it declares `{"value": "unknown"}`; a SQL table declaring
 /// `{"latency": "non_negative"}` gives `NonNegative` for `latency`.
 pub fn declared_sign(data: &DataWorkload, source: &str, column: &str) -> ValueSign {
     declared_column_sign(data.series_facts(source), column)
