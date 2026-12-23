@@ -21,6 +21,7 @@ fn approximate() -> QueryRequirements {
     QueryRequirements {
         accuracy: AccuracyTarget::max_error(0.01),
         max_latency_ms: None,
+        exact_bounds: false,
     }
 }
 
@@ -65,6 +66,8 @@ fn sql_workload(
             language: QueryLanguage::SQL(SqlDialect::DataFusionSQL),
             query_batch: Some(batch_entries),
             repeating_queries: repeating,
+            group_latency_bounds: Vec::new(),
+            free_variables: Vec::new(),
         },
         // `lineitem` at rest, holding a million rows.
         data_workload: Some(DataWorkload {
@@ -165,6 +168,7 @@ async fn facade_plans_match_run_planning() {
     let run = run_planning(
         roots,
         &entries,
+        &[],
         &data,
         models,
         asap_planner::PlanSearchSettings::default(),
@@ -186,6 +190,9 @@ async fn lowers_repeating_sql_entries_too() {
             demand: RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(60_000),
                 evaluation_phase: TimestampMs(0),
+                requested_fraction: None,
+                exclusive_choice: None,
+                alternative_index: None,
             },
             requirements: approximate_for("approx_percentile_cont"),
             predictability: Predictability::Unknown,
@@ -311,11 +318,16 @@ async fn each_plan_carries_its_selected_root() {
                 demand: RepeatedDemand::FixedIntervalAt {
                     interval: RepetitionInterval(60_000),
                     evaluation_phase: TimestampMs(0),
+                    requested_fraction: None,
+                    exclusive_choice: None,
+                    alternative_index: None,
                 },
                 requirements: approximate(),
                 predictability: Predictability::Unknown,
                 range_evaluation: None,
             }]),
+            group_latency_bounds: Vec::new(),
+            free_variables: Vec::new(),
         },
         // A range selector only: no sample interval is needed; 1,000 rows
         // arrive per second.
@@ -345,6 +357,8 @@ async fn scalar_roots_survive_planning_in_workload_order() {
                 language: QueryLanguage::PromQL,
                 query_batch: Some(queries.iter().map(|q| batch(q)).collect()),
                 repeating_queries: None,
+                group_latency_bounds: Vec::new(),
+                free_variables: Vec::new(),
             },
             data_workload: Some(
                 DataWorkload::sampled_every(
@@ -388,6 +402,8 @@ async fn plans_a_promql_root_series_identity_does_not_cover_over_its_labels() {
                 language: QueryLanguage::PromQL,
                 query_batch: Some(vec![batch(query)]),
                 repeating_queries: None,
+                group_latency_bounds: Vec::new(),
+                free_variables: Vec::new(),
             },
             data_workload: Some(
                 DataWorkload::sampled_every(

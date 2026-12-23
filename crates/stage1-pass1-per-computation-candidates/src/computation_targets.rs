@@ -21,6 +21,7 @@ use asap_types::ir::operator::non_asap::any_measure_filtered;
 use asap_types::ir::operator::AggIntent;
 use asap_types::ir::scalar::{resolve_column_ref, ColumnRef};
 use asap_types::ir::schema::{ColumnId, Schema};
+use asap_types::ir::Slot;
 use asap_types::ir::{NonASAPOp, Operator, OperatorResultKind, ScalarExpr};
 use asap_types::stages::{Memo, MemoGroupId};
 use asap_types::summary_type::{
@@ -30,7 +31,7 @@ use asap_types::summary_type::{
 
 use crate::candidates::having::has_having;
 use crate::summary_realization::{realize_keyed_additive_summary_input, summary_candidates};
-use crate::{expression, schema, PerComputationCandidateError};
+use crate::{expression, schema, sized_measure, PerComputationCandidateError};
 
 /// How one Pass 1 target is computed besides plain exact execution: by
 /// exact accumulator states or a summary. Plain exact execution is not a
@@ -107,15 +108,25 @@ pub(crate) fn ways_to_compute_intent(intent: &AggIntent) -> Vec<HowToComputeAggr
         // both over the same series and range builds it once.
         AggIntent::Rate | AggIntent::Increase => vec![ExactKind::Counter],
         AggIntent::IRate => vec![ExactKind::IRate],
-        AggIntent::Avg { .. } => vec![ExactKind::Sum, ExactKind::Count],
+        AggIntent::LastOverTime => vec![ExactKind::Last],
+        // One state keeping the sum and count together, then a sum state
+        // and a count state divided (the sum state can be shared with a
+        // `sum` of the same input).
+        AggIntent::Avg { .. } => vec![ExactKind::Avg],
         _ => vec![],
     };
     let mut choices = Vec::new();
     if !states.is_empty() {
         choices.push(HowToComputeAggregateMeasure::ExactAccumulator(states));
     }
+    if matches!(intent, AggIntent::Avg { .. }) {
+        choices.push(HowToComputeAggregateMeasure::ExactAccumulator(vec![
+            ExactKind::Sum,
+            ExactKind::Count,
+        ]));
+    }
     let quantile_outside_unit_interval =
-        matches!(intent, AggIntent::Quantile { q, .. } if !(0.0..=1.0).contains(q));
+        matches!(intent, AggIntent::Quantile { q, .. } if !(0.0..=1.0).contains(q.expect_value()));
     if SketchStatistic::for_intent(intent).is_some() && !quantile_outside_unit_interval {
         choices.extend(
             summary_candidates(intent)
@@ -169,15 +180,28 @@ pub(crate) fn computation_targets(
         };
         let aggregate_group = MemoGroupId(index as u32);
         for (measure, intent) in measures.iter().enumerate() {
-            let mut choices = ways_to_compute_intent(intent);
+            let Some(intent) = sized_measure(memo, intent) else {
+                continue;
+            };
+            let mut choices = ways_to_compute_intent(&intent);
             if choices.is_empty() {
                 continue;
             }
             if matches!(intent, AggIntent::Avg { .. })
-                && nullable_avg_input(schema(memo, *child), intent)
+                && nullable_avg_input(schema(memo, *child), &intent)
             {
                 choices.retain(|choice| {
                     !matches!(choice, HowToComputeAggregateMeasure::ExactAccumulator(_))
+                });
+            }
+            // SQL's `AVG` reads a sum and a count (its NULL rules), never
+            // the PromQL running mean.
+            if matches!(intent, AggIntent::Avg { .. })
+                && memo.groups()[child.0 as usize].group_properties.result_kind
+                    == OperatorResultKind::Relation
+            {
+                choices.retain(|choice| {
+                    choice != &HowToComputeAggregateMeasure::ExactAccumulator(vec![ExactKind::Avg])
                 });
             }
             if matches!(intent, AggIntent::Count)
@@ -233,7 +257,8 @@ fn without_excluded_summaries(
     for target in targets.iter_mut() {
         let read_statistic = match expression(memo, target.aggregate_group) {
             Operator::NonASAP(NonASAPOp::Aggregate { measures, .. }) => {
-                SketchStatistic::for_intent(&measures[target.measure_index])
+                sized_measure(memo, &measures[target.measure_index])
+                    .and_then(|intent| SketchStatistic::for_intent(&intent))
                     .map(|statistic| statistic.kind())
             }
             _ => None,
@@ -393,7 +418,7 @@ pub(crate) struct NestedAggregates<'m> {
 pub(crate) fn nested_aggregates(memo: &Memo, outer: MemoGroupId) -> Option<NestedAggregates<'_>> {
     let Operator::NonASAP(NonASAPOp::Aggregate {
         child,
-        reduction: Reduction::Reduce(by),
+        reduction: Slot::Value(Reduction::Reduce(by)),
         measures,
         filters,
         having: None,
@@ -447,13 +472,13 @@ pub(crate) fn nested_aggregates(memo: &Memo, outer: MemoGroupId) -> Option<Neste
     // The inner aggregate's value column: a per-series one keeps its labels
     // and carries the value as the sample value; a grouped one ends with it.
     let value = match inner_reduction {
-        Reduction::PerEntity => {
+        Slot::Value(Reduction::PerEntity) => {
             resolve_column_ref(&ColumnRef::SampleValue, schema(memo, inner)).ok()?
         }
-        Reduction::Reduce(keys) if !keys.is_without() => keys.len(),
-        Reduction::Reduce(_) => return None,
+        Slot::Value(Reduction::Reduce(keys)) if !keys.is_without() => keys.len(),
+        Slot::Value(Reduction::Reduce(_)) | Slot::FreeVariable(_) => return None,
     };
-    let read = match outer_measure.input_cols().first() {
+    let read = match outer_measure.value()?.input_cols().first() {
         Some(&column) => column,
         None => resolve_column_ref(&ColumnRef::SampleValue, schema(memo, *child)).ok()?,
     };
@@ -483,7 +508,7 @@ pub(crate) fn nested_aggregates(memo: &Memo, outer: MemoGroupId) -> Option<Neste
     {
         return None;
     }
-    if matches!(inner_reduction, Reduction::PerEntity)
+    if matches!(inner_reduction, Slot::Value(Reduction::PerEntity))
         && by
             .iter()
             .any(|&key| name(inner, key).is_none_or(|name| name == "__name__"))
@@ -491,12 +516,12 @@ pub(crate) fn nested_aggregates(memo: &Memo, outer: MemoGroupId) -> Option<Neste
         return None;
     }
     Some(NestedAggregates {
-        outer_measure,
+        outer_measure: outer_measure.value()?,
         by,
         renaming,
         inner,
-        inner_reduction,
-        inner_measure,
+        inner_reduction: inner_reduction.value()?,
+        inner_measure: inner_measure.value()?,
         rows: *rows,
     })
 }
@@ -601,7 +626,7 @@ fn prune_topk_heaps_over_one_row_per_item(memo: &Memo, targets: &mut [Computatio
         };
         if !matches!(
             measures.get(target.measure_index),
-            Some(AggIntent::TopK { .. })
+            Some(Slot::Value(AggIntent::TopK { .. }))
         ) {
             continue;
         }
@@ -644,21 +669,23 @@ pub(crate) fn whole_expression_input(
         return None;
     };
     let child = *child;
-    let [AggIntent::TopK { .. }] = measures.as_slice() else {
+    let [Slot::Value(AggIntent::TopK { .. })] = measures.as_slice() else {
         return None;
     };
     if any_measure_filtered(filters) {
         return None;
     }
-    let (rows, mut input) = realize_keyed_additive_summary_input(memo, reduction, child)?;
+    let (rows, mut input) = realize_keyed_additive_summary_input(memo, reduction.value()?, child)?;
     let per_series = matches!(
         expression(memo, child),
         Operator::NonASAP(NonASAPOp::Aggregate {
-            reduction: Reduction::PerEntity,
+            reduction: Slot::Value(Reduction::PerEntity),
             ..
         })
     );
-    let partitions = reduction.partitions_over(schema(memo, child), schema(memo, rows))?;
+    let partitions = reduction
+        .value()?
+        .partitions_over(schema(memo, child), schema(memo, rows))?;
     if per_series && schema(memo, rows).has_promql_series_identity() {
         input.item = Some(asap_types::ir::schema::topk::series_identity_item(
             schema(memo, rows),

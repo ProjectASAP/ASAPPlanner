@@ -210,6 +210,23 @@ pub struct SourceFacts {
     /// NULL) as one more value, and positive. Omitted from JSON when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub distinct_values_per_label: BTreeMap<String, u64>,
+    /// The skew of rows over a label's values (default: none declared): the
+    /// Zipf exponent s such that the value of rank i holds a share of the
+    /// rows proportional to 1/i^s, e.g. `{"host": 1.0}`. A semi-join with
+    /// a free variable holding the heaviest k of the label's N declared values (a SIL
+    /// binding from an upstream count-ranked top-k,
+    /// `FreeVariableDomain::Relation::holds_heaviest_values`) keeps H_k(s)/H_N(s) of
+    /// the rows (0.299 for 10 of 10,000 at s = 1); any other k values keep
+    /// k/N. Omitted from JSON when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub zipf_exponent_per_label: BTreeMap<String, f64>,
+    /// How many distinct series have a row in a window of a given length, on
+    /// average (default: not declared, and rows are taken as spread evenly over
+    /// the series). Skewed sources have far fewer: 99,805 of 800,000 series in 10
+    /// s, where evenly spread rows would reach 177,000. Series are counted as the
+    /// deployment holds them, one per series key when it declares one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct_series_in_window: Option<DistinctSeriesInWindow>,
     /// How many distinct combinations sets of labels (or columns) take
     /// together, for labels that depend on each other (default: none
     /// declared), e.g. `[{"labels": ["service", "endpoint"],
@@ -256,6 +273,15 @@ impl ValueMagnitudeRange {
     }
 }
 
+/// The distinct series with a row in a window of `window_ms`
+/// (`SourceFacts::distinct_series_in_window`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DistinctSeriesInWindow {
+    pub window_ms: u64,
+    pub series: u64,
+}
+
 /// The distinct combinations of values a set of labels (or columns) of one
 /// source takes together, an upper bound.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,7 +325,7 @@ impl SourceFacts {
     /// count. Only labels some declared set names are searched over (every
     /// other label contributes its own count); with more than 16 of them,
     /// only the per-label product is used.
-    pub(crate) fn declared_distinct_combinations(&self, labels: &[&str]) -> Option<u64> {
+    pub fn declared_distinct_combinations(&self, labels: &[&str]) -> Option<u64> {
         let mut keys = labels.to_vec();
         keys.sort_unstable();
         keys.dedup();
@@ -464,6 +490,15 @@ impl DataWorkload {
                     });
                 }
             }
+            for (label, &exponent) in &facts.zipf_exponent_per_label {
+                if !(exponent.is_finite() && exponent >= 0.0) {
+                    return Err(WorkloadError::InvalidZipfExponent {
+                        source_name: source_name.clone(),
+                        label: label.clone(),
+                        exponent,
+                    });
+                }
+            }
             if facts.max_distinct_per_evaluation == Some(0) {
                 return Err(WorkloadError::ZeroMaxDistinct);
             }
@@ -476,6 +511,29 @@ impl DataWorkload {
             }
             if facts.rows_held == Some(0) {
                 return Err(WorkloadError::ZeroRowsHeld);
+            }
+            if let Some(DistinctSeriesInWindow { window_ms, series }) =
+                facts.distinct_series_in_window
+            {
+                let rows = super::bounds::source_rows_per_ms(&[source_name.as_str()].into(), self)
+                    .map(|rows_per_ms| (rows_per_ms * window_ms as f64).ceil());
+                let reason = if window_ms == 0 {
+                    Some("window_ms must be greater than zero")
+                } else if series == 0 {
+                    Some("series must be greater than zero")
+                } else if facts.series_count.is_some_and(|count| series > count) {
+                    Some("more series than the source's series_count")
+                } else if rows.is_some_and(|rows| series as f64 > rows) {
+                    Some("more series than rows that arrive in the window")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    return Err(WorkloadError::ImpossibleDistinctSeries {
+                        source_name: source_name.clone(),
+                        reason,
+                    });
+                }
             }
             for set in &facts.distinct_values_per_label_set {
                 let error_labels = || set.labels.clone();
@@ -639,6 +697,38 @@ mod tests {
         }
     }
 
+    /// A declared Zipf exponent is finite and at least 0: a negative one
+    /// would make an upstream top-k's values the lightest (the "heaviest"
+    /// 10 of 10,000 at s = -1 would keep 1.1e-6 of the rows, below the
+    /// uniform 0.001).
+    #[test]
+    fn a_zipf_exponent_is_finite_and_not_negative() {
+        let with = |exponent: f64| DataWorkload {
+            sources: BTreeMap::from([(
+                "auth".to_string(),
+                SourceFacts {
+                    distinct_values_per_label: BTreeMap::from([("host".to_string(), 10_000)]),
+                    zipf_exponent_per_label: BTreeMap::from([("host".to_string(), exponent)]),
+                    ..SourceFacts::default()
+                },
+            )]),
+            ..DataWorkload::default()
+        };
+        assert!(with(0.0).validate().is_ok());
+        assert!(with(1.2).validate().is_ok());
+        for exponent in [-1.0, f64::NAN, f64::INFINITY] {
+            let error = with(exponent).validate().unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    WorkloadError::InvalidZipfExponent { source_name, label, .. }
+                        if source_name == "auth" && label == "host"
+                ),
+                "{exponent}: {error:?}"
+            );
+        }
+    }
+
     /// A declared `rows_held` is positive.
     #[test]
     fn rows_held_must_be_positive() {
@@ -654,6 +744,42 @@ mod tests {
         };
         assert!(with(1).validate().is_ok());
         assert_eq!(with(0).validate(), Err(WorkloadError::ZeroRowsHeld));
+    }
+
+    /// A source of 1,000 series with a row a second has 10,000 rows in 10 s, of at
+    /// most 1,000 series, and 500 in half a second.
+    #[test]
+    fn distinct_series_in_a_window_must_be_possible() {
+        let with = |window_ms: u64, series: u64| {
+            let facts = SourceFacts {
+                series_count: Some(1_000),
+                sample_interval: Some(DurationMs(1_000)),
+                distinct_series_in_window: Some(DistinctSeriesInWindow { window_ms, series }),
+                ..SourceFacts::default()
+            };
+            let data = DataWorkload {
+                arrival: DataArrival::Ingesting {
+                    rows_per_second: 1_000.0,
+                    max_out_of_order_ms: None,
+                },
+                sources: BTreeMap::from([("m".to_string(), facts)]),
+            };
+            data.validate().map_err(|error| error.to_string())
+        };
+        assert_eq!(with(10_000, 1_000), Ok(()));
+        assert_eq!(with(500, 500), Ok(()));
+        for (window_ms, series, reason) in [
+            (0, 10, "window_ms must be greater than zero"),
+            (10_000, 0, "series must be greater than zero"),
+            (10_000, 1_001, "more series than the source's series_count"),
+            (500, 501, "more series than rows that arrive in the window"),
+        ] {
+            let error = with(window_ms, series).unwrap_err();
+            assert!(
+                error.contains("source m") && error.contains(reason),
+                "{error}"
+            );
+        }
     }
 
     /// A declared distinct-value count is positive: a label with no value

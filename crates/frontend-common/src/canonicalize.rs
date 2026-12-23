@@ -34,6 +34,7 @@
 //! zero-row NULL or multiple-row error semantics. All scalar plan references
 //! participate in DAG traversal and canonicalization.
 
+use asap_types::ir::Slot;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -197,6 +198,12 @@ fn try_promote_additive_top_ranking(
     if limit_partition != partition_by {
         return Ok(None);
     }
+    // The heavy-hitter `TopK` groups `by` keys only: a ranking partitioned
+    // `without` (`topk without (instance) (k, sum by (job, instance) (m))`)
+    // stays `Sort` + `Limit`.
+    if partition_by.is_without() {
+        return Ok(None);
+    }
     let [SortKey {
         expr: ScalarExpr::Column(sort_col),
         ascending,
@@ -242,7 +249,7 @@ fn try_promote_additive_top_ranking(
     else {
         return Ok(None);
     };
-    let Reduction::Reduce(by) = reduction else {
+    let Slot::Value(Reduction::Reduce(by)) = reduction else {
         return Ok(None);
     };
     // A heavy-hitter sketch ranks the raw update stream; a filtered measure
@@ -259,14 +266,14 @@ fn try_promote_additive_top_ranking(
     // The heavy-hitter decision — descending, over a measure with a realised
     // heavy-hitter sketch — is the shared rule both front ends consult (issue
     // #38). An ascending additive-ranked limit (bottom-k) stays generic.
-    if !topk::Ranking::from_aggregate(ranked_agg).is_supported(!ascending) {
+    if !topk::Ranking::from_aggregate(ranked_agg.expect_value()).is_supported(!ascending) {
         return Ok(None);
     }
     // A direct Sum is a stream of additive observation weights. A Sum over a
     // derived child such as Rate/Increase still needs exact reset-aware
     // values to rerank sketch candidates, and the post-ASAP IR has no
     // candidate-sidecar + exact-rerank node, so that shape keeps Sort + Limit.
-    if matches!(ranked_agg, AggIntent::Sum { .. })
+    if matches!(ranked_agg, Slot::Value(AggIntent::Sum { .. }))
         && matches!(
             aggregate_child.non_asap(),
             Some(NonASAPOp::Aggregate { .. })
@@ -278,8 +285,8 @@ fn try_promote_additive_top_ranking(
     // a global `ORDER BY … LIMIT k`; the `by` labels for a partitioned `topk
     // by`), over the unchanged inner additive aggregate.
     OperatorNode::new_shared(asap_types::ir::Operator::NonASAP(NonASAPOp::Aggregate {
-        reduction: Reduction::by(partition),
-        measures: vec![AggIntent::TopK { k: *k }],
+        reduction: Slot::Value(Reduction::by(partition)),
+        measures: vec![Slot::Value(AggIntent::TopK { k: k.clone() })],
         // One empty name per measure keeps the default `topk_{k}`.
         output_names: vec![String::new()],
         filters: vec![],
@@ -400,7 +407,7 @@ fn try_rewrite_row_number_top_k(
             child,
         })?;
         new(NonASAPOp::Limit {
-            n: Some(rows_per_partition),
+            n: Some(Slot::Value(rows_per_partition)),
             offset: 0,
             partition_by,
             child: sorted,
@@ -480,11 +487,11 @@ fn try_lower_subquery_conjunct(
         return Ok(None);
     };
     let conjuncts = pred.conjuncts();
-    let Some(idx) = conjuncts.iter().position(is_join_conjunct) else {
+    let Some(idx) = conjuncts.iter().position(|c| is_join_conjunct(c)) else {
         return Ok(None);
     };
     let left_width = child.schema.fields.len();
-    let (kind, subquery, join_pred) = match &conjuncts[idx] {
+    let (kind, subquery, join_pred) = match conjuncts[idx] {
         // Uncorrelated by construction (the IR's `Exists` carries no outer
         // column references), so the join condition is unconditionally true.
         ScalarExpr::Exists { subquery, negated } => {
@@ -520,7 +527,7 @@ fn try_lower_subquery_conjunct(
         .iter()
         .enumerate()
         .filter(|(i, _)| *i != idx)
-        .map(|(_, c)| c.clone())
+        .map(|(_, c)| (*c).clone())
         .collect();
     let rest = match rest.len() {
         0 => return Ok(Some(join)),
@@ -575,8 +582,8 @@ mod tests {
         child: Rc<OperatorNode>,
     ) -> Rc<OperatorNode> {
         node(NonASAPOp::Aggregate {
-            reduction,
-            measures: vec![agg],
+            reduction: Slot::Value(reduction),
+            measures: vec![Slot::Value(agg)],
             output_names: vec![String::new()],
             filters: vec![],
             having: None,
@@ -607,7 +614,7 @@ mod tests {
 
     fn limit(n: usize, offset: usize, child: Rc<OperatorNode>) -> Rc<OperatorNode> {
         node(NonASAPOp::Limit {
-            n: Some(n),
+            n: Some(Slot::Value(n)),
             offset,
             partition_by: GroupKeys::none(),
             child,
@@ -642,7 +649,7 @@ mod tests {
         node(NonASAPOp::Concat { children })
     }
 
-    fn measures(n: &OperatorNode) -> &[AggIntent] {
+    fn measures(n: &OperatorNode) -> &[Slot<AggIntent>] {
         match n.non_asap() {
             Some(NonASAPOp::Aggregate { measures, .. }) => measures,
             _ => &[],
@@ -656,8 +663,10 @@ mod tests {
         else {
             return false;
         };
-        matches!(measures.as_slice(), [AggIntent::TopK { k: 5, .. }])
-            && matches!(self::measures(child), [AggIntent::Count])
+        matches!(
+            measures.as_slice(),
+            [Slot::Value(AggIntent::TopK { k: Slot::Value(5) })]
+        ) && matches!(self::measures(child), [Slot::Value(AggIntent::Count)])
     }
 
     #[test]
@@ -684,8 +693,8 @@ mod tests {
         let not_null = Predicate(ScalarExpr::IsNotNull(Box::new(ScalarExpr::Column(2))));
         for filter in [greater, not_null] {
             let filtered = node(NonASAPOp::Aggregate {
-                reduction: Reduction::by(vec![1]),
-                measures: vec![count()],
+                reduction: Slot::Value(Reduction::by(vec![1])),
+                measures: vec![Slot::Value(count())],
                 output_names: vec![String::new()],
                 filters: vec![Some(filter)],
                 having: None,
@@ -797,7 +806,7 @@ mod tests {
         // A per-group Limit partitioned differently from its Sort is not the
         // top-k shape.
         let q = node(NonASAPOp::Limit {
-            n: Some(5),
+            n: Some(Slot::Value(5)),
             offset: 0,
             partition_by: GroupKeys::by(vec![0]),
             child: sort(desc(1), count_by_service()),
@@ -823,7 +832,7 @@ mod tests {
     #[test]
     fn promotes_a_limit_partitioned_like_its_sort() {
         let q = node(NonASAPOp::Limit {
-            n: Some(5),
+            n: Some(Slot::Value(5)),
             offset: 0,
             partition_by: GroupKeys::by(vec![0]),
             child: node(NonASAPOp::Sort {
@@ -847,9 +856,12 @@ mod tests {
         };
         assert!(matches!(
             measures.as_slice(),
-            [AggIntent::TopK { k: 5, .. }]
+            [Slot::Value(AggIntent::TopK { k: Slot::Value(5) })]
         ));
-        assert!(matches!(self::measures(child), [AggIntent::Sum { .. }]));
+        assert!(matches!(
+            self::measures(child),
+            [Slot::Value(AggIntent::Sum { .. })]
+        ));
     }
 
     #[test]
@@ -874,7 +886,10 @@ mod tests {
             else {
                 panic!("expected Aggregate under the Sort");
             };
-            assert!(matches!(measures.as_slice(), [AggIntent::Sum { .. }]));
+            assert!(matches!(
+                measures.as_slice(),
+                [Slot::Value(AggIntent::Sum { .. })]
+            ));
             assert!(matches!(
                 child.non_asap(),
                 Some(NonASAPOp::Aggregate { .. })
@@ -1003,7 +1018,7 @@ mod tests {
         else {
             panic!("expected a Limit, got {out:?}");
         };
-        assert_eq!(*n, Some(k));
+        assert_eq!(*n, Some(Slot::Value(k)));
         assert_eq!(*partition_by, vec![partition]);
         let Some(NonASAPOp::Sort { partition_by, .. }) = child.non_asap() else {
             panic!("expected a Sort under the Limit, got {child:?}");
@@ -1035,9 +1050,13 @@ mod tests {
         };
         assert!(matches!(
             measures.as_slice(),
-            [AggIntent::TopK { k: 5, .. }]
+            [Slot::Value(AggIntent::TopK { k: Slot::Value(5) })]
         ));
-        assert_eq!(*reduction.expect_reduce(), vec![1], "grouped by region");
+        assert_eq!(
+            *reduction.expect_value().expect_reduce(),
+            vec![1],
+            "grouped by region"
+        );
         assert!(Rc::ptr_eq(child, &agg), "over the unchanged inner Count");
         assert_idempotent(&out);
     }
@@ -1142,7 +1161,10 @@ mod tests {
             )
         };
         let top_1 = canonicalize(with(CompareOpKind::Eq, 1)).unwrap();
-        assert!(matches!(measures(&top_1), [AggIntent::TopK { k: 1, .. }]));
+        assert!(matches!(
+            measures(&top_1),
+            [Slot::Value(AggIntent::TopK { k: Slot::Value(1) })]
+        ));
         for (op, k) in [
             (CompareOpKind::Le, 0),
             (CompareOpKind::Lt, 1),

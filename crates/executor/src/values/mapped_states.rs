@@ -11,8 +11,15 @@
 //! 8-byte aligned ([`MappedSketches`]), and a fixed little-endian record for
 //! each exact family ([`MappedRecords`]). Other families have no view
 //! layout; their states stay objects.
+//!
+//! These layouts, and the JSON of the state objects, are stored state
+//! format [`STATE_FORMAT_VERSION`]: bump it whenever a state's bytes or JSON
+//! change meaning (a word or field added, removed, reordered or read
+//! differently, even at the same size), so stores holding states of the
+//! older format refuse them instead of misreading them.
 
-use crate::summary_kernels::exact::ScalarState;
+use crate::operators::aggregate::running::RunningAvg;
+use crate::summary_kernels::exact::{ScalarState, SUM_INTEGER, SUM_SEEN};
 use crate::summary_kernels::increase::IncreaseAccumulator;
 use crate::summary_kernels::{
     CountMinSketchAccumulator, DDSketchAccumulator, DatasketchesKLLAccumulator,
@@ -21,6 +28,8 @@ use crate::{AggregateCore, Error};
 use arrow::buffer::{Buffer, ScalarBuffer};
 use asap_sketchlib::{CountMinF64View, DdSketchView, KllView};
 use planner_types::ir::schema::FieldDataType;
+#[cfg(doc)]
+use planner_types::plan::materialized_view::STATE_FORMAT_VERSION;
 use planner_types::summary_type::{ExactKind, SketchAlgorithm, SketchStatistic};
 use std::sync::Arc;
 
@@ -321,7 +330,9 @@ impl MappedSketches {
                 let view = KllView::from_bytes(bytes).expect(WRITTEN);
                 match (view.count(), (0.0..=1.0).contains(q)) {
                     (0, _) => Ok(None),
-                    (_, true) => Ok(Some(view.quantile(*q))),
+                    (_, true) => Ok(Some(
+                        crate::summary_kernels::datasketches_kll::unsigned_nan(view.quantile(*q)),
+                    )),
                     (_, false) => Err("quantile must be in [0, 1]".into()),
                 }
             }
@@ -399,23 +410,28 @@ pub(crate) fn state_view_bytes(
 ///
 /// | kind | words |
 /// |---|---|
-/// | SUM | `sum`, `compensation` (f64), `seen` (presence word, last) |
+/// | SUM | `sum`, `compensation` (f64), or once it holds only Int64 values `integer_sum` (i128, low word first); flags word (bit 0: a value was added; bit 1: the first two words are `integer_sum`) |
 /// | COUNT | `count` (u64) |
 /// | MIN, MAX | presence word, `value` (f64) |
-/// | counter (rate, increase) | presence word, `starting_value` (f64), `starting_timestamp` (i64), `last_seen_value` (f64), `last_seen_timestamp` (i64), `total_increase` (f64), `sample_count` (u64) |
+/// | counter (rate, increase) | presence word, `starting_value` (f64), `starting_timestamp` (i64), `last_seen_value` (f64), `last_seen_timestamp` (i64), `reset_correction` (f64), `sample_count` (u64) |
 /// | irate | twice (older first): presence word, `timestamp` (i64), `value` (f64) |
+/// | last | presence word, `timestamp` (i64), `value` (f64) |
+/// | avg | `sum`, or once incremental `mean` (f64), `compensation` (f64), `count` (u64; top bit: the mean is incremental) |
+///
+/// A counter's sixth word is its reset correction, the sum of the values
+/// before its resets (state format 2; in format 1 it held the counter's
+/// whole increase). A SUM's flags word and integer sum are state format 3
+/// (in format 2 the word was a presence word and an Int64 value was added
+/// to the Float64 sum). Changing what any word means bumps
+/// [`STATE_FORMAT_VERSION`].
 pub(crate) fn exact_record_bytes(record: &ScalarState) -> Vec<u8> {
     let mut out = Vec::with_capacity(56);
     let mut word = |value: u64| out.extend_from_slice(&value.to_le_bytes());
     match record {
-        ScalarState::Sum {
-            sum,
-            compensation,
-            seen,
-        } => {
-            word(sum.to_bits());
-            word(compensation.to_bits());
-            word(u64::from(*seen));
+        ScalarState::Sum { .. } => {
+            for sum_word in record.sum_to_words().expect("a SUM state") {
+                word(sum_word);
+            }
         }
         ScalarState::Count(count) => word(*count),
         ScalarState::Min(value) | ScalarState::Max(value) => {
@@ -431,7 +447,7 @@ pub(crate) fn exact_record_bytes(record: &ScalarState) -> Vec<u8> {
             word(c.starting_timestamp as u64);
             word(c.last_seen_value.to_bits());
             word(c.last_seen_timestamp as u64);
-            word(c.total_increase.to_bits());
+            word(c.reset_correction.to_bits());
             word(c.sample_count);
         }
         ScalarState::LastTwoSamples(samples) => {
@@ -441,6 +457,18 @@ pub(crate) fn exact_record_bytes(record: &ScalarState) -> Vec<u8> {
                 word(time as u64);
                 word(value.to_bits());
             }
+        }
+        ScalarState::LastSample(sample) => {
+            word(u64::from(sample.is_some()));
+            let (time, value) = sample.unwrap_or((0, 0.0));
+            word(time as u64);
+            word(value.to_bits());
+        }
+        ScalarState::Avg(average) => {
+            let (value, compensation, count) = average.to_words();
+            word(value.to_bits());
+            word(compensation.to_bits());
+            word(count);
         }
     }
     out
@@ -454,15 +482,22 @@ fn record_size(kind: ExactKind) -> usize {
         ExactKind::Min | ExactKind::Max => 16,
         ExactKind::Counter => 56,
         ExactKind::IRate => 48,
+        ExactKind::Last | ExactKind::LastOrStaleMarker => 24,
+        ExactKind::Avg => 24,
     }
 }
 
 /// The byte offsets of a record's presence words, each 0 or 1.
 fn presence_offsets(kind: ExactKind) -> &'static [usize] {
     match kind {
-        ExactKind::Sum => &[16],
-        ExactKind::Count => &[],
-        ExactKind::Min | ExactKind::Max | ExactKind::Counter => &[0],
+        // A SUM's last word is a flags word ([`exact_record_bytes`]).
+        ExactKind::Sum | ExactKind::Count => &[],
+        ExactKind::Avg => &[],
+        ExactKind::Min
+        | ExactKind::Max
+        | ExactKind::Counter
+        | ExactKind::Last
+        | ExactKind::LastOrStaleMarker => &[0],
         ExactKind::IRate => &[0, 24],
     }
 }
@@ -510,6 +545,7 @@ impl MappedRecords {
             presence_offsets(kind)
                 .iter()
                 .any(|&at| u64_at(record, at) > 1)
+                || kind == ExactKind::Sum && u64_at(record, 16) > SUM_SEEN | SUM_INTEGER
         }) {
             return Err(invalid(format!("{kind:?} record {index} is malformed")));
         }
@@ -531,11 +567,11 @@ impl MappedRecords {
         let record = self.record_bytes(index);
         let present = |at: usize| u64_at(record, at) == 1;
         match self.kind {
-            ExactKind::Sum => ScalarState::Sum {
-                sum: f64_at(record, 0),
-                compensation: f64_at(record, 8),
-                seen: present(16),
-            },
+            ExactKind::Sum => ScalarState::sum_from_words([
+                u64_at(record, 0),
+                u64_at(record, 8),
+                u64_at(record, 16),
+            ]),
             ExactKind::Count => ScalarState::Count(u64_at(record, 0)),
             ExactKind::Min => ScalarState::Min(present(0).then(|| f64_at(record, 8))),
             ExactKind::Max => ScalarState::Max(present(0).then(|| f64_at(record, 8))),
@@ -544,7 +580,7 @@ impl MappedRecords {
                 starting_timestamp: i64_at(record, 16),
                 last_seen_value: f64_at(record, 24),
                 last_seen_timestamp: i64_at(record, 32),
-                total_increase: f64_at(record, 40),
+                reset_correction: f64_at(record, 40),
                 sample_count: u64_at(record, 48),
             })),
             ExactKind::IRate => {
@@ -553,6 +589,14 @@ impl MappedRecords {
                 };
                 ScalarState::LastTwoSamples([sample(0), sample(24)])
             }
+            ExactKind::Last | ExactKind::LastOrStaleMarker => {
+                ScalarState::LastSample(present(0).then(|| (i64_at(record, 8), f64_at(record, 16))))
+            }
+            ExactKind::Avg => ScalarState::Avg(RunningAvg::from_words((
+                f64_at(record, 0),
+                f64_at(record, 8),
+                u64_at(record, 16),
+            ))),
         }
     }
 }
@@ -651,6 +695,33 @@ mod tests {
                 _ => unreachable!(),
             })
             .collect()
+    }
+
+    /// A sealed KLL read in place answers a NaN as `f64::NAN`, whatever sign
+    /// ranked it (below every number here, PromQL's order), as the owned
+    /// sketch does, so no comparison downstream sees the sign.
+    #[test]
+    fn a_kll_view_reads_a_nan_back_without_its_sign() {
+        let family = FieldDataType::Sketch(SketchAlgorithm::KLL);
+        let mut updater =
+            StateColumnUpdater::new(&family, Some(&SketchParams::Kll { k: 200 })).unwrap();
+        updater.ensure_groups(1).unwrap();
+        for value in [
+            crate::summary_kernels::datasketches_kll::ranked_nan(false),
+            1.0,
+            2.0,
+        ] {
+            updater.update(0, value, 0).unwrap();
+        }
+        let column = updater.seal();
+        let StateStorage::Mapped(mapped) = column.storage() else {
+            panic!("a sealed KLL column is held in its view layout")
+        };
+        let rank_0 = mapped
+            .estimate(0, &SketchStatistic::Quantile { q: 0.0 })
+            .unwrap()
+            .unwrap();
+        assert!(rank_0.is_nan() && rank_0.is_sign_positive());
     }
 
     /// A filter keeping one row of a sealed 10,000-state window copies that
@@ -1022,6 +1093,16 @@ mod tests {
     #[test]
     fn exact_records_read_back_as_written() {
         let counter = IncreaseAccumulator::new(3.0, 1_000, 10.5, 9_000);
+        // Means that `add` and `merge` build once a sum would overflow.
+        let mut added_past_overflow = RunningAvg::default();
+        for _ in 0..3 {
+            added_past_overflow.add(1e308);
+        }
+        assert!(added_past_overflow.incremental);
+        let mut sum_near_max = RunningAvg::default();
+        sum_near_max.add(1e308);
+        let merged_past_overflow = sum_near_max.merge(&sum_near_max);
+        assert!(merged_past_overflow.incremental);
         let cases = [
             (
                 ExactKind::Sum,
@@ -1029,11 +1110,25 @@ mod tests {
                     ScalarState::Sum {
                         sum: 7.25,
                         compensation: -1e-17,
+                        integer_sum: 0,
                         seen: true,
                     },
                     ScalarState::Sum {
                         sum: 0.0,
                         compensation: 0.0,
+                        integer_sum: i128::from(i64::MAX) * 3 + 1,
+                        seen: true,
+                    },
+                    ScalarState::Sum {
+                        sum: 0.0,
+                        compensation: 0.0,
+                        integer_sum: -1,
+                        seen: true,
+                    },
+                    ScalarState::Sum {
+                        sum: 0.0,
+                        compensation: 0.0,
+                        integer_sum: 0,
                         seen: false,
                     },
                 ],
@@ -1065,6 +1160,44 @@ mod tests {
                     ScalarState::LastTwoSamples([None, None]),
                 ],
             ),
+            (
+                ExactKind::Last,
+                vec![
+                    ScalarState::LastSample(Some((2_000, 4.0))),
+                    ScalarState::LastSample(None),
+                ],
+            ),
+            (
+                ExactKind::LastOrStaleMarker,
+                vec![
+                    ScalarState::LastSample(Some((
+                        2_000,
+                        f64::from_bits(crate::values::STALE_MARKER),
+                    ))),
+                    ScalarState::LastSample(None),
+                ],
+            ),
+            (
+                ExactKind::Avg,
+                vec![
+                    ScalarState::Avg(RunningAvg {
+                        sum: 1e16,
+                        compensation: 1.0,
+                        count: 3,
+                        ..RunningAvg::default()
+                    }),
+                    ScalarState::Avg(RunningAvg {
+                        compensation: 0.5,
+                        mean: 1e308,
+                        count: 4,
+                        incremental: true,
+                        ..RunningAvg::default()
+                    }),
+                    ScalarState::Avg(added_past_overflow),
+                    ScalarState::Avg(merged_past_overflow),
+                    ScalarState::Avg(RunningAvg::default()),
+                ],
+            ),
         ];
         for (kind, states) in cases {
             let records: Vec<Vec<u8>> = states.iter().map(exact_record_bytes).collect();
@@ -1083,6 +1216,8 @@ mod tests {
             .unwrap();
             assert_eq!(mapped.len(), states.len());
             for (index, state) in states.iter().enumerate() {
+                // Field by field (Debug, so a NaN compares equal to itself):
+                // the state read back is the state written, not only its value.
                 assert_eq!(format!("{:?}", mapped.get(index)), format!("{state:?}"));
                 // Bit-equal, so a NaN compares equal to itself.
                 assert_eq!(

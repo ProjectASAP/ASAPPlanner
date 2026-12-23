@@ -37,16 +37,22 @@ fn workload_of(queries: &[(&str, u32)], accuracy: AccuracyTarget) -> PlanningWor
                         demand: RepeatedDemand::FixedIntervalAt {
                             interval: RepetitionInterval(interval),
                             evaluation_phase: TimestampMs(0),
+                            requested_fraction: None,
+                            exclusive_choice: None,
+                            alternative_index: None,
                         },
                         requirements: QueryRequirements {
                             accuracy: accuracy.clone(),
                             max_latency_ms: None,
+                            exact_bounds: false,
                         },
                         predictability: Predictability::Predictable { known_at: None },
                         range_evaluation: None,
                     })
                     .collect(),
             ),
+            group_latency_bounds: Vec::new(),
+            free_variables: Vec::new(),
         },
         data_workload: Some(DataWorkload {
             arrival: DataArrival::Ingesting {
@@ -89,6 +95,7 @@ fn run(
     run_planning(
         roots.to_vec(),
         entries,
+        &[],
         data,
         models,
         PlanSearchSettings::default(),
@@ -266,16 +273,22 @@ fn example2() -> (PlanningWorkload, asap_frontend_sql::SqlCatalog) {
                         demand: RepeatedDemand::FixedIntervalAt {
                             interval: RepetitionInterval(10_000),
                             evaluation_phase: TimestampMs(0),
+                            requested_fraction: None,
+                            exclusive_choice: None,
+                            alternative_index: None,
                         },
                         requirements: QueryRequirements {
                             accuracy: AccuracyTarget::max_error(epsilon).failure_probability(delta),
                             max_latency_ms: None,
+                            exact_bounds: false,
                         },
                         predictability: Predictability::Predictable { known_at: None },
                         range_evaluation: None,
                     })
                     .collect(),
             ),
+            group_latency_bounds: Vec::new(),
+            free_variables: Vec::new(),
         },
         // SQL needs no sample interval; `flows` holds 10,000,000 groups
         // (one per source IP).

@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 /// An exact, mergeable accumulator family — zero approximation error. The
 /// partial state built for one of these *is* the answer; no
 /// `SummaryEstimate` evaluation is needed to get a value out of it.
+///
+/// A float state (`Sum`, `Avg`) is exact up to rounding, and its rounding
+/// depends on the order its windows merge, as a raw-sample sum's depends
+/// on the samples' order. Once an `Avg` turns into an incremental mean
+/// (its sum would overflow), that error is relative to the largest
+/// magnitude it averaged, not to the mean: `[1e308, 1e308]` merged with
+/// `[-1e308, -1e308, 1]` gives about 5e291 where the samples in order
+/// give 0.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ExactKind {
     /// Exact sum accumulator (mergeable by addition).
@@ -24,6 +32,28 @@ pub enum ExactKind {
     Counter,
     /// Instant-rate accumulator retaining the final two timestamped samples.
     IRate,
+    /// A series' latest sample in the window, its time and value; windows
+    /// merge by keeping the later one. It answers PromQL `last_over_time`.
+    /// It is read through a time range that drops stale markers, so it
+    /// never holds one.
+    Last,
+    /// [`Last`](Self::Last) with a Prometheus stale marker kept as a
+    /// sample: it answers an instant selector, which drops a series whose
+    /// latest sample in its lookback is a stale marker. Of a stale marker
+    /// and a value at one time, the first is kept, as Prometheus keeps a
+    /// series' first sample at a time. Example: 5 at 10 s, then a stale
+    /// marker at 11 s, holds the stale marker and finalizes to no row,
+    /// where `Last` holds 5. `last_over_time`, which skips stale
+    /// markers, reads `Last`.
+    LastOrStaleMarker,
+    /// A mean's running state, as Prometheus keeps it: a compensated sum
+    /// and count, switching to an incremental mean once the sum would
+    /// overflow (or meets an infinite value); two merge by adding their
+    /// sums, or as a count-weighted mean of their means (see the type's
+    /// note on rounding). It answers `avg` and `avg_over_time` from one
+    /// state, where a `Sum` and a `Count` state are read apart and
+    /// divided.
+    Avg,
 }
 
 impl ExactKind {
@@ -34,7 +64,9 @@ impl ExactKind {
     /// per group. Sum: the compensated sum and whether it saw a sample (24);
     /// count (8); min and max: the value and a validity bit (9); a counter:
     /// its two samples, increase and sample count, and a validity bit (49);
-    /// irate: the last two samples (48).
+    /// irate: the last two samples (48); last (or stale marker): the latest
+    /// sample and a validity bit (17); avg: the compensated sum (or, once incremental,
+    /// the mean) and the count, whose top bit marks an incremental mean (24).
     pub fn sealed_state_bytes(self) -> u64 {
         match self {
             ExactKind::Sum => 24,
@@ -42,6 +74,8 @@ impl ExactKind {
             ExactKind::Min | ExactKind::Max => 9,
             ExactKind::Counter => 49,
             ExactKind::IRate => 48,
+            ExactKind::Last | ExactKind::LastOrStaleMarker => 17,
+            ExactKind::Avg => 24,
         }
     }
 }
@@ -102,6 +136,11 @@ impl ExactKind {
             (ExactKind::Max, None) => Some(AggIntent::Max { col: column }),
             (ExactKind::Count, None) => Some(AggIntent::Count),
             (ExactKind::IRate, None) => Some(AggIntent::IRate),
+            // The latest sample, as `last_over_time` reads it, but a stale
+            // marker ends the series: a measure for the schema only, which
+            // no coverage matches (`aggregate_coverage`).
+            (ExactKind::Last | ExactKind::LastOrStaleMarker, None) => Some(AggIntent::LastOverTime),
+            (ExactKind::Avg, None) => Some(AggIntent::Avg { col: column }),
         }
     }
 
@@ -114,7 +153,13 @@ impl ExactKind {
     pub fn tracks_counter_increase(&self) -> bool {
         match self {
             Self::Counter | Self::IRate => true,
-            Self::Sum | Self::Min | Self::Max | Self::Count => false,
+            Self::Sum
+            | Self::Min
+            | Self::Max
+            | Self::Count
+            | Self::Last
+            | Self::LastOrStaleMarker
+            | Self::Avg => false,
         }
     }
 }
@@ -131,6 +176,9 @@ pub enum ExactParams {
     Max,
     Counter,
     IRate,
+    Last,
+    LastOrStaleMarker,
+    Avg,
 }
 
 /// The largest KLL `k` `asap_sketchlib` builds: it silently caps a larger
@@ -187,16 +235,19 @@ pub enum SketchParams {
 // θ compares and hashes as a value so it can key a stored view
 // (`ViewStateKey`). Its only float, DDSketch `alpha`, lies in (0, 1) in every
 // θ the planner builds (`parameters_fit` checks it against the algorithm's
-// list), so `==` is an equivalence there; the hash is that of its JSON text,
-// which equal values share. The hash allocates a string: fine for a store's
-// keys, not for a hot map keyed by θ.
+// list), so `==` is an equivalence there; the hash is that of its canonical
+// form with floats as `==` has them (`FloatBits::NumericEquality`: signed
+// zeros one value), which equal values share. It writes no text and
+// allocates nothing.
 impl Eq for SketchParams {}
 
 impl std::hash::Hash for SketchParams {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        serde_json::to_string(self)
-            .expect("sketch parameters serialize")
-            .hash(state);
+        crate::canonical_form::canonical_hash(
+            self,
+            crate::canonical_form::FloatBits::NumericEquality,
+            state,
+        );
     }
 }
 

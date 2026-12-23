@@ -13,6 +13,7 @@ use planner_types::ir::ASAPOp;
 use planner_types::ir::BinaryOperator;
 use planner_types::ir::NonASAPOp;
 use planner_types::ir::ScalarExpr;
+use planner_types::ir::Slot;
 use planner_types::plan::physical_asap_dag::{
     EdgeRole, GroupingEdgeCompatibility, PhysicalASAPDAG, PhysicalASAPDAGEdge, PhysicalASAPDAGNode,
     PhysicalASAPOperatorPayload, WindowEdgeCompatibility,
@@ -206,6 +207,7 @@ fn summary_construction_merge_and_evaluation_at_both_phases() {
                     counter_readout: None,
                     lookback_ms: None,
                     offset_ms: 0,
+                    anchored_at_ms: None,
                 },
             ),
         )
@@ -545,6 +547,7 @@ fn exact_state_and_family_validation() {
                     counter_readout: None,
                     lookback_ms: None,
                     offset_ms: 0,
+                    anchored_at_ms: None,
                 },
             ),
         )
@@ -676,6 +679,7 @@ fn empty_exact_count_is_an_integer_state_evaluation() {
                 counter_readout: None,
                 lookback_ms: None,
                 offset_ms: 0,
+                anchored_at_ms: None,
             },
         ),
     )
@@ -805,7 +809,7 @@ fn planner_semijoin_sort_limit_contract_at_both_phases() {
             node(
                 4,
                 PhysicalASAPOperatorPayload::NonASAP(NonASAPOp::Limit {
-                    n: Some(1),
+                    n: Some(Slot::Value(1)),
                     offset: 0,
                     partition_by: groups,
                     child: 3,
@@ -1243,7 +1247,7 @@ fn grouped_temporal_schema_compiles_and_executes_topk() {
             node(
                 2,
                 PhysicalASAPOperatorPayload::NonASAP(NonASAPOp::Limit {
-                    n: Some(1),
+                    n: Some(Slot::Value(1)),
                     offset: 0,
                     partition_by: GroupKeys::none(),
                     child: 1,

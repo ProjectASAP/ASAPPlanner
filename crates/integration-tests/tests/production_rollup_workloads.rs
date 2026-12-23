@@ -38,11 +38,15 @@ fn entry(accuracy: &AccuracyTarget, interval_ms: u32) -> QueryWorkloadEntry {
         requirements: QueryRequirements {
             accuracy: accuracy.clone(),
             max_latency_ms: None,
+            exact_bounds: false,
         },
         predictability: Predictability::Predictable { known_at: None },
         recurrence: QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
             interval: RepetitionInterval(interval_ms),
             evaluation_phase: TimestampMs(0),
+            requested_fraction: None,
+            exclusive_choice: None,
+            alternative_index: None,
         }),
         range_evaluation: None,
     }
@@ -81,6 +85,7 @@ fn production(
     run_planning(
         roots,
         entries,
+        &[],
         data,
         PlanningModels::builtin().with_cost_inputs(&settings),
         PlanSearchSettings::default(),

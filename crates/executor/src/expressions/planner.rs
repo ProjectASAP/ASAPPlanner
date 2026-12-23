@@ -272,18 +272,32 @@ pub(super) fn evaluate(
                     .collect::<Result<Vec<_>, _>>()?;
                 return Ok(Value::Float64(promql_function(name, &values)?));
             }
+            // SQL `coalesce`: the first argument that is not NULL.
+            if name.eq_ignore_ascii_case("coalesce") {
+                for arg in args {
+                    let value = evaluate(arg, row, schema, evaluation_time_ms, regexes)?;
+                    if !matches!(value, Value::Null) {
+                        return Ok(value);
+                    }
+                }
+                return Ok(Value::Null);
+            }
             if name == "promql_drop_metric_name" {
                 let Value::Utf8(encoded) =
                     evaluate(&args[0], row, schema, evaluation_time_ms, regexes)?
                 else {
                     return Err(Error::Invalid("series identity must be Utf8".into()));
                 };
-                use crate::physical_planner::promql_rows::{
-                    decode_series_identity, encode_series_identity,
-                };
-                let mut labels = decode_series_identity(&encoded)?;
-                labels.remove("__name__");
-                return Ok(Value::Utf8(encode_series_identity(&labels)?.into()));
+                // The identity's text less its `__name__` pair, copied
+                // without decoding the labels.
+                return Ok(Value::Utf8(
+                    crate::physical_planner::promql_rows::series_identity_retain(
+                        &encoded,
+                        |label| label != "__name__",
+                        true,
+                    )?
+                    .into(),
+                ));
             }
             if name.eq_ignore_ascii_case("asap_struct_field") {
                 expr.scalar_type(schema)
@@ -1159,6 +1173,7 @@ fn validate(expr: &ScalarExpr, schema: &planner_types::ir::schema::Schema) -> Re
         }
         ScalarExpr::FunctionCall { name, args } => {
             if name != "promql_drop_metric_name"
+                && !name.eq_ignore_ascii_case("coalesce")
                 && planner_types::ir::scalar::scalar_type_rules::promql_function_arity(name)
                     .is_none()
                 && name != "asap_struct_field"

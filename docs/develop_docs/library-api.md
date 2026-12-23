@@ -57,7 +57,7 @@ tokio = { version = "1", features = ["rt", "macros", "rt-multi-thread"] }
 | `asap_frontend_metricsql::lower_metricsql` | Query string, `AccuracyTarget` | `Result<Rc<OperatorNode>, MetricsqlError>` |
 | `asap_frontend_sql::lower_sql` | Query string, `SqlCatalog`, accuracy | Async `Result<Rc<OperatorNode>, SqlError>`; default SQL dialect is DataFusionSQL |
 | `asap_frontend_sql::lower_sql_dialect` | Same inputs plus `SqlDialect` | Async resolved Pre-ASAP query or error |
-| `asap_frontend_sql::lower_sql_workload` | SQL `PlanningWorkload`, `SqlCatalog`; the workload's `SqlDialect` (DataFusionSQL when the language is not SQL) | Async `Result<Vec<QueryRoot>, (usize, SqlError)>`, one root per entry in `QueryWorkload::entries()` order; the error is the first failing entry's index and its error |
+| `asap_frontend_sql::lower_sql_workload` | SQL `PlanningWorkload`, `SqlCatalog`; the workload's `SqlDialect` (DataFusionSQL when the language is not SQL); each entry's `QueryRequirements::exact_bounds` | Async `Result<Vec<LoweredSqlQuery>, (usize, SqlError)>`, one per entry in `QueryWorkload::entries()` order: its `root` (`QueryRoot`) and its `accuracy_note` (`Option<AccuracyNote>`, `TrailingWindowBoundaryRows` when a trailing window's boundary rows are not covered by the accuracy target); the error is the first failing entry's index and its error |
 
 Lowering resolves the supported source language into the canonical query
 representation: an `asap_types::ir::OperatorNode` DAG containing only
@@ -244,6 +244,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 requirements: QueryRequirements {
                     accuracy: AccuracyTarget::max_error(0.01).failure_probability(0.001),
                     max_latency_ms: Some(100.0),
+                    exact_bounds: false,
                 },
                 predictability: Default::default(),
                 invocations: 1,
@@ -375,7 +376,7 @@ optional also does not guarantee every planning operation can succeed without it
 | --- | --- |
 | `asap_types::ir::apply_physical_properties(&root, &assignment)` | Complete a `PhysicalPropertiesAssignment` (default: all query time) into the physical properties of every node and validate the data-state edges; `apply_physical_properties_to_roots` does it for a workload; `PlanOutput::physical_asap_dag()` applies the pass's `physical_properties` to a planned workload |
 | `asap_types::plan::physical_asap_dag::compile_physical_asap_dag(&root, &timed)` | Export a DAG as a `PhysicalASAPDAG`, each node with its properties from the completed assignment `timed`; rejects a node it does not list; `compile_physical_asap_workload(&roots, &timed)` exports a batch with one root per query; `.validate()` checks it explicitly |
-| `PhysicalASAPDAG::materialized_views()` and `.raw_data_retention()` (`asap_types::plan::materialized_view`) | What a runtime keeps for an installed DAG, derived from the DAG and the `retention_ms` installation sets: each materialized view (refresh mode, coverage, inputs, the node's `retention_ms`) and how far back each raw-data source is kept for query-time scans (each query-time `Scan`'s `retention_ms`) |
+| `PhysicalASAPDAG::materialized_views()` and `.raw_data_retention()` (`asap_types::plan::materialized_view`) | What a runtime keeps for an installed DAG, derived from the DAG and the `retention_ms` installation sets: each materialized view (refresh mode, coverage, inputs, `retention()`: the node's `retention_ms` back from the newest evaluation, or, for a view refreshed once over an absolute window, until the plan is removed; its JSON then has `retention_ms: null`) and how far back each raw-data source is kept for query-time scans (each query-time `Scan`'s `retention_ms`) |
 
 Choose the export matching your intended handoff: an untimed semantic DAG is not
 interchangeable with a versioned execution contract. Preserve

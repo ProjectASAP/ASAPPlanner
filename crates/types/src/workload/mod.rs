@@ -7,20 +7,25 @@
 mod assumed_data_fact;
 pub mod bounds;
 mod data;
+mod free_variable;
 pub mod parsed_workload;
+pub use parsed_workload::QueryDependency;
 mod planning;
 mod query;
 
 pub use assumed_data_fact::{AssumedDataFact, DataFactAssumption};
 pub(crate) use data::series_facts;
 pub use data::{
-    DataArrival, DataWorkload, LabelSetDistinctValues, PrometheusMetricType, Rate, SourceFacts,
-    StreamNorms, ValueMagnitudeRange, ONE_SECOND_MS,
+    DataArrival, DataWorkload, DistinctSeriesInWindow, LabelSetDistinctValues,
+    PrometheusMetricType, Rate, SourceFacts, StreamNorms, ValueMagnitudeRange, ONE_SECOND_MS,
+};
+pub use free_variable::{
+    FreeVariable, FreeVariableDomain, FreeVariableSource, FreeVariableValue, WeightedValue,
 };
 pub use planning::{PlanningWorkload, WorkloadError};
 pub use query::{
-    greatest_common_divisor, least_common_multiple, BatchEntry, DemandEstimate, DurationMs,
-    Predictability, Query, QueryLanguage, QueryRecurrence, QueryRequirements, QueryWorkload,
-    QueryWorkloadEntry, RangeEvaluation, RepeatedDemand, RepeatingEntry, RepetitionInterval,
-    SqlDialect, TimestampMs,
+    exclusive_choice_fraction, greatest_common_divisor, least_common_multiple, AccuracyNote,
+    BatchEntry, DemandEstimate, DurationMs, GroupLatencyBound, Predictability, Query,
+    QueryLanguage, QueryRecurrence, QueryRequirements, QueryWorkload, QueryWorkloadEntry,
+    RangeEvaluation, RepeatedDemand, RepeatingEntry, RepetitionInterval, SqlDialect, TimestampMs,
 };

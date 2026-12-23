@@ -428,7 +428,7 @@ executor, and a deployment runtime.
 
 | Layer | Holds | Owner | Analogue |
 | --- | --- | --- | --- |
-| **Planner** | `InstallablePlan`: the selected physical ASAP DAG (each node's materialization and, for a materialized view, its retention) and the query texts | ASAPPlanner (deployment-agnostic) | Flink's JobGraph |
+| **Planner** | `InstallablePlan`: the selected physical ASAP DAG (each node's materialization and, for a materialized view, its retention), the query texts and the free variables they read | ASAPPlanner (deployment-agnostic) | Flink's JobGraph |
 | **Executor: operator library** | `PhysicalOperator` and the native operators | `asap-executor` | DataFusion's `ExecutionPlan` nodes |
 | **Executor: compiled plan** | `compile(dag, views, roots)` → `CompiledPhysicalDAG` with raw data and materialized view slots | `asap-executor` | DataFusion's physical planner, which resolves tables while planning; ours leaves them as slots |
 | **Executor: deployment interface** | `DataStore` (`read_raw_data`, `read_materialized_view`), `RawDataRequest`, `MaterializedViewRequest`, `instantiate` | `asap-executor` defines it; the deployment implements it | DataFusion's `TableProvider` and catalog |
@@ -441,6 +441,19 @@ pub struct InstallablePlan {
     pub wire_version: u32,            // INSTALLABLE_PLAN_WIRE_VERSION; versions the whole file
     pub dag: PhysicalASAPDAG,         // materialized-view and query-time Scan nodes carry retention_ms
     pub query_texts: Vec<String>,     // query i is answered by dag.roots[i]
+    pub free_variables: Vec<InstalledFreeVariable>,    // empty (omitted) for a workload without free variables
+}
+/// A free variable the queries read: what it may hold, who binds it, and the
+/// query-time nodes reading it (its `FreeVariableRelation` leaves). A runtime binds
+/// its rows before each run of a reader, and refuses a binding outside
+/// `domain` (more rows than `max_rows` would break the plan's accuracy
+/// split). Validation checks that each reader, and every node above it,
+/// runs at query time and is not kept across evaluations.
+pub struct InstalledFreeVariable {
+    pub id: FreeVariableId,
+    pub domain: FreeVariableDomain,
+    pub bound_by: FreeVariableSource,         // the asker, or an upstream query's result columns
+    pub reader_node_ids: Vec<PhysicalASAPNodeId>,
 }
 impl InstallablePlan {
     /// Reads `wire_version` before the rest, so an older file is refused by version.
@@ -460,8 +473,17 @@ pub struct RawDataRetention {
     pub lookback_ms: Option<u64>,     // None = unbounded
 }
 pub struct IngestionRefreshGroup {
-    pub refresh_window: Option<RefreshWindow>, // None = an unbounded window, a group of its own
+    pub refresh: IngestionRefresh,             // periodic, once, or unbounded
     pub views: Vec<MaterializedView>,          // in dependency order
+}
+pub enum IngestionRefresh {
+    Periodic(RefreshWindow),          // one ingestion run per window
+    Once(AbsoluteWindow),             // one ingestion run over this window, never refreshed again
+    NoWindow,                         // unbounded, empty, or under different anchors: a group of its own
+}
+pub struct AbsoluteWindow {
+    pub start_ms: i64,                // (start_ms, end_ms], ms since the Unix epoch
+    pub end_ms: i64,
 }
 pub struct RefreshWindow {
     pub width_ms: u64,                // width of each window
@@ -481,10 +503,15 @@ impl MaterializedView {
     pub fn view_state_key(&self) -> &ViewStateKey;    // what its stored state is, in any plan
     pub fn coverage(&self) -> &ViewCoverage;          // definition_id and selection (logical)
     pub fn refresh(&self) -> MaterializedViewRefresh;
-    pub fn retention_ms(&self) -> u64;
+    pub fn retention(&self) -> ViewRetention;
+}
+pub enum ViewRetention {
+    BackFromNewestEvaluationMs(u64),  // the node's retention_ms
+    UntilPlanRemoved,                 // a view refreshed once
 }
 pub struct ViewStateKey {
     pub definition_id: String,                // what is computed (the memo group's coverage definition)
+    pub state_format_version: u32,            // the format its state is written in (STATE_FORMAT_VERSION)
     pub window: Option<ViewWindow>,           // the view node's own windows
     pub logical_properties: LogicalProperties, // the view node's candidate's θ
 }
@@ -534,8 +561,11 @@ merges per key. A chain built at query time builds, in the query run at
 `T`, every window `(T - (k+1)c, T - kc]` its readers select, in one pass over
 its input: each row is grouped with its key by its window's end, and each
 state is stamped with that end, so the same `TimeRange` selects them. A
-`TimeShift { at }` evaluates its input once per request, at
-the request's end (`@ end()`), start (`@ start()`) or the given time.
+`TimeShift { offset_ms, at }` evaluates its input once per request, at the
+anchor minus its offset: the request's end (`@ end()`) or the given time.
+Front ends lower `@ start()` as `@ end() offset <span>`, with the query's
+range-evaluation span, so equal shifts resolve to equal times and the
+planner shares them only then.
 
 ### Identifying a materialized view
 
@@ -552,7 +582,12 @@ A view has two identities, in two scopes:
   views with equal keys and one concrete selection (the request's time
   range and the selection's other constraints) hold interchangeable
   states, so a runtime keeps one copy, also across replanning. A runtime
-  that wants a short id hashes the key's JSON itself.
+  that wants a short id hashes the key's JSON itself. The key carries
+  `STATE_FORMAT_VERSION`, the format the executor writes states in (each
+  family's view bytes and state JSON), bumped whenever a state's bytes or
+  JSON change meaning: states of another format never match a key, and a
+  stored key of another format is refused when read back, naming both
+  versions, so its views are rebuilt instead of misread.
 
 `ViewStateKey` is logical-layer information carried on the physical node,
 like `view_coverage`, and it is taken from the view node alone:
@@ -721,6 +756,26 @@ ingestion run per window `(e - W, e]`, `e ≡ p (mod W)`:
 The refresh window is derived from the DAG alone (time ranges, shifts and tumbling window
 widths), like the views and their retention. Sealing, lateness, threading and
 the alignment of the window grid stay the deployment's.
+
+**Refreshed once.** A view whose every window below is read under one
+absolute `@ <t>` (PromQL `m[w] @ T`, or a SQL range between two constant
+time bounds) has no periodic refresh window: its window `(start, end]` is
+fixed. It is refreshed once (`IngestionRefresh::Once`): one ingestion run
+over exactly that window, once ingestion has sealed its end, whose state is
+never refreshed again and is kept until the plan is removed
+(`ViewRetention::UntilPlanRemoved`; its JSON has `retention_ms: null`, and a
+runtime ignores the node's `retention_ms`, the one output Stage 3 costs).
+Every evaluation reads that one state,
+whatever its time; before it is built an evaluation is not ready. Views
+refreshed once over one window form one group. A runtime refuses the plan
+at install when the window starts before the rows it ingests and no raw
+data covering the window is kept, since no ingestion run would see those
+rows. The cost model keeps one output of such a view, but charges its build as
+one window of its width every window, as a periodic view of that width:
+an overcharge of a build that runs once, until the one-time build is
+reported apart from the cost per second. A view reading windows under an anchor beside windows relative
+to the evaluation time, or under two anchors or offsets, is refused
+(`IngestionBuildReadsWindowsOfDifferentAnchors`).
 
 Stage 3's cost assumes this grouping (`asap_cost::plan::execution_demand::computations`):
 a stateless ingestion-time node is charged once per refresh window of the

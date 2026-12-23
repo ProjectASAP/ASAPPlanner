@@ -6,7 +6,8 @@
 //! queries or nested windows, answer a ratio of two quantiles from one tumbling window
 //! chain, and materialize tumbling windows, under the MVP deployment (raw data not
 //! retained) and raw data retained. Any change fails under
-//! `STRICT_SNAPSHOTS=1` (the nightly workflow). Without it, a change to
+//! `STRICT_SNAPSHOTS=1` (the nightly workflow and every PR's
+//! `sketch-plan-snapshots` job). Without it, a change to
 //! cost, accuracy, warnings or errors fails, and a change to sketch kinds,
 //! parameters, sizes, sharing, timing or lifetime alone, at the committed
 //! plan's cost, passes (see the corpus snapshot module docs).
@@ -35,8 +36,8 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 
 use super::{
-    asap_planner, changed_snapshot_passes, first_difference, first_differing_path, plan_snapshot,
-    strict_snapshots,
+    asap_planner, asap_planner_with_env, changed_snapshot_passes, first_difference,
+    first_differing_path, plan_snapshot, strict_snapshots,
 };
 
 fn repository_root() -> PathBuf {
@@ -177,12 +178,13 @@ fn sketch_plans_match_snapshots() {
     );
 }
 
-/// The search-space pruning rules keep every optimum: each manifest
-/// workload, planned with every rule on (the default) and with every rule
-/// off (`--search-space-pruning all=off`), selects plans of the same cost
-/// (to 1e-9 relative), or fails the same way.
+/// The search-space pruning rules and Stage 3's θ-family dominance keep
+/// every optimum: each manifest workload, planned with every rule on (the
+/// default), with every rule off (`--search-space-pruning all=off`) and
+/// with the dominance off (`ASAP_STAGE3_THETA_DOMINANCE=off`), selects
+/// plans of the same cost (to 1e-9 relative), or fails the same way.
 #[test]
-#[ignore = "runs the release planner twice over the sketch workloads: see the module docs"]
+#[ignore = "runs the release planner three times over the sketch workloads: see the module docs"]
 fn pruning_keeps_every_snapshot_optimum() {
     let _serial = super::SERIAL
         .lock()
@@ -202,11 +204,18 @@ fn pruning_keeps_every_snapshot_optimum() {
         let mut off = args.clone();
         off.extend(["--search-space-pruning".to_owned(), "all=off".to_owned()]);
         let unpruned = asap_planner(&off, &scratch);
+        let undominated =
+            asap_planner_with_env(&args, &[("ASAP_STAGE3_THETA_DOMINANCE", "off")], &scratch);
         let error = |document: &Value| document["stage3_plan_selection"]["error"].clone();
-        match (cost(&pruned), cost(&unpruned)) {
-            (Some(a), Some(b)) if (a - b).abs() <= 1e-9 * a.abs().max(b.abs()) => {}
-            (None, None) if error(&pruned) == error(&unpruned) => {}
-            (a, b) => failures.push(format!("{id}: {a:?}/s with the rules, {b:?}/s without")),
+        for (without, other) in [
+            ("the rules", &unpruned),
+            ("θ-family dominance", &undominated),
+        ] {
+            match (cost(&pruned), cost(other)) {
+                (Some(a), Some(b)) if (a - b).abs() <= 1e-9 * a.abs().max(b.abs()) => {}
+                (None, None) if error(&pruned) == error(other) => {}
+                (a, b) => failures.push(format!("{id}: {a:?}/s, {b:?}/s without {without}")),
+            }
         }
     }
     std::fs::remove_dir_all(&scratch).unwrap();

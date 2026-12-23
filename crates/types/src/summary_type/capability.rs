@@ -23,7 +23,11 @@ use super::{
     ExactKind, SamplingKind, SamplingParams, SketchAlgorithm, SketchStatistic, StatModelKind,
     StatModelParams, WaveletKind, WaveletParams,
 };
+use std::collections::BTreeSet;
+
+use crate::accuracy::AccuracyMetric;
 use crate::ir::schema::FieldDataType;
+use crate::ir::FreeVariableId;
 pub use asap_sketchlib::{MergedError, StatisticKind};
 
 /// What one summary type can do: its row of the capability table.
@@ -52,6 +56,291 @@ pub struct SupportedSummary {
     pub readouts: Vec<StatisticKind>,
 }
 
+/// The shape of a free variable a readout parameter absorbs (rule R2), or that a
+/// merge absorbs (rule R5): the second table of the design's capability
+/// map. A state serves a free variable of this shape for every value of its domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FreeVariableShape {
+    /// A row free variable on a key column: `col = $H`, `col IN $Y`. Served by an
+    /// `ItemFrequency` readout on an item column, or by key selection on a
+    /// keyed state's partition column (R4).
+    KeyValue,
+    /// A threshold `col > $T`, for a count over `col`: total − rank(T).
+    Threshold,
+    /// A quantile level `q`.
+    QuantileLevel,
+    /// An aggregate-function free variable over frequency moments (distinct, L2,
+    /// entropy): `GSum` with `g` bound.
+    FrequencyMomentFunction,
+    /// A result size `k` (`LIMIT $k`, `topk($k, ..)`), up to a heap's
+    /// capacity.
+    RowCount,
+    /// An existence free variable: `$x` in a set.
+    Membership,
+    /// A group-key free variable: group by any subset of the full key.
+    GroupKeySubset,
+    /// A row free variable on any combination of a Hydra's dimensions.
+    Subpopulation,
+    /// Any row free variable, applied to the sampled rows.
+    AnyRowPredicate,
+    /// A window-range free variable: a pane chain of a state that merges in time,
+    /// the bound range's panes merged (R5).
+    WindowRange,
+}
+
+/// What is read from one state at query time: a sketch statistic, or the
+/// finalized value of a keyed exact state (a hashmap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Readout {
+    Statistic(StatisticKind),
+    FinalizedValue,
+}
+
+/// One readout of a summary type's capability row, with what it serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadoutCapability {
+    pub readout: Readout,
+    /// The error of the readout from a merged state.
+    pub merged_error: MergedError,
+    /// The free variable shapes the readout parameter absorbs (R2). Example: KLL's
+    /// `Rank` serves `Threshold`; its `Quantile` serves `QuantileLevel`.
+    pub readout_parameters: BTreeSet<FreeVariableShape>,
+    /// Whether the readout over disjoint subsets adds up to the readout
+    /// over their union (R3): `Total`, `ItemFrequency`, `Rank`, a count's
+    /// or a sum's finalized value; not `Distinct` or `Quantile`.
+    pub adds_over_disjoint_subsets: bool,
+}
+
+/// A state kept at a cut (rule R1): a summary type over the rows of a
+/// static group, one state per value of `partition_columns` (K), its items
+/// made of `item_columns`, its values taken from `value_column`.
+///
+/// Example: candidate C2 of the design's triage example, one Count-Min
+/// with heap over `user` per `host`: `partition_columns: {host}`,
+/// `item_columns: [user]`, `value_column: None`. For a Hydra,
+/// `partition_columns` are its dimensions: one structure for all of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateAtCut {
+    pub summary_type: FieldDataType,
+    pub partition_columns: BTreeSet<String>,
+    pub item_columns: Vec<String>,
+    pub value_column: Option<String>,
+}
+
+/// One free variable an operator between the cut and the group reads: its
+/// id, its shape and the columns it applies to (empty for an
+/// operator free variable such as `q` or `k`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FreeVariableRead {
+    pub free_variable: FreeVariableId,
+    pub shape: FreeVariableShape,
+    pub columns: Vec<String>,
+}
+
+/// The free variables of `free_variables` that `state` absorbs for every value of their
+/// domains (rules R2 to R6), so that the cut keeps nothing that depends on
+/// them: the capability check. A free variable is absorbed when
+/// - a row free variable (`KeyValue`, `Subpopulation`) is on partition columns of
+///   `state` (R4: the readout selects the bound partitions; when the free variable's
+///   columns are not among the served group's `group_columns`, it merges
+///   them, which needs a state that merges groups; a Hydra reads them as a
+///   subpopulation),
+///   or on item columns read by an additive readout of its shape (R3:
+///   `ItemFrequency` per bound item, summed), or any row free variable a sample
+///   serves;
+/// - a threshold is on `state`'s value column and a readout serves it
+///   (`Rank`: total − rank(T));
+/// - a group-key free variable is on partition columns of a state that merges
+///   groups, or on item columns of a key-subset readout (R6);
+/// - an operator free variable's shape is served by a readout (R2: `q`, `k`, a
+///   frequency-moment function), and a `k` only when no row free variable selects
+///   by an item column (the heap holds the top keys of the whole state, not
+///   of a subset);
+/// - an existence free variable is read by an exact membership readout (a set), not
+///   a Bloom filter, whose false positives are not matched to a target, or
+///   by a sample, which serves any row free variable;
+/// - a window range falls on a state that merges in time (R5).
+///
+/// `group_columns` are the key columns of the group the state serves (its
+/// GROUP BY); one state may serve groups with different keys.
+///
+/// With `accuracy_metric` set, the absorbing readout must bound that metric
+/// too: KLL's rank serves a threshold under an absolute or rank target, its
+/// quantile only under a rank target; DDSketch's quantile only under a
+/// relative one. An exact computation (a plain value) absorbs nothing. The
+/// group's `reads_free_variables` minus this set keeps a candidate at query time.
+///
+/// Example: a KLL over `bytes` absorbs `bytes > $T`; a DDSketch over
+/// `bytes` does not (no `Rank` readout).
+pub fn absorbed_free_variables(
+    state: &StateAtCut,
+    group_columns: &BTreeSet<String>,
+    free_variables: &[FreeVariableRead],
+    accuracy_metric: Option<&AccuracyMetric>,
+) -> BTreeSet<FreeVariableId> {
+    let readouts = SummaryTypeCapability::readout_capabilities(&state.summary_type);
+    let absorbing = |shape: FreeVariableShape| {
+        readouts.iter().filter(move |readout| {
+            readout.readout_parameters.contains(&shape)
+                && accuracy_metric
+                    .is_none_or(|metric| readout.bounds_metric(&state.summary_type, metric))
+        })
+    };
+    let serves = |shape: FreeVariableShape| absorbing(shape).next().is_some();
+    let serves_additively = |shape: FreeVariableShape| {
+        absorbing(shape).any(|readout| readout.adds_over_disjoint_subsets)
+    };
+    let within = |columns: &[String], set: &dyn Fn(&String) -> bool| {
+        !columns.is_empty() && columns.iter().all(set)
+    };
+    let on_partitions = |free_variable: &FreeVariableRead| {
+        within(&free_variable.columns, &|c| {
+            state.partition_columns.contains(c)
+        })
+    };
+    let on_items = |free_variable: &FreeVariableRead| {
+        within(&free_variable.columns, &|c| state.item_columns.contains(c))
+    };
+    let on_group = |free_variable: &FreeVariableRead| {
+        within(&free_variable.columns, &|c| group_columns.contains(c))
+    };
+    let selects_items = free_variables
+        .iter()
+        .any(|free_variable| free_variable.shape.selects_rows() && on_items(free_variable));
+    let hydra = SummaryTypeCapability::shares_one_state_across_groups(&state.summary_type);
+    let merges_groups = SummaryTypeCapability::merges_groups(&state.summary_type);
+    let merge = SummaryTypeCapability::of(&state.summary_type).merge_inputs;
+    free_variables
+        .iter()
+        .filter(|free_variable| match free_variable.shape {
+            FreeVariableShape::KeyValue | FreeVariableShape::Subpopulation => {
+                (on_partitions(free_variable)
+                    && if hydra {
+                        serves(FreeVariableShape::Subpopulation)
+                    } else {
+                        !readouts.is_empty() && (on_group(free_variable) || merges_groups)
+                    })
+                    || (on_items(free_variable) && serves_additively(FreeVariableShape::KeyValue))
+                    || serves(FreeVariableShape::AnyRowPredicate)
+            }
+            FreeVariableShape::Threshold => {
+                free_variable.columns.len() == 1
+                    && state.value_column.as_ref() == free_variable.columns.first()
+                    && serves(FreeVariableShape::Threshold)
+                    || serves(FreeVariableShape::AnyRowPredicate)
+            }
+            FreeVariableShape::RowCount => !selects_items && serves(FreeVariableShape::RowCount),
+            FreeVariableShape::GroupKeySubset => {
+                (on_partitions(free_variable) && merges_groups)
+                    || (on_items(free_variable) && serves(FreeVariableShape::GroupKeySubset))
+            }
+            FreeVariableShape::Membership => {
+                absorbing(FreeVariableShape::Membership)
+                    .any(|readout| readout.merged_error == MergedError::Exact)
+                    || serves(FreeVariableShape::AnyRowPredicate)
+            }
+            FreeVariableShape::QuantileLevel
+            | FreeVariableShape::FrequencyMomentFunction
+            | FreeVariableShape::AnyRowPredicate => serves(free_variable.shape),
+            FreeVariableShape::WindowRange => merge.is_some() && !readouts.is_empty(),
+        })
+        .map(|free_variable| free_variable.free_variable.clone())
+        .collect()
+}
+
+/// Whether `state`, after the row selections of `free_variables`, lists the keys a
+/// group above it outputs (R7): its row lists its keys, and no free variable selects
+/// rows by an item column, after which a heap no longer holds the subset's
+/// top keys. Example: one Count-Min with heap over `user` per `host` lists
+/// the users of the hosts in `$Y`; one global Count-Min with heap over
+/// `(host, user)` does not (a heavy user within `$Y` need not be in the
+/// global heap).
+pub fn lists_keys_after(state: &StateAtCut, free_variables: &[FreeVariableRead]) -> bool {
+    SummaryTypeCapability::lists_keys(&state.summary_type)
+        && !free_variables.iter().any(|free_variable| {
+            free_variable.shape.selects_rows()
+                && free_variable
+                    .columns
+                    .iter()
+                    .any(|c| state.item_columns.contains(c))
+        })
+}
+
+impl FreeVariableShape {
+    /// Whether a free variable of this shape selects rows (a row free variable), rather than
+    /// choosing how rows are read.
+    fn selects_rows(self) -> bool {
+        matches!(
+            self,
+            FreeVariableShape::KeyValue
+                | FreeVariableShape::Threshold
+                | FreeVariableShape::Membership
+                | FreeVariableShape::Subpopulation
+                | FreeVariableShape::AnyRowPredicate
+        )
+    }
+}
+
+/// The readout parameters a statistic serves and whether it adds over
+/// disjoint subsets: the capability map's readout table.
+fn statistic_readout(kind: StatisticKind) -> (&'static [FreeVariableShape], bool) {
+    use FreeVariableShape::*;
+    use StatisticKind as S;
+    match kind {
+        S::Total => (&[], true),
+        S::ItemFrequency => (&[KeyValue], true),
+        S::Quantile | S::QuantileInterpolated => (&[QuantileLevel], false),
+        S::Rank => (&[Threshold], true),
+        S::Distinct | S::FrequencyL2 | S::FrequencyEntropy | S::KeyDistinct => (&[], false),
+        S::GSum => (&[FrequencyMomentFunction], false),
+        S::TopK => (&[RowCount], false),
+        S::Membership => (&[Membership], false),
+        S::PartialKeySum => (&[GroupKeySubset], true),
+        S::Sample => (&[AnyRowPredicate], true),
+    }
+}
+
+impl ReadoutCapability {
+    /// Whether the readout, of a state of `summary_type`, bounds an error of
+    /// `metric`: an exact readout bounds every metric; a rank readout an
+    /// absolute or rank error; a quantile a rank error (KLL, UnivMon-Q) or a
+    /// relative one (DDSketch); a distinct count, L2 or G-sum a relative
+    /// error; an entropy an absolute error (in bits: a relative bound fails
+    /// near zero); an approximate membership (a Bloom filter) none; every
+    /// other readout an absolute error.
+    pub fn bounds_metric(&self, summary_type: &FieldDataType, metric: &AccuracyMetric) -> bool {
+        use StatisticKind as S;
+        if self.merged_error == MergedError::Exact {
+            return true;
+        }
+        let Readout::Statistic(kind) = self.readout else {
+            return true;
+        };
+        match kind {
+            S::Quantile | S::QuantileInterpolated => match summary_type {
+                FieldDataType::Sketch(SketchAlgorithm::DDSketch) => {
+                    *metric == AccuracyMetric::Relative
+                }
+                _ => *metric == AccuracyMetric::Rank,
+            },
+            S::Rank => matches!(
+                metric,
+                AccuracyMetric::Absolute { .. } | AccuracyMetric::Rank
+            ),
+            S::Distinct | S::FrequencyL2 | S::GSum | S::KeyDistinct => {
+                *metric == AccuracyMetric::Relative
+            }
+            S::Membership => false,
+            S::FrequencyEntropy
+            | S::Total
+            | S::ItemFrequency
+            | S::TopK
+            | S::PartialKeySum
+            | S::Sample => matches!(metric, AccuracyMetric::Absolute { .. }),
+        }
+    }
+}
+
 impl SketchStatistic {
     /// The kind of statistic this is.
     pub fn kind(&self) -> StatisticKind {
@@ -63,6 +352,11 @@ impl SketchStatistic {
             Self::FrequencyL2 => StatisticKind::FrequencyL2,
             Self::FrequencyEntropy => StatisticKind::FrequencyEntropy,
             Self::TopK { .. } => StatisticKind::TopK,
+            Self::Rank { .. } => StatisticKind::Rank,
+            Self::GSum => StatisticKind::GSum,
+            Self::Membership { .. } => StatisticKind::Membership,
+            Self::PartialKeySum { .. } => StatisticKind::PartialKeySum,
+            Self::Sample => StatisticKind::Sample,
         }
     }
 }
@@ -175,6 +469,100 @@ impl SummaryTypeCapability {
         )
     }
 
+    /// Each readout one state of `summary_type` answers, with its merged
+    /// error, the free variable shapes its readout parameter absorbs and whether it
+    /// adds over disjoint subsets: the capability map's row. A keyed exact
+    /// state (a hashmap) has one exact `FinalizedValue` readout, which
+    /// selects keys (R4) and rolls up to a key subset (R6); a Hydra's
+    /// readouts also read any subpopulation.
+    pub fn readout_capabilities(summary_type: &FieldDataType) -> Vec<ReadoutCapability> {
+        use FreeVariableShape::{GroupKeySubset, KeyValue, Subpopulation};
+        if let FieldDataType::ExactAggregate(kind, _) = summary_type {
+            let (readout_parameters, adds_over_disjoint_subsets) = match kind {
+                ExactKind::Sum | ExactKind::Count => (vec![KeyValue, GroupKeySubset], true),
+                // A mean's state rolls up by merging sums and counts; the
+                // means themselves do not add.
+                ExactKind::Min | ExactKind::Max | ExactKind::Avg => {
+                    (vec![KeyValue, GroupKeySubset], false)
+                }
+                ExactKind::Counter
+                | ExactKind::IRate
+                | ExactKind::Last
+                | ExactKind::LastOrStaleMarker => (vec![], false),
+            };
+            return vec![ReadoutCapability {
+                readout: Readout::FinalizedValue,
+                merged_error: MergedError::Exact,
+                readout_parameters: readout_parameters.into_iter().collect(),
+                adds_over_disjoint_subsets,
+            }];
+        }
+        let hydra = Self::shares_one_state_across_groups(summary_type);
+        Self::of(summary_type)
+            .readouts
+            .iter()
+            .map(|&(kind, merged_error)| {
+                let (shapes, adds_over_disjoint_subsets) = statistic_readout(kind);
+                let mut readout_parameters: BTreeSet<FreeVariableShape> =
+                    shapes.iter().copied().collect();
+                if hydra {
+                    readout_parameters.insert(Subpopulation);
+                }
+                ReadoutCapability {
+                    readout: Readout::Statistic(kind),
+                    merged_error,
+                    readout_parameters,
+                    adds_over_disjoint_subsets,
+                }
+            })
+            .collect()
+    }
+
+    /// Whether a state of `summary_type` lists the keys it holds (R7): a
+    /// hashmap or a counter per series does, and so do the summaries with a
+    /// heap or a key table; a plain Count-Min, an HLL, a KLL or a Hydra
+    /// does not.
+    pub fn lists_keys(summary_type: &FieldDataType) -> bool {
+        use SketchAlgorithm as A;
+        match summary_type {
+            FieldDataType::ExactAggregate(..) => true,
+            FieldDataType::Sketch(algorithm) => match algorithm {
+                A::CountMinSketchWithHeap
+                | A::CountSketchWithHeap
+                | A::CountMinSketchWithSpaceSaving
+                | A::CountSketchWithSpaceSaving
+                | A::CountMinSketchFold
+                | A::CountSketchFold
+                | A::SpaceSaving
+                | A::ElasticSketch
+                | A::CocoSketch
+                | A::SetAggregator
+                | A::UnivMonQ => true,
+                A::CountMinSketch
+                | A::CountSketch
+                | A::CountSketchWithL2Norm
+                | A::HLL
+                | A::HLLHip
+                | A::KMV
+                | A::KLL
+                | A::KLLDynamic
+                | A::DDSketch
+                | A::Bloom
+                | A::UnivMon
+                | A::UnivMonTwoTier
+                | A::HydraCountMinSketch
+                | A::HydraCountSketch
+                | A::HydraKLL
+                | A::HydraHLL
+                | A::HydraUnivMon => false,
+            },
+            FieldDataType::Plain(_)
+            | FieldDataType::SummarySample(..)
+            | FieldDataType::Wavelet(..)
+            | FieldDataType::StatModel(..) => false,
+        }
+    }
+
     /// Whether one state of the family answers `statistic`.
     pub fn answers(&self, statistic: &SketchStatistic) -> bool {
         self.readout(statistic).is_some()
@@ -204,7 +592,7 @@ impl SummaryTypeCapability {
         let (merge_inputs, readouts): (_, &'static [(StatisticKind, MergedError)]) =
             match summary_type {
                 FieldDataType::ExactAggregate(kind, _) => match kind {
-                    E::Sum | E::Count => (Some(Disjoint), &[]),
+                    E::Sum | E::Count | E::Avg => (Some(Disjoint), &[]),
                     E::Min | E::Max => (Some(MayOverlap), &[]),
                     // The counter accumulator joins time-ordered windows with
                     // reset handling (`IncreaseAccumulator::merge_pair`).
@@ -212,6 +600,9 @@ impl SummaryTypeCapability {
                     // IRate reads the last two samples of the window, which a
                     // tumbling window does not keep across its boundary.
                     E::IRate => (None, &[]),
+                    // The later of two windows' latest samples is their
+                    // union's: windows of one series merge in any order.
+                    E::Last | E::LastOrStaleMarker => (Some(DisjointInTime), &[]),
                 },
                 // A sketch algorithm's row is sketchlib's. HydraKLL merges as
                 // that row says: `Hydra::merge` requires the same k and m and

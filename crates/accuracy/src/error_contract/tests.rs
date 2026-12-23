@@ -23,7 +23,8 @@ use std::collections::BTreeMap;
 /// judged in relative error. One scaling it by a nonzero constant keeps
 /// its relative error: β = 1 for relative errors. Only
 /// the items reading the estimate are judged, so the series identity
-/// `promql_drop_metric_name` computes does not count.
+/// `promql_drop_metric_name` computes does not count. A cast of the value
+/// to Float64 is the same number: β = 1 in every metric.
 #[test]
 fn key_filters_and_value_preserving_projects_have_unit_contracts() {
     let mut memo = Memo::new(&DataWorkload::default());
@@ -177,10 +178,17 @@ fn key_filters_and_value_preserving_projects_have_unit_contracts() {
     let times_zero = project_value(scaled(ArithmeticOpKind::Mul, *value(), literal(0.0)));
     assert_eq!(factor(&times_zero, AccuracyMetric::Relative), None);
     // Copying the value (and dropping the metric name from the series
-    // identity) keeps it in every metric.
+    // identity), or casting it to Float64 (a count read as a PromQL
+    // sample), keeps it in every metric.
     let copied = project_value(*value());
+    let cast = project_value(ScalarExpr::Cast {
+        expr: value(),
+        to: DataType::Float64,
+        try_cast: false,
+    });
     for metric in AccuracyMetric::ALL {
         assert_eq!(factor(&copied, metric), Some(vec![1.0]), "{metric:?}");
+        assert_eq!(factor(&cast, metric), Some(vec![1.0]), "cast, {metric:?}");
     }
 }
 
@@ -468,6 +476,131 @@ fn set_operators_and_relabels_copy_their_inputs_error() {
             factors(&relabel(estimate), metric),
             None,
             "relabel from the estimate, {metric:?}"
+        );
+    }
+}
+
+/// A `LIMIT` keeps input values unchanged, so it passes its input's error
+/// in every metric (β = 1): the top 2 per-job p90s are each within the
+/// readout's bound. Which rows it keeps may be ranked by the estimates (an
+/// `ORDER BY` the p90), so its values count as chosen by estimate, as a
+/// top-k readout's do, and a consumer above depends on every estimate it
+/// ranked.
+#[test]
+fn a_limit_keeps_its_inputs_error_and_chooses_its_values_by_estimate() {
+    let mut memo = Memo::new(&DataWorkload::default());
+    let g1 = memo
+        .find_or_add_group(scan("latency", &[("job", DataType::Utf8)], vec![]))
+        .unwrap();
+    let state = memo
+        .find_or_add_group(Operator::ASAP(ASAPOp::SummaryAgg {
+            child: g1,
+            summary_type: FieldDataType::Sketch(SketchAlgorithm::DDSketch),
+            input: SummaryUpdate::column(ColumnRef::SampleValue),
+            reduction: Reduction::by(vec![2]),
+            filter: None,
+        }))
+        .unwrap();
+    let readout = asap_types::test_support::memo_builders::group(
+        &mut memo,
+        readout(SketchStatistic::Quantile { q: 0.9 }, state),
+    );
+    let limit = Operator::NonASAP(NonASAPOp::Limit {
+        n: Some(Slot::Value(2)),
+        offset: 0,
+        partition_by: Default::default(),
+        child: readout,
+    });
+    for metric in AccuracyMetric::ALL {
+        assert_eq!(
+            error_contract(&memo, &limit, metric).map(|contract| contract.error_factor_per_input),
+            Some(vec![1.0]),
+            "{metric:?}"
+        );
+    }
+    let limit = asap_types::test_support::memo_builders::group(&mut memo, limit);
+    let order = memo.topological_order().unwrap();
+    let chosen = crate::estimate_dependence::values_chosen_by_estimate(&memo, &order);
+    assert!(chosen[limit.0 as usize]);
+    assert!(!chosen[readout.0 as usize]);
+}
+
+/// A semi- or anti-join with a free variable relation on a key copied from a source
+/// keeps or drops whole rows, as a key filter does: a key selection of the
+/// KLL states of `latency` by `job` with `$J` (`job = J.job`) has β = 1 in
+/// every metric, so a query under a relative target may read the states
+/// it selects approximately. A join comparing the computed state with the
+/// free variable (`state > J.t`) has no contract.
+#[test]
+fn a_key_selection_with_a_free_variable_has_a_unit_contract() {
+    use asap_types::ir::operator::arguments::JoinKind;
+    use asap_types::ir::schema::{Field, Schema};
+    use asap_types::ir::{FreeVariableId, ScalarExpr};
+    use asap_types::workload::{FreeVariable, FreeVariableDomain, FreeVariableSource};
+    let job_schema = Schema::new(vec![Field::plain("job", DataType::Utf8, false)]);
+    let free_variable = FreeVariable {
+        id: FreeVariableId::new("i.J"),
+        domain: FreeVariableDomain::Relation {
+            schema: job_schema.clone(),
+            max_rows: 3,
+            expected_rows: None,
+            holds_heaviest_values: false,
+        },
+        bound_by: FreeVariableSource::Upstream {
+            query_index: 0,
+            output_positions: vec![0],
+        },
+    };
+    let mut memo = Memo::with_free_variables(&DataWorkload::default(), &[free_variable]);
+    let g1 = memo
+        .find_or_add_group(scan("latency", &[("job", DataType::Utf8)], vec![]))
+        .unwrap();
+    let state = memo
+        .find_or_add_group(Operator::ASAP(ASAPOp::SummaryAgg {
+            child: g1,
+            summary_type: FieldDataType::Sketch(SketchAlgorithm::KLL),
+            input: SummaryUpdate::column(asap_types::ir::scalar::ColumnRef::SampleValue),
+            reduction: Reduction::by(vec![2]),
+            filter: None,
+        }))
+        .unwrap();
+    let relation = memo
+        .find_or_add_group(Operator::NonASAP(NonASAPOp::FreeVariableRelation {
+            id: FreeVariableId::new("i.J"),
+            schema: job_schema,
+        }))
+        .unwrap();
+    let width = memo.groups()[state.0 as usize]
+        .group_properties
+        .schema
+        .fields
+        .len();
+    let join = |kind, left_column| {
+        Operator::NonASAP(NonASAPOp::Join {
+            kind,
+            pred: Predicate(ScalarExpr::Compare {
+                left: Box::new(ScalarExpr::Column(left_column)),
+                op: CompareOpKind::Eq,
+                right: Box::new(ScalarExpr::Column(width)),
+                semantics: ExprSemantics::Sql,
+            }),
+            left: state,
+            right: relation,
+        })
+    };
+    for metric in AccuracyMetric::ALL {
+        for kind in [JoinKind::Semi, JoinKind::Anti] {
+            assert_eq!(
+                error_contract(&memo, &join(kind.clone(), 0), metric)
+                    .map(|contract| contract.error_factor_per_input),
+                Some(vec![1.0, 1.0]),
+                "{kind:?} on job, {metric:?}"
+            );
+        }
+        assert_eq!(
+            error_contract(&memo, &join(JoinKind::Semi, width - 1), metric),
+            None,
+            "on the state, {metric:?}"
         );
     }
 }

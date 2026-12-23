@@ -217,6 +217,8 @@ fn exact_states_read_back_in_place() {
         (ExactKind::Max, ExactParams::Max),
         (ExactKind::Counter, ExactParams::Counter),
         (ExactKind::IRate, ExactParams::IRate),
+        (ExactKind::Last, ExactParams::Last),
+        (ExactKind::LastOrStaleMarker, ExactParams::LastOrStaleMarker),
     ];
     for (kind, params) in families {
         let family = FieldDataType::ExactAggregate(kind, params);
@@ -412,11 +414,12 @@ fn malformed_views_are_refused() {
     let hll = FieldDataType::Sketch(SketchAlgorithm::HLL);
     assert!(!family_has_view_layout(&hll));
     assert!(StateColumn::from_views(hll, bytes, offsets).is_err());
-    // Exact records: a presence word above 1, a record off its slot, and
+    // Exact records: a SUM flags word with an unknown bit (bit 0: a value
+    // was added, bit 1: an integer sum), a record off its slot, and
     // parameters of another kind.
     let sum = FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum);
     let mut record = [0u8; 24];
-    record[16] = 2;
+    record[16] = 4;
     let one = || ScalarBuffer::from(vec![0u32, 24]);
     assert!(
         StateColumn::from_views(sum.clone(), Buffer::from_vec(record.to_vec()), one()).is_err()

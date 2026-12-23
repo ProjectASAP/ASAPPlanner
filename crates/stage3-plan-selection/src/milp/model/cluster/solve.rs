@@ -166,20 +166,19 @@ pub(super) fn quantity_expression(
     let selectable = inputs.selection.selectable;
     let mut expression = Expression::default();
     // Per source, the most raw data a selected scan keeps.
-    let mut most_of_source: BTreeMap<&Source, Variable> = BTreeMap::new();
-    let (terms, raw_data_rows) =
-        selection_cost_terms(selectable, costs, variables, kept, |source| {
-            *most_of_source
-                .entry(source)
-                .or_insert_with(|| problem.add(variable().min(0)))
-        });
+    let mut once_per_source: BTreeMap<OncePerSource, Variable> = BTreeMap::new();
+    let (terms, raw_data_rows) = selection_cost_terms(costs, variables, kept, |charge| {
+        *once_per_source
+            .entry(charge.clone())
+            .or_insert_with(|| problem.add(variable().min(0)))
+    });
     for (coefficient, variable) in terms {
         expression += coefficient * variable;
     }
     for (r, coefficient, variable) in raw_data_rows {
         rows.push(constraint!(r >= coefficient * variable));
     }
-    for r in most_of_source.into_values() {
+    for r in once_per_source.into_values() {
         expression += r;
     }
     for (per_unit, variable) in kept_result_terms(
@@ -200,6 +199,9 @@ pub(super) fn quantity_expression(
         resident_window_terms(costs, selectable, &variables.y, &variables.z, problem, rows)
     {
         expression += cost_of_most_windows * share;
+    }
+    for (_, most, share) in store_read_terms(costs, &variables.y, &variables.z, problem, rows) {
+        expression += most * share;
     }
     expression
 }
@@ -240,7 +242,13 @@ pub(super) fn build_and_solve(
         components,
         accuracy_rows,
         selection_variable_count,
-    } = selection_model(selection, kept, rules.as_ref(), &mut problem);
+    } = selection_model(
+        selection,
+        kept,
+        rules.as_ref(),
+        &mut problem,
+        &BTreeSet::new(),
+    );
     // Variable counts by family, for the solver log (`log_solver`).
     let mut families: Vec<(&str, usize)> = vec![
         ("selection (x, y, z, t, h, r, a)", selection_variable_count),
@@ -313,22 +321,37 @@ pub(super) fn build_and_solve(
     }
     let threads = f64::from(execution.precompute_threads);
     let lateness = execution.allowed_lateness_ms as f64;
-    // f_G = lateness + Q_G + P_G.
-    let freshness: Vec<Expression> = (0..groups.windows.len())
-        .map(|group| {
-            let mut expression = Expression::from(lateness) + refresh[group].clone();
-            for (other, waits_whole_refresh) in
-                refresh_queue(group, &groups.windows, &groups.reads[group])
-            {
-                expression += if waits_whole_refresh {
-                    refresh[other].clone()
-                } else {
-                    refresh[other].clone() * (1.0 / threads)
-                };
+    // f_G = lateness + Q_G + P_G. Q_G waits for each group G reads in
+    // the plan in full, and for each other group closing at the same
+    // instant over the threads, as `plan_cost` does: per group G may read,
+    // a wait q ≥ P_other − M (1 − read), read ≥ each edge between them,
+    // and q ≥ P_other / threads when the two close together.
+    let mut freshness: Vec<Expression> = Vec::new();
+    for group in 0..groups.windows.len() {
+        let mut expression = Expression::from(lateness) + refresh[group].clone();
+        for (other, may_read) in refresh_queue(group, &groups.windows, &groups.reads[group]) {
+            if !may_read {
+                expression += refresh[other].clone() * (1.0 / threads);
+                continue;
             }
-            expression
-        })
-        .collect();
+            let read = problem.add(variable().min(0).max(1));
+            let wait = problem.add(variable().min(0));
+            let edges = groups.read_edges.get(&(group, other)).into_iter().flatten();
+            for y in edges.filter_map(|position| variables.y.get(position)) {
+                rows.push(constraint!(read >= *y));
+            }
+            rows.push(constraint!(
+                wait >= refresh[other].clone() - refresh_bound[other] * (1 - read)
+            ));
+            if close_together(groups.windows[group], groups.windows[other]) {
+                rows.push(constraint!(
+                    wait >= refresh[other].clone() * (1.0 / threads)
+                ));
+            }
+            expression += wait;
+        }
+        freshness.push(expression);
+    }
     families.push(("refresh groups", problem.len()));
     let big_m = freshness_big_m(&refresh_bound, &groups.windows, &groups.reads, threads);
     // Per query: reads a, edge reads w, freshness F, latency L.
@@ -446,7 +469,16 @@ pub(super) fn build_and_solve(
                 }
             }
         }
-        rows.push(constraint!(latency == fresh + execution_ms));
+        // At least the deployment's least request latency: the solve
+        // minimizes latency, so `executed` meets the larger of the two.
+        let floor_ms = execution.request_latency_floor_ms;
+        if floor_ms > 0.0 {
+            let executed = problem.add(variable().min(floor_ms));
+            rows.push(constraint!(executed >= execution_ms));
+            rows.push(constraint!(latency == fresh + executed));
+        } else {
+            rows.push(constraint!(latency == fresh + execution_ms));
+        }
         if let Some(bound) = shape.max_latency_ms {
             if active.contains(&ClusterLimit::QueryLatencyMs {
                 query: shape.query.0,
@@ -455,6 +487,13 @@ pub(super) fn build_and_solve(
             }
         }
         latencies.push(latency);
+    }
+    // Each group's summed latency within its bound.
+    for (group, bound) in inputs.group_latency_bounds.iter().enumerate() {
+        if active.contains(&ClusterLimit::GroupLatencyMs { group }) {
+            let summed = group_latency(shapes, &latencies, &bound.query_indices);
+            rows.push(constraint!(summed <= bound.max_latency_ms));
+        }
     }
     families.push(("latency (reads, edge reads, F, L)", problem.len()));
     let latency_rows = rows.len();
@@ -529,6 +568,11 @@ pub(super) fn build_and_solve(
             .iter()
             .position(|shape| shape.query.0 == query)
             .map_or_else(Expression::default, |at| Expression::from(latencies[at])),
+        Objective::Limit(ClusterLimit::GroupLatencyMs { group }) => group_latency(
+            shapes,
+            &latencies,
+            &inputs.group_latency_bounds[group].query_indices,
+        ),
     };
     let scale = objective_scale(largest_coefficient(&goal));
     let accuracy_count = accuracy_rows.len();
@@ -552,23 +596,22 @@ pub(super) fn build_and_solve(
     let mut model = builder
         .try_into_inner()
         .map_err(|error| SelectionMilpError::Solver(error.to_string()))?;
-    model.set_option(
-        "mip_rel_gap",
+    let log = inputs.cost_inputs.latency_selection_checks.log_solver;
+    super::super::set_selection_solve_options(
+        &mut model,
         match stop {
             Stop::Exact => 0.0,
             Stop::GapOrNodes => STOP_RELATIVE_GAP,
         },
+        log,
+        objective == Objective::Relaxation,
     );
-    model.set_option("mip_abs_gap", 0.0);
     if stop == Stop::GapOrNodes {
         model.set_option(
             "mip_max_nodes",
             inputs.cost_inputs.latency_selection_checks.node_limit,
         );
     }
-    let log = inputs.cost_inputs.latency_selection_checks.log_solver;
-    model.set_option("output_flag", log);
-    model.set_option("log_to_console", log);
     if log {
         let mut previous = 0;
         let counts: Vec<String> = families
@@ -588,10 +631,6 @@ pub(super) fn build_and_solve(
             latency_rows - quantity_rows,
             rows_total - latency_rows,
         );
-    }
-    model.set_option("threads", 1);
-    if objective == Objective::Relaxation {
-        model.set_option("solve_relaxation", true);
     }
     if let Some(below) = improve_below {
         model.set_option("mip_max_nodes", TIE_BREAK_NODES);
@@ -673,6 +712,21 @@ pub(super) fn build_and_solve(
         constraint_count,
         solve_ms,
     })
+}
+
+/// The summed latency of the queries at `query_indices` (workload
+/// positions): their latency variables, by their shapes' queries.
+fn group_latency(
+    shapes: &[QueryShape],
+    latencies: &[Variable],
+    query_indices: &[usize],
+) -> Expression {
+    shapes
+        .iter()
+        .zip(latencies)
+        .filter(|(shape, _)| query_indices.contains(&shape.query.0))
+        .map(|(_, &latency)| Expression::from(latency))
+        .sum()
 }
 
 #[cfg(test)]

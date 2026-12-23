@@ -10,6 +10,7 @@ use asap_planner::{DeploymentCapabilities, PlanningModels};
 use asap_planner_cli::planning_stages::{lower_promql_roots, run_planning_stages_over};
 use asap_types::ir::properties::ExecutionTiming;
 use asap_types::ir::NonASAPOp;
+use asap_types::plan::materialized_view::ViewRetention;
 use asap_types::plan::physical_asap_dag::{
     PhysicalASAPDAG, PhysicalASAPNodeId, PhysicalASAPOperatorPayload,
 };
@@ -76,7 +77,7 @@ fn selected_plan_objective_and_plan_cost_with(
     let roots = lower_promql_roots(workload).unwrap();
     let run = run_planning_stages_over(roots, &entries, &data, models).unwrap();
     let (plan, selection) = run.run.selection.as_ref().expect("a plan is selected");
-    let (cost, _) = asap_cost::plan_cost(plan, &entries, &data, settings).unwrap();
+    let (cost, _) = asap_cost::plan_cost(plan, &entries, &data, settings, &[]).unwrap();
     (
         plan.clone(),
         (
@@ -196,10 +197,10 @@ fn an_ingestion_time_scan_feeding_chains_of_two_widths_is_charged_once_per_secon
 }
 
 /// The same objective as `plan_cost` with per-request overhead and disk
-/// charged: a raw-data source two query-time scans read is kept on disk
+/// charged: a raw-data source two query-time scans read is kept
 /// once, at the larger read, and each query request pays its overhead.
 #[test]
-fn the_objective_includes_request_overhead_and_charges_raw_data_on_disk_once_per_source() {
+fn the_objective_includes_request_overhead_and_charges_raw_data_kept_once_per_source() {
     let settings = overhead_and_disk_costs();
     let workloads = [
         (
@@ -262,7 +263,7 @@ fn offset_windows_without_raw_data_select_installable_plans_costed_for_their_ret
             "{name}: an ingestion-time TimeShift view is selected: {ingestion_time_shift_views:?}"
         );
         let entries: Vec<_> = w.query_workload.entries().collect();
-        asap_planner::installable_plan_of(plan, &entries).unwrap_or_else(|error| {
+        asap_planner::installable_plan_of(plan, &entries, &[]).unwrap_or_else(|error| {
             panic!("{name}: the selected plan does not install: {error:?}")
         });
     }
@@ -296,7 +297,7 @@ fn disk_only_costs() -> CostInputs {
 /// scale on the raw-data variable's objective coefficient instead, the
 /// solver dropped the unscaled coefficients and could select either.
 #[test]
-fn raw_data_on_disk_costing_less_than_the_solver_tolerance_still_steers_selection() {
+fn raw_data_kept_costing_less_than_the_solver_tolerance_still_steers_selection() {
     let w = workload(&[
         ("sum_over_time(m[5m] offset 30m)", 60_000, ""),
         ("sum_over_time(m[5m])", 60_000, ""),
@@ -314,7 +315,8 @@ fn raw_data_on_disk_costing_less_than_the_solver_tolerance_still_steers_selectio
     let (scanning, _) = selected_plan_objective_and_plan_cost(&w, &CostInputs::default(), true);
     let entries: Vec<_> = w.query_workload.entries().collect();
     let data = w.data_workload.clone().unwrap();
-    let (scanning_cost, _) = asap_cost::plan_cost(&scanning, &entries, &data, &settings).unwrap();
+    let (scanning_cost, _) =
+        asap_cost::plan_cost(&scanning, &entries, &data, &settings, &[]).unwrap();
     let scanning_cost = scanning_cost.cost_per_second.unwrap();
     assert!(
         (1e-10..1e-8).contains(&scanning_cost),
@@ -440,6 +442,163 @@ fn over_m(entries: Vec<serde_json::Value>) -> PlanningWorkload {
     .unwrap()
 }
 
+/// The selected plan's `TimeShift` nodes anchored at a request (`@ end()`,
+/// with `@ start()` lowered as `@ end() offset <span>`), each with how
+/// many times per second it runs (`asap_cost`'s `computations`, which
+/// `plan_cost` charges).
+fn anchored_shift_runs_per_second(
+    plan: &PhysicalASAPDAG,
+    workload: &PlanningWorkload,
+) -> Vec<(PhysicalASAPNodeId, f64)> {
+    let entries: Vec<_> = workload.query_workload.entries().collect();
+    let runs =
+        asap_cost::plan::execution_demand::computations(plan, &entries, None, 3600.0).unwrap();
+    plan.nodes
+        .iter()
+        .filter(|node| node.payload.request_anchor().is_some())
+        .map(|node| (node.id, runs[&node.id].1))
+        .collect()
+}
+
+/// `sum_over_time(m[1m] @ start())` twice, every 120 s at phase 0 with
+/// 60 s steps, over spans 180 s and 420 s (#1294). At each request time T
+/// the first needs `sum_over_time(m[1m])` at T − 180 s and the second at
+/// T − 420 s, two values, so each query has its own shift and the nodes
+/// above it: two roots. The shifts run at every step of their query, 4 +
+/// 8 = 12 runs per 120 s (sharing one shift ran 8, the union of the steps,
+/// and answered both queries from one anchor). The objective is the plan
+/// cost.
+#[test]
+fn at_start_subtrees_of_two_spans_are_not_shared() {
+    let w = over_m(vec![
+        requested(
+            "sum_over_time(m[1m] @ start())",
+            120_000,
+            Some((60_000, 180_000)),
+        ),
+        requested(
+            "sum_over_time(m[1m] @ start())",
+            120_000,
+            Some((60_000, 420_000)),
+        ),
+    ]);
+    let (plan, objective_and_plan_cost) =
+        selected_plan_objective_and_plan_cost(&w, &CostInputs::default(), true);
+    assert_equal("@ start() of two spans", objective_and_plan_cost);
+    assert_ne!(plan.roots[0], plan.roots[1], "{plan:#?}");
+    let shifts = anchored_shift_runs_per_second(&plan, &w);
+    assert_eq!(shifts.len(), 2, "{shifts:?}");
+    let runs_per_120_s: f64 = shifts.iter().map(|(_, rate)| rate * 120.0).sum();
+    assert!((runs_per_120_s - 12.0).abs() < 1e-9, "{shifts:?}");
+}
+
+/// Stage 0 over `sum_over_time(m[1m] @ start())` twice, every 120 s with
+/// 60 s steps (#1294): over spans 180 s and 420 s, the shifts (`@ end()
+/// offset 180s` and `@ end() offset 420s`) and the groups above them are
+/// two, one root per query, and the `TimeRange` below them is one group
+/// both read; over equal spans the two queries are one root.
+#[test]
+fn stage0_shares_an_at_start_subtree_only_between_equal_spans() {
+    let memo_of = |spans: [u64; 2]| {
+        let w = over_m(
+            spans
+                .iter()
+                .map(|&span| {
+                    requested(
+                        "sum_over_time(m[1m] @ start())",
+                        120_000,
+                        Some((60_000, span)),
+                    )
+                })
+                .collect(),
+        );
+        let roots = lower_promql_roots(&w).unwrap();
+        asap_stage0_memo::memo_of_queries(
+            &roots,
+            &[None, None],
+            w.data_workload.as_ref().unwrap(),
+            &[],
+        )
+        .unwrap()
+    };
+    let root_groups = |memo: &asap_types::stages::Memo| {
+        memo.output_groups()
+            .into_iter()
+            .map(|(_, group)| group)
+            .collect::<Vec<_>>()
+    };
+    let count = |memo: &asap_types::stages::Memo, keep: fn(&NonASAPOp<_>) -> bool| {
+        memo.groups()
+            .iter()
+            .filter(|group| matches!(&group.expression, asap_types::ir::Operator::NonASAP(op) if keep(op)))
+            .count()
+    };
+    let two_spans = memo_of([180_000, 420_000]);
+    let roots = root_groups(&two_spans);
+    assert_ne!(roots[0], roots[1]);
+    assert_eq!(
+        count(&two_spans, |op| matches!(op, NonASAPOp::TimeShift { .. })),
+        2
+    );
+    assert_eq!(
+        count(&two_spans, |op| matches!(op, NonASAPOp::TimeRange { .. })),
+        1
+    );
+    let roots = root_groups(&memo_of([180_000, 180_000]));
+    assert_eq!(roots[0], roots[1]);
+}
+
+/// An instant `sum_over_time(m[5m] @ start())` (anchored at its evaluation
+/// time T) and the same text as a range query over 600 s (anchored at T −
+/// 600 s), both every 60 s: two roots, and the objective is the plan cost
+/// (#1294).
+#[test]
+fn an_instant_and_a_range_at_start_query_are_not_shared() {
+    let w = over_m(vec![
+        requested("sum_over_time(m[5m] @ start())", 60_000, None),
+        requested(
+            "sum_over_time(m[5m] @ start())",
+            60_000,
+            Some((60_000, 600_000)),
+        ),
+    ]);
+    let (plan, objective_and_plan_cost) =
+        selected_plan_objective_and_plan_cost(&w, &CostInputs::default(), true);
+    assert_equal("instant and range @ start()", objective_and_plan_cost);
+    assert_ne!(plan.roots[0], plan.roots[1], "{plan:#?}");
+}
+
+/// Queries whose anchors resolve to the same time at the same moment still
+/// share one root: two `@ start()` range queries of one span, and two
+/// `@ end()` range queries of different spans (both anchor at the request
+/// end), each pair every 120 s (#1294).
+#[test]
+fn equal_anchors_share_one_root() {
+    for (name, query, spans) in [
+        (
+            "@ start() of one span",
+            "sum_over_time(m[1m] @ start())",
+            [180_000, 180_000],
+        ),
+        (
+            "@ end() of two spans",
+            "sum_over_time(m[1m] @ end())",
+            [180_000, 420_000],
+        ),
+    ] {
+        let w = over_m(
+            spans
+                .iter()
+                .map(|&span| requested(query, 120_000, Some((60_000, span))))
+                .collect(),
+        );
+        let (plan, objective_and_plan_cost) =
+            selected_plan_objective_and_plan_cost(&w, &CostInputs::default(), true);
+        assert_equal(name, objective_and_plan_cost);
+        assert_eq!(plan.roots[0], plan.roots[1], "{name}: {plan:#?}");
+    }
+}
+
 /// Two range queries every 300 s at 30 s steps over 600 s that read one
 /// `@ end()` subtree: they share its shift, `OneEvaluation`, and its input
 /// runs once per request, in the MILP and in `plan_cost` alike
@@ -466,9 +625,9 @@ fn the_objective_is_the_plan_cost_on_a_shared_at_end_subtree() {
 }
 
 /// Two range queries every 60 s at 30 s steps, over 1 h and over 90 s,
-/// below `@ start()`: one context, whose requests start at two times each
-/// minute, `k · 60 s` and `k · 60 s + 30 s`; Stage 3 and `plan_cost` count
-/// both.
+/// below `@ start()`, lowered as `@ end() offset 1h` and `@ end() offset
+/// 90s`: two shifts, whose inputs run once per request of their query, at
+/// `k · 60 s` and `k · 60 s + 30 s`; Stage 3 and `plan_cost` count both.
 #[test]
 fn the_objective_is_the_plan_cost_on_at_start_subtrees_of_two_spans() {
     let w = over_m(vec![
@@ -833,7 +992,7 @@ fn the_objective_is_the_plan_cost_on_a_scalar_operand() {
     let mut edges_reversed = plan.clone();
     edges_reversed.edges.reverse();
     let cost_of = |plan| {
-        asap_cost::plan_cost(plan, &entries, &data, &settings)
+        asap_cost::plan_cost(plan, &entries, &data, &settings, &[])
             .unwrap()
             .0
             .cost_per_second
@@ -871,7 +1030,10 @@ fn cached_final_query_results_retain_a_range_panel_for_its_refresh_interval() {
         plan.materialized_views()
             .unwrap()
             .iter()
-            .map(|view| view.retention_ms())
+            .map(|view| match view.retention() {
+                ViewRetention::BackFromNewestEvaluationMs(ms) => ms,
+                ViewRetention::UntilPlanRemoved => u64::MAX,
+            })
             .max()
             .expect("the panel reads a view")
     };
@@ -1208,4 +1370,341 @@ fn the_objective_is_the_plan_cost_on_a_group_left_join_of_two_hour_increases() {
         "group_left join of two 1 h increases",
         objective_and_plan_cost(&w, &CostInputs::default(), true),
     );
+}
+
+/// `query` every 60 s requested at `fraction` of the rounds, one
+/// alternative of the exclusive choice `group` when given.
+fn alternative(query: &str, fraction: f64, group: Option<&str>) -> serde_json::Value {
+    let mut entry = requested(query, 60_000, None);
+    entry["demand"]["fixed_interval_at"]["requested_fraction"] = serde_json::json!(fraction);
+    if let Some(group) = group {
+        entry["demand"]["fixed_interval_at"]["exclusive_choice"] = serde_json::json!(group);
+    }
+    entry
+}
+
+/// The plan's `TimeRange` nodes, each with its lifetime and how many of
+/// the plan's queries read it.
+fn time_ranges_with_lifetime_and_readers(plan: &PhysicalASAPDAG) -> Vec<(Lifetime, usize)> {
+    plan.nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.payload,
+                PhysicalASAPOperatorPayload::NonASAP(NonASAPOp::TimeRange { .. })
+            )
+        })
+        .map(|node| {
+            let readers = plan
+                .roots
+                .iter()
+                .filter(|&&root| {
+                    let mut pending = vec![root];
+                    let mut seen = vec![root];
+                    while let Some(id) = pending.pop() {
+                        if id == node.id {
+                            return true;
+                        }
+                        for edge in plan.edges.iter().filter(|edge| edge.consumer == id) {
+                            if !seen.contains(&edge.producer) {
+                                seen.push(edge.producer);
+                                pending.push(edge.producer);
+                            }
+                        }
+                    }
+                    false
+                })
+                .count();
+            (node.lifetime, readers)
+        })
+        .collect()
+}
+
+/// Two exclusive alternatives (exact entropy at 0.4 of the rounds, exact
+/// L2 at 0.6, one asked per round) over one hour of raw `m`: a shared
+/// `TimeRange` held for both runs every round anyway (0.4 + 0.6) and holds
+/// an hour of rows, so the plan streams one `TimeRange` per alternative,
+/// each read once and held by none; Stage 3's objective is `plan_cost` of
+/// that plan.
+#[test]
+fn exclusive_alternatives_stream_one_time_range_each() {
+    let w = over_m(vec![
+        alternative("entropy_over_time(m[1h])", 0.4, Some("q")),
+        alternative("l2_over_time(m[1h])", 0.6, Some("q")),
+    ]);
+    let (plan, objective_and_plan_cost) =
+        selected_plan_objective_and_plan_cost(&w, &CostInputs::default(), true);
+    assert_equal("exclusive alternatives", objective_and_plan_cost);
+    assert_eq!(
+        time_ranges_with_lifetime_and_readers(&plan),
+        [(Lifetime::None, 1), (Lifetime::None, 1)],
+        "{plan:#?}"
+    );
+}
+
+/// Two queries per alternative of one named choice over one hour of raw `m`
+/// (exact entropy and L2 at alternative 0, 0.4 of the rounds; exact median
+/// and p90 at alternative 1, 0.6): the readers of one alternative are asked
+/// together, so a `TimeRange` they share is held, and a streamed one (not
+/// held) is read by one query; Stage 3's objective is `plan_cost` of the
+/// plan, whose shared node is costed at 0.4 + 0.6 of the rounds.
+#[test]
+fn readers_of_one_named_alternative_are_costed_as_planned() {
+    let named = |query: &str, fraction: f64, index: usize| {
+        let mut entry = alternative(query, fraction, Some("i.W"));
+        entry["demand"]["fixed_interval_at"]["alternative_index"] = serde_json::json!(index);
+        entry
+    };
+    let w = over_m(vec![
+        named("entropy_over_time(m[1h])", 0.4, 0),
+        named("l2_over_time(m[1h])", 0.4, 0),
+        named("quantile_over_time(0.5, m[1h])", 0.6, 1),
+        named("quantile_over_time(0.9, m[1h])", 0.6, 1),
+    ]);
+    let (plan, objective_and_plan_cost) =
+        selected_plan_objective_and_plan_cost(&w, &CostInputs::default(), true);
+    assert_equal("named alternatives", objective_and_plan_cost);
+    for (lifetime, readers) in time_ranges_with_lifetime_and_readers(&plan) {
+        assert!(lifetime != Lifetime::None || readers == 1, "{plan:#?}");
+    }
+}
+
+/// Two queries every round over one hour of raw `m`, not alternatives of
+/// a choice: no streamed copy per query is offered (the plan is the one
+/// selected before copies existed), the objective is `plan_cost` of the
+/// plan, and a streamed `TimeRange` is read by one query.
+#[test]
+fn the_objective_is_the_plan_cost_with_a_streamed_copy_per_reader() {
+    for rows_per_second in [1_000.0, 100_000.0] {
+        let mut w = over_m(vec![
+            alternative("entropy_over_time(m[1h])", 1.0, None),
+            alternative("l2_over_time(m[1h])", 1.0, None),
+        ]);
+        if let Some(data) = w.data_workload.as_mut() {
+            data.arrival = serde_json::from_value(
+                serde_json::json!({"ingesting": {"rows_per_second": rows_per_second}}),
+            )
+            .unwrap();
+        }
+        let (plan, objective_and_plan_cost) =
+            selected_plan_objective_and_plan_cost(&w, &CostInputs::default(), true);
+        assert_equal("streamed or held", objective_and_plan_cost);
+        for (lifetime, readers) in time_ranges_with_lifetime_and_readers(&plan) {
+            assert!(lifetime != Lifetime::None || readers == 1, "{plan:#?}");
+        }
+    }
+}
+
+/// Default unit costs for a deployment that keeps the raw rows its
+/// query-time scans read in memory, at `raw_data_bytes_per_row` bytes each
+/// (`DataPlaneExecution::raw_data_medium`).
+fn raw_data_in_memory(raw_data_bytes_per_row: f64) -> CostInputs {
+    let mut settings = CostInputs::default();
+    settings.data_plane_execution.raw_data_medium = asap_types::stages::StorageMedium::Memory;
+    settings.data_plane_execution.raw_data_bytes_per_row = Some(raw_data_bytes_per_row);
+    settings
+}
+
+/// Whether `plan` scans raw data at query time.
+fn scans_raw_data(plan: &PhysicalASAPDAG) -> bool {
+    plan.nodes.iter().any(|node| {
+        node.output_state.timing == ExecutionTiming::QueryTime
+            && matches!(
+                node.payload,
+                PhysicalASAPOperatorPayload::NonASAP(NonASAPOp::Scan { .. })
+            )
+    })
+}
+
+/// A deployment keeping raw rows in memory at 64 bytes per row (twice the
+/// 32 bytes a decoded row of `m` takes). The plan Stage 3 selects for
+/// `count_over_time(m[1m])` every minute (1,000 rows per second of `m`,
+/// raw data kept) under the default costs scans a minute of raw rows,
+/// 60,000 rows kept on disk (1,920,000 bytes); costed for the in-memory
+/// deployment it keeps them as memory, 60,000 x 64 = 3,840,000 bytes, and
+/// nothing on disk. At the memory byte cost that scan is no longer the
+/// cheapest: Stage 3 selects a plan that keeps no raw data, and its
+/// objective is that plan's `plan_cost`.
+#[test]
+fn raw_data_kept_in_memory_is_charged_as_memory_at_its_bytes_per_row() {
+    let w = workload(&[("count_over_time(m[1m])", 60_000, "")]);
+    let entries: Vec<_> = w.query_workload.entries().collect();
+    let data = w.data_workload.clone().unwrap();
+    let (scanning, _) = selected_plan_objective_and_plan_cost(&w, &CostInputs::default(), true);
+    assert!(scans_raw_data(&scanning), "{scanning:#?}");
+    let usage = |settings: &CostInputs| {
+        asap_cost::plan_cost(&scanning, &entries, &data, settings, &[])
+            .unwrap()
+            .0
+            .usage
+    };
+    let on_disk = usage(&CostInputs::default());
+    assert_eq!(on_disk.disk_bytes, 1_920_000, "{on_disk:?}");
+    let in_memory = raw_data_in_memory(64.0);
+    let kept_in_memory = usage(&in_memory);
+    assert_eq!(kept_in_memory.disk_bytes, 0, "{kept_in_memory:?}");
+    let raw_bytes = kept_in_memory.average_memory_bytes - on_disk.average_memory_bytes;
+    assert!(
+        (raw_bytes - 3_840_000.0).abs() <= 0.02 * 3_840_000.0,
+        "raw rows in memory: {raw_bytes} bytes"
+    );
+    let (selected, costs) = selected_plan_objective_and_plan_cost(&w, &in_memory, true);
+    assert_equal("raw in memory", costs);
+    assert!(!scans_raw_data(&selected), "{selected:#?}");
+}
+
+/// The plan Stage 3 selects for SQL `query`, exactly, every 10 s, over
+/// `flows(ts, user, host)` under `data` (a `data_workload` as JSON), with
+/// the MILP's optimum and its `plan_cost`, and the cost detail of each of
+/// its nodes.
+fn sql_plan_objective_and_plan_cost(
+    query: &str,
+    data: serde_json::Value,
+) -> (PhysicalASAPDAG, (f64, f64), Vec<String>) {
+    use asap_types::ir::schema::{DataType, Field, Schema};
+    let w: PlanningWorkload = serde_json::from_value(serde_json::json!({
+        "query_workload": {
+            "language": {"sql": "datafusion_sql"},
+            "repeating_queries": [{
+                "query": query,
+                "demand": {"fixed_interval_at": {"interval": 10000, "evaluation_phase": 0}},
+                "requirements": {"accuracy": {"max_error": 0.0, "failure_probability": 0.0}},
+                "predictability": {"predictable": {"known_at": null}},
+            }],
+        },
+        "data_workload": data,
+    }))
+    .unwrap();
+    let catalog = asap_frontend_sql::SqlCatalog::new().with_table(
+        "flows",
+        Schema::with_time_index(
+            vec![
+                Field::plain("ts", DataType::Timestamp, false),
+                Field::plain("user", DataType::Utf8, false),
+                Field::plain("host", DataType::Utf8, false),
+            ],
+            0,
+            vec![],
+        ),
+    );
+    let entries: Vec<_> = w.query_workload.entries().collect();
+    let data = w.data_workload.clone().unwrap();
+    let roots = asap_planner_cli::planning_stages::lower_sql_roots(&w, &catalog).unwrap();
+    let run = run_planning_stages_over(roots, &entries, &data, PlanningModels::builtin()).unwrap();
+    let (plan, selection) = run.run.selection.as_ref().expect("a plan is selected");
+    let (cost, _) =
+        asap_cost::plan_cost(plan, &entries, &data, &CostInputs::default(), &[]).unwrap();
+    (
+        plan.clone(),
+        (
+            selection
+                .selected_plan_cost_per_second
+                .expect("cost model 1"),
+            cost.cost_per_second.expect("cost model 1"),
+        ),
+        cost.per_node
+            .values()
+            .map(|node| node.detail.clone())
+            .collect(),
+    )
+}
+
+/// Whether one of `details` merges states into `groups` groups.
+fn merges_into(details: &[String], groups: u64) -> bool {
+    let into = format!("states into {groups};");
+    details.iter().any(|detail| detail.contains(&into))
+}
+
+/// The count by user over the last 10 minutes of `flows`.
+const USERS_IN_10_MINUTES: &str = "SELECT user, count(*) AS c FROM flows \
+    WHERE ts > now() - INTERVAL '10 minutes' GROUP BY user";
+
+/// Whether `plan` reads a chain's windows through a `TimeRangeCover`.
+fn reads_a_cover(plan: &PhysicalASAPDAG) -> bool {
+    plan.nodes.iter().any(|node| {
+        matches!(
+            node.payload,
+            PhysicalASAPOperatorPayload::NonASAP(NonASAPOp::TimeRangeCover { .. })
+        )
+    })
+}
+
+/// SQL counts by user every 10 s over `flows` (1,000 rows a second), each
+/// read through a 10 min cover over a chain: Stage 3's objective is the
+/// plan's `plan_cost`, and the merge over the cover counts the users the
+/// range reaches.
+///
+/// - at random over 20,000 users: the chain's two candidates (built at
+///   ingestion time, at query time) count the same groups per window;
+/// - over periodic series (20,000, one per user, each every 15 s): a 10 s
+///   window holds 13,333 of them, its 60 s and 300 s windows all 20,000, and
+///   the merge outputs the 20,000;
+/// - of 2 of `flows`' 4 hosts: they keep 10,000 of the series, so the merge
+///   reaches at most 10,000 users, though `host` is not among the chain's
+///   columns.
+#[test]
+fn the_objective_is_the_plan_cost_on_a_chain_read_through_a_cover() {
+    let of_two_hosts = USERS_IN_10_MINUTES.replace("GROUP BY", "AND host IN ('a', 'b') GROUP BY");
+    for (name, query, data, merged_groups) in [
+        (
+            "chain read through a cover",
+            USERS_IN_10_MINUTES.to_string(),
+            serde_json::json!({
+                "arrival": {"ingesting": {"rows_per_second": 1000.0}},
+                "sources": {"flows": {"distinct_values_per_label": {"user": 20000}, "rows_held": 100_000_000}},
+            }),
+            None,
+        ),
+        (
+            "cover over periodic series",
+            USERS_IN_10_MINUTES.to_string(),
+            serde_json::json!({
+                "arrival": {"ingesting": {"rows_per_second": 1333.3333}},
+                "sources": {"flows": {"distinct_values_per_label": {"user": 20000},
+                    "series_count": 20000, "sample_interval": 15000, "rows_held": 100_000_000}},
+            }),
+            Some(20_000),
+        ),
+        (
+            "restricted column dropped by a chain",
+            of_two_hosts,
+            serde_json::json!({
+                "arrival": {"ingesting": {"rows_per_second": 1000.0}},
+                "sources": {"flows": {"distinct_values_per_label": {"user": 20000, "host": 4},
+                    "series_count": 20000, "rows_held": 100_000_000}},
+            }),
+            Some(10_000),
+        ),
+    ] {
+        let (plan, costs, details) = sql_plan_objective_and_plan_cost(&query, data);
+        assert!(reads_a_cover(&plan), "{name}: {plan:#?}");
+        if let Some(groups) = merged_groups {
+            assert!(merges_into(&details, groups), "{name}: {details:#?}");
+        }
+        assert_equal(name, costs);
+    }
+}
+
+/// `sum_over_time(m[10001ms])` and `count_over_time(m[10001ms])` every
+/// 10 s over 10 series at one sample a second: a range that is not a whole
+/// number of seconds, over 100.01 rows. Its rows span 10,001 ms whether a
+/// query-time scan reads them or raw rows kept at ingestion hold them, so
+/// the MILP and `plan_cost` charge its readers alike; in a debug build the
+/// check after selection that they agree passes.
+#[test]
+fn the_objective_is_the_plan_cost_on_a_range_of_a_fraction_of_a_second() {
+    for query in ["sum_over_time(m[10001ms])", "count_over_time(m[10001ms])"] {
+        let w: PlanningWorkload = serde_json::from_value(serde_json::json!({
+            "query_workload": {"language": "promql", "repeating_queries": [every_10s(query)]},
+            "data_workload": {
+                "arrival": {"ingesting": {"rows_per_second": 10.0}},
+                "sources": {"m": {"series_count": 10, "metric_type": "gauge", "sample_interval": 1000}},
+            },
+        }))
+        .unwrap();
+        assert_equal(
+            query,
+            objective_and_plan_cost(&w, &CostInputs::default(), true),
+        );
+    }
 }

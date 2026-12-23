@@ -8,10 +8,13 @@
 //! execution time, accuracy requirement — is read off the retained
 //! [`PlanningWorkload`], which the lowering never consumes.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use crate::ir::{OperatorNode, QueryRoot, ScalarExpr};
-use crate::workload::{DataWorkload, PlanningWorkload, QueryWorkload, WorkloadError};
+use crate::ir::{FreeVariableId, OperatorNode, QueryRoot, ScalarExpr};
+use crate::workload::{
+    DataWorkload, FreeVariableSource, PlanningWorkload, QueryWorkload, WorkloadError,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParsedWorkloadError {
@@ -78,10 +81,6 @@ impl ParsedWorkload {
         self.workload.data_workload.as_ref()
     }
 
-    pub fn exprs(&self) -> &[Rc<OperatorNode>] {
-        &self.exprs
-    }
-
     pub fn len(&self) -> usize {
         self.exprs.len() + self.scalars.len()
     }
@@ -90,18 +89,137 @@ impl ParsedWorkload {
         self.len() == 0
     }
 
-    pub fn operator_indices(&self) -> &[usize] {
-        &self.operator_indices
-    }
-
-    pub fn scalar_roots(&self) -> &[(usize, ScalarExpr)] {
-        &self.scalars
-    }
-
     /// The retained workload's own validation — entry legality and data-workload
     /// consistency. The PromQL-specific checks it also runs were already a
     /// precondition of the lowering that produced `self`.
     pub fn validate(&self) -> Result<(), WorkloadError> {
-        self.workload.validate()
+        self.workload.validate()?;
+        self.validate_free_variables()
     }
+
+    /// The roots, in entry order: `roots[i]` answers entry `i`.
+    pub fn roots(&self) -> Vec<QueryRoot> {
+        self.map_roots(|node| Ok::<_, std::convert::Infallible>(Rc::clone(node)))
+            .unwrap_or_else(|never| match never {})
+    }
+
+    /// The roots, in entry order, each operator root replaced by `f` of it.
+    pub fn map_roots<E>(
+        &self,
+        mut f: impl FnMut(&Rc<OperatorNode>) -> Result<Rc<OperatorNode>, E>,
+    ) -> Result<Vec<QueryRoot>, E> {
+        let mut roots: Vec<(usize, QueryRoot)> = self
+            .operator_indices
+            .iter()
+            .zip(&self.exprs)
+            .map(|(&index, node)| Ok((index, QueryRoot::Operator(f(node)?))))
+            .collect::<Result<_, E>>()?;
+        roots.extend(
+            self.scalars
+                .iter()
+                .map(|(index, expr)| (*index, QueryRoot::Scalar(expr.clone()))),
+        );
+        roots.sort_by_key(|(index, _)| *index);
+        Ok(roots.into_iter().map(|(_, root)| root).collect())
+    }
+
+    /// Which queries start after which: a query reading a free variable that an
+    /// upstream query binds (`FreeVariableSource::Upstream`) starts after that
+    /// query returns. Example: q1 binding `$Y` and q2 reading `host IN $Y`
+    /// give `{upstream: 0, dependent: 1}`. One entry per pair, by dependent
+    /// then upstream.
+    pub fn query_dependencies(&self) -> Vec<QueryDependency> {
+        let free_variables = &self.workload.query_workload.free_variables;
+        let mut dependencies: Vec<QueryDependency> = self
+            .free_variables_read()
+            .flat_map(|(dependent, read)| {
+                free_variables
+                    .iter()
+                    .filter(move |free_variable| read.contains(&free_variable.id))
+                    .filter_map(move |free_variable| match free_variable.bound_by {
+                        FreeVariableSource::Upstream { query_index, .. } => Some(QueryDependency {
+                            upstream: query_index,
+                            dependent,
+                        }),
+                        FreeVariableSource::Asker => None,
+                    })
+            })
+            .collect();
+        dependencies.sort_by_key(|dependency| (dependency.dependent, dependency.upstream));
+        dependencies.dedup();
+        dependencies
+    }
+    /// Each query's entry index and the free variables its root reads, operator
+    /// roots first, then scalar roots.
+    pub fn free_variables_read(
+        &self,
+    ) -> impl Iterator<Item = (usize, BTreeSet<FreeVariableId>)> + '_ {
+        let operator_roots = self
+            .operator_indices
+            .iter()
+            .zip(&self.exprs)
+            .map(|(&index, root)| (index, root.reads_free_variables()));
+        let scalar_roots = self.scalars.iter().map(|(index, expr)| {
+            let free_variables = expr
+                .operator_refs()
+                .into_iter()
+                .flat_map(|node| node.reads_free_variables())
+                .collect();
+            (*index, free_variables)
+        });
+        operator_roots.chain(scalar_roots)
+    }
+
+    /// Checks the free variables the queries read against the free variable
+    /// table: each read free variable is declared, each declared free variable
+    /// is read, and a free variable an upstream query binds is read only after
+    /// that query.
+    fn validate_free_variables(&self) -> Result<(), WorkloadError> {
+        let table = &self.workload.query_workload.free_variables;
+        let mut read = BTreeSet::new();
+        for (query_index, free_variables) in self.free_variables_read() {
+            for id in free_variables {
+                let free_variable = table
+                    .iter()
+                    .find(|free_variable| free_variable.id == id)
+                    .ok_or_else(|| WorkloadError::UndeclaredFreeVariable {
+                        free_variable: id.0.clone(),
+                        query_index,
+                    })?;
+                if let FreeVariableSource::Upstream {
+                    query_index: upstream,
+                    ..
+                } = free_variable.bound_by
+                {
+                    if upstream >= query_index {
+                        return Err(WorkloadError::FreeVariableUpstreamNotBefore {
+                            free_variable: id.0.clone(),
+                            query_index,
+                            upstream_query_index: upstream,
+                        });
+                    }
+                }
+                read.insert(id);
+            }
+        }
+        match table
+            .iter()
+            .find(|free_variable| !read.contains(&free_variable.id))
+        {
+            Some(unread) => Err(WorkloadError::UnreadFreeVariable {
+                free_variable: unread.id.0.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Query `dependent` starts only after query `upstream` returns, both as
+/// positions in `QueryWorkload::entries`
+/// ([`ParsedWorkload::query_dependencies`]). Example: a SIL query reading `$Y`
+/// after the query that binds `$Y`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryDependency {
+    pub upstream: usize,
+    pub dependent: usize,
 }

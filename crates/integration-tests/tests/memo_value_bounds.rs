@@ -91,10 +91,6 @@ const EXECUTOR_GAPS: &[(&str, &str)] = &[
     ("c_sub_upper:g3 Aggregate", "upper"),
     ("c_sub_upper:g4 Project", "upper"),
     ("c_sub_upper:n_q", "upper"),
-    ("p_cv_by:g3 Aggregate", "a quantile over count_values"),
-    ("p_cv_by:n_q", "a quantile over count_values"),
-    ("p_cv_key:g3 Aggregate", "a quantile over count_values"),
-    ("p_cv_key:n_q", "a quantile over count_values"),
     ("p_subq:g3 Aggregate", "a subquery"),
     ("p_subq:g4 Aggregate", "a subquery"),
     ("p_subq:n_q", "a subquery"),
@@ -426,7 +422,8 @@ fn check_case(case: &Case, sizes: DatasetSizes, report: &mut Report) {
             return;
         }
     };
-    let Ok(query_memo) = asap_stage0_memo::memo_of_queries(&roots, &vec![None; roots.len()], &data)
+    let Ok(query_memo) =
+        asap_stage0_memo::memo_of_queries(&roots, &vec![None; roots.len()], &data, &[])
     else {
         report.not_lowered.push(case.name.clone());
         return;
@@ -1020,8 +1017,10 @@ struct QueryTimes {
 fn query_times(root: &OperatorNode) -> QueryTimes {
     fn walk(node: &OperatorNode, age_ms: i64, anchors: &mut BTreeSet<i64>) -> i64 {
         let (own_window, age_ms) = match &node.operator {
-            Operator::NonASAP(NonASAPOp::TimeRange { range, .. })
-            | Operator::NonASAP(NonASAPOp::PromqlSubquery { range, .. }) => {
+            Operator::NonASAP(NonASAPOp::TimeRange { range, .. }) => {
+                (range.expect_value().as_millis() as i64, age_ms)
+            }
+            Operator::NonASAP(NonASAPOp::PromqlSubquery { range, .. }) => {
                 (range.as_millis() as i64, age_ms)
             }
             Operator::NonASAP(NonASAPOp::TimeShift { shift, .. }) => {

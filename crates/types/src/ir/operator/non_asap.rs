@@ -18,6 +18,7 @@ use crate::ir::scalar::{Predicate, ProjectItem, ScalarExpr, SortKey};
 use crate::ir::schema::aggregate_schema::aggregate_output_schema;
 use crate::ir::schema::{ColumnId, DataType, Field, FieldDataType, Schema};
 use crate::ir::SchemaDerivationError;
+use crate::ir::{FreeVariableId, Slot};
 
 /// All semantics owned by a binary operator.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -30,6 +31,8 @@ pub struct BinaryOperator {
     /// Conditional exact rewrites (such as temporal average from sum/count)
     /// require finite operands and quotient. Zero/subnormal results are valid;
     /// overflow must fall back to the original query rather than emit infinity.
+    /// A NaN numerator over a finite nonzero divisor is NaN: a NaN sum comes
+    /// from a NaN sample (or +Inf and -Inf), which makes the mean NaN.
     #[serde(default)]
     pub checked_finite_division: bool,
     pub kind: BinaryOpKind,
@@ -66,6 +69,11 @@ pub enum NonASAPOp<C = Rc<OperatorNode>> {
         predicates: Vec<Predicate<C>>,
         schema: Schema,
     },
+    /// Leaf. The rows bound to free variable `id` at binding time: a relation of
+    /// `schema`, every column non-null (the binder drops NULLs, so `host
+    /// NOT IN $Y` is an anti-join with no NULL case). `host IN $Y` is
+    /// `Join { Semi, host = Y.host, .., FreeVariableRelation(Y) }`.
+    FreeVariableRelation { id: FreeVariableId, schema: Schema },
     /// SQL `VALUES` rows, or the one empty row of a `SELECT` without `FROM`.
     /// Row expressions have no input-column scope.
     Values {
@@ -78,8 +86,8 @@ pub enum NonASAPOp<C = Rc<OperatorNode>> {
     Project { cols: Vec<ProjectItem<C>>, child: C },
     /// γ + α — grouping + aggregate intents.
     Aggregate {
-        reduction: Reduction,
-        measures: Vec<AggIntent>,
+        reduction: Slot<Reduction>,
+        measures: Vec<Slot<AggIntent>>,
         /// Output column names, exactly one entry per measure; an empty
         /// string means the default name (the intent's synthetic name).
         /// Required when deserialized: a missing list would not match the
@@ -118,7 +126,7 @@ pub enum NonASAPOp<C = Rc<OperatorNode>> {
     /// Row selection; `n = None` is offset-only. `partition_by` applies the
     /// limit per group (PromQL `topk by (..)`).
     Limit {
-        n: Option<usize>,
+        n: Option<Slot<usize>>,
         offset: usize,
         #[serde(default)]
         partition_by: GroupKeys,
@@ -149,7 +157,7 @@ pub enum NonASAPOp<C = Rc<OperatorNode>> {
     },
     /// Temporal selection over a time-series input.
     TimeRange {
-        range: Duration,
+        range: Slot<Duration>,
         kind: TimeRangeKind,
         child: C,
     },
@@ -222,7 +230,12 @@ impl<C> NonASAPOp<C> {
     pub(crate) fn inputs(&self) -> Vec<&C> {
         use NonASAPOp::*;
         match self {
-            Scan { .. } | Values { .. } | PromqlVectorFromScalar(_) => vec![],
+            Scan { .. }
+            | Values { .. }
+            | FreeVariableRelation { .. }
+            | PromqlVectorFromScalar(_) => {
+                vec![]
+            }
             Filter { child, .. }
             | Project { child, .. }
             | Aggregate { child, .. }
@@ -286,6 +299,7 @@ impl<C> NonASAPOp<C> {
             | Dedup { .. }
             | Limit { .. }
             | BinaryOp { .. }
+            | FreeVariableRelation { .. }
             | TimeRange { .. }
             | TimeRangeCover { .. }
             | TimeShift { .. }
@@ -380,6 +394,10 @@ impl<C> NonASAPOp<C> {
                     .collect(),
                 schema: schema.clone(),
             },
+            FreeVariableRelation { id, schema } => FreeVariableRelation {
+                id: id.clone(),
+                schema: schema.clone(),
+            },
             PromqlVectorFromScalar(e) => PromqlVectorFromScalar(e.map_parts(&mut kept, f)),
             Filter { pred, child } => {
                 let child = f(child);
@@ -414,8 +432,11 @@ impl<C> NonASAPOp<C> {
                     .collect();
                 let having = having.as_ref().map(|p| map_pred(p, &mut kept, f));
                 Aggregate {
-                    reduction: reduction.map_columns(column),
-                    measures: measures.iter().map(|m| m.map_columns(column)).collect(),
+                    reduction: reduction.map(|r| r.map_columns(column)),
+                    measures: measures
+                        .iter()
+                        .map(|m| m.map(|m| m.map_columns(column)))
+                        .collect(),
                     output_names: output_names.clone(),
                     filters,
                     having,
@@ -472,7 +493,7 @@ impl<C> NonASAPOp<C> {
                 partition_by,
                 child,
             } => Limit {
-                n: *n,
+                n: n.clone(),
                 offset: *offset,
                 partition_by: partition_by.map_columns(column),
                 child: f(child),
@@ -511,7 +532,7 @@ impl<C> NonASAPOp<C> {
                 }
             }
             TimeRange { range, kind, child } => TimeRange {
-                range: *range,
+                range: range.clone(),
                 kind: *kind,
                 child: f(child),
             },
@@ -562,6 +583,7 @@ impl<C> NonASAPOp<C> {
         use NonASAPOp::*;
         match self {
             Scan { .. } => "Scan",
+            FreeVariableRelation { .. } => "FreeVariableRelation",
             Values { .. } => "Values",
             Filter { .. } => "Filter",
             Project { .. } => "Project",
@@ -656,6 +678,7 @@ impl<I: OperatorInput> NonASAPOp<I> {
             }
             Scan { .. }
             | Values { .. }
+            | FreeVariableRelation { .. }
             | Filter { .. }
             | Project { .. }
             | Aggregate { .. }
@@ -680,7 +703,9 @@ impl<I: OperatorInput> NonASAPOp<I> {
     pub(crate) fn output_schema(&self) -> Result<Schema, SchemaDerivationError> {
         use NonASAPOp::*;
         Ok(match self {
-            Scan { schema, .. } | Values { schema, .. } => schema.clone(),
+            Scan { schema, .. } | Values { schema, .. } | FreeVariableRelation { schema, .. } => {
+                schema.clone()
+            }
 
             Aggregate {
                 reduction,
@@ -690,8 +715,18 @@ impl<I: OperatorInput> NonASAPOp<I> {
                 filters,
                 ..
             } => {
+                let schema_free_variable = |free_variable: &FreeVariableId| {
+                    SchemaDerivationError::SchemaDependsOnFreeVariable(free_variable.0.clone())
+                };
+                let reduction = match reduction {
+                    Slot::Value(reduction) => reduction,
+                    Slot::FreeVariable(free_variable) => {
+                        return Err(schema_free_variable(free_variable))
+                    }
+                };
+                let measures = measure_values(measures).map_err(schema_free_variable)?;
                 if let [AggIntent::TopK { k, .. }] = measures.as_slice() {
-                    let name = crate::ir::schema::topk::topk_output_name(*k, output_names);
+                    let name = crate::ir::schema::topk::topk_output_name(k, output_names);
                     let cols =
                         crate::ir::schema::topk::ranked_row_projection(child, reduction, &name)?;
                     let mut output = NonASAPOp::Project {
@@ -707,7 +742,7 @@ impl<I: OperatorInput> NonASAPOp<I> {
                     return Ok(output);
                 }
                 let mut output =
-                    aggregate_output_schema(child.schema(), reduction, measures, output_names)?;
+                    aggregate_output_schema(child.schema(), reduction, &measures, output_names)?;
                 let offset = reduction.group_keys().map_or(0, |keys| keys.len());
                 // A filtered quantile is NULL for a group without a matching
                 // row, as its summary estimate is.
@@ -893,8 +928,20 @@ impl<I: OperatorInput> NonASAPOp<I> {
                 let l = left.schema();
                 let r = right.schema();
                 if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+                    // A semi- or anti-join with a free variable relation keeps some of
+                    // `left`'s rows as they are (whole states selected by
+                    // their keys, or an `Aggregate`'s rows over a `HAVING`
+                    // threshold free variable), so `left`'s keys stay unique. Other
+                    // semi-joins keep no keys: only the free variables' lowering
+                    // reads them, and keeping them would change plans of
+                    // unrelated SQL.
+                    let unique_keys = if right.operator().is_free_variable_relation() {
+                        l.unique_keys.clone()
+                    } else {
+                        Vec::new()
+                    };
                     return Ok(Schema {
-                        unique_keys: Vec::new(),
+                        unique_keys,
                         ..l.clone()
                     });
                 }
@@ -1025,7 +1072,8 @@ impl<I: OperatorInput> NonASAPOp<I> {
                 Source::TimeSeries { .. } => OperatorResultKind::InstantVector,
                 Source::Table { .. } => OperatorResultKind::Relation,
             },
-            Values { .. } | SQLWindowFunc { .. } => OperatorResultKind::Relation,
+            Values { .. }
+            | FreeVariableRelation { .. } | SQLWindowFunc { .. } => OperatorResultKind::Relation,
             // The windows it selects from time-indexed states.
             TimeRangeCover { .. } => OperatorResultKind::State,
             TimeRange { child, .. } if child.result_kind() == OperatorResultKind::Relation => {
@@ -1048,8 +1096,8 @@ impl<I: OperatorInput> NonASAPOp<I> {
             // category (a SQL GROUP BY stays a relation).
             Aggregate {
                 reduction, child, ..
-            } => match (reduction, child.result_kind()) {
-                (Reduction::PerEntity, OperatorResultKind::RangeVector)
+            } => match (reduction.value(), child.result_kind()) {
+                (Some(Reduction::PerEntity), OperatorResultKind::RangeVector)
                 | (_, OperatorResultKind::State) => OperatorResultKind::InstantVector,
                 (_, kind) => kind,
             },
@@ -1065,6 +1113,14 @@ impl<I: OperatorInput> NonASAPOp<I> {
             | PromqlRelabel { child, .. }
             | PromqlInfoEnrich { child, .. }
             | PromqlSeriesSample { child, .. } => readable(child.result_kind()),
+            // Selecting whole states by their key columns keeps them states:
+            // the key selection of a summary state by a free variable's bound rows.
+            Join {
+                kind,
+                left,
+                right,
+                pred,
+            } if selects_states_by_join(kind, left, right, pred) => OperatorResultKind::State,
             Join { left, .. } | SetOp { left, .. } => readable(left.result_kind()),
             Concat { children, .. } => children
                 .first()
@@ -1120,6 +1176,11 @@ impl<I: OperatorInput> NonASAPOp<I> {
                     predicate(pred, schema)?;
                 }
             }
+            FreeVariableRelation { schema, .. } => {
+                if schema.fields.iter().any(|field| field.nullable) {
+                    return Err(invalid("a free variable relation's columns are not null"));
+                }
+            }
             Values { rows, schema } => {
                 for row in rows {
                     if row.len() != schema.fields.len() {
@@ -1172,11 +1233,22 @@ impl<I: OperatorInput> NonASAPOp<I> {
                 }
             }
             Join {
-                left, right, pred, ..
+                kind,
+                left,
+                right,
+                pred,
             } => {
-                no_state(left, "Join")?;
+                if !selects_states_by_join(kind, left, right, pred) {
+                    no_state(left, "Join")?;
+                }
                 no_state(right, "Join")?;
-                if left.result_kind() != OperatorResultKind::Relation
+                // A semi- or anti-join with a free variable relation keeps the left
+                // input's rows (or series, of a PromQL vector, or states)
+                // whose key the free variable holds: its left may be any rows.
+                let selects_by_free_variable = self
+                    .free_variable_join_where(|right| right.operator().is_free_variable_relation())
+                    .is_some();
+                if !selects_by_free_variable && left.result_kind() != OperatorResultKind::Relation
                     || right.result_kind() != OperatorResultKind::Relation
                 {
                     return Err(invalid("SQL join requires relations"));
@@ -1254,10 +1326,10 @@ impl<I: OperatorInput> NonASAPOp<I> {
                         measures.len()
                     )));
                 }
-                if let Reduction::Reduce(keys) = reduction {
+                if let Slot::Value(Reduction::Reduce(keys)) = reduction {
                     columns(keys.keys(), child.schema())?;
                 }
-                for measure in measures {
+                for measure in measures.iter().filter_map(Slot::value) {
                     columns(&measure.input_cols(), child.schema())?;
                 }
                 if !filters.is_empty() && filters.len() != measures.len() {
@@ -1476,6 +1548,29 @@ fn selects_states<I: OperatorInput>(child: &I, pred: &Predicate<I>) -> bool {
         })
 }
 
+/// Whether a join keeps or drops whole states of `left` by their plain
+/// (key) columns: a semi- or anti-join of summary states with a free variable
+/// relation whose predicate reads no state column of `left` (the key
+/// selection of the free variables rule R4). Example: the states kept per `(host,
+/// user)` semi-joined with a free_variable relation on `host` keep the states of the
+/// bound hosts.
+fn selects_states_by_join<I: OperatorInput>(
+    kind: &JoinKind,
+    left: &I,
+    right: &I,
+    pred: &Predicate<I>,
+) -> bool {
+    let fields = &left.schema().fields;
+    matches!(kind, JoinKind::Semi | JoinKind::Anti)
+        && left.result_kind() == OperatorResultKind::State
+        && right.operator().is_free_variable_relation()
+        && pred
+            .0
+            .columns_referenced()
+            .iter()
+            .all(|&column| fields.get(column).is_none_or(|field| field.is_plain()))
+}
+
 fn readable(kind: OperatorResultKind) -> OperatorResultKind {
     match kind {
         OperatorResultKind::State => OperatorResultKind::Relation,
@@ -1506,9 +1601,22 @@ pub fn any_measure_filtered<C>(filters: &[Option<Predicate<C>>]) -> bool {
 }
 
 /// Whether `value` is 0, for `skip_serializing_if`: a cover without an offset
-/// serializes as before the field existed.
+/// leaves the field out of its JSON.
 fn is_zero(value: &u64) -> bool {
     *value == 0
+}
+
+/// The values of an aggregate's `measures`, or the first free variable among them.
+pub(crate) fn measure_values(
+    measures: &[Slot<AggIntent>],
+) -> Result<Vec<AggIntent>, &FreeVariableId> {
+    measures
+        .iter()
+        .map(|measure| match measure {
+            Slot::Value(measure) => Ok(measure.clone()),
+            Slot::FreeVariable(free_variable) => Err(free_variable),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1600,8 +1708,8 @@ mod tests {
 
     fn rate_over(child: NonASAPOp) -> NonASAPOp {
         NonASAPOp::Aggregate {
-            reduction: Reduction::PerEntity,
-            measures: vec![AggIntent::Rate],
+            reduction: Slot::Value(Reduction::PerEntity),
+            measures: vec![Slot::Value(AggIntent::Rate)],
             output_names: vec![String::new()],
             filters: vec![],
             having: None,
@@ -1852,8 +1960,8 @@ mod tests {
             ),
         };
         let agg = NonASAPOp::Aggregate {
-            reduction: Reduction::Reduce(GroupKeys::without(vec![2])),
-            measures: vec![AggIntent::Sum { col: None }],
+            reduction: Slot::Value(Reduction::Reduce(GroupKeys::without(vec![2]))),
+            measures: vec![Slot::Value(AggIntent::Sum { col: None })],
             output_names: vec![String::new()],
             filters: vec![],
             having: None,
@@ -1894,13 +2002,13 @@ mod tests {
     fn per_series_reductions_preserve_labels() {
         for measure in [AggIntent::Rate, AggIntent::Avg { col: None }] {
             let reduced = NonASAPOp::Aggregate {
-                reduction: Reduction::PerEntity,
-                measures: vec![measure],
+                reduction: Slot::Value(Reduction::PerEntity),
+                measures: vec![Slot::Value(measure)],
                 output_names: vec![String::new()],
                 filters: vec![],
                 having: None,
                 child: node(NonASAPOp::TimeRange {
-                    range: Duration::from_secs(300),
+                    range: Slot::Value(Duration::from_secs(300)),
                     kind: TimeRangeKind::Range,
                     child: node(series_scan()),
                 }),
@@ -1924,8 +2032,8 @@ mod tests {
         let rate = rate_over(leaf);
         assert!(!rate.output_schema().unwrap().closed, "rate stays open");
         let sum_by_job = NonASAPOp::Aggregate {
-            reduction: Reduction::by(vec![2]),
-            measures: vec![AggIntent::Sum { col: None }],
+            reduction: Slot::Value(Reduction::by(vec![2])),
+            measures: vec![Slot::Value(AggIntent::Sum { col: None })],
             output_names: vec![String::new()],
             filters: vec![],
             having: None,
@@ -2186,7 +2294,7 @@ mod tests {
                 child: 1,
             },
             NonASAPOp::Aggregate {
-                reduction: Reduction::PerEntity,
+                reduction: Slot::Value(Reduction::PerEntity),
                 measures: vec![],
                 output_names: vec![],
                 filters: vec![Some(Predicate(in_and(11, 12, 13))), None],
@@ -2230,5 +2338,51 @@ mod tests {
             assert_eq!(seen, children, "{operator:?}");
         }
         assert_eq!(operators[2].children(), vec![&1, &12, &11, &13]);
+    }
+
+    /// A semi- or anti-join with a free variable relation keeps `left`'s unique
+    /// keys (an `Aggregate`'s `host` over a `HAVING n > $theta` free variable); a
+    /// semi-join with any other relation keeps none.
+    #[test]
+    fn a_free_variable_semi_or_anti_join_keeps_the_left_unique_keys() {
+        let left = || {
+            node(scan(
+                vec![
+                    col("host", DataType::Utf8, false),
+                    col("n", DataType::Int64, false),
+                ],
+                None,
+                vec![vec![0]],
+            ))
+        };
+        let free_variable = node(NonASAPOp::FreeVariableRelation {
+            id: FreeVariableId::new("ddos.theta"),
+            schema: Schema::new(vec![col("theta", DataType::Int64, false)]),
+        });
+        let other = node(scan(
+            vec![col("theta", DataType::Int64, false)],
+            None,
+            vec![],
+        ));
+        let join = |kind, right: &Rc<OperatorNode>| {
+            node(NonASAPOp::Join {
+                kind,
+                pred: Predicate(ScalarExpr::Compare {
+                    left: Box::new(ScalarExpr::Column(1)),
+                    op: CompareOpKind::Gt,
+                    right: Box::new(ScalarExpr::Column(2)),
+                    semantics: ExprSemantics::Sql,
+                }),
+                left: left(),
+                right: right.clone(),
+            })
+        };
+        for kind in [JoinKind::Semi, JoinKind::Anti] {
+            assert_eq!(
+                join(kind.clone(), &free_variable).schema().unique_keys,
+                vec![vec![0]]
+            );
+            assert!(join(kind, &other).schema().unique_keys.is_empty());
+        }
     }
 }

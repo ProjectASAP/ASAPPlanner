@@ -1,7 +1,7 @@
 //! Group scope: memo groups, the distinct logical sub-expressions of the
 //! workload, and the properties every candidate of a group shares.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod aggregate_coverage;
 mod column_properties;
@@ -14,15 +14,17 @@ use column_properties::column_lineage_and_signs;
 
 use crate::ir::operator::arguments::{AtModifier, Source, TimeShift};
 use crate::ir::operator::input::OperatorInput;
+use crate::ir::operator::node::FreeVariableUse;
 use crate::ir::scalar::column_resolution::ResolveError;
 use crate::ir::schema::topk::ranked_column;
 use crate::ir::schema::{ColumnId, FieldDataType, Schema};
 use crate::ir::ASAPOp;
 use crate::ir::SchemaDerivationError;
+use crate::ir::{FreeVariableId, Operator, OperatorResultKind};
 use crate::ir::{NonASAPOp, ScalarExpr};
-use crate::ir::{Operator, OperatorResultKind};
 use crate::stages::{CandidateForMemoGroup, Memo};
 use crate::summary_type::SketchAlgorithm;
+use crate::workload::{FreeVariable, FreeVariableDomain, FreeVariableSource, FreeVariableValue};
 
 /// A group, by index in the memo's groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
@@ -102,6 +104,35 @@ pub struct GroupProperties {
     /// The sources the `Scan`s below this group read: a `Scan`'s own, else
     /// the union over its input groups.
     pub scanned_sources: BTreeSet<Source>,
+    /// The free variables the group reads: the ones its own expression
+    /// reads ([`Operator::own_free_variables`]), unioned with every input
+    /// group's, including groups referenced from scalars (`IN (SELECT ..)`).
+    /// Example: `Scan(auth) ⋉ FreeVariableRelation(triage.Y)` reads
+    /// `{triage.Y}`; the `Scan(auth)` below it reads nothing.
+    pub reads_free_variables: BTreeSet<FreeVariableId>,
+    /// The latest time all of the group's inputs are known (rule R0): the
+    /// maximum of `Ingestion` for a `Scan`, `Planning` for a `Values`, per
+    /// free variable it reads `Round` (bound by an upstream query) or `Ask`
+    /// (bound by the asker), and its input groups' binding times. The
+    /// evaluation time (`$now`) does not count
+    /// ([`Self::depends_on_evaluation_time`] carries it).
+    pub binding_time: BindingTime,
+}
+
+/// When a group's inputs are all known, a total order (rule R0):
+/// `Planning < Ingestion < Round < Ask`. Only a group whose binding time is
+/// `Planning` or `Ingestion` may run at ingestion time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+pub enum BindingTime {
+    /// Before deployment: a constant in the query text (`VALUES`).
+    Planning,
+    /// As each row arrives: a `Scan` and anything over it reading no free variable.
+    Ingestion,
+    /// Each round, from an upstream query's result (`host IN $Y`).
+    Round,
+    /// Each ask, from the asker (a weighted choice, or a variable no query
+    /// binds).
+    Ask,
 }
 
 impl GroupProperties {
@@ -169,6 +200,18 @@ pub enum MemoGroupError {
     /// selections not proven to relate as the family's merge requires).
     #[error("invalid aggregate coverage: {0}")]
     Coverage(#[from] CoverageError),
+    /// It reads a free variable the memo's free variable table does not declare.
+    #[error("free variable {0:?} is read but not declared")]
+    UndeclaredFreeVariable(FreeVariableId),
+    /// It reads a free variable at a position its declared domain does not
+    /// fit: a `Slot<Duration>` free variable whose domain holds no ranges, or a
+    /// free variable relation whose schema is not the declared one.
+    #[error("free variable {free_variable:?} is read as {read_as}, but its domain is {declared}")]
+    FreeVariableKindMismatch {
+        free_variable: FreeVariableId,
+        read_as: String,
+        declared: String,
+    },
 }
 
 /// Whether `operator` is a valid expression over its input groups
@@ -203,6 +246,17 @@ pub(super) fn derive_group_properties(
     let aggregate_coverage = merge_coverage.or_else(|| aggregate_coverage(&operator).ok());
     let (column_lineage, column_signs) =
         column_lineage_and_signs(group, &operator, &schema, &memo.source_facts);
+    let inputs: Vec<&GroupProperties> = operator
+        .children()
+        .into_iter()
+        .map(MemoGroupAsInput::group_properties)
+        .collect();
+    let (reads_free_variables, binding_time) = free_variables_and_binding_time(
+        matches!(expression, Operator::NonASAP(NonASAPOp::Scan { .. })),
+        expression.free_variable_uses(),
+        &memo.free_variables,
+        &inputs,
+    )?;
     Ok(GroupProperties {
         column_lineage,
         column_signs,
@@ -212,7 +266,82 @@ pub(super) fn derive_group_properties(
         aggregate_coverage,
         shareable_when_equal: operator.is_shareable_when_equal(),
         scanned_sources: operator.scanned_sources(),
+        reads_free_variables,
+        binding_time,
     })
+}
+
+/// The free variables a group reads, its own `free_variable_uses` and its `inputs`' (each
+/// input group's properties), and its binding time (rule R0): `Ingestion`
+/// for a `Scan`, else `Planning`, raised to `Round` by a free variable an upstream
+/// query binds, to `Ask` by a free variable the asker binds, and to every input's
+/// binding time. Fails when an own free variable is not in `free_variables`
+/// (the memo's free variable table), or is declared with a domain of another kind than its use.
+fn free_variables_and_binding_time(
+    scan: bool,
+    free_variable_uses: Vec<(&FreeVariableId, FreeVariableUse<'_>)>,
+    free_variables: &BTreeMap<FreeVariableId, FreeVariable>,
+    inputs: &[&GroupProperties],
+) -> Result<(BTreeSet<FreeVariableId>, BindingTime), MemoGroupError> {
+    let mut reads_free_variables = BTreeSet::new();
+    let mut binding_time = match scan {
+        true => BindingTime::Ingestion,
+        false => BindingTime::Planning,
+    };
+    for (id, free_variable_use) in free_variable_uses {
+        let free_variable = free_variables
+            .get(id)
+            .ok_or_else(|| MemoGroupError::UndeclaredFreeVariable(id.clone()))?;
+        if !fits(free_variable_use, &free_variable.domain) {
+            return Err(MemoGroupError::FreeVariableKindMismatch {
+                free_variable: id.clone(),
+                read_as: format!("{free_variable_use:?}"),
+                declared: format!("{:?}", free_variable.domain),
+            });
+        }
+        binding_time = binding_time.max(match free_variable.bound_by {
+            FreeVariableSource::Upstream { .. } => BindingTime::Round,
+            FreeVariableSource::Asker => BindingTime::Ask,
+        });
+        reads_free_variables.insert(id.clone());
+    }
+    for input in inputs {
+        reads_free_variables.extend(input.reads_free_variables.iter().cloned());
+        binding_time = binding_time.max(input.binding_time);
+    }
+    Ok((reads_free_variables, binding_time))
+}
+
+/// Whether a free variable of `domain` may fill `free_variable_use`: a choice of values of
+/// the slot's kind, or a relation of the same schema.
+fn fits(free_variable_use: FreeVariableUse<'_>, domain: &FreeVariableDomain) -> bool {
+    match (free_variable_use, domain) {
+        (
+            FreeVariableUse::Relation(schema),
+            FreeVariableDomain::Relation {
+                schema: declared, ..
+            },
+        ) => schema == declared,
+        (FreeVariableUse::Relation(_), FreeVariableDomain::Choice { .. })
+        | (_, FreeVariableDomain::Relation { .. }) => false,
+        (slot, FreeVariableDomain::Choice { alternatives }) => {
+            alternatives.iter().all(|alternative| {
+                matches!(
+                    (slot, &alternative.value),
+                    (
+                        FreeVariableUse::WindowRange,
+                        FreeVariableValue::WindowRange(_)
+                    ) | (FreeVariableUse::Reduction, FreeVariableValue::Reduction(_))
+                        | (FreeVariableUse::Measure, FreeVariableValue::Measure(_))
+                        | (
+                            FreeVariableUse::QuantileLevel,
+                            FreeVariableValue::QuantileLevel(_)
+                        )
+                        | (FreeVariableUse::RowCount, FreeVariableValue::RowCount(_))
+                )
+            })
+        }
+    }
 }
 
 /// Whether `operator`'s result changes with the evaluation time: a

@@ -11,10 +11,12 @@ use crate::time_series;
 use asap_executor::runtime::{Limits, RunContext, Scope};
 use asap_executor::values::{Batch, Value};
 use asap_planner::{
-    plan_installable, CostInputs, DeploymentCapabilities, ExecutionTiming, FrontendInput,
-    InstallablePlan, OperatorKind, PlanningModels, PlanningWorkload, SelectedPlanReport, UserInput,
+    plan_installable, AbsoluteWindow, CandidateExclusion, CostInputs, DeploymentCapabilities,
+    ExecutionTiming, FrontendInput, IngestionRefresh, InstallablePlan, OperatorKind,
+    PlanningModels, PlanningWorkload, SelectedPlanReport, UserInput, ViewRetention,
 };
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator};
+use asap_types::summary_type::{ExactKind, SummaryFamily};
 
 use time_series::{
     answers, assert_answers_near, labels, query_roots, run, sample, time_series_tables, try_run,
@@ -147,6 +149,44 @@ async fn the_plan_carries_stage3s_predicted_usage() {
     assert!(views.iter().any(|view| view.node_id == chain.node_id));
     let root = plan.dag.roots[0];
     assert!(usage.per_node.iter().any(|node| node.node_id == root));
+}
+
+/// A query's latency counts what it reads, not the most its operators
+/// could: each is costed over the largest input it may read, less an edge
+/// share for a smaller one. Example 4b's p99 every minute takes 132.8 ms, so
+/// a 140 ms bound keeps its plan; counted without that share, its latency
+/// would exceed 140 ms and the bound would force a costlier plan.
+#[tokio::test]
+async fn a_bound_the_cheapest_plan_meets_keeps_it() {
+    let planned_within = |max_latency_ms: f64| async move {
+        let mut workload = workload_every(&[("quantile_over_time(0.99, latency_ms[60m])", 60_000)]);
+        for entry in workload
+            .query_workload
+            .repeating_queries
+            .iter_mut()
+            .flatten()
+        {
+            entry.requirements.max_latency_ms = Some(max_latency_ms);
+        }
+        let capabilities = DeploymentCapabilities {
+            raw_data_retained: false,
+            ..DeploymentCapabilities::default()
+        };
+        let (_, selection) = plan_with_report_for(workload, &capabilities).await;
+        let query_ms = selection.predicted_usage.per_query[0].query_execution_ms;
+        (selection.cost_per_second.unwrap(), query_ms)
+    };
+    let (cost, query_ms) = planned_within(1e6).await;
+    assert!(
+        (130.0..135.0).contains(&query_ms),
+        "instance: {query_ms} ms"
+    );
+    let (bounded_cost, bounded_ms) = planned_within(140.0).await;
+    assert!(
+        (bounded_cost - cost).abs() <= 1e-9 * cost,
+        "{bounded_cost} {cost}"
+    );
+    assert!((bounded_ms - query_ms).abs() <= 1e-9 * query_ms);
 }
 
 /// Example 4b's p99 every 10 minutes and its p50 every 30 minutes: two
@@ -316,11 +356,11 @@ fn counter_topk_workload(function: &str) -> PlanningWorkload {
     .unwrap()
 }
 
-/// `InstallablePlan::check_compiles` reports what the Planner's executor
+/// `asap_planner::check_plan_compiles` reports what the Planner's executor
 /// refuses: the counter top-k plan with its answer column's type changed
 /// from Float64 to Utf8 does not compile, with the executor's reason.
 #[tokio::test]
-async fn check_compiles_reports_the_executors_error() {
+async fn check_plan_compiles_reports_the_executors_error() {
     let capabilities = DeploymentCapabilities {
         raw_data_retained: false,
         ..DeploymentCapabilities::default()
@@ -332,7 +372,7 @@ async fn check_compiles_reports_the_executors_error() {
     ))
     .await
     .unwrap();
-    plan.check_compiles().unwrap();
+    asap_planner::check_plan_compiles(&plan).unwrap();
     let root = plan.dag.roots[0];
     let node = plan
         .dag
@@ -349,7 +389,7 @@ async fn check_compiles_reports_the_executors_error() {
     answer.dtype = asap_executor::planner::ir::schema::FieldDataType::Plain(
         asap_executor::planner::ir::schema::DataType::Utf8,
     );
-    let error = plan.check_compiles().unwrap_err();
+    let error = asap_planner::check_plan_compiles(&plan).unwrap_err();
     assert!(
         error.starts_with("the executor cannot compile the plan's query run: "),
         "{error}"
@@ -530,6 +570,157 @@ async fn shifted_and_unshifted_sums_over_a_shared_query_time_chain_install_and_a
     );
 }
 
+/// `sum_over_time(m[2m] @ 3420)` and the same with `offset 1m`, every
+/// minute over `m` at rest (8 minutes of rows held): a range under an
+/// absolute `@` reads the raw rows of the window ending at the anchor
+/// (minus the offset), whatever the evaluation time, so the plan installs
+/// and both answer the exact sums of `(3300 s, 3420 s]` and `(3240 s, 3360
+/// s]` at an evaluation 3 minutes later.
+#[tokio::test]
+async fn ranges_under_an_absolute_anchor_read_the_window_ending_there() {
+    let mut workload = every_minute_workload(&[
+        ("sum_over_time(m[2m] @ 3420)", ""),
+        ("sum_over_time(m[2m] @ 3420 offset 1m)", ""),
+    ]);
+    let data = workload.data_workload.as_mut().unwrap();
+    data.arrival = asap_types::workload::DataArrival::AtRest;
+    data.sources.get_mut("m").unwrap().rows_held = Some(480_000);
+    let plan = plan_installable(UserInput::new(
+        &workload,
+        FrontendInput::Promql,
+        PlanningModels::builtin(),
+    ))
+    .await
+    .unwrap()
+    .0;
+    let samples = m_samples();
+    let answered = query_answers(&plan, &samples);
+    let value = |sample: &RawDataSample| sample.value;
+    assert_answers_near(
+        &answered[0],
+        &exact_over_window(&samples, 180_000, 120_000, labels_without_name, value),
+        1e-9,
+    );
+    assert_answers_near(
+        &answered[1],
+        &exact_over_window(&samples, 240_000, 120_000, labels_without_name, value),
+        1e-9,
+    );
+}
+
+/// `sum_over_time(m[2m] @ 3420)` on a deployment that keeps no raw data,
+/// alone, summed by job, and beside the trailing `sum_over_time(m[2m])`:
+/// each plans. The anchored sum is one state built once, in one ingestion
+/// run over `(3300 s, 3420 s]` (`IngestionRefresh::Once`), and kept until
+/// the plan is removed; the trailing sum keeps its periodic refresh.
+#[tokio::test]
+async fn a_range_under_an_absolute_anchor_plans_without_raw_data() {
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let once = IngestionRefresh::Once(AbsoluteWindow {
+        start_ms: 3_300_000,
+        end_ms: 3_420_000,
+    });
+    for queries in [
+        vec!["sum_over_time(m[2m] @ 3420)"],
+        vec!["sum by (job) (sum_over_time(m[2m] @ 3420))"],
+        vec!["sum_over_time(m[2m] @ 3420)", "sum_over_time(m[2m])"],
+    ] {
+        let entries: Vec<(&str, &str)> = queries.iter().map(|query| (*query, "")).collect();
+        let workload = every_minute_workload(&entries);
+        let models = PlanningModels::builtin().with_deployment_capabilities(&capabilities);
+        let (plan, _) = plan_installable(UserInput::new(&workload, FrontendInput::Promql, models))
+            .await
+            .unwrap_or_else(|error| panic!("{queries:?}: {error}"));
+        assert!(plan.raw_data_retention().unwrap().is_empty(), "{queries:?}");
+        let groups = plan.ingestion_refresh_groups().unwrap();
+        let once_groups: Vec<_> = groups
+            .iter()
+            .filter(|group| group.refresh == once)
+            .collect();
+        assert_eq!(once_groups.len(), 1, "{queries:?}: {groups:?}");
+        for view in &once_groups[0].views {
+            assert_eq!(view.retention(), ViewRetention::UntilPlanRemoved);
+        }
+    }
+}
+
+/// `sum by (job) (sum_over_time(m[2m] @ 3420))` beside the trailing
+/// `sum_over_time(m[2m])`, every minute on a deployment that keeps no raw
+/// data, answer as installed: the anchored sum from its one state, built
+/// in one ingestion run over `(3300 s, 3420 s]`, and the trailing sum from
+/// its chain, each equal to the sum of the raw samples of its window.
+#[tokio::test]
+async fn a_range_under_an_absolute_anchor_answers_from_its_one_state_beside_a_trailing_range() {
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let workload = every_minute_workload(&[
+        ("sum by (job) (sum_over_time(m[2m] @ 3420))", ""),
+        ("sum_over_time(m[2m])", ""),
+    ]);
+    let models = PlanningModels::builtin().with_deployment_capabilities(&capabilities);
+    let (plan, _) = plan_installable(UserInput::new(&workload, FrontendInput::Promql, models))
+        .await
+        .unwrap();
+    let samples = m_samples();
+    let answered = installed_answers(&plan, &samples);
+    let job = |sample: &RawDataSample| labels(&[("job", &sample.labels["job"])]);
+    let value = |sample: &RawDataSample| sample.value;
+    assert_answers_near(
+        &answered[0],
+        &exact_over_window(&samples, EVALUATION_MS - 3_420_000, 120_000, job, value),
+        1e-9,
+    );
+    assert_answers_near(
+        &answered[1],
+        &exact_over_window(&samples, 0, 120_000, labels_without_name, value),
+        1e-9,
+    );
+}
+
+/// `quantile_over_time(0.5, m[2m] @ 3420)` at rank error 0.01 on a
+/// deployment that keeps no raw data: the median is read from a sketch
+/// built once over `(3300 s, 3420 s]`. Each series `i` has the 8 samples
+/// `10 (i + 1) + k`, k = 13..=20, there, whose median (Prometheus
+/// interpolates) is `10 (i + 1) + 16.5`; rank error 0.01 of 8 samples
+/// allows at most one sample of rank, 1 apart in value.
+#[tokio::test]
+async fn a_sketch_under_an_absolute_anchor_answers_within_its_bound_without_raw_data() {
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let workload = every_minute_workload(&[(
+        "quantile_over_time(0.5, m[2m] @ 3420)",
+        r#""accuracy": {"accuracy_metric": "rank", "max_error": 0.01, "failure_probability": 0.01}"#,
+    )]);
+    let models = PlanningModels::builtin().with_deployment_capabilities(&capabilities);
+    let (plan, _) = plan_installable(UserInput::new(&workload, FrontendInput::Promql, models))
+        .await
+        .unwrap();
+    assert!(plan.dag.nodes.iter().any(|node| matches!(
+        node.payload,
+        Operator::ASAP(ASAPOp::SummaryAgg { .. })
+    ) && node.output_state.timing
+        == ExecutionTiming::IngestionTime));
+    let answered = installed_answers(&plan, &m_samples()).remove(0);
+    let expected: Vec<Answer> = [("a", "x"), ("b", "x"), ("c", "y"), ("d", "y")]
+        .iter()
+        .enumerate()
+        .map(|(i, (instance, job))| {
+            (
+                labels(&[("instance", instance), ("job", job)]),
+                (i as f64 + 1.0) * 10.0 + 16.5,
+            )
+        })
+        .collect();
+    assert_answers_near(&answered, &expected, 1.0);
+}
+
 /// `sum by (job) (count_over_time(m[1m]))` and `count_over_time(m[1m])`,
 /// every minute within absolute error 0.05, may share one tumbling-window
 /// chain of `m` built at query time: the plan installs and both queries
@@ -558,6 +749,271 @@ async fn grouped_and_per_series_counts_over_a_shared_query_time_chain_install_an
         &exact_over_window(&samples, 0, 60_000, labels_without_name, one),
         0.05,
     );
+}
+
+// ── Instant selectors without raw samples ───────────────────────────────────
+
+/// `query` every minute, exact, over 1,000 ingesting gauge series `m`
+/// sampled every second (so an instant selector looks back 1 s), planned
+/// on a deployment with `capabilities`.
+async fn plan_instant_query(query: &str, capabilities: &DeploymentCapabilities) -> InstallablePlan {
+    let workload = every_minute_workload(&[(query, "")]);
+    let models = PlanningModels::builtin().with_deployment_capabilities(capabilities);
+    plan_installable(UserInput::new(&workload, FrontendInput::Promql, models))
+        .await
+        .unwrap_or_else(|e| panic!("{query} ({capabilities:?}): {e}"))
+        .0
+}
+
+/// Series `a`..`d` of `m` (jobs `x` and `y`) sampled every 500 ms over the
+/// last 10 s before [`EVALUATION_MS`] (T), their values changing every
+/// sample; a series `e` whose last sample is 30 s old, past the 1 s
+/// lookback `(T - 1 s, T]`; at its edge, a series `f` whose one sample is
+/// at T - 1 s (outside it) and a sparse series `g` whose one sample is at
+/// T - 999 ms (inside it).
+fn instant_samples() -> Vec<RawDataSample> {
+    let mut samples = Vec::new();
+    for (index, (instance, job)) in [("a", "x"), ("b", "x"), ("c", "y"), ("d", "y")]
+        .iter()
+        .enumerate()
+    {
+        for step in 0..=20i64 {
+            let value = (index as f64 + 1.0) * 10.0 + (step * (index as i64 + 1) % 7) as f64;
+            samples.push(sample(
+                "m",
+                &[("instance", instance), ("job", job)],
+                EVALUATION_MS - 10_000 + step * 500,
+                value,
+            ));
+        }
+    }
+    samples.push(sample(
+        "m",
+        &[("instance", "e"), ("job", "x")],
+        EVALUATION_MS - 30_000,
+        1_000.0,
+    ));
+    for (instance, timestamp_ms, value) in [
+        ("f", EVALUATION_MS - 1_000, 500.0),
+        ("g", EVALUATION_MS - 999, 50.0),
+    ] {
+        samples.push(sample(
+            "m",
+            &[("instance", instance), ("job", "y")],
+            timestamp_ms,
+            value,
+        ));
+    }
+    samples
+}
+
+/// The aggregations, rankings and arithmetic over an instant selector,
+/// and `last_over_time`, plan on a deployment that keeps no raw samples,
+/// from views kept at ingestion time (no raw data retention), and answer
+/// as the plan that scans the raw samples does (raw samples kept, no `Last`
+/// state): each series' latest sample in the 1 s lookback (5 s for
+/// `last_over_time`), without the stale series `e`, and at the lookback's
+/// edge without `f` and with `g`.
+#[tokio::test]
+async fn instant_selector_shapes_answer_from_views_without_raw_samples() {
+    let samples = instant_samples();
+    let without_raw_samples = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let raw_scan = DeploymentCapabilities {
+        excluded_candidates: vec![CandidateExclusion {
+            summary_family: Some(SummaryFamily::Exact(ExactKind::Last)),
+            ..Default::default()
+        }],
+        ..DeploymentCapabilities::default()
+    };
+    for query in [
+        "sum by (job) (m)",
+        "sum without (instance) (m)",
+        "avg(m)",
+        "min by (job) (m)",
+        "max(m)",
+        "quantile by (job) (0.5, m)",
+        "quantile(0.9, m)",
+        "topk(2, m)",
+        "topk(10, m)",
+        "topk by (job) (1, m)",
+        "bottomk(1, m)",
+        "max(sum by (job) (m))",
+        "quantile(0.5, sum by (job, instance) (m))",
+        "sum by (job) (topk by (job) (1, m))",
+        "topk(1, sum by (job) (m))",
+        "sum(m) + 1",
+        "topk(2, m) * 2",
+        "sum by (job) (m) / max by (job) (m)",
+        // The same state over a range of its own.
+        "last_over_time(m[5s])",
+    ] {
+        let expected = installed_answers(&plan_instant_query(query, &raw_scan).await, &samples);
+        let without_raw = plan_instant_query(query, &without_raw_samples).await;
+        assert!(
+            without_raw.raw_data_retention().unwrap().is_empty(),
+            "{query}: no raw samples kept"
+        );
+        assert!(
+            !without_raw.materialized_views().unwrap().is_empty(),
+            "{query}: a view kept at ingestion time"
+        );
+        assert!(!expected[0].is_empty(), "{query}: answers");
+        assert!(
+            expected[0]
+                .iter()
+                .all(|(labels, _)| labels.get("instance").map(String::as_str) != Some("e")),
+            "{query}: the stale series answers: {expected:?}"
+        );
+        if query == "topk(10, m)" {
+            let instances: Vec<&str> = expected[0]
+                .iter()
+                .map(|(labels, _)| labels["instance"].as_str())
+                .collect();
+            assert_eq!(instances, ["a", "b", "c", "d", "g"], "{expected:?}");
+        }
+        assert_eq!(
+            installed_answers(&without_raw, &samples),
+            expected,
+            "{query}"
+        );
+    }
+}
+
+/// Prometheus' stale marker, the NaN that ends a series.
+const STALE_MARKER: f64 = f64::from_bits(0x7ff0_0000_0000_0002);
+
+/// An instant selector served from a latest-sample state ends a series at
+/// its stale marker, as the raw-sample plan does (#1659), and of a stale
+/// marker and a value at one time keeps the first (#1689). Over
+/// [`instant_samples`] plus, in the 1 s lookback, series `h` (5 at T -
+/// 800 ms, then a stale marker at T - 200 ms: ended), `i` (a stale marker,
+/// then 7, both at T - 500 ms: ended) and `j` (7, then a stale marker,
+/// both at T - 500 ms: 7). `last_over_time` still skips the stale marker
+/// (`h` answers 5).
+#[tokio::test]
+async fn instant_selector_from_a_latest_sample_state_ends_a_series_at_its_stale_marker() {
+    let mut samples = instant_samples();
+    for (instance, timestamp_ms, value) in [
+        ("h", EVALUATION_MS - 800, 5.0),
+        ("h", EVALUATION_MS - 200, STALE_MARKER),
+        ("i", EVALUATION_MS - 500, STALE_MARKER),
+        ("i", EVALUATION_MS - 500, 7.0),
+        ("j", EVALUATION_MS - 500, 7.0),
+        ("j", EVALUATION_MS - 500, STALE_MARKER),
+    ] {
+        samples.push(sample(
+            "m",
+            &[("instance", instance), ("job", "x")],
+            timestamp_ms,
+            value,
+        ));
+    }
+    let without_raw_samples = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let raw_scan = DeploymentCapabilities {
+        excluded_candidates: [ExactKind::Last, ExactKind::LastOrStaleMarker]
+            .map(|kind| CandidateExclusion {
+                summary_family: Some(SummaryFamily::Exact(kind)),
+                ..Default::default()
+            })
+            .to_vec(),
+        ..DeploymentCapabilities::default()
+    };
+    let instances = |answers: &[Answer]| -> Vec<String> {
+        answers
+            .iter()
+            .map(|(labels, _)| labels["instance"].clone())
+            .collect()
+    };
+    for query in [
+        "sum(m)",
+        "count by (job) (m)",
+        "topk(20, m)",
+        "last_over_time(m[5s])",
+    ] {
+        let expected = installed_answers(&plan_instant_query(query, &raw_scan).await, &samples);
+        let without_raw = plan_instant_query(query, &without_raw_samples).await;
+        assert!(
+            without_raw.raw_data_retention().unwrap().is_empty(),
+            "{query}: no raw samples kept"
+        );
+        if query == "topk(20, m)" {
+            assert_eq!(
+                instances(&expected[0]),
+                ["a", "b", "c", "d", "g", "j"],
+                "{expected:?}"
+            );
+        }
+        if query.starts_with("last_over_time") {
+            let h = expected[0]
+                .iter()
+                .find(|(labels, _)| labels["instance"] == "h");
+            assert_eq!(h.map(|(_, value)| *value), Some(5.0), "{expected:?}");
+        }
+        assert_eq!(
+            installed_answers(&without_raw, &samples),
+            expected,
+            "{query}"
+        );
+    }
+}
+
+/// A PromQL count's values are Int64: the aggregations and rankings over
+/// a `count by`, and its arithmetic with a scalar, plan without raw
+/// samples and answer as the plan that scans the raw samples does. Over
+/// [`instant_samples`], the live series per job are `x` 2 (`a`, `b`) and
+/// `y` 3 (`c`, `d`, `g`). (At 5% error the planner picks the same exact
+/// view, so only the exact plan is checked.)
+#[tokio::test]
+async fn aggregations_over_a_count_answer_from_views_without_raw_samples() {
+    let samples = instant_samples();
+    let without_raw_samples = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let raw_scan = DeploymentCapabilities {
+        excluded_candidates: vec![CandidateExclusion {
+            summary_family: Some(SummaryFamily::Exact(ExactKind::Last)),
+            ..Default::default()
+        }],
+        ..DeploymentCapabilities::default()
+    };
+    for query in [
+        "quantile by (job) (0.5, count by (job) (sum by (job, instance) (m)))",
+        "quantile(0.75, count by (job) (m))",
+        "sum(count by (job) (m))",
+        "avg(count by (job) (m))",
+        "min(count by (job) (m))",
+        "max(count by (job) (m))",
+        "stddev(count by (job) (m))",
+        "topk(1, count by (job) (m))",
+        "count by (job) (m) * 2",
+    ] {
+        let expected = installed_answers(&plan_instant_query(query, &raw_scan).await, &samples);
+        let without_raw = plan_instant_query(query, &without_raw_samples).await;
+        assert!(
+            without_raw.raw_data_retention().unwrap().is_empty(),
+            "{query}: no raw samples kept"
+        );
+        if query.starts_with("quantile by (job)") {
+            let per_job: Vec<(&str, f64)> = expected[0]
+                .iter()
+                .map(|(labels, value)| (labels["job"].as_str(), *value))
+                .collect();
+            assert_eq!(per_job, [("x", 2.0), ("y", 3.0)]);
+        }
+        assert!(!expected[0].is_empty(), "{query}: answers");
+        assert_eq!(
+            installed_answers(&without_raw, &samples),
+            expected,
+            "{query}"
+        );
+    }
 }
 
 // ── Counter rate and increase, per series and per group ─────────────────────
@@ -699,12 +1155,33 @@ fn try_installed_answers(
     let views = plan.materialized_views().unwrap();
     for view in &views {
         let node = dag.nodes.iter().find(|n| n.id == view.node_id).unwrap();
+        // A view refreshed once: one ingestion run over its window.
+        if let asap_planner::IngestionRefresh::Once(window) = dag.ingestion_refresh(view.node_id) {
+            let ingestion = Scope::Ingestion {
+                window_start_ms: window.start_ms,
+                window_end_ms: window.end_ms,
+            };
+            let batches = try_run(
+                dag,
+                time_series_tables(dag, samples),
+                &[],
+                &[view.node_id as u64],
+                context(ingestion),
+            )?
+            .remove(0);
+            let rows = batches.iter().flat_map(|batch| batch.to_rows()).collect();
+            let state = Batch::try_new(Arc::new(node.output_schema.clone()), rows).unwrap();
+            store
+                .append_materialized_view(view, (window.start_ms, window.end_ms), vec![state])
+                .unwrap();
+            continue;
+        }
         // A chain, or a wider level merged from a narrower one.
         let Some(tumbling_window_width_ms) = node.payload.chain_tumbling_window_width_ms() else {
             panic!("only tumbling-window chains are refreshed here: {node:?}");
         };
         let width_ms = tumbling_window_width_ms as i64;
-        let windows = (view.retention_ms() as i64 / width_ms).max(1);
+        let windows = (chain_retention_ms(view) as i64 / width_ms).max(1);
         // The windows oldest first, each built in its own ingestion run.
         for k in (0..windows).rev() {
             let end = EVALUATION_MS - k * width_ms;
@@ -849,6 +1326,96 @@ async fn per_series_time_functions_install_and_answer_from_raw_samples() {
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
 
+/// `query` over [`counter_samples`] at rest (every sample stored, none
+/// arriving), every 10 s within relative error 0.01, on a deployment that
+/// keeps raw data: the plan, or the error planning gives.
+async fn plan_counter_query_at_rest(query: &str) -> Result<InstallablePlan, String> {
+    let workload: PlanningWorkload = serde_json::from_str(&format!(
+        r#"{{"query_workload": {{"language": "promql", "repeating_queries": [{{"query": {query:?},
+              "demand": {{"fixed_interval_at": {{"interval": 10000, "evaluation_phase": 0}}}},
+              "requirements": {{"accuracy": {{"max_error": 0.01}}}},
+              "predictability": {{"predictable": {{"known_at": null}}}}}}]}},
+            "data_workload": {{"arrival": "at_rest",
+              "sources": {{"requests_total": {{"series_count": 1000, "rows_held": 132,
+                  "metric_type": "counter", "sample_interval": 1000}}}}}}}}"#
+    ))
+    .unwrap();
+    plan_installable(UserInput::new(
+        &workload,
+        FrontendInput::Promql,
+        PlanningModels::builtin(),
+    ))
+    .await
+    .map(|(plan, _)| plan)
+    .map_err(|error| error.to_string())
+}
+
+/// Counter functions over a range under an absolute `@` read the window
+/// ending at the anchor, not at the evaluation time, as Prometheus does.
+/// With the anchor at 3420 s, 3 minutes before the evaluation, `[2m]` holds
+/// the 8 samples of steps 13..=20 of [`counter_samples`] (T - 285 s ..
+/// T - 180 s), `7 (i + 1)` apart over 105 s; the 15 s gap to the window's
+/// start is within 1.1 sample intervals, so Prometheus extrapolates the
+/// increase to the whole 120 s: `8 (i + 1)`, a rate of `(i + 1) / 15`. The
+/// last two samples are `i + 1` apart over 15 s, so `irate` is `(i + 1) /
+/// 15` too, and the last sample is `20 (i + 1)`. On the previous head,
+/// `rate` and `increase` measured the counter window back from the
+/// evaluation time (`rate` answered -0.029 for series `a`).
+#[tokio::test]
+async fn counter_functions_under_an_absolute_anchor_read_the_window_ending_there() {
+    let samples = counter_samples();
+    let per_series = |value: fn(f64) -> f64| -> Vec<Answer> {
+        [("a", "j1"), ("b", "j1"), ("c", "j2"), ("d", "j2")]
+            .iter()
+            .enumerate()
+            .map(|(i, (instance, job))| {
+                (
+                    labels(&[("instance", instance), ("job", job)]),
+                    value(i as f64 + 1.0),
+                )
+            })
+            .collect()
+    };
+    let mut mismatches = Vec::new();
+    for (query, expected) in [
+        (
+            "increase(requests_total[2m] @ 3420)",
+            per_series(|n| 8.0 * n),
+        ),
+        ("rate(requests_total[2m] @ 3420)", per_series(|n| n / 15.0)),
+        ("irate(requests_total[2m] @ 3420)", per_series(|n| n / 15.0)),
+        // `last_over_time` keeps `__name__`, as Prometheus does.
+        (
+            "last_over_time(requests_total[2m] @ 3420)",
+            per_series(|n| 20.0 * n)
+                .into_iter()
+                .map(|(mut labels, value)| {
+                    labels.insert("__name__".into(), "requests_total".into());
+                    (labels, value)
+                })
+                .collect(),
+        ),
+    ] {
+        let plan = match plan_counter_query_at_rest(query).await {
+            Ok(plan) => plan,
+            Err(error) => {
+                mismatches.push(format!("{query}: {error}"));
+                continue;
+            }
+        };
+        let answered = query_answers(&plan, &samples).remove(0);
+        let matches = answered.len() == expected.len()
+            && answered.iter().zip(&expected).all(|(answer, expected)| {
+                answer.0 == expected.0
+                    && (answer.1 - expected.1).abs() <= 1e-9 * expected.1.abs().max(1.0)
+            });
+        if !matches {
+            mismatches.push(format!("{query}: {answered:?}, expected {expected:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
 /// Counter samples that arrive out of order within the data's declared
 /// `max_out_of_order_ms` (20 s) answer as in-order samples do. The
 /// deployment keeps no raw samples, so `rate(requests_total[5m])` is
@@ -968,6 +1535,104 @@ async fn counter_rates_over_a_shared_query_time_chain_answer_as_installed() {
 async fn counter_rates_over_a_shared_ingestion_time_chain_answer_as_installed() {
     let plan = plan_shared_rate_chain(COUNTERS_INGESTING, ExecutionTiming::IngestionTime).await;
     assert_shared_rate_chain_answers(&plan);
+}
+
+// ── PromQL value operators over a count ─────────────────────────────────────
+
+/// `query` every minute, exact ([`every_minute_workload`]), planned on a
+/// deployment with `capabilities`.
+async fn plan_with(query: &str, capabilities: &DeploymentCapabilities) -> InstallablePlan {
+    let workload = every_minute_workload(&[(query, "")]);
+    let models = PlanningModels::builtin().with_deployment_capabilities(capabilities);
+    plan_installable(UserInput::new(&workload, FrontendInput::Promql, models))
+        .await
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+        .0
+}
+
+/// A PromQL count's values are Int64, while a vector binary operator,
+/// `label_replace`, a math function and `histogram_quantile` compute on a
+/// Float64 sample: each such operator over a `count by` or a `count
+/// without` (either side of a binary operator) plans without raw samples,
+/// answers the values computed by hand, and answers as the plan that scans
+/// the raw samples does. Over [`instant_samples`] the live series per job
+/// are `x` 2 (`a`, `b`) and `y` 3 (`c`, `d`, `g`). (At 5% error the
+/// planner picks the same exact view, so only the exact plan is checked.)
+#[tokio::test]
+async fn value_operators_over_a_count_answer_from_views_without_raw_samples() {
+    let samples = instant_samples();
+    let without_raw_samples = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let raw_scan = DeploymentCapabilities {
+        excluded_candidates: vec![CandidateExclusion {
+            summary_family: Some(SummaryFamily::Exact(ExactKind::Last)),
+            ..Default::default()
+        }],
+        ..DeploymentCapabilities::default()
+    };
+    // Each job's sum of its live series' latest samples ([`instant_samples`]).
+    let (x_sum, y_sum) = (16.0 + 25.0, 34.0 + 43.0 + 50.0);
+    for (query, per_job) in [
+        (
+            "sum by (job) (m) / count by (job) (m)",
+            [x_sum / 2.0, y_sum / 3.0],
+        ),
+        (
+            "count by (job) (m) / sum by (job) (m)",
+            [2.0 / x_sum, 3.0 / y_sum],
+        ),
+        ("count by (job) (m) + count by (job) (m)", [4.0, 6.0]),
+        ("sum by (job) (m) and count by (job) (m)", [x_sum, y_sum]),
+        (
+            r#"label_replace(count by (job) (m), "j", "$1", "job", "(.*)")"#,
+            [2.0, 3.0],
+        ),
+        ("abs(count by (job) (m))", [2.0, 3.0]),
+        ("sqrt(count by (job) (m))", [2f64.sqrt(), 3f64.sqrt()]),
+        ("timestamp(count by (job) (m))", [3_600.0, 3_600.0]),
+        // `without` keeps every label but `instance`: here `job`.
+        (
+            "count without (instance) (m) / sum without (instance) (m)",
+            [2.0 / x_sum, 3.0 / y_sum],
+        ),
+        (
+            "count without (instance) (m) * on (job) group_left sum by (job) (m)",
+            [2.0 * x_sum, 3.0 * y_sum],
+        ),
+        (
+            "count without (instance) (m) + count without (instance) (m)",
+            [4.0, 6.0],
+        ),
+        (
+            r#"label_replace(count without (instance) (m), "j", "$1", "job", "(.*)")"#,
+            [2.0, 3.0],
+        ),
+    ] {
+        let expected = installed_answers(&plan_with(query, &raw_scan).await, &samples);
+        let without_raw = plan_with(query, &without_raw_samples).await;
+        assert!(
+            without_raw.raw_data_retention().unwrap().is_empty(),
+            "{query}: no raw samples kept"
+        );
+        let answered: Vec<(&str, f64)> = expected[0]
+            .iter()
+            .map(|(labels, value)| (labels["job"].as_str(), *value))
+            .collect();
+        assert_eq!(answered, [("x", per_job[0]), ("y", per_job[1])], "{query}");
+        assert_eq!(
+            installed_answers(&without_raw, &samples),
+            expected,
+            "{query}"
+        );
+    }
+    // No series of `m` has an `le` label, so no bucket answers; the plan
+    // installs and runs as the raw-scan one does.
+    let query = "histogram_quantile(0.9, count by (le) (m))";
+    let expected = installed_answers(&plan_with(query, &raw_scan).await, &samples);
+    let without_raw = plan_with(query, &without_raw_samples).await;
+    assert_eq!(installed_answers(&without_raw, &samples), expected);
 }
 
 // ── Global aggregates over an aggregate's output ─────────────────────────────
@@ -1175,4 +1840,299 @@ async fn the_report_names_a_ddsketch_s_assumed_magnitude_range() {
         "still a DDSketch plan"
     );
     assert!(declared.assumed_data_facts.is_empty());
+}
+
+/// A measurement, not a check: `increase(m[90d])` over `SERIES` counter
+/// series (default 1) sampled every 70 s with `DAYS` days of data (default
+/// 1), planned every 10 min and every 1 min, with and without wider levels,
+/// on a deployment that keeps no raw data. Every view window within the
+/// data is built in its own ingestion run and stored; the query run is then
+/// timed three times. Run with
+/// `cargo test --release -p asap-planner --test planner measure_ninety_day -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "measurement"]
+async fn measure_ninety_day_increase_query_runs() {
+    let day_ms: i64 = 86_400_000;
+    let days: i64 = std::env::var("DAYS").ok().map_or(1, |d| d.parse().unwrap());
+    let series: i64 = std::env::var("SERIES")
+        .ok()
+        .map_or(1, |d| d.parse().unwrap());
+    let evaluation_ms = 100 * day_ms;
+    let samples: Vec<RawDataSample> = (0..days * day_ms / 70_000)
+        .flat_map(|k| {
+            (0..series).map(move |s| {
+                sample(
+                    "m",
+                    &[("job", &format!("j{s}"))],
+                    evaluation_ms - days * day_ms + 1 + k * 70_000,
+                    k as f64,
+                )
+            })
+        })
+        .collect();
+    let rows_per_second = series as f64 / 70.0;
+    let mut first_answer = None;
+    for (interval_ms, no_levels) in [
+        (600_000u64, false),
+        (600_000, true),
+        (60_000, false),
+        (60_000, true),
+    ]
+    .into_iter()
+    // A 1 min chain over many days is too many ingestion runs to build.
+    .filter(|&(interval_ms, _)| days <= 7 || interval_ms == 600_000)
+    {
+        let workload: PlanningWorkload = serde_json::from_str(&format!(
+            r#"{{"query_workload": {{"language": "promql", "repeating_queries": [{{"query": "increase(m[90d])",
+                  "demand": {{"fixed_interval_at": {{"interval": {interval_ms}, "evaluation_phase": 0}}}},
+                  "requirements": {{"accuracy": {{"max_error": 0.05, "failure_probability": 0.01}}}},
+                  "predictability": {{"predictable": {{"known_at": null}}}}}}]}},
+                "data_workload": {{"arrival": {{"ingesting": {{"rows_per_second": {rows_per_second}}}}},
+                  "sources": {{"m": {{"series_count": {series}, "metric_type": "counter", "sample_interval": 70000}}}}}}}}"#
+        ))
+        .unwrap();
+        let capabilities = DeploymentCapabilities {
+            raw_data_retained: false,
+            excluded_candidates: match no_levels {
+                true => serde_json::from_str(
+                    r#"[{"operator": "SummaryMergeWindows"}, {"operator": "TimeRangeCover"}]"#,
+                )
+                .unwrap(),
+                false => vec![],
+            },
+            ..DeploymentCapabilities::default()
+        };
+        let models = PlanningModels::builtin().with_deployment_capabilities(&capabilities);
+        let plan = plan_installable(UserInput::new(&workload, FrontendInput::Promql, models))
+            .await
+            .unwrap()
+            .0;
+        let dag = &plan.dag;
+        let views = plan.materialized_views().unwrap();
+        let mut stored = Vec::new();
+        let started = std::time::Instant::now();
+        for view in &views {
+            let node = dag.nodes.iter().find(|n| n.id == view.node_id).unwrap();
+            let width_ms = node.payload.chain_tumbling_window_width_ms().unwrap() as i64;
+            // Before the data: one empty span, as a view holds nothing
+            // from before its data began.
+            if days < 90 {
+                stored.push((
+                    view.clone(),
+                    (evaluation_ms - 90 * day_ms, evaluation_ms - days * day_ms),
+                    Batch::try_new(Arc::new(node.output_schema.clone()), vec![]).unwrap(),
+                ));
+            }
+            for k in (0..days * day_ms / width_ms).rev() {
+                let end = evaluation_ms - k * width_ms;
+                let ingestion = Scope::Ingestion {
+                    window_start_ms: end - width_ms,
+                    window_end_ms: end,
+                };
+                let batches = run(
+                    dag,
+                    time_series_tables(dag, &samples),
+                    &[],
+                    &[view.node_id as u64],
+                    ingestion,
+                )
+                .remove(0);
+                let rows = batches.iter().flat_map(|batch| batch.to_rows()).collect();
+                let window = Batch::try_new(Arc::new(node.output_schema.clone()), rows).unwrap();
+                stored.push((view.clone(), (end - width_ms, end), window));
+            }
+        }
+        let build_s = started.elapsed().as_secs_f64();
+        let widths: Vec<_> = dag
+            .nodes
+            .iter()
+            .filter_map(|n| n.payload.chain_tumbling_window_width_ms())
+            .collect();
+        let mut times_ms = Vec::new();
+        let mut answer = Vec::new();
+        for _ in 0..3 {
+            let mut store = time_series_tables(dag, &[]);
+            for (view, span, window) in &stored {
+                store
+                    .append_materialized_view(view, *span, vec![window.clone()])
+                    .unwrap();
+            }
+            let query = Scope::Query {
+                evaluation_time_ms: evaluation_ms,
+            };
+            let started = std::time::Instant::now();
+            answer = answers(&run(dag, store, &views, &query_roots(&plan), query)[0]);
+            times_ms.push(started.elapsed().as_secs_f64() * 1e3);
+        }
+        // Every plan answers the same.
+        assert_eq!(first_answer.get_or_insert_with(|| answer.clone()), &answer);
+        println!(
+            "interval {interval_ms} no_levels {no_levels}: chain widths {widths:?}, {} windows stored \
+             (built in {build_s:.1} s), query run ms {times_ms:.2?}, answers {}",
+            stored.len(),
+            answer.len()
+        );
+    }
+}
+
+/// Answers of `answered` equal `expected` label set for label set, each
+/// value within relative error 1e-12, an infinity exactly.
+fn assert_means_near(answered: &[Answer], expected: &[Answer], case: &str) {
+    assert_eq!(
+        answered.len(),
+        expected.len(),
+        "{case}: {answered:?} vs {expected:?}"
+    );
+    for ((labels, value), (expected_labels, expected_value)) in answered.iter().zip(expected) {
+        assert_eq!(labels, expected_labels, "{case}");
+        let near = match expected_value.is_finite() {
+            true => (value - expected_value).abs() <= 1e-12 * expected_value.abs(),
+            false => value == expected_value,
+        };
+        assert!(near, "{case}: {labels:?} {value} vs {expected_value}");
+    }
+}
+
+/// [`m_samples`] with series `k` (`a`..`d`) keeping every `k + 1`-th
+/// sample, so the series have different sample counts in a window.
+fn uneven_m_samples() -> Vec<RawDataSample> {
+    m_samples()
+        .into_iter()
+        .filter(|sample| {
+            let k = (sample.labels["instance"].as_bytes()[0] - b'a') as i64;
+            (sample.timestamp_ms / 15_000) % (k + 1) == 0
+        })
+        .collect()
+}
+
+/// A mean reads one state that keeps its sum and count together, not a sum
+/// state and a count state joined by a division: `avg_over_time` and an
+/// `avg by` over it plan with no binary operator on a deployment that keeps
+/// no raw samples, and answer each mean, from views built at ingestion
+/// time. Over [`uneven_m_samples`] the series have different sample
+/// counts, so a job's mean of its series' means is not the mean of its
+/// samples.
+#[tokio::test]
+async fn a_mean_over_time_reads_one_sum_and_count_state() {
+    let samples = uneven_m_samples();
+    let without_raw_samples = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let sums = exact_over_window(&samples, 0, 300_000, labels_without_name, |s| s.value);
+    let counts = exact_over_window(&samples, 0, 300_000, labels_without_name, |_| 1.0);
+    let per_series: Vec<Answer> = sums
+        .into_iter()
+        .zip(counts)
+        .map(|((labels, sum), (_, count))| (labels, sum / count))
+        .collect();
+    let mut by_job = BTreeMap::<BTreeMap<String, String>, Vec<f64>>::new();
+    for (series, mean) in &per_series {
+        by_job
+            .entry(labels(&[("job", &series["job"])]))
+            .or_default()
+            .push(*mean);
+    }
+    let per_job: Vec<Answer> = by_job
+        .into_iter()
+        .map(|(labels, means)| (labels, means.iter().sum::<f64>() / means.len() as f64))
+        .collect();
+    let job = |s: &RawDataSample| labels(&[("job", &s.labels["job"])]);
+    let job_sums = exact_over_window(&samples, 0, 300_000, job, |s| s.value);
+    let job_counts = exact_over_window(&samples, 0, 300_000, job, |_| 1.0);
+    for (((_, mean_of_means), (_, sum)), (_, count)) in per_job.iter().zip(job_sums).zip(job_counts)
+    {
+        assert!(
+            (mean_of_means - sum / count).abs() > 1e-9,
+            "a job's mean of means is not its samples' mean"
+        );
+    }
+    for (query, expected) in [
+        ("avg_over_time(m[5m])", &per_series),
+        ("avg by (job) (avg_over_time(m[5m]))", &per_job),
+    ] {
+        let plan = plan_with(query, &without_raw_samples).await;
+        let binary_operators = plan
+            .dag
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.payload, Operator::NonASAP(NonASAPOp::BinaryOp { .. })))
+            .count();
+        assert_eq!(binary_operators, 0, "{query}: {:#?}", plan.dag.nodes);
+        assert_means_near(&installed_answers(&plan, &samples)[0], expected, query);
+    }
+}
+
+/// A mean over an infinite sample is infinite, and over samples whose sum
+/// overflows is their (finite) mean, as Prometheus' running mean answers:
+/// from the one sum-and-count state (on a deployment that keeps no raw
+/// samples, and by default where raw samples are kept) as from the raw
+/// samples (`Aggregate` over a scan, every exact state excluded). Series
+/// `a` has a +Inf sample, `b` only 1e308, `c` and `d` finite values.
+#[tokio::test]
+async fn a_mean_over_an_infinite_or_overflowing_sum_answers_as_the_raw_samples() {
+    let samples: Vec<RawDataSample> = m_samples()
+        .into_iter()
+        .map(|mut sample| {
+            let step = (sample.timestamp_ms - (EVALUATION_MS - 480_000)) / 15_000;
+            match sample.labels["instance"].as_str() {
+                "a" if step == 30 => sample.value = f64::INFINITY,
+                "b" => sample.value = 1e308,
+                _ => {}
+            }
+            sample
+        })
+        .collect();
+    let raw_scan = DeploymentCapabilities {
+        excluded_candidates: [ExactKind::Avg, ExactKind::Sum, ExactKind::Count]
+            .into_iter()
+            .map(|kind| CandidateExclusion {
+                summary_family: Some(SummaryFamily::Exact(kind)),
+                ..Default::default()
+            })
+            .collect(),
+        ..DeploymentCapabilities::default()
+    };
+    let without_raw_samples = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    for query in [
+        "avg_over_time(m[5m])",
+        "avg by (job) (avg_over_time(m[5m]))",
+    ] {
+        let expected = installed_answers(&plan_with(query, &raw_scan).await, &samples).remove(0);
+        let by_instance = |instance: &str| {
+            expected
+                .iter()
+                .find(|(labels, _)| labels.get("instance").map(String::as_str) == Some(instance))
+                .map(|(_, value)| *value)
+        };
+        if query.starts_with("avg_over_time") {
+            assert_eq!(by_instance("a"), Some(f64::INFINITY));
+            assert!(by_instance("b").is_some_and(|mean| mean.is_finite() && mean > 9e307));
+        }
+        for (deployment, capabilities) in [
+            ("no raw samples", &without_raw_samples),
+            ("raw samples kept", &DeploymentCapabilities::default()),
+        ] {
+            let plan = plan_with(query, capabilities).await;
+            assert_means_near(
+                &installed_answers(&plan, &samples)[0],
+                &expected,
+                &format!("{query}, {deployment}"),
+            );
+        }
+    }
+}
+
+/// A tumbling-window chain view's retention: how far back from the newest
+/// evaluation its windows are kept (a chain is never refreshed once).
+fn chain_retention_ms(view: &asap_planner::MaterializedView) -> u64 {
+    match view.retention() {
+        asap_planner::ViewRetention::BackFromNewestEvaluationMs(ms) => ms,
+        asap_planner::ViewRetention::UntilPlanRemoved => {
+            panic!("a chain is refreshed periodically")
+        }
+    }
 }

@@ -5,6 +5,8 @@
 
 use crate::node::analytical::AnalyticalCostError;
 use crate::MeasuredOperationCosts;
+use asap_types::stages::StorageMedium;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// [`PlanCost::source`](crate::PlanCost::source) when every node is priced from the formulas.
 pub const COST_SOURCE: &str = "analytical-cost-v2 (illustrative statistics)";
@@ -207,7 +209,10 @@ pub struct ClusterLimits {
     pub memory_bytes: u64,
     /// Disk available; a candidate keeping more on disk is invalid.
     pub disk_bytes: u64,
-    /// CPU cores available; `None` leaves cores unchecked.
+    /// A limit of cost model 3: the CPU cores a plan's average CPU may use
+    /// (core-seconds per second); `None` leaves cores unchecked. Not the data
+    /// plane's capacity, which cost model 1's latency targets read
+    /// (`DataPlaneExecution::cpu_cores`).
     pub cpu_cores: Option<u32>,
     /// How to choose among the candidates that fit.
     pub objective: ClusterObjective,
@@ -246,6 +251,22 @@ pub struct DataPlaneExecution {
     /// Threads running window-close refreshes of ingestion-time views;
     /// default 1.
     pub precompute_threads: u32,
+    /// The data plane's capacity: the cores its ingest, precompute and query
+    /// work share; `None` (default): not stated. Not a limit a plan is
+    /// checked against (that is cost model 3's `ClusterLimits::cpu_cores`).
+    /// Under cost model 1 a plan's queries
+    /// get the cores its ingest and precompute work leaves
+    /// (`P_eff = cpu_cores - background`): with it, each group latency
+    /// bound holds Graham's bound of the group's schedule and each round
+    /// of a clock fits its interval; without it, a group bound holds its
+    /// critical path only and rounds are not checked.
+    pub cpu_cores: Option<u32>,
+    /// The least query-time latency of a request, in ms, whatever its
+    /// work: measured on the deployment as the latency of its cheapest
+    /// requests (dispatch, scheduling beside the other requests of a round,
+    /// returning the answer). A request's predicted query execution is
+    /// the larger of this and its work. Default 0.
+    pub request_latency_floor_ms: f64,
     /// Threads running query requests; default 1. A range request's steps
     /// split over them (`RequestFixedCost::step_rounds`): its per-step work takes
     /// ⌈steps ÷ threads⌉ rounds of latency, its CPU is unchanged. Not a
@@ -290,6 +311,25 @@ pub struct DataPlaneExecution {
     /// `job`, `region` and `service` holds 4 + 4 × 4 = 20 bytes beside its
     /// state.
     pub key_bytes_per_label_column: u64,
+    /// Where the data plane keeps the raw rows its query-time scans read:
+    /// `Disk` (default), charged at the disk byte cost, or `Memory`,
+    /// charged at the memory byte cost.
+    pub raw_data_medium: StorageMedium,
+    /// The bytes one raw row takes where the data plane keeps it, as
+    /// measured on the deployment; `None` (default): the row's decoded
+    /// width.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_data_bytes_per_row: Option<f64>,
+    /// The bytes it keeps beside, per raw row in memory and label column of its
+    /// source, for the columns that reads without predicates built before: of rows
+    /// kept at ingestion time, and of raw data in memory
+    /// (`raw_data_medium`) that scans at query time read. Default 0.
+    #[serde(skip_serializing_if = "crate::measured::is_zero_f64")]
+    pub bytes_per_cached_label_column: f64,
+    /// How much longer than a plan asks the data plane keeps such raw rows in
+    /// memory, in ms. Default 0.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub extra_raw_data_retention_ms: u64,
 }
 
 /// The default [`DataPlaneExecution::state_offset_bytes_per_row`]: a `u32`.
@@ -360,6 +400,8 @@ impl Default for DataPlaneExecution {
         Self {
             ingest_threads: None,
             precompute_threads: 1,
+            cpu_cores: None,
+            request_latency_floor_ms: 0.0,
             query_threads: 1,
             allowed_lateness_ms: 0,
             max_thread_utilization: 0.7,
@@ -369,6 +411,10 @@ impl Default for DataPlaneExecution {
             answer_cache: None,
             state_offset_bytes_per_row: DEFAULT_STATE_OFFSET_BYTES_PER_ROW,
             key_bytes_per_label_column: DEFAULT_KEY_BYTES_PER_LABEL_COLUMN,
+            raw_data_medium: StorageMedium::Disk,
+            raw_data_bytes_per_row: None,
+            bytes_per_cached_label_column: 0.0,
+            extra_raw_data_retention_ms: 0,
         }
     }
 }
@@ -379,8 +425,32 @@ impl DataPlaneExecution {
         *self == Self::default()
     }
 
-    /// Bad input: a thread count of 0, or a utilisation outside (0, 1].
+    /// Bad input: a thread or core count of 0, a utilisation outside
+    /// (0, 1], a request latency floor that is negative or not finite, or a
+    /// `raw_data_bytes_per_row` that is not finite and positive.
     fn validate(&self) -> Result<(), AnalyticalCostError> {
+        let floor = self.request_latency_floor_ms;
+        if !(floor.is_finite() && floor >= 0.0) {
+            return Err(AnalyticalCostError::InvalidCalibration(
+                "data_plane_execution.request_latency_floor_ms",
+                floor,
+            ));
+        }
+        if let Some(bytes) = self.raw_data_bytes_per_row {
+            if !(bytes.is_finite() && bytes > 0.0) {
+                return Err(AnalyticalCostError::InvalidCalibration(
+                    "data_plane_execution.raw_data_bytes_per_row",
+                    bytes,
+                ));
+            }
+        }
+        let cached = self.bytes_per_cached_label_column;
+        if !(cached.is_finite() && cached >= 0.0) {
+            return Err(AnalyticalCostError::InvalidCalibration(
+                "data_plane_execution.bytes_per_cached_label_column",
+                cached,
+            ));
+        }
         for (name, threads) in [
             (
                 "data_plane_execution.ingest_threads",
@@ -391,6 +461,10 @@ impl DataPlaneExecution {
                 self.precompute_threads,
             ),
             ("data_plane_execution.query_threads", self.query_threads),
+            (
+                "data_plane_execution.cpu_cores",
+                self.cpu_cores.unwrap_or(1),
+            ),
         ] {
             if threads == 0 {
                 return Err(AnalyticalCostError::InvalidCalibration(name, 0.0));
@@ -462,6 +536,13 @@ pub struct CostInputs {
     /// `asap_planner` tool and tests set them.
     #[serde(skip)]
     pub latency_selection_checks: LatencySelectionChecks,
+    /// Per table, the columns that identify a series in the deployment's
+    /// store (its series key): a query-time scan selects series only by
+    /// predicates on these columns, and evaluates any other predicate on
+    /// every row of the window it reads. A table not listed, and every
+    /// table when `None` (default), selects series by any label column.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_key_columns: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 /// How cost model 3's `lowest_mean_latency` solves
@@ -489,7 +570,10 @@ impl LatencySelection {
 /// 2.5). Not serialized: tools and tests set them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LatencySelectionChecks {
-    /// Leave out θ-families another family does as well as; default true.
+    /// Leave out θ-families another family does as well as, under cost
+    /// models 1 and 3; default true. It also decides which of several
+    /// plans of equal cost is selected (the larger θ); off, the solver
+    /// decides, at the same optimum cost.
     pub theta_dominance: bool,
     /// Leave out executions no plan with them beats a feasible plan with
     /// (cost model 1's); default true.
@@ -562,6 +646,7 @@ impl Default for CostInputs {
             latency_calibration: LatencyCalibration::NotChecked,
             latency_selection: LatencySelection::default(),
             latency_selection_checks: LatencySelectionChecks::default(),
+            series_key_columns: None,
         }
     }
 }

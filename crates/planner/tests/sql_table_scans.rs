@@ -1,6 +1,6 @@
 //! A runtime plans a SQL workload over a table with `plan_installable` and
 //! runs it with the Planner's executor, binding the table in a data store:
-//! the plan compiles with the table's scans (`check_compiles` sees them),
+//! the plan compiles with the table's scans (`check_plan_compiles` sees them),
 //! `now()` is the evaluation time, `COUNT(DISTINCT)` over an `Int64` id
 //! column answers with the type the Planner gives it, from a distinct-count
 //! sketch or exactly. A plan that keeps tumbling windows at ingestion time runs as a
@@ -16,8 +16,9 @@ use asap_executor::runtime::{Limits, RunContext, Scope};
 use asap_executor::sources::InMemoryDataStore;
 use asap_executor::values::{Batch, Value};
 use asap_planner::{
-    plan_installable, DeploymentCapabilities, FrontendInput, InstallablePlan,
-    MaterializedViewRefresh, PlanningModels, PlanningWorkload, SqlCatalog, UserInput,
+    plan_installable, AbsoluteWindow, DeploymentCapabilities, FrontendInput, IngestionRefresh,
+    InstallablePlan, MaterializedViewRefresh, PlanningModels, PlanningWorkload, SqlCatalog,
+    UserInput, ViewRetention,
 };
 
 use asap_types::ir::operator::Source;
@@ -118,6 +119,12 @@ async fn plan_for(
 /// `s{i % 3}`, user `i % 50` before the last 5 minutes and `1000 + i % 7`
 /// within them (from 5 minutes before the evaluation on).
 fn rows() -> Vec<Vec<Value>> {
+    rows_with_recent_users(|i| 1000 + i % 7)
+}
+
+/// [`rows`] with user `recent_user(i)` at row `i` within the last 5
+/// minutes.
+fn rows_with_recent_users(recent_user: impl Fn(i64) -> i64) -> Vec<Vec<Value>> {
     (0..20 * 60)
         .map(|i: i64| {
             let ts = EVALUATION_MS - 20 * MINUTE_MS + (i + 1) * 1000;
@@ -125,7 +132,7 @@ fn rows() -> Vec<Vec<Value>> {
             vec![
                 Value::Timestamp(ts),
                 Value::Utf8(format!("s{}", i % 3).into()),
-                Value::Int64(if recent { 1000 + i % 7 } else { i % 50 }),
+                Value::Int64(if recent { recent_user(i) } else { i % 50 }),
                 Value::Float64(i as f64),
             ]
         })
@@ -235,6 +242,23 @@ fn run_bound(
 /// for one refreshed there); then every query answered from the views it
 /// reaches. The answer rows of each query.
 fn run_data_plane(plan: &InstallablePlan) -> Vec<Vec<Vec<Value>>> {
+    run_data_plane_over(plan, rows())
+}
+
+/// [`run_data_plane`] over the table rows `rows`.
+fn run_data_plane_over(plan: &InstallablePlan, rows: Vec<Vec<Value>>) -> Vec<Vec<Vec<Value>>> {
+    run_data_plane_at(plan, rows, EVALUATION_MS)
+}
+
+/// [`run_data_plane_over`] with the query run at `evaluation_ms`: a view
+/// refreshed once ([`IngestionRefresh::Once`]) is built from its window's
+/// rows whatever the evaluation time, every other view from the windows
+/// ending at [`EVALUATION_MS`].
+fn run_data_plane_at(
+    plan: &InstallablePlan,
+    rows: Vec<Vec<Value>>,
+    evaluation_ms: i64,
+) -> Vec<Vec<Vec<Value>>> {
     let dag = &plan.dag;
     let views = plan.materialized_views().unwrap();
     // The table's rows in the schema the plan's scans read.
@@ -248,7 +272,7 @@ fn run_data_plane(plan: &InstallablePlan) -> Vec<Vec<Vec<Value>>> {
             _ => None,
         })
         .expect("the plan scans the table");
-    let table = Batch::try_new(schema, rows()).unwrap();
+    let table = Batch::try_new(schema, rows).unwrap();
     // Each view's states, by node id, each with its data's span: a chain's
     // one per tumbling window its retention keeps, newest last.
     let mut built: BTreeMap<u64, Vec<WindowState>> = BTreeMap::new();
@@ -264,7 +288,7 @@ fn run_data_plane(plan: &InstallablePlan) -> Vec<Vec<Vec<Value>>> {
             .map(|width_ms| width_ms as i64);
         let spans: Vec<(i64, i64)> = match width_ms {
             Some(width_ms) => {
-                let windows = (view.retention_ms() as i64 / width_ms).max(1);
+                let windows = (chain_retention_ms(view) as i64 / width_ms).max(1);
                 (0..windows)
                     .rev()
                     .map(|k| {
@@ -273,24 +297,26 @@ fn run_data_plane(plan: &InstallablePlan) -> Vec<Vec<Vec<Value>>> {
                     })
                     .collect()
             }
-            None => vec![dag
-                .refresh_window(view.node_id)
-                .map(|refresh| {
+            None => vec![match dag.ingestion_refresh(view.node_id) {
+                IngestionRefresh::Once(window) => Some((window.start_ms, window.end_ms)),
+                IngestionRefresh::Periodic(refresh) => Some(
                     asap_planner::TimeWindow {
                         ends_before_evaluation_ms: refresh.phase_ms,
                         length_ms: refresh.width_ms,
                     }
-                    .bounds_ms(EVALUATION_MS)
-                })
-                .into_iter()
-                .chain(
-                    view.inputs
-                        .materialized_views
-                        .iter()
-                        .flat_map(|id| built[&(*id as u64)].iter().map(|(_, span)| *span)),
-                )
-                .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
-                .expect("a materialized view reads something")],
+                    .bounds_ms(EVALUATION_MS),
+                ),
+                IngestionRefresh::NoWindow => None,
+            }
+            .into_iter()
+            .chain(
+                view.inputs
+                    .materialized_views
+                    .iter()
+                    .flat_map(|id| built[&(*id as u64)].iter().map(|(_, span)| *span)),
+            )
+            .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+            .expect("a materialized view reads something")],
         };
         let mut states = Vec::new();
         for span in spans {
@@ -339,7 +365,7 @@ fn run_data_plane(plan: &InstallablePlan) -> Vec<Vec<Vec<Value>>> {
         }
     }
     let query = Scope::Query {
-        evaluation_time_ms: EVALUATION_MS,
+        evaluation_time_ms: evaluation_ms,
     };
     run_bound(dag, inputs, &table, &roots, query)
         .iter()
@@ -372,8 +398,44 @@ async fn ingestion_time_tumbling_windows_built_from_table_rows_answer_exactly() 
     assert_eq!(by_key(answers[1].clone()), expected);
 }
 
+/// The 2 services with the most distinct users in the last 5 minutes
+/// (`ORDER BY value DESC LIMIT 2` over a distinct count), for a deployment
+/// that keeps no raw data: the per-service distinct counts are read from
+/// sketches kept at ingestion time, and the top 2 are ranked by them. Each
+/// returned value is an estimate within the target (here exact: the sketch
+/// is exact below its capacity). Service `s{k}` has `2 + 3k` users in the
+/// last 5 minutes (`1000 + (i / 3) % (2 + 3k)` over its 100 rows there),
+/// so the answer is `s2` (8) then `s1` (5).
+#[tokio::test]
+async fn a_distinct_count_top_k_is_ranked_from_sketches_without_raw_data() {
+    let top_two = format!("{DISTINCT_USERS_LAST_5_MINUTES} ORDER BY value DESC LIMIT 2");
+    let plan = plan_without_raw_data(&[&top_two], APPROXIMATE).await;
+    assert!(
+        plan.raw_data_retention().unwrap().is_empty(),
+        "no raw data at query time"
+    );
+    let rows = rows_with_recent_users(|i| 1000 + (i / 3) % (2 + 3 * (i % 3)));
+    let answer: Vec<(String, String)> = run_data_plane_over(&plan, rows)
+        .remove(0)
+        .into_iter()
+        .map(|row| match &row[0] {
+            Value::Utf8(service) => (service.to_string(), shown(&row[1])),
+            other => panic!("key {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        answer,
+        [("s2", 8), ("s1", 5)]
+            .map(|(service, users)| (service.to_string(), shown(&Value::Int64(users))))
+    );
+}
+
 /// Exact row counts over 5 and 15 minutes from ingestion-time state: each
-/// window's table rows are read once, 100 and 300 per service.
+/// window's table rows are read once, 100 and 300 per service. Without
+/// `exact_bounds`, `ts >= now() - INTERVAL '5 minutes'` is read as `(T -
+/// 5 min, T]`, the window any 5-minute view serves: the row exactly at `T -
+/// 5 min` (service `s2`'s) is left out: boundary rows are not covered by
+/// the accuracy target.
 #[tokio::test]
 async fn ingestion_time_row_counts_read_each_table_row_once() {
     let five = "SELECT service, COUNT(*) AS value FROM http \
@@ -540,4 +602,417 @@ async fn a_global_sql_aggregate_over_no_row_answers_one_row() {
         ]
         .map(|value| vec![vec![value.to_string()]])
     );
+}
+
+/// SUM, MIN and MAX of an Int64 column (`user_id`) kept as exact states at
+/// ingestion time (no raw data) answer each service's last 5 minutes with
+/// the type the Planner gives them (Int64, as SQL types an integer sum),
+/// computed from [`rows`].
+#[tokio::test]
+async fn exact_aggregates_of_an_int64_column_are_built_at_ingestion_time() {
+    let last_5_minutes = "FROM http WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
+    let queries = ["sum", "min", "max"]
+        .map(|f| format!("SELECT service, {f}(user_id) AS value {last_5_minutes}"));
+    let plan = plan_without_raw_data(&queries.each_ref().map(String::as_str), EXACT).await;
+    assert!(
+        plan.raw_data_retention().unwrap().is_empty(),
+        "no raw data at query time"
+    );
+    let answers = run_data_plane(&plan);
+    // Each service's user ids in the last 5 minutes.
+    let mut ids: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for row in rows() {
+        let (Value::Timestamp(ts), Value::Utf8(service), Value::Int64(id)) =
+            (&row[0], &row[1], &row[2])
+        else {
+            unreachable!()
+        };
+        // The window `(T - 5 min, T]`, as the other tests here count it
+        // (`COUNT(*)` over the last 5 minutes is 300).
+        if *ts > EVALUATION_MS - 5 * MINUTE_MS {
+            ids.entry(service.to_string()).or_default().push(*id);
+        }
+    }
+    let expected = |f: fn(&[i64]) -> i64| -> BTreeMap<String, String> {
+        ids.iter()
+            .map(|(service, ids)| (service.clone(), shown(&Value::Int64(f(ids)))))
+            .collect()
+    };
+    assert_eq!(by_key(answers[0].clone()), expected(|ids| ids.iter().sum()));
+    assert_eq!(
+        by_key(answers[1].clone()),
+        expected(|ids| *ids.iter().min().unwrap())
+    );
+    assert_eq!(
+        by_key(answers[2].clone()),
+        expected(|ids| *ids.iter().max().unwrap())
+    );
+}
+
+/// `approx_distinct(service)` over the whole table every minute: the
+/// distinct count reads every row ever ingested, outside a window, so no
+/// result computed from the rows is kept across evaluations: the count is
+/// answered at query time from the raw rows held, with no view. A
+/// deployment that keeps no raw data gets no plan, and planning says why
+/// up front.
+#[tokio::test]
+async fn a_distinct_count_over_the_whole_table_is_answered_from_the_raw_rows_held() {
+    let query = "SELECT approx_distinct(service) FROM http";
+    let accuracy = r#"{"max_error": 0.05, "failure_probability": 0.3}"#;
+    let by_default = plan_for(
+        &[query],
+        accuracy,
+        MINUTE_MS as u64,
+        &DeploymentCapabilities::default(),
+    )
+    .await;
+    assert!(by_default.materialized_views().unwrap().is_empty());
+    let catalog = SqlCatalog::new().with_table("http", http_schema());
+    let workload = workload(&[query], accuracy, MINUTE_MS as u64);
+    let without_raw_data = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let refused = plan_installable(UserInput::new(
+        &workload,
+        FrontendInput::Sql { catalog: &catalog },
+        PlanningModels::builtin().with_deployment_capabilities(&without_raw_data),
+    ))
+    .await
+    .expect_err("no plan without raw data");
+    assert!(
+        refused.to_string().contains("raw_data_not_retained"),
+        "{refused}"
+    );
+}
+
+/// Whether a row's time (the first argument) lies in a range between two
+/// bounds (the others), as a query's `WHERE` states it.
+type InRange = fn(i64, i64, i64) -> bool;
+
+/// A SUM per service over a fixed range of [`rows`] between `T - 10 min`
+/// and `T - 5 min`, with `T` the evaluation time, written with literal
+/// bounds: the plan reads the raw rows of exactly the range SQL selects, at
+/// an evaluation time after it, with each bound's openness kept (rows lie
+/// on both bounds). `BETWEEN` includes both ends, as SQL and ClickHouse do:
+/// service `s2` sums to 75,649, the row stamped `T - 10 min` (latency 599)
+/// included.
+#[tokio::test]
+async fn a_fixed_range_with_literal_bounds_reads_the_rows_of_that_range() {
+    // T - 10 min and T - 5 min, with T = EVALUATION_MS = 2027-01-15 08:00:00 UTC.
+    let (start, end) = ("2027-01-15 07:50:00", "2027-01-15 07:55:00");
+    let (start_ms, end_ms) = (
+        EVALUATION_MS - 10 * MINUTE_MS,
+        EVALUATION_MS - 5 * MINUTE_MS,
+    );
+    // Each query, with whether a row's time lies in the range it states.
+    let queries: [(String, InRange); 5] = [
+        (
+            format!("WHERE ts BETWEEN '{start}' AND '{end}'"),
+            |ts, start, end| start <= ts && ts <= end,
+        ),
+        (
+            format!("WHERE ts > TIMESTAMP '{start}' AND ts < TIMESTAMP '{end}'"),
+            |ts, start, end| start < ts && ts < end,
+        ),
+        (
+            format!("WHERE ts >= '{start}' AND '{end}' >= ts"),
+            |ts, start, end| start <= ts && ts <= end,
+        ),
+        (
+            format!("WHERE ts >= '{start}' AND ts < '{end}'"),
+            |ts, start, end| start <= ts && ts < end,
+        ),
+        (
+            format!("WHERE ts > '{start}' AND ts <= '{end}'"),
+            |ts, start, end| start < ts && ts <= end,
+        ),
+    ];
+    let texts = queries.each_ref().map(|(bounds, _)| {
+        format!("SELECT service, SUM(latency) AS value FROM http {bounds} GROUP BY service")
+    });
+    let plan = plan_for(
+        &texts.each_ref().map(String::as_str),
+        EXACT,
+        MINUTE_MS as u64,
+        &DeploymentCapabilities::default(),
+    )
+    .await;
+    let answers: Vec<BTreeMap<String, String>> =
+        run_data_plane(&plan).into_iter().map(by_key).collect();
+    for (((_, in_range), text), answer) in queries.iter().zip(&texts).zip(&answers) {
+        let mut sums: BTreeMap<String, f64> = BTreeMap::new();
+        for row in rows() {
+            let (Value::Timestamp(ts), Value::Utf8(service), Value::Float64(latency)) =
+                (&row[0], &row[1], &row[3])
+            else {
+                unreachable!()
+            };
+            if in_range(*ts, start_ms, end_ms) {
+                *sums.entry(service.to_string()).or_default() += latency;
+            }
+        }
+        let expected: BTreeMap<String, String> = sums
+            .into_iter()
+            .map(|(service, sum)| (service, shown(&Value::Float64(sum))))
+            .collect();
+        assert_eq!(answer, &expected, "{text}");
+    }
+    assert_eq!(answers[0]["s2"], shown(&Value::Float64(75_649.0)));
+}
+
+/// A SUM per service over the fixed range `(T - 10 min, T - 5 min]` on a
+/// deployment that keeps no raw data, the query evaluated every minute: no
+/// window relative to the evaluation time holds the range, so it is one
+/// state built once. The plan keeps no raw data; its one view is refreshed
+/// at ingestion time, in one ingestion run over exactly the range
+/// (`IngestionRefresh::Once`), and kept until the plan is removed. Built
+/// from [`rows`], it answers at `T` and an hour later what the raw-scan
+/// plan answers.
+#[tokio::test]
+async fn a_fixed_range_is_built_once_and_answered_without_raw_data() {
+    let query = "SELECT service, SUM(latency) AS value FROM http \
+                 WHERE ts > TIMESTAMP '2027-01-15 07:50:00' \
+                 AND ts <= TIMESTAMP '2027-01-15 07:55:00' GROUP BY service";
+    let plan = plan_without_raw_data(&[query], EXACT).await;
+    assert!(plan.raw_data_retention().unwrap().is_empty(), "no raw data");
+    let range = AbsoluteWindow {
+        start_ms: EVALUATION_MS - 10 * MINUTE_MS,
+        end_ms: EVALUATION_MS - 5 * MINUTE_MS,
+    };
+    let groups = plan.ingestion_refresh_groups().unwrap();
+    assert_eq!(
+        groups.iter().map(|group| group.refresh).collect::<Vec<_>>(),
+        [IngestionRefresh::Once(range)]
+    );
+    for view in &groups[0].views {
+        assert_eq!(view.retention(), ViewRetention::UntilPlanRemoved);
+    }
+    let raw_scan = plan_for(
+        &[query],
+        EXACT,
+        MINUTE_MS as u64,
+        &DeploymentCapabilities::default(),
+    )
+    .await;
+    let expected = by_key(run_data_plane(&raw_scan).remove(0));
+    for evaluation_ms in [EVALUATION_MS, EVALUATION_MS + 60 * MINUTE_MS] {
+        let answer = run_data_plane_at(&plan, rows(), evaluation_ms).remove(0);
+        assert_eq!(by_key(answer), expected, "at {evaluation_ms}");
+    }
+    // Before its one ingestion run the view holds no state: the query run
+    // finds none for the range and fails (a runtime answers not ready).
+    let views = plan.materialized_views().unwrap();
+    let roots: Vec<u64> = plan.dag.roots.iter().map(|&root| root as u64).collect();
+    let compiled = compile(&plan.dag, &views, &roots).unwrap();
+    let schema = Arc::new(http_schema());
+    let table = Batch::try_new(schema.clone(), rows()).unwrap();
+    let store = InMemoryDataStore::default()
+        .with_raw_data(
+            Source::Table {
+                table_ref: "http".into(),
+            },
+            schema,
+            vec![table],
+        )
+        .unwrap();
+    let instance = compiled.instantiate(Arc::new(store)).unwrap();
+    let context = RunContext::new(
+        Scope::Query {
+            evaluation_time_ms: EVALUATION_MS,
+        },
+        Limits::default(),
+    )
+    .unwrap();
+    let before = instance
+        .execute(compiled.roots(), context)
+        .map(|outputs| {
+            outputs
+                .into_iter()
+                .map(|output| block_on(output.try_collect::<Vec<_>>()))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .and_then(|outputs| outputs);
+    let Err(error) = before else {
+        panic!("no state before the view is built");
+    };
+    assert!(error.to_string().contains("has no rows"), "{error}");
+}
+
+/// A tumbling-window chain view's retention: how far back from the newest
+/// evaluation its windows are kept (a chain is never refreshed once).
+fn chain_retention_ms(view: &asap_planner::MaterializedView) -> u64 {
+    match view.retention() {
+        asap_planner::ViewRetention::BackFromNewestEvaluationMs(ms) => ms,
+        asap_planner::ViewRetention::UntilPlanRemoved => {
+            panic!("a chain is refreshed periodically")
+        }
+    }
+}
+
+/// [`workload`] with each query's `exact_bounds` (the second of each pair),
+/// every query exact and every minute.
+fn workload_with_bounds(queries: &[(&str, bool)]) -> PlanningWorkload {
+    let mut workload = workload(
+        &queries.iter().map(|(query, _)| *query).collect::<Vec<_>>(),
+        EXACT,
+        MINUTE_MS as u64,
+    );
+    for (entry, (_, exact_bounds)) in workload
+        .query_workload
+        .repeating_queries
+        .iter_mut()
+        .flatten()
+        .zip(queries)
+    {
+        entry.requirements.exact_bounds = *exact_bounds;
+    }
+    workload
+}
+
+/// Each `exact_bounds` form of a 5-minute trailing window over [`rows`],
+/// which has rows exactly at `T - 5 min` (service `s2`'s) and at `T`
+/// (`s2`'s): with raw data kept, every form answers the exact count of the
+/// rows SQL selects. A closed start (`[T - 5 min, …`, `5 min + 1 ms` wide)
+/// or an open end (`…, T)`, a 1 ms shift) does not line up with the views,
+/// so it reads raw rows and, on a deployment that keeps none, has no plan
+/// (planning says why). `(T - 5 min, T]` is served from views either way.
+#[tokio::test]
+async fn exact_bounds_forms_answer_the_rows_sql_selects_from_raw_rows() {
+    let catalog = SqlCatalog::new().with_table("http", http_schema());
+    let without_raw_data = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let (start, end) = (EVALUATION_MS - 5 * MINUTE_MS, EVALUATION_MS);
+    // (bounds, whether a row's time is in them, served from raw rows only)
+    let forms: [(&str, InRange, bool); 4] = [
+        (
+            "ts >= now() - INTERVAL '5 minutes'",
+            |ts, start, end| start <= ts && ts <= end,
+            true,
+        ),
+        (
+            "ts >= now() - INTERVAL '5 minutes' AND ts < now()",
+            |ts, start, end| start <= ts && ts < end,
+            true,
+        ),
+        (
+            "ts > now() - INTERVAL '5 minutes' AND ts < now()",
+            |ts, start, end| start < ts && ts < end,
+            true,
+        ),
+        (
+            "ts > now() - INTERVAL '5 minutes'",
+            |ts, start, end| start < ts && ts <= end,
+            false,
+        ),
+    ];
+    for (bounds, in_range, raw_only) in forms {
+        let query =
+            format!("SELECT service, COUNT(*) AS value FROM http WHERE {bounds} GROUP BY service");
+        let workload = workload_with_bounds(&[(&query, true)]);
+        let (plan, report) = plan_installable(UserInput::new(
+            &workload,
+            FrontendInput::Sql { catalog: &catalog },
+            PlanningModels::builtin(),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{bounds}: a deployment that keeps raw data plans it: {e}"));
+        assert!(report.accuracy_notes.is_empty(), "{bounds}: no note");
+        let mut exact: BTreeMap<String, i64> = BTreeMap::new();
+        for row in rows() {
+            let (Value::Timestamp(ts), Value::Utf8(service)) = (&row[0], &row[1]) else {
+                unreachable!()
+            };
+            if in_range(*ts, start, end) {
+                *exact.entry(service.to_string()).or_default() += 1;
+            }
+        }
+        let exact: BTreeMap<String, String> = exact
+            .into_iter()
+            .map(|(service, count)| (service, shown(&Value::Int64(count))))
+            .collect();
+        assert_eq!(by_key(run_data_plane(&plan)[0].clone()), exact, "{bounds}");
+
+        let without_raw = plan_installable(UserInput::new(
+            &workload,
+            FrontendInput::Sql { catalog: &catalog },
+            PlanningModels::builtin().with_deployment_capabilities(&without_raw_data),
+        ))
+        .await;
+        match (raw_only, without_raw) {
+            (true, Err(refused)) => assert!(
+                refused.to_string().contains("raw_data_not_retained"),
+                "{bounds}: {refused}"
+            ),
+            (false, Ok((plan, _))) => assert!(
+                plan.raw_data_retention().unwrap().is_empty(),
+                "{bounds}: served from views"
+            ),
+            (raw_only, result) => panic!(
+                "{bounds}: raw rows only {raw_only}, without raw data {:?}",
+                result.map(|_| ())
+            ),
+        }
+    }
+}
+
+/// `ts >= now() - INTERVAL '5 minutes'` without `exact_bounds` reads `(T -
+/// 5 min, T]` and counts 100 for `s2`, where SQL (and the `exact_bounds`
+/// form above) counts 101; `plan_installable` reports that the boundary
+/// rows are not covered by its accuracy target.
+#[tokio::test]
+async fn a_default_trailing_window_reports_its_boundary_rows() {
+    let at_least = "SELECT service, COUNT(*) AS value FROM http \
+                    WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
+    let catalog = SqlCatalog::new().with_table("http", http_schema());
+    let workload = workload_with_bounds(&[(at_least, false)]);
+    let (plan, report) = plan_installable(UserInput::new(
+        &workload,
+        FrontendInput::Sql { catalog: &catalog },
+        PlanningModels::builtin(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        report.accuracy_notes,
+        [asap_planner::QueryAccuracyNote {
+            query_index: 0,
+            note: asap_planner::AccuracyNote::TrailingWindowBoundaryRows,
+        }]
+    );
+    let half_open: BTreeMap<String, String> = (0..3)
+        .map(|s| (format!("s{s}"), shown(&Value::Int64(100))))
+        .collect();
+    assert_eq!(by_key(run_data_plane(&plan)[0].clone()), half_open);
+}
+
+/// Issue #1648: an absolute bound next to a trailing window,
+/// `ts > T - 7 min AND ts BETWEEN now() - INTERVAL '10 minutes' AND now()`
+/// at evaluation time `T`. The query plans, with raw data and without it
+/// (from tumbling windows built at ingestion time over the rows the bound
+/// keeps), and at `T` it counts the rows of [`rows`] in `(T - 7 min, T]`:
+/// 140 per service.
+#[tokio::test]
+async fn an_absolute_bound_next_to_a_trailing_window_plans() {
+    // T - 7 min, with T = EVALUATION_MS = 2027-01-15 08:00:00 UTC.
+    let query = "SELECT service, COUNT(latency) AS value FROM http \
+                 WHERE ts > TIMESTAMP '2027-01-15 07:53:00' \
+                 AND ts BETWEEN now() - INTERVAL '10 minutes' AND now() GROUP BY service";
+    let plan = plan_for(
+        &[query],
+        EXACT,
+        MINUTE_MS as u64,
+        &DeploymentCapabilities::default(),
+    )
+    .await;
+    let expected: BTreeMap<String, String> = (0..3)
+        .map(|s| (format!("s{s}"), shown(&Value::Int64(140))))
+        .collect();
+    assert_eq!(by_key(run_data_plane(&plan).remove(0)), expected);
+    // Without raw data, the windows are kept at ingestion time.
+    let plan = plan_without_raw_data(&[query], EXACT).await;
+    assert!(plan.raw_data_retention().unwrap().is_empty(), "no raw data");
+    assert_eq!(by_key(run_data_plane(&plan).remove(0)), expected);
 }

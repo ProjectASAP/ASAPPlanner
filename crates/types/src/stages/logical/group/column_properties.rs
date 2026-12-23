@@ -27,6 +27,8 @@
     clippy::match_wildcard_for_single_variants
 )]
 
+use crate::ir::operator::non_asap::measure_values;
+use crate::ir::Slot;
 use std::collections::BTreeMap;
 
 use super::{MemoGroupAsInput, MemoGroupId};
@@ -251,7 +253,7 @@ fn non_asap_columns(
                 })
                 .collect()
         }
-        Values { .. } => all_computed(output.fields.len()),
+        Values { .. } | FreeVariableRelation { .. } => all_computed(output.fields.len()),
         // The scalar's value, every other column `Unknown`.
         PromqlVectorFromScalar(expr) => {
             let mut columns = all_computed(output.fields.len());
@@ -287,15 +289,19 @@ fn non_asap_columns(
             child,
             ..
         } => {
+            let (Slot::Value(reduction), Ok(measures)) = (reduction, measure_values(measures))
+            else {
+                return all_computed(output.fields.len());
+            };
             if let [AggIntent::TopK { k, .. }] = measures.as_slice() {
                 // The ranked rows, projected: each column copied.
-                let name = topk_output_name(*k, output_names);
+                let name = topk_output_name(k, output_names);
                 return match ranked_row_projection(child, reduction, &name) {
                     Ok(cols) => project_columns(&cols, child),
                     Err(_) => all_computed(output.fields.len()),
                 };
             }
-            aggregate_columns(child, reduction, measures, output)
+            aggregate_columns(child, reduction, &measures, output)
         }
         // The left side's columns, then the right side's after the left's
         // scans. An outer join's nullable side holds a NULL its source may
@@ -512,16 +518,24 @@ fn asap_columns(op: &ASAPOp<Input<'_>>, output: &Schema) -> Vec<ColumnProperties
         } => readout_columns(summary_input, output, |state, summary_type| match query {
             SketchStatistic::Cardinality
             | SketchStatistic::FrequencyL2
-            | SketchStatistic::FrequencyEntropy => NonNegative,
+            | SketchStatistic::FrequencyEntropy
+            | SketchStatistic::Rank { .. }
+            | SketchStatistic::GSum
+            | SketchStatistic::Membership { .. } => NonNegative,
             SketchStatistic::Quantile { q } => quantile_sign(*q, state),
             // A count read from a state whose counts may flip the weights'
             // sign has none.
-            SketchStatistic::PointCount { .. } | SketchStatistic::TopK { .. }
+            SketchStatistic::PointCount { .. }
+            | SketchStatistic::TopK { .. }
+            | SketchStatistic::PartialKeySum { .. }
                 if SummaryTypeCapability::point_counts_may_flip_sign(summary_type) =>
             {
                 Unknown
             }
-            SketchStatistic::PointCount { .. } | SketchStatistic::TopK { .. } => state,
+            SketchStatistic::PointCount { .. }
+            | SketchStatistic::TopK { .. }
+            | SketchStatistic::PartialKeySum { .. }
+            | SketchStatistic::Sample => state,
         }),
         // The finalized value has the sign of the aggregate the accumulator
         // computes, over values of the state's recorded sign: a rate over
@@ -541,10 +555,16 @@ fn asap_columns(op: &ASAPOp<Input<'_>>, output: &Schema) -> Vec<ColumnProperties
         }),
         MaintainPopulation { child, .. } => columns_of(child),
         EvaluatePopulation { child, .. } if output == child.schema() => columns_of(child),
+        // A per-binding readout copies its binding rows' columns, then
+        // computes its estimate.
+        SummaryJoin { outer, .. } => {
+            let mut columns = columns_of(outer);
+            columns.extend(all_computed(output.fields.len() - columns.len()));
+            columns
+        }
         EvaluatePopulation { .. }
         | SummarySubtract { .. }
         | SummaryDelete { .. }
-        | SummaryJoin { .. }
         | Extension { .. } => all_computed(output.fields.len()),
     }
 }
@@ -591,6 +611,7 @@ pub(super) fn project_lineage<C>(
             | ScalarExpr::Case { .. }
             | ScalarExpr::CurrentTimestamp
             | ScalarExpr::EvalTimestamp
+            | ScalarExpr::QueryParameter { .. }
             | ScalarExpr::PromqlScalarFromVector(_)
             | ScalarExpr::ScalarSubquery(_)
             | ScalarExpr::Exists { .. }
@@ -634,6 +655,7 @@ fn expression_sign<C>(expr: &ScalarExpr<C>, input: &[ValueSign]) -> ValueSign {
         | ScalarExpr::Case { .. }
         | ScalarExpr::CurrentTimestamp
         | ScalarExpr::EvalTimestamp
+        | ScalarExpr::QueryParameter { .. }
         | ScalarExpr::PromqlScalarFromVector(_)
         | ScalarExpr::ScalarSubquery(_)
         | ScalarExpr::Exists { .. }
@@ -705,7 +727,10 @@ fn measure_sign(measure: &AggIntent, input: ValueSign) -> ValueSign {
         | FrequencyEntropy { .. }
         | Math(crate::ir::operator::MathFunc::Abs) => NonNegative,
         Sum { .. } | Avg { .. } | Min { .. } | Max { .. } | LastOverTime | FirstOverTime => input,
-        Quantile { q, .. } => quantile_sign(*q, input),
+        Quantile { q, .. } => match q {
+            Slot::Value(q) => quantile_sign(*q, input),
+            Slot::FreeVariable(_) => Unknown,
+        },
         // A counter's rate and increase are non-negative; over a value of
         // another sign a decrease reads as a reset, so no sign is known.
         Rate | IRate | Increase if input == NonNegative => NonNegative,

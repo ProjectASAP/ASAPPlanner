@@ -1,5 +1,6 @@
 //! Exact summary state identified by Planner family, independent of keyed layout.
 use super::increase::IncreaseAccumulator;
+use crate::operators::aggregate::running::RunningAvg;
 use crate::summary_kernels::traits::{aggregate_core_object_methods, downcast_peer};
 use crate::AggregateCore;
 use planner_types::ir::schema::FieldDataType as SummaryFamilyType;
@@ -13,9 +14,14 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 /// allocation, so a column of them is one contiguous buffer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum ScalarState {
+    /// SQL `SUM` and PromQL `sum`: a compensated sum of the Float64 values
+    /// and an exact sum of the Int64 values (an Int64 column's sum), and
+    /// whether any value was added. One state takes values of one column,
+    /// so one of the two sums stays zero.
     Sum {
         sum: f64,
         compensation: f64,
+        integer_sum: i128,
         seen: bool,
     },
     Count(u64),
@@ -25,6 +31,16 @@ pub(crate) enum ScalarState {
     /// PromQL `irate`: the last two samples, `(time, value)`, the newer
     /// second. Samples arrive in increasing time.
     LastTwoSamples([Option<(i64, f64)>; 2]),
+    /// PromQL `last_over_time`: the latest sample, `(time, value)`; of
+    /// samples at one time, the first updated or merged, as Prometheus
+    /// keeps a series' first sample at a time and drops the others. For
+    /// an instant selector (`ExactKind::LastOrStaleMarker`) it may be a
+    /// stale marker, which ends the series: the population is then absent.
+    LastSample(Option<(i64, f64)>),
+    /// PromQL `avg` and `avg_over_time`: Prometheus' running mean, a
+    /// compensated sum and count that switches to an incremental mean
+    /// once the sum would overflow.
+    Avg(RunningAvg),
 }
 
 /// Both the family and population layout survive persistence. One counter
@@ -77,7 +93,8 @@ impl TryFrom<ExactPayload> for ExactAccumulator {
 
 /// Planned evaluation of an exact summary. `lookback_ms` is the logical PromQL
 /// counter window, ending `offset_ms` before the evaluation time (PromQL
-/// `offset`); the evaluation range is resolved from them at run time.
+/// `offset`), or before `anchored_at_ms` under `@`; the evaluation range is
+/// resolved from them at run time.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ExactEvaluation {
     pub statistic: ExactKind,
@@ -89,6 +106,10 @@ pub struct ExactEvaluation {
     pub lookback_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub offset_ms: i64,
+    /// The `@ <t>` the counter's range is read under, in ms; `None` reads it
+    /// back from the evaluation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchored_at_ms: Option<i64>,
 }
 
 fn is_zero(ms: &i64) -> bool {
@@ -137,7 +158,9 @@ impl ExactAccumulator {
     }
 
     /// Accumulate into run-local scratch state. Persistent input states remain
-    /// immutable; a failed merge discards this scratch state.
+    /// immutable; a failed merge discards this scratch state. Of two latest
+    /// samples (`Last`) at one time, this state's wins: merge in the order
+    /// the samples arrived.
     pub(crate) fn merge_from(&mut self, other: &Self) -> Result<(), Error> {
         if self.family != other.family || self.is_keyed() != other.is_keyed() {
             return Err("cannot merge different Planner families or layouts".into());
@@ -163,6 +186,7 @@ impl ExactAccumulator {
             SummaryFamilyType::ExactAggregate(K::Sum, P::Sum) => ScalarState::Sum {
                 sum: 0.0,
                 compensation: 0.0,
+                integer_sum: 0,
                 seen: false,
             },
             SummaryFamilyType::ExactAggregate(K::Count, P::Count) => ScalarState::Count(0),
@@ -171,6 +195,13 @@ impl ExactAccumulator {
             SummaryFamilyType::ExactAggregate(K::Counter, P::Counter) => ScalarState::Counter(None),
             SummaryFamilyType::ExactAggregate(K::IRate, P::IRate) => {
                 ScalarState::LastTwoSamples([None; 2])
+            }
+            SummaryFamilyType::ExactAggregate(K::Last, P::Last)
+            | SummaryFamilyType::ExactAggregate(K::LastOrStaleMarker, P::LastOrStaleMarker) => {
+                ScalarState::LastSample(None)
+            }
+            SummaryFamilyType::ExactAggregate(K::Avg, P::Avg) => {
+                ScalarState::Avg(RunningAvg::default())
             }
             _ => return Err(format!("unsupported exact Planner family: {family:?}")),
         };
@@ -255,6 +286,7 @@ impl ScalarState {
                 sum,
                 compensation,
                 seen,
+                ..
             } => {
                 compensated_add(sum, compensation, value);
                 *seen = true;
@@ -284,7 +316,99 @@ impl ScalarState {
                     *older = newer.replace((timestamp_ms, value));
                 }
             }
+            ScalarState::LastSample(last) => {
+                if last.is_none_or(|(latest, _)| timestamp_ms > latest) {
+                    *last = Some((timestamp_ms, value));
+                }
+            }
+            ScalarState::Avg(average) => average.add(value),
         }
+    }
+
+    /// Add one Int64 sample to a SUM's exact integer sum. An error when the
+    /// state is not a SUM, or when the sum leaves `i128` (after more than
+    /// 2^64 values).
+    pub(crate) fn update_integer(&mut self, value: i64) -> Result<(), Error> {
+        let ScalarState::Sum {
+            integer_sum, seen, ..
+        } = self
+        else {
+            return Err("an exact Int64 sum update requires a SUM state".into());
+        };
+        *integer_sum = integer_sum
+            .checked_add(i128::from(value))
+            .ok_or("integer aggregate overflow")?;
+        *seen = true;
+        Ok(())
+    }
+
+    /// A SUM as three words, as a state column and a view record keep it:
+    /// the compensated Float64 sum and its compensation, or the exact
+    /// integer sum (low word first) when only Int64 values were added; then
+    /// a flags word, [`SUM_SEEN`] and [`SUM_INTEGER`]. A state holding
+    /// both nonzero sums, which one column's values never build, keeps the
+    /// integer sum added to the compensated sum. `None` for any other state.
+    pub(crate) fn sum_to_words(&self) -> Option<[u64; 3]> {
+        let ScalarState::Sum {
+            sum,
+            compensation,
+            integer_sum,
+            seen,
+        } = *self
+        else {
+            return None;
+        };
+        let seen = u64::from(seen) * SUM_SEEN;
+        Some(if integer_sum != 0 && sum == 0.0 && compensation == 0.0 {
+            let bits = integer_sum as u128;
+            [bits as u64, (bits >> 64) as u64, seen | SUM_INTEGER]
+        } else {
+            let (mut sum, mut compensation) = (sum, compensation);
+            if integer_sum != 0 {
+                compensated_add(&mut sum, &mut compensation, integer_sum as f64);
+            }
+            [sum.to_bits(), compensation.to_bits(), seen]
+        })
+    }
+
+    /// The SUM [`Self::sum_to_words`] wrote.
+    pub(crate) fn sum_from_words([low, high, flags]: [u64; 3]) -> Self {
+        let seen = flags & SUM_SEEN != 0;
+        if flags & SUM_INTEGER != 0 {
+            ScalarState::Sum {
+                sum: 0.0,
+                compensation: 0.0,
+                integer_sum: (u128::from(high) << 64 | u128::from(low)) as i128,
+                seen,
+            }
+        } else {
+            ScalarState::Sum {
+                sum: f64::from_bits(low),
+                compensation: f64::from_bits(high),
+                integer_sum: 0,
+                seen,
+            }
+        }
+    }
+
+    /// A SUM's value as an Int64, as SQL types the sum of an Int64 column:
+    /// its exact integer sum, refused when it leaves Int64 or when the
+    /// state also holds Float64 values. `None` for any other state.
+    pub(crate) fn whole_sum(&self) -> Option<Result<i64, String>> {
+        let ScalarState::Sum {
+            sum,
+            compensation,
+            integer_sum,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(if *sum != 0.0 || *compensation != 0.0 {
+            Err("an Int64 sum holds Float64 values".into())
+        } else {
+            i64::try_from(*integer_sum).map_err(|_| "integer sum overflow".into())
+        })
     }
 
     /// The population's value; `range_ms` extrapolates a counter, read as
@@ -297,8 +421,15 @@ impl ScalarState {
     ) -> Result<Option<f64>, Error> {
         match self {
             ScalarState::Sum {
-                sum, compensation, ..
-            } => Ok(Some(sum + compensation)),
+                sum,
+                compensation,
+                integer_sum,
+                ..
+            } => Ok(Some(match *integer_sum {
+                // Not `+ 0.0`, which turns a sum of -0.0 into 0.0.
+                0 => sum + compensation,
+                integer_sum => sum + compensation + integer_sum as f64,
+            })),
             ScalarState::Count(count) => Ok(Some(*count as f64)),
             ScalarState::Min(value) | ScalarState::Max(value) => Ok(*value),
             ScalarState::Counter(Some(counter)) => {
@@ -313,6 +444,10 @@ impl ScalarState {
                 Ok(super::increase::instant_rate(*previous, *last))
             }
             ScalarState::LastTwoSamples(_) => Err("irate population lacks two samples".into()),
+            ScalarState::LastSample(last) => Ok(last
+                .map(|(_, value)| value)
+                .filter(|&value| !crate::values::is_stale_marker(value))),
+            ScalarState::Avg(average) => Ok((average.count > 0).then(|| average.value())),
         }
     }
 
@@ -327,6 +462,13 @@ impl ScalarState {
             }
             _ => false,
         }
+    }
+
+    /// Whether this is a latest sample that is a stale marker
+    /// (`ExactKind::LastOrStaleMarker`): its series has ended, so PromQL
+    /// omits it.
+    pub(crate) fn ended_by_stale_marker(&self) -> bool {
+        matches!(self, ScalarState::LastSample(Some((_, value))) if crate::values::is_stale_marker(*value))
     }
 
     /// The earliest sample time of a counter; `None` otherwise.
@@ -369,6 +511,11 @@ impl ScalarState {
     }
 }
 
+/// A SUM's flags word ([`ScalarState::sum_to_words`]): a value was added.
+pub(crate) const SUM_SEEN: u64 = 1;
+/// A SUM's flags word: its first two words are its exact integer sum.
+pub(crate) const SUM_INTEGER: u64 = 2;
+
 // Kahan-Neumaier addition, clearing the correction when the running sum is infinite.
 fn compensated_add(sum: &mut f64, compensation: &mut f64, value: f64) {
     let next = *sum + value;
@@ -388,11 +535,13 @@ fn merge_scalar(left: &ScalarState, right: &ScalarState) -> Result<ScalarState, 
             ScalarState::Sum {
                 sum: a,
                 compensation: ac,
+                integer_sum: a_integer,
                 seen: a_seen,
             },
             ScalarState::Sum {
                 sum: b,
                 compensation: bc,
+                integer_sum: b_integer,
                 seen: b_seen,
             },
         ) => {
@@ -402,6 +551,9 @@ fn merge_scalar(left: &ScalarState, right: &ScalarState) -> Result<ScalarState, 
             ScalarState::Sum {
                 sum,
                 compensation,
+                integer_sum: a_integer
+                    .checked_add(*b_integer)
+                    .ok_or("integer aggregate overflow")?,
                 seen: *a_seen || *b_seen,
             }
         }
@@ -422,6 +574,13 @@ fn merge_scalar(left: &ScalarState, right: &ScalarState) -> Result<ScalarState, 
         // window does not keep the last two samples across its boundary.
         (ScalarState::LastTwoSamples(_), ScalarState::LastTwoSamples(_)) => {
             return Err("irate states do not merge".into())
+        }
+        (ScalarState::Avg(a), ScalarState::Avg(b)) => ScalarState::Avg(a.merge(b)),
+        (ScalarState::LastSample(a), ScalarState::LastSample(b)) => {
+            ScalarState::LastSample(match (a, b) {
+                (Some((a_time, _)), Some((b_time, _))) if b_time > a_time => *b,
+                _ => a.or(*b),
+            })
         }
         _ => return Err("exact scalar state families differ".into()),
     })
@@ -506,6 +665,152 @@ mod tests {
             .is_nan());
     }
 
+    // An `Avg` state answers Prometheus' `avg_over_time` of its samples
+    // (`promql_avg`: a compensated sum, then an incremental mean once the
+    // sum would overflow; an infinite sample gives an infinite mean, +Inf
+    // and -Inf NaN). One window answers it bit for bit. Windows merged in
+    // either order give the same infinities and NaN, and a finite mean
+    // within a few roundings of the largest magnitude averaged (not of the
+    // mean): once the sum overflows, the mean switches at a merge, not at
+    // a sample, and `[1e308, 1e308]` with `[-1e308, -1e308, 1]` gives
+    // about 5e291 where the samples in order give 0.2.
+    #[test]
+    fn avg_state_answers_prometheus_avg_over_time() {
+        use crate::operators::aggregate::promql_avg;
+        let window = |samples: &[f64]| {
+            let mut state =
+                ExactAccumulator::new(SummaryFamilyType::exact(ExactKind::Avg), false).unwrap();
+            for &value in samples {
+                state.update(None, value, 0);
+            }
+            state
+        };
+        let read = |windows: &[&[f64]]| {
+            let mut merged = window(windows[0]);
+            for samples in &windows[1..] {
+                merged.merge_from(&window(samples)).unwrap();
+            }
+            merged
+                .evaluation(ExactKind::Avg, None, None, None)
+                .unwrap()
+                .unwrap()
+        };
+        let cases: [&[&[f64]]; 10] = [
+            &[&[1.0, 2.0, 4.0]],
+            &[&[0.1, 0.2], &[0.3]],
+            &[&[1e16, 1.0, -1e16]],
+            &[&[1.0, f64::NAN], &[2.0]],
+            &[&[f64::INFINITY, f64::NEG_INFINITY]],
+            &[&[1.0], &[f64::INFINITY, 2.0]],
+            &[&[1e308, 1e308, 1e308], &[1e308]],
+            &[&[1e308], &[1e308, 0.0]],
+            &[&[-1e308, -1e308], &[f64::INFINITY]],
+            &[&[1e308, 1e308], &[-1e308, -1e308, 1.0]],
+        ];
+        for windows in cases {
+            let samples: Vec<f64> = windows.concat();
+            let expected = promql_avg(&samples);
+            let answered = read(windows);
+            for order in [windows.to_vec(), windows.iter().rev().copied().collect()] {
+                let answered_in_order = read(&order);
+                if expected.is_finite() {
+                    let largest = samples.iter().fold(0f64, |m, x| m.max(x.abs()));
+                    assert!(
+                        (answered_in_order - expected).abs() <= 16.0 * f64::EPSILON * largest,
+                        "{windows:?}: {answered_in_order} vs {expected}"
+                    );
+                } else {
+                    assert_eq!(
+                        format!("{answered_in_order}"),
+                        format!("{expected}"),
+                        "{windows:?}"
+                    );
+                }
+            }
+            if windows.len() == 1 {
+                assert_eq!(answered.to_bits(), expected.to_bits(), "{windows:?}");
+            }
+        }
+        let empty = window(&[]);
+        assert_eq!(
+            empty.evaluation(ExactKind::Avg, None, None, None).unwrap(),
+            None
+        );
+    }
+
+    // A `Last` state answers the latest sample it saw; merged windows answer
+    // the later window's latest whichever merges first, and an empty window
+    // changes nothing.
+    #[test]
+    fn last_state_answers_the_latest_sample_in_any_merge_order() {
+        let last =
+            |state: &ExactAccumulator| state.evaluation(ExactKind::Last, None, None, None).unwrap();
+        assert_eq!(last(&last_window(&[])), None);
+        assert_eq!(last(&last_window(&[(1_000, 1.0), (2_000, 2.0)])), Some(2.0));
+        let (older, newer) = (last_window(&[(1_000, 5.0)]), last_window(&[(3_000, 7.0)]));
+        for (first, second) in [(&older, &newer), (&newer, &older)] {
+            let mut merged = first.clone();
+            merged.merge_from(second).unwrap();
+            merged.merge_from(&last_window(&[])).unwrap();
+            assert_eq!(last(&merged), Some(7.0));
+        }
+    }
+
+    // Of samples at one time, a `Last` state keeps the first updated or
+    // merged, which Prometheus keeps: a sample sent again (a sender's
+    // retry, updated or merged late) leaves it.
+    #[test]
+    fn last_state_keeps_the_first_sample_at_one_time() {
+        let last =
+            |state: &ExactAccumulator| state.evaluation(ExactKind::Last, None, None, None).unwrap();
+        assert_eq!(last(&last_window(&[(2_000, 1.0), (2_000, 3.0)])), Some(1.0));
+        let mut merged = last_window(&[(3_000, 7.0)]);
+        merged.merge_from(&last_window(&[(3_000, 8.0)])).unwrap();
+        assert_eq!(last(&merged), Some(7.0));
+    }
+
+    // A `LastOrStaleMarker` state whose latest sample is a stale marker
+    // answers no value: after the value (5 then a stale marker), merged
+    // with an older window, and first at one time (a stale marker then 7).
+    // A value first at one time (7 then a stale marker) answers.
+    #[test]
+    fn a_stale_marker_as_the_latest_sample_ends_the_series() {
+        let stale = f64::from_bits(crate::values::STALE_MARKER);
+        let family = SummaryFamilyType::ExactAggregate(
+            ExactKind::LastOrStaleMarker,
+            ExactParams::LastOrStaleMarker,
+        );
+        let window = |samples: &[(i64, f64)]| {
+            let mut state = ExactAccumulator::new(family.clone(), false).unwrap();
+            for &(time, value) in samples {
+                state.update(None, value, time);
+            }
+            state
+        };
+        let read = |state: &ExactAccumulator| {
+            state
+                .evaluation(ExactKind::LastOrStaleMarker, None, None, None)
+                .unwrap()
+        };
+        let ended = window(&[(1_000, 5.0), (2_000, stale)]);
+        assert_eq!(read(&ended), None);
+        let mut merged = window(&[(500, 4.0)]);
+        merged.merge_from(&ended).unwrap();
+        assert_eq!(read(&merged), None);
+        assert_eq!(read(&window(&[(1_000, stale), (1_000, 7.0)])), None);
+        assert_eq!(read(&window(&[(1_000, 7.0), (1_000, stale)])), Some(7.0));
+    }
+
+    /// A `Last` state updated with `samples` in order.
+    fn last_window(samples: &[(i64, f64)]) -> ExactAccumulator {
+        let family = SummaryFamilyType::ExactAggregate(ExactKind::Last, ExactParams::Last);
+        let mut state = ExactAccumulator::new(family, false).unwrap();
+        for &(time, value) in samples {
+            state.update(None, value, time);
+        }
+        state
+    }
+
     // A persisted exact state decodes back to the same family, layout and evaluation.
     #[test]
     fn serialized_state_round_trips() {
@@ -560,6 +865,33 @@ mod tests {
             assert_ne!(old, json);
             assert!(serde_json::from_str::<ExactAccumulator>(&old).is_err());
         }
+        // A counter state holding its increase (`total_increase`) rather
+        // than its reset correction is refused, not read with a correction
+        // of 0.
+        let increase_state = json.replace(r#""reset_correction""#, r#""total_increase""#);
+        assert_ne!(increase_state, json);
+        assert!(serde_json::from_str::<ExactAccumulator>(&increase_state).is_err());
+    }
+
+    // A stored Int64 sum keeps its exact integer sum beyond 2^64 through
+    // JSON and MessagePack, as a state object is persisted.
+    #[test]
+    fn stored_integer_sum_round_trips() {
+        let mut state = ExactAccumulator::new(sum(), false).unwrap();
+        for _ in 0..3 {
+            state.scalar.update_integer(i64::MAX).unwrap();
+        }
+        let json: ExactAccumulator =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        let msgpack: ExactAccumulator =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&state).unwrap()).unwrap();
+        for restored in [json, msgpack] {
+            assert!(matches!(
+                restored.scalar,
+                ScalarState::Sum { integer_sum, seen: true, .. }
+                    if integer_sum == 3 * i128::from(i64::MAX)
+            ));
+        }
     }
 
     // Decoding rejects population states that differ from the declared family.
@@ -577,6 +909,7 @@ mod tests {
             scalar: ScalarState::Sum {
                 sum: 0.0,
                 compensation: 0.0,
+                integer_sum: 0,
                 seen: false,
             },
             keyed: Some(HashMap::from([(key, ScalarState::Max(Some(1.0)))])),
@@ -592,6 +925,7 @@ mod tests {
             scalar: ScalarState::Sum {
                 sum: 0.0,
                 compensation: 0.0,
+                integer_sum: 0,
                 seen: false,
             },
             keyed: None,

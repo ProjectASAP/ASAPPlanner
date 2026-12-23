@@ -3,6 +3,7 @@ use super::mapped_states::{
     exact_record_bytes, state_view_bytes, MappedRecords, MappedSketchKernel, MappedSketches,
     ViewLayout,
 };
+use crate::operators::aggregate::running::RunningAvg;
 use crate::summary_kernels::exact::{ExactAccumulator, ScalarState};
 use crate::summary_kernels::increase::IncreaseAccumulator;
 use crate::AggregateCore;
@@ -53,12 +54,12 @@ pub(crate) enum StateStorage {
 }
 
 /// The exact records of one column, each stored in the size its family
-/// needs (a MAX in 8 bytes and a validity bit, not in the 56 bytes of the
+/// needs (a MAX in 8 bytes and a validity bit, not in the size of the
 /// largest [`ScalarState`]), in buffers of exactly the column's length.
 /// [`Self::get`] gives record `index` back as a [`ScalarState`].
 pub(crate) enum ExactRecords {
-    /// SUM: the compensated sum and whether any sample was added.
-    Sum(Box<[(f64, f64, bool)]>),
+    /// SUM: its three words ([`ScalarState::sum_to_words`]).
+    Sum(Box<[[u64; 3]]>),
     /// COUNT.
     Count(Box<[u64]>),
     /// MIN; absent while empty.
@@ -69,6 +70,11 @@ pub(crate) enum ExactRecords {
     Counter(Optional<IncreaseAccumulator>),
     /// irate: the last two samples.
     LastTwoSamples(Box<[LastTwoSamples]>),
+    /// last_over_time: the latest sample, `(time, value)`; absent while
+    /// empty.
+    LastSample(Optional<(i64, f64)>),
+    /// avg: Prometheus' running mean.
+    Avg(Box<[(f64, f64, u64)]>),
     /// Records of any exact kind in their view layout, in bytes something
     /// outside the run holds ([`StateColumn::from_views`]).
     Mapped(MappedRecords),
@@ -124,14 +130,7 @@ impl ExactRecords {
             ExactKind::Sum => Self::Sum(
                 states
                     .into_iter()
-                    .map(|state| match state {
-                        ScalarState::Sum {
-                            sum,
-                            compensation,
-                            seen,
-                        } => (sum, compensation, seen),
-                        _ => wrong(),
-                    })
+                    .map(|state| state.sum_to_words().unwrap_or_else(wrong))
                     .collect(),
             ),
             ExactKind::Count => Self::Count(
@@ -173,25 +172,36 @@ impl ExactRecords {
                     })
                     .collect(),
             ),
+            ExactKind::Last | ExactKind::LastOrStaleMarker => Self::LastSample(Optional::of(
+                states.into_iter().map(|state| match state {
+                    ScalarState::LastSample(sample) => sample,
+                    _ => wrong(),
+                }),
+                (0, 0.0),
+            )),
+            ExactKind::Avg => Self::Avg(
+                states
+                    .into_iter()
+                    .map(|state| match state {
+                        ScalarState::Avg(average) => average.to_words(),
+                        _ => wrong(),
+                    })
+                    .collect(),
+            ),
         }
     }
 
     /// Record `index`.
     pub(crate) fn get(&self, index: usize) -> ScalarState {
         match self {
-            Self::Sum(records) => {
-                let (sum, compensation, seen) = records[index];
-                ScalarState::Sum {
-                    sum,
-                    compensation,
-                    seen,
-                }
-            }
+            Self::Sum(records) => ScalarState::sum_from_words(records[index]),
             Self::Count(records) => ScalarState::Count(records[index]),
             Self::Min(records) => ScalarState::Min(records.get(index)),
             Self::Max(records) => ScalarState::Max(records.get(index)),
             Self::Counter(records) => ScalarState::Counter(records.get(index)),
             Self::LastTwoSamples(records) => ScalarState::LastTwoSamples(records[index]),
+            Self::LastSample(records) => ScalarState::LastSample(records.get(index)),
+            Self::Avg(records) => ScalarState::Avg(RunningAvg::from_words(records[index])),
             Self::Mapped(records) => records.get(index),
         }
     }
@@ -204,6 +214,8 @@ impl ExactRecords {
             Self::Min(records) | Self::Max(records) => records.values.len(),
             Self::Counter(records) => records.values.len(),
             Self::LastTwoSamples(records) => records.len(),
+            Self::LastSample(records) => records.values.len(),
+            Self::Avg(records) => records.len(),
             Self::Mapped(records) => records.len(),
         }
     }
@@ -216,6 +228,8 @@ impl ExactRecords {
             Self::Min(records) | Self::Max(records) => records.memory_bytes(),
             Self::Counter(records) => records.memory_bytes(),
             Self::LastTwoSamples(records) => std::mem::size_of_val(&**records),
+            Self::LastSample(records) => records.memory_bytes(),
+            Self::Avg(records) => std::mem::size_of_val(&**records),
             // Held outside the run; `StateColumn::from_views` sizes them.
             Self::Mapped(_) => 0,
         }

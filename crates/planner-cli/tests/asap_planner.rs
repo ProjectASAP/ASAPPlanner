@@ -1740,12 +1740,13 @@ fn memo_section_lists_each_step_and_the_selected_candidates() {
     // The PromQL frontend gives each series its identity as a column, so the
     // two `quantile_over_time(0.5, data[5m])` have a unique key and share one
     // group: 7 groups at Stage 0 (scan, range, two quantile groups, ratio,
-    // sum, avg). Pass 1 adds the summary-state and readout groups (19) and
-    // one candidate per θ of the lists.
+    // sum, avg). Pass 1 adds the summary-state and readout groups (20, the
+    // outer avg's sum-and-count state among them) and one candidate per θ
+    // of the lists.
     assert_eq!(steps[0]["groups"].as_array().unwrap().len(), 7);
     assert_eq!(candidates(&steps[0]), 0);
-    assert_eq!(steps[1]["groups"].as_array().unwrap().len(), 19);
-    assert_eq!(candidates(&steps[1]), 36);
+    assert_eq!(steps[1]["groups"].as_array().unwrap().len(), 20);
+    assert_eq!(candidates(&steps[1]), 38);
     // Every candidate is one operator over its input groups, with one
     // requirement per input, and every group it reads is in the step.
     for step in steps {
@@ -2527,7 +2528,10 @@ fn a_plan_the_executor_cannot_run_is_written_with_a_note() {
     let plan = read_plan_file(file.path());
     assert_eq!(plan.query_texts, [query]);
     assert!(is_the_selected_plan(&plan, &document));
-    assert_eq!(plan.check_compiles().unwrap_err(), reason);
+    assert_eq!(
+        asap_planner::check_plan_compiles(&plan).unwrap_err(),
+        reason
+    );
 }
 
 /// When Stage 3 selects no plan (example 3b under cost model 2, which plan
@@ -2697,4 +2701,35 @@ fn plan_file_flag_misuse_is_a_usage_error() {
         std::fs::read_to_string(file.path()).unwrap(),
         EARLIER_PLAN_FILE
     );
+}
+
+/// A latency target no plan meets is in the planner's normal output: a
+/// line of the text output names the query, the target and the predicted
+/// latency, and the JSON selection section lists it.
+#[test]
+fn an_exceeded_latency_target_is_in_the_text_and_json_output() {
+    let mut entry = every_10s_within_1_percent("sum_over_time(m[5m])");
+    entry["requirements"]["max_latency_ms"] = json!(0.000001);
+    let workload = json!({
+        "query_workload": {"language": "promql", "repeating_queries": [entry]},
+        "data_workload": {
+            "arrival": {"ingesting": {"rows_per_second": 1000.0}},
+            "sources": {"m": {"series_count": 1000, "metric_type": "gauge", "sample_interval": 1000}},
+        },
+    });
+    let file = TempFile::json(&workload);
+    let args = ["--workload", file.path(), "--run-until", "stage3"];
+    let output = planner(&[&args[..], &["--format", "text"]].concat());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{text}");
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("latency target exceeded: query 0"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(line.contains("0.000001 ms"), "{line}");
+    let document = document_of(&args);
+    let allowed = &document["stage3_plan_selection"]["allowed_above_least_latency"];
+    assert_eq!(*allowed, asap_cost::ALLOWED_ABOVE_LEAST_LATENCY);
+    let marked = &document["stage3_plan_selection"]["exceeded_latency_targets"];
+    assert_eq!(marked[0]["target"]["query"], 0, "{marked}");
 }

@@ -3,6 +3,7 @@
 //! over the `TimeRange` (and `TimeShift`s) over it as a candidate of the
 //! summary state group.
 
+use asap_types::ir::Slot;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::edges::CandidateEdge;
@@ -11,7 +12,7 @@ use crate::rules::candidates::{
     add_group_computing_itself, distinct_parameters,
 };
 use crate::Pass2RuleError;
-use asap_types::ir::operator::arguments::{AtModifier, Reduction, TimeShift};
+use asap_types::ir::operator::arguments::{Reduction, TimeShift};
 use asap_types::ir::schema::FieldDataType;
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator, Predicate, TimeRangeKind};
 use asap_types::stages::{
@@ -33,7 +34,9 @@ use asap_types::workload::greatest_common_divisor;
 /// The widths are the gcd closure of $\gcd(g_q, W, o_1, \ldots)$ over the
 /// queries reaching S whose evaluation period at S, $g_q$, is known
 /// (`evaluation_period_ms_per_query`: below a subquery, its resolution),
-/// with the offsets $o_j$ on S's path; no query with a period, no chain.
+/// with the offsets $o_j$ on S's path, less those below
+/// $\min($[`MIN_CHAIN_WIDTH_MS`]$, \min_q g_q)$; no query with a period, no
+/// chain.
 /// The wider levels (`add_wider_levels`) read S's evaluation grid from
 /// `evaluation_grid_of_group`, each group's grid as
 /// [`evaluation_grids`](crate::evaluation_grids::evaluation_grids)
@@ -42,10 +45,10 @@ use asap_types::workload::greatest_common_divisor;
 /// of the group reading it (the gcd over all its readers) fail with
 /// `ChainWidthDoesNotDivideEvaluationGrid` (`candidate_edges`), so the
 /// merge over it is pruned: a 15 s chain never serves a reader every 10 s.
-/// Under `@ T` S adds no width: once every unanchored state has added its
-/// chains, it reads those whose width divides W, the offsets and T, in any
-/// memo order. Under `@ end()` or `@ start()` (a `TimeShift` the front end
-/// puts above the subtree it anchors) no chain is read.
+/// Under any `@` S has no chain: under `@ T` its window is fixed, one
+/// state built once (or read from raw data), not chain windows kept for
+/// the plan's life; `@ end()` and `@ start()` (a `TimeShift` the front end
+/// puts above the subtree it anchors) read no chain either.
 pub(crate) fn add_chain_groups(
     memo: &mut Memo,
     evaluation_period_ms_per_query: &[BTreeMap<usize, Option<u64>>],
@@ -53,9 +56,7 @@ pub(crate) fn add_chain_groups(
     pruned: &BTreeSet<CandidateForMemoGroupId>,
     edges: &[CandidateEdge],
 ) -> Result<(), Pass2RuleError> {
-    // The chainable states with the θ of their surviving builds, the
-    // unanchored ones first: an anchored state reads only the chains they
-    // create.
+    // The chainable states with the θ of their surviving builds.
     let mut states: Vec<(MemoGroupId, ChainPath, Vec<Option<SketchParams>>)> = Vec::new();
     for (index, memo_group) in memo.groups().iter().enumerate() {
         let state = MemoGroupId(index as u32);
@@ -80,7 +81,6 @@ pub(crate) fn add_chain_groups(
             states.push((state, path, parameters));
         }
     }
-    states.sort_by_key(|(_, path, _)| path.anchored_at_ms.is_some());
     // First every chain group with its builds, then the groups reading
     // them, so a chain shared by state groups offers each every θ it has.
     let mut chains_of_states: Vec<ChainsOfState> = Vec::new();
@@ -88,17 +88,19 @@ pub(crate) fn add_chain_groups(
         let divisor = path.shifts.iter().fold(path.window_ms, |gcd, shift| {
             greatest_common_divisor(gcd, shift.offset_ms.unsigned_abs())
         });
-        let widths: BTreeSet<u64> = match path.anchored_at_ms {
-            Some(at_ms) => existing_chain_widths(memo, &path)
-                .into_iter()
-                .filter(|&width| divisor % width == 0 && at_ms.unsigned_abs() % width == 0)
-                .collect(),
-            None => gcd_closure(
-                evaluation_period_ms_per_query[state.0 as usize]
-                    .values()
-                    .filter_map(|&period_ms| Some(greatest_common_divisor(period_ms?, divisor))),
-            ),
-        };
+        let periods_ms = &evaluation_period_ms_per_query[state.0 as usize];
+        let least_width_ms = periods_ms
+            .values()
+            .flatten()
+            .fold(MIN_CHAIN_WIDTH_MS, |least, &period_ms| least.min(period_ms));
+        let widths: BTreeSet<u64> = gcd_closure(
+            periods_ms
+                .values()
+                .filter_map(|&period_ms| Some(greatest_common_divisor(period_ms?, divisor))),
+        )
+        .into_iter()
+        .filter(|&width| width >= least_width_ms)
+        .collect();
         let mut chain_groups = Vec::new();
         for width in widths {
             let chain = path.chain(width);
@@ -142,7 +144,7 @@ pub(crate) fn add_chain_groups(
             let windows = add_group_computing_itself(
                 memo,
                 Operator::NonASAP(NonASAPOp::TimeRange {
-                    range: std::time::Duration::from_millis(path.window_ms),
+                    range: Slot::Value(std::time::Duration::from_millis(path.window_ms)),
                     kind: TimeRangeKind::Range,
                     child: top,
                 }),
@@ -182,6 +184,13 @@ pub(crate) const WIDER_LEVEL_WIDTHS_MS: [u64; 6] =
 /// and a cover). Example: a 1 d range over 15 s: 1 min, 15 min and 6 h of
 /// 1 min, 5 min, 15 min, 1 h and 6 h.
 pub(crate) const MOST_WIDER_LEVELS: usize = 3;
+
+/// The narrowest chain width unless a reader's own evaluation period is
+/// narrower: a gcd below both (a grid or range that is not whole seconds,
+/// e.g. 61,001 ms against 10 min gives 1 ms) gets no chain, since a chain
+/// closes a window per group every width whether or not a sample arrived,
+/// 60,000 per minute at 1 ms. A 500 ms grid keeps its 500 ms chain.
+const MIN_CHAIN_WIDTH_MS: u64 = 1_000;
 
 /// The θs of `state`'s surviving builds (`parameters`) that get wider
 /// levels: per reader of `state` (a candidate an edge from its builds
@@ -316,12 +325,9 @@ fn add_wider_levels(
     state_grid_ms: Option<u64>,
     level_parameters: &[Option<SketchParams>],
 ) -> Result<(), Pass2RuleError> {
-    // Under `offset`s (no `@`), the covers read the levels that much
-    // earlier: only levels whose width divides the offset, so the shifted
-    // range still ends on each level's grid.
-    if path.anchored_at_ms.is_some() || path.shifts.iter().any(|shift| shift.at.is_some()) {
-        return Ok(());
-    }
+    // Under `offset`s, the covers read the levels that much earlier: only
+    // levels whose width divides the offset, so the shifted range still
+    // ends on each level's grid.
     let Ok(offset_ms) = u64::try_from(
         path.shifts
             .iter()
@@ -428,10 +434,8 @@ struct ChainPath {
     reduction: Reduction,
     filter: Option<Predicate<MemoGroupId>>,
     window_ms: u64,
-    /// Top down.
+    /// Top down, none with `@`.
     shifts: Vec<TimeShift>,
-    /// T of an `@ T` among the shifts.
-    anchored_at_ms: Option<i64>,
     rows: MemoGroupId,
 }
 
@@ -473,17 +477,18 @@ fn chain_path(memo: &Memo, state: MemoGroupId) -> Option<ChainPath> {
     else {
         return None;
     };
-    let window_ms = u64::try_from(range.as_millis()).ok().filter(|&ms| ms > 0)?;
-    let (mut shifts, mut anchored_at_ms, mut rows) = (Vec::new(), None, *below);
+    // A window-range free variable has no fixed width to chain.
+    let window_ms = u64::try_from(range.value()?.as_millis())
+        .ok()
+        .filter(|&ms| ms > 0)?;
+    let (mut shifts, mut rows) = (Vec::new(), *below);
     while let Operator::NonASAP(NonASAPOp::TimeShift { shift, child }) =
         &memo.groups()[rows.0 as usize].expression
     {
-        match shift.at {
-            None => {}
-            Some(AtModifier::Timestamp(at_ms)) if anchored_at_ms.is_none() => {
-                anchored_at_ms = Some(at_ms)
-            }
-            Some(_) => return None,
+        // Under `@` the window is fixed: built once as one state, not from
+        // chain windows kept for the plan's life.
+        if shift.at.is_some() {
+            return None;
         }
         shifts.push(*shift);
         rows = *child;
@@ -495,23 +500,8 @@ fn chain_path(memo: &Memo, state: MemoGroupId) -> Option<ChainPath> {
         filter: filter.clone(),
         window_ms,
         shifts,
-        anchored_at_ms,
         rows,
     })
-}
-
-/// The widths of the chain groups over `path`'s rows with its build's
-/// arguments that the memo has already.
-fn existing_chain_widths(memo: &Memo, path: &ChainPath) -> Vec<u64> {
-    memo.groups()
-        .iter()
-        .filter_map(|group| {
-            group
-                .expression
-                .chain_tumbling_window_width_ms()
-                .filter(|&width_ms| group.expression == path.chain(width_ms))
-        })
-        .collect()
 }
 
 /// The gcd closure of `widths`: each, and the gcd of every two in it.

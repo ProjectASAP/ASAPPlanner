@@ -8,18 +8,24 @@
 //! total over the tree.
 
 use asap_types::ir::Predicate;
+use asap_types::ir::Slot;
 use std::rc::Rc;
 
 use asap_frontend_common::{UnresolvedOp, UnresolvedScalar};
-use asap_frontend_sql::{lower_sql, lower_sql_dialect, SqlCatalog, SqlError as LoweringError};
+use asap_frontend_sql::test_support::lower_with_bounds;
+use asap_frontend_sql::{
+    lower_sql, lower_sql_dialect, lower_sql_workload, SqlCatalog, SqlError as LoweringError,
+};
 use asap_types::ir::operator::{
     AggIntent, GroupKeys, JoinKind, Reduction, Source, WindowFrameBound, WindowFrameOffset,
     WindowFrameUnits, WindowFuncKind,
 };
 use asap_types::ir::scalar::{ColumnRef, CompareOpKind, ScalarValue};
 use asap_types::ir::schema::{DataType, Field, FieldDataType, Schema};
+use asap_types::ir::QueryRoot;
 use asap_types::ir::{ExprSemantics, NonASAPOp, OperatorNode, ScalarExpr};
 use asap_types::workload::SqlDialect;
+use asap_types::workload::{AccuracyNote, PlanningWorkload};
 
 fn col(name: &str, dtype: DataType) -> Field {
     Field::plain(name, dtype, false)
@@ -84,10 +90,10 @@ async fn planning_histogram_bridge_reuses_classic_bucket_intent() {
         panic!("expected canonical histogram aggregate");
     };
     // One histogram over all rows; the bucket bound is the child's column 0.
-    assert!(reduction.expect_reduce().keys().is_empty());
+    assert!(reduction.expect_value().expect_reduce().keys().is_empty());
     assert!(matches!(
         measures.as_slice(),
-        [AggIntent::HistogramQuantile { q, le: 0 }] if (*q - 0.95).abs() < 1e-12
+        [Slot::Value(AggIntent::HistogramQuantile { q, le: 0 })] if (*q - 0.95).abs() < 1e-12
     ));
     assert!(matches!(op(child), NonASAPOp::Project { .. }));
 }
@@ -122,13 +128,13 @@ async fn planning_relation_bridges_reject_ambiguous_shapes() {
 }
 
 /// Find the first `Aggregate` node along the single-child spine.
-fn find_aggregate(node: &OperatorNode) -> Option<(&GroupKeys, &Vec<AggIntent>)> {
+fn find_aggregate(node: &OperatorNode) -> Option<(&GroupKeys, &Vec<Slot<AggIntent>>)> {
     match op(node) {
         NonASAPOp::Aggregate {
             reduction,
             measures,
             ..
-        } => Some((reduction.expect_reduce(), measures)),
+        } => Some((reduction.expect_value().expect_reduce(), measures)),
         NonASAPOp::Project { child, .. }
         | NonASAPOp::Filter { child, .. }
         | NonASAPOp::Dedup { child, .. }
@@ -164,7 +170,7 @@ fn reducer_input_names(node: &OperatorNode) -> (Vec<String>, bool) {
     let schema = &child.schema;
     let names = measures
         .iter()
-        .flat_map(|a| a.input_cols())
+        .flat_map(|a| a.expect_value().input_cols())
         .map(|id| schema.fields[id].name.clone())
         .collect();
     (names, matches!(op(child), NonASAPOp::Project { .. }))
@@ -229,11 +235,11 @@ async fn multi_aggregate_group_by_binds_columns_positionally() {
     let (by, measures) = find_aggregate(&qe).expect("expected an Aggregate in the DAG");
     assert_eq!(by, &vec![1], "GROUP BY service → column 1");
     assert!(
-        measures.contains(&AggIntent::Sum { col: Some(3) }),
+        measures.contains(&Slot::Value(AggIntent::Sum { col: Some(3) })),
         "SUM(bytes) → Sum{{col:3}}, got {measures:?}"
     );
     assert!(
-        measures.contains(&AggIntent::Avg { col: Some(2) }),
+        measures.contains(&Slot::Value(AggIntent::Avg { col: Some(2) })),
         "AVG(latency) → Avg{{col:2}}, got {measures:?}"
     );
 }
@@ -269,7 +275,7 @@ async fn single_agg_group_by_keeps_key_in_output_schema() {
     assert_eq!(by, &vec![1], "GROUP BY service → Aggregate.by column 1");
     assert!(matches!(
         measures.as_slice(),
-        [AggIntent::Sum { col: Some(3) }]
+        [Slot::Value(AggIntent::Sum { col: Some(3) })]
     ));
 
     // Both the group key and the aggregate resolve in the root projection schema.
@@ -300,7 +306,13 @@ async fn count_ranked_topk_is_heavy_hitter() {
         "outer TopK is a global ranking (by: []), got {by:?}"
     );
     assert!(
-        matches!(measures.as_slice(), [AggIntent::TopK { k: 10, .. }]),
+        matches!(
+            measures.as_slice(),
+            [Slot::Value(AggIntent::TopK {
+                k: Slot::Value(10),
+                ..
+            })]
+        ),
         "count-ranked topk → heavy-hitter TopK, got {measures:?}"
     );
     // The inner child is the explicit Count, grouped by service (col 1).
@@ -310,7 +322,7 @@ async fn count_ranked_topk_is_heavy_hitter() {
     let (inner_by, inner_measures) = find_aggregate(child).expect("expected inner Count aggregate");
     assert_eq!(inner_by, &vec![1], "inner Count grouped by service → col 1");
     assert!(
-        matches!(inner_measures.as_slice(), [AggIntent::Count]),
+        matches!(inner_measures.as_slice(), [Slot::Value(AggIntent::Count)]),
         "inner aggregate is the explicit Count, got {inner_measures:?}"
     );
 }
@@ -334,7 +346,13 @@ async fn count_ranked_topk_via_alias_is_also_heavy_hitter() {
     );
     let (_, measures) = find_aggregate(&aliased).expect("expected an Aggregate");
     assert!(
-        matches!(measures.as_slice(), [AggIntent::TopK { k: 10, .. }]),
+        matches!(
+            measures.as_slice(),
+            [Slot::Value(AggIntent::TopK {
+                k: Slot::Value(10),
+                ..
+            })]
+        ),
         "aliased count-ranked topk → heavy-hitter TopK, got {measures:?}"
     );
 }
@@ -367,7 +385,7 @@ async fn filtered_count_ranking_is_not_a_heavy_hitter() {
             .unwrap_or_else(|e| panic!("lower failed for {sql:?}: {e}"));
         let (_, measures) = find_aggregate(&qe).expect("expected an Aggregate");
         assert!(
-            matches!(measures.as_slice(), [AggIntent::Count]),
+            matches!(measures.as_slice(), [Slot::Value(AggIntent::Count)]),
             "{sql}: the filtered Count must stay, got {measures:?}"
         );
         let NonASAPOp::Aggregate { filters, .. } = op(find_aggregate_node(&qe).unwrap()) else {
@@ -387,11 +405,15 @@ async fn non_count_ranked_limit_keeps_the_aggregate() {
     .await;
     let (_, measures) = find_aggregate(&qe).expect("expected an Aggregate");
     assert!(
-        measures.iter().any(|a| matches!(a, AggIntent::Avg { .. })),
+        measures
+            .iter()
+            .any(|a| matches!(a, Slot::Value(AggIntent::Avg { .. }))),
         "AVG must be preserved, got {measures:?}"
     );
     assert!(
-        !measures.iter().any(|a| matches!(a, AggIntent::TopK { .. })),
+        !measures
+            .iter()
+            .any(|a| matches!(a, Slot::Value(AggIntent::TopK { .. }))),
         "AVG ranking must not become a frequency heavy-hitter, got {measures:?}"
     );
 }
@@ -413,7 +435,10 @@ async fn aggregate_over_an_expression_reduces_a_derived_column() {
     let qe = lower("SELECT SUM(bytes + 1) FROM metrics").await;
     let (_, measures) = find_aggregate(&qe).expect("expected an Aggregate");
     assert!(
-        matches!(measures.as_slice(), [AggIntent::Sum { col: Some(_) }]),
+        matches!(
+            measures.as_slice(),
+            [Slot::Value(AggIntent::Sum { col: Some(_) })]
+        ),
         "expected Sum bound to the derived column, got {measures:?}"
     );
     let (names, materialized) = reducer_input_names(&qe);
@@ -429,7 +454,10 @@ async fn count_star_is_count_intent() {
     let qe = lower("SELECT COUNT(*) FROM metrics").await;
     let (by, measures) = find_aggregate(&qe).expect("expected an Aggregate");
     assert!(by.is_empty());
-    assert!(matches!(measures.as_slice(), [AggIntent::Count]));
+    assert!(matches!(
+        measures.as_slice(),
+        [Slot::Value(AggIntent::Count)]
+    ));
 }
 
 #[tokio::test]
@@ -438,7 +466,7 @@ async fn count_distinct_is_cardinality() {
     let (_, measures) = find_aggregate(&qe).expect("expected an Aggregate");
     assert!(matches!(
         measures.as_slice(),
-        [AggIntent::Cardinality { .. }]
+        [Slot::Value(AggIntent::Cardinality { .. })]
     ));
 }
 
@@ -653,7 +681,7 @@ async fn aggregate_over_join_binds_against_concatenated_schema() {
         "GROUP BY hosts.region → concatenated column 5"
     );
     assert!(
-        measures.contains(&AggIntent::Sum { col: Some(3) }),
+        measures.contains(&Slot::Value(AggIntent::Sum { col: Some(3) })),
         "SUM(metrics.bytes) → Sum{{col:3}}, got {measures:?}"
     );
 }
@@ -966,7 +994,12 @@ fn all_intents(root: &Rc<OperatorNode>) -> Vec<AggIntent> {
     OperatorNode::reachable(root)
         .iter()
         .filter_map(|node| match op(node) {
-            NonASAPOp::Aggregate { measures, .. } => Some(measures.clone()),
+            NonASAPOp::Aggregate { measures, .. } => Some(
+                measures
+                    .iter()
+                    .map(|m| m.expect_value().clone())
+                    .collect::<Vec<_>>(),
+            ),
             _ => None,
         })
         .flatten()
@@ -1010,9 +1043,9 @@ async fn derived_table_outer_avg_over_inner_percentile() {
     .await;
     let intents = all_intents(&qe);
     assert!(intents.iter().any(|i| matches!(i, AggIntent::Avg { .. })));
-    assert!(intents
-        .iter()
-        .any(|i| matches!(i, AggIntent::Quantile { q, .. } if (*q - 0.9).abs() < 1e-9)));
+    assert!(intents.iter().any(
+        |i| matches!(i, AggIntent::Quantile { q, .. } if (*q.expect_value() - 0.9).abs() < 1e-9)
+    ));
 }
 
 #[tokio::test]
@@ -1350,8 +1383,8 @@ async fn quantile_carries_its_input_column() {
         matches!(
             measures.as_slice(),
             [
-                AggIntent::Quantile { col: Some(2), .. },
-                AggIntent::Quantile { col: Some(3), .. }
+                Slot::Value(AggIntent::Quantile { col: Some(2), .. }),
+                Slot::Value(AggIntent::Quantile { col: Some(3), .. })
             ]
         ),
         "quantiles must bind their own column, got {measures:?}"
@@ -1370,8 +1403,8 @@ async fn count_distinct_carries_its_input_column() {
         matches!(
             measures.as_slice(),
             [
-                AggIntent::Cardinality { cols: c1, .. },
-                AggIntent::Cardinality { cols: c2, .. }
+                Slot::Value(AggIntent::Cardinality { cols: c1, .. }),
+                Slot::Value(AggIntent::Cardinality { cols: c2, .. })
             ] if c1 == &[1] && c2 == &[3]
         ),
         "cardinalities must bind their own column, got {measures:?}"
@@ -1396,7 +1429,7 @@ async fn quantile_and_count_distinct_over_an_expression_bind_the_derived_column(
         let qe = lower(q).await;
         let (_, measures) = find_aggregate(&qe).expect("expected an Aggregate");
         assert!(
-            !measures[0].input_cols().is_empty(),
+            !measures[0].expect_value().input_cols().is_empty(),
             "{q} must bind a column, never the implicit input, got {measures:?}"
         );
         let (names, materialized) = reducer_input_names(&qe);
@@ -1422,7 +1455,7 @@ async fn median_lowers_to_the_half_quantile() {
         assert!(
             matches!(
                 measures.as_slice(),
-                [AggIntent::Quantile { col: Some(2), q, .. }] if (*q - 0.5).abs() < 1e-9
+                [Slot::Value(AggIntent::Quantile { col: Some(2), q, .. })] if (*q.expect_value() - 0.5).abs() < 1e-9
             ),
             "{sql} should lower to Quantile(0.5) over latency, got {measures:?}"
         );
@@ -1446,7 +1479,7 @@ async fn median_over_an_expression_binds_the_derived_column() {
     let qe = lower("SELECT median(bytes * 8) FROM metrics").await;
     let (_, measures) = find_aggregate(&qe).expect("expected an Aggregate");
     assert!(
-        matches!(measures.as_slice(), [AggIntent::Quantile { col: Some(_), q, .. }] if (*q - 0.5).abs() < 1e-9),
+        matches!(measures.as_slice(), [Slot::Value(AggIntent::Quantile { col: Some(_), q, .. })] if (*q.expect_value() - 0.5).abs() < 1e-9),
         "expected Quantile(0.5) bound to the derived column, got {measures:?}"
     );
 }
@@ -1483,7 +1516,7 @@ async fn time_bucketing_group_by_lowers_to_a_derived_key() {
     // The reducer still binds its own column, not the bucket.
     assert!(matches!(
         measures.as_slice(),
-        [AggIntent::Sum { col: Some(1) }]
+        [Slot::Value(AggIntent::Sum { col: Some(1) })]
     ));
 }
 
@@ -1546,7 +1579,10 @@ async fn a_shared_expression_is_materialized_once() {
         1,
         "the two reducers should share one derived column"
     );
-    assert_eq!(measures[0].input_cols(), measures[1].input_cols());
+    assert_eq!(
+        measures[0].expect_value().input_cols(),
+        measures[1].expect_value().input_cols()
+    );
 }
 
 // ── Issue #118: multi-level grouping expands into one Aggregate per level ───
@@ -1578,7 +1614,7 @@ fn grouping_levels(node: &OperatorNode) -> Vec<(GroupKeys, Vec<String>)> {
                 panic!("expected an Aggregate under the Project, got {child:?}");
             };
             let names = b.schema.fields.iter().map(|c| c.name.clone()).collect();
-            (reduction.expect_reduce().clone(), names)
+            (reduction.expect_value().expect_reduce().clone(), names)
         })
         .collect()
 }
@@ -1713,7 +1749,7 @@ async fn multi_level_grouping_composes_with_a_derived_reducer_argument() {
         };
         assert!(matches!(
             measures.as_slice(),
-            [AggIntent::Sum { col: Some(_) }]
+            [Slot::Value(AggIntent::Sum { col: Some(_) })]
         ));
         assert!(
             matches!(op(child), NonASAPOp::Project { .. }),
@@ -1794,7 +1830,7 @@ async fn clickhouse_identifiers_keep_their_case() {
     let (by, measures) = find_aggregate(&qe).expect("expected an Aggregate");
     assert_eq!(*by, GroupKeys::by(vec![0]));
     assert!(
-        matches!(measures.as_slice(), [AggIntent::Cardinality { cols, .. }] if cols == &[1]),
+        matches!(measures.as_slice(), [Slot::Value(AggIntent::Cardinality { cols, .. })] if cols == &[1]),
         "expected COUNT(DISTINCT UserID) over column 1, got {measures:?}"
     );
 
@@ -1821,7 +1857,7 @@ async fn lower_clickhouse(sql: &str) -> Rc<OperatorNode> {
 fn temporal_aggregate(node: &OperatorNode) -> (&AggIntent, std::time::Duration, &OperatorNode) {
     match op(node) {
         NonASAPOp::Aggregate {
-            reduction: Reduction::PerEntity,
+            reduction: Slot::Value(Reduction::PerEntity),
             measures,
             child,
             ..
@@ -1829,7 +1865,7 @@ fn temporal_aggregate(node: &OperatorNode) -> (&AggIntent, std::time::Duration, 
             let NonASAPOp::TimeRange { range, child, .. } = op(child) else {
                 panic!("temporal Aggregate must directly wrap TimeRange, got {child:?}");
             };
-            (&measures[0], *range, child)
+            (measures[0].expect_value(), *range.expect_value(), child)
         }
         NonASAPOp::Project { child, .. } | NonASAPOp::Filter { child, .. } => {
             temporal_aggregate(child)
@@ -1904,6 +1940,122 @@ async fn last_fails_closed_until_an_executable_summary_exists() {
     .await
     .expect_err("last must not be advertised without an executable physical summary");
     assert!(format!("{err}").contains("Invalid function 'asap_last'"));
+}
+
+// ClickHouse's parametric `quantile(φ)(v)`, the two-argument `quantile(φ, v)`
+// and `percentile(v, p)` with `p` in percent are spellings of
+// `approx_percentile_cont(v, φ)`; a percent becomes its exact decimal level.
+#[tokio::test]
+async fn quantile_and_percentile_spellings_lower_as_approx_percentile_cont() {
+    for (spellings, level) in [
+        (
+            &[
+                "quantile(0.95)(latency)",
+                "QUANTILE(0.95, latency)",
+                "percentile(latency, 95)",
+            ][..],
+            "0.95",
+        ),
+        (&["percentile(latency, 99.9)"][..], "0.999"),
+        (
+            &["percentile(latency, 100)", "quantile(1.0)(latency)"][..],
+            "1.0",
+        ),
+    ] {
+        let canonical = lower_clickhouse(&format!(
+            "SELECT service, approx_percentile_cont(latency, {level}) AS q \
+             FROM metrics GROUP BY service"
+        ))
+        .await;
+        for spelling in spellings {
+            let sql = format!("SELECT service, {spelling} AS q FROM metrics GROUP BY service");
+            assert_eq!(lower_clickhouse(&sql).await, canonical, "{sql}");
+        }
+    }
+    // Without an alias, the column keeps the query's spelling.
+    let qe = lower_clickhouse("SELECT quantile(0.95)(latency) FROM metrics").await;
+    assert_eq!(qe.schema.fields[0].name, "quantile(0.95)(latency)");
+}
+
+// A level outside `[0, 1]`, a quantile without a level, and a percent at or
+// below 1 (a percent or a fraction?) or above 100 are refused, naming the
+// function.
+#[tokio::test]
+async fn malformed_quantile_and_percentile_calls_are_refused() {
+    for (call, function) in [
+        ("quantile(1.5)(latency)", "quantile"),
+        ("quantile(latency)", "quantile"),
+        ("quantile(0.5, 0.9)(latency)", "quantile"),
+        ("percentile(latency, 1)", "percentile"),
+        ("percentile(latency, 0.5)", "percentile"),
+        ("percentile(latency, 150)", "percentile"),
+        ("percentile(latency)", "percentile"),
+    ] {
+        let sql = format!("SELECT {call} FROM metrics");
+        let err = lower_sql_dialect(&sql, &catalog(), SqlDialect::ClickhouseSQL)
+            .await
+            .expect_err(&sql);
+        assert!(
+            format!("{err}").starts_with(&format!("invalid expression: {function}: ")),
+            "{sql}: {err}"
+        );
+    }
+}
+
+// `DATEADD(unit, n, t)` is `t` shifted by `n` units, so a `BETWEEN
+// DATEADD(s, -10, NOW()) AND NOW()` bound is the trailing window `now() -
+// INTERVAL 10 SECOND` states. Only under the ClickHouse dialect.
+#[tokio::test]
+async fn dateadd_bounds_lower_as_interval_arithmetic() {
+    for (bound, window) in [
+        ("DATEADD(s, -10, NOW())", "INTERVAL 10 SECOND"),
+        ("dateadd(second, -10, now())", "INTERVAL 10 SECOND"),
+        ("DATEADD(mi, -5, NOW())", "INTERVAL 5 MINUTE"),
+        ("DATEADD('hh', -1, NOW())", "INTERVAL 1 HOUR"),
+        ("date_add(dd, -2, NOW())", "INTERVAL 2 DAY"),
+    ] {
+        let sql = format!(
+            "SELECT service, SUM(latency) AS s FROM metrics \
+             WHERE ts BETWEEN {bound} AND NOW() GROUP BY service"
+        );
+        let canonical = format!(
+            "SELECT service, SUM(latency) AS s FROM metrics \
+             WHERE ts BETWEEN now() - {window} AND now() GROUP BY service"
+        );
+        assert_eq!(
+            lower_clickhouse(&sql).await,
+            lower_clickhouse(&canonical).await,
+            "{sql}"
+        );
+    }
+    // A positive shift adds; a datetime string is a timestamp.
+    let shifted = lower_clickhouse(
+        "SELECT COUNT(*) AS c FROM metrics WHERE ts < DATEADD(s, 10, '2026-11-01 00:00:00')",
+    )
+    .await;
+    let canonical = lower_clickhouse(
+        "SELECT COUNT(*) AS c FROM metrics \
+         WHERE ts < CAST('2026-11-01 00:00:00' AS TIMESTAMP) + INTERVAL 10 SECOND",
+    )
+    .await;
+    assert_eq!(shifted, canonical);
+    // `m` is a minute in some dialects and a month in others; a week, a
+    // fraction of a unit and a missing argument are refused too.
+    for bound in [
+        "DATEADD(m, -1, NOW())",
+        "DATEADD(week, -1, NOW())",
+        "DATEADD(s, -1.5, NOW())",
+        "DATEADD(s, NOW())",
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM metrics WHERE ts > {bound}");
+        let err = lower_sql_dialect(&sql, &catalog(), SqlDialect::ClickhouseSQL)
+            .await
+            .expect_err(&sql);
+        assert!(
+            format!("{err}").starts_with("invalid expression: dateadd: "),
+            "{sql}: {err}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2006,7 +2158,7 @@ async fn project_filter_and_outer_aggregate_preserve_temporal_child() {
         panic!("expected outer SELECT Project, got {qe:?}");
     };
     let NonASAPOp::Aggregate {
-        reduction: Reduction::Reduce(_),
+        reduction: Slot::Value(Reduction::Reduce(_)),
         measures,
         child,
         ..
@@ -2014,7 +2166,10 @@ async fn project_filter_and_outer_aggregate_preserve_temporal_child() {
     else {
         panic!("expected outer Aggregate, got {child:?}");
     };
-    assert!(matches!(measures.as_slice(), [AggIntent::Max { .. }]));
+    assert!(matches!(
+        measures.as_slice(),
+        [Slot::Value(AggIntent::Max { .. })]
+    ));
     let NonASAPOp::Filter { child, .. } = op(child) else {
         panic!("derived-table WHERE must remain above the inner query, got {child:?}");
     };
@@ -2035,7 +2190,10 @@ async fn count_if_lowers_to_a_sum_over_a_derived_indicator_column() {
     let (by, measures) = find_aggregate(&qe).expect("expected an Aggregate");
     assert!(by.is_empty());
     assert!(
-        matches!(measures.as_slice(), [AggIntent::Sum { col: Some(_) }]),
+        matches!(
+            measures.as_slice(),
+            [Slot::Value(AggIntent::Sum { col: Some(_) })]
+        ),
         "expected a Sum bound to the derived indicator column, got {measures:?}"
     );
     let (_, materialized) = reducer_input_names(&qe);
@@ -2061,8 +2219,8 @@ async fn two_count_ifs_with_different_conditions_stay_distinct_reducers() {
         matches!(
             measures.as_slice(),
             [
-                AggIntent::Sum { col: Some(a) },
-                AggIntent::Sum { col: Some(b) }
+                Slot::Value(AggIntent::Sum { col: Some(a) }),
+                Slot::Value(AggIntent::Sum { col: Some(b) })
             ] if a != b
         ),
         "expected two distinct Sum reducers, got {measures:?}"
@@ -2077,7 +2235,10 @@ async fn count_if_composes_with_group_by() {
     .await;
     let (by, measures) = find_aggregate(&qe).expect("expected an Aggregate");
     assert_eq!(*by, GroupKeys::by(vec![0]));
-    assert!(matches!(measures.as_slice(), [AggIntent::Sum { .. }]));
+    assert!(matches!(
+        measures.as_slice(),
+        [Slot::Value(AggIntent::Sum { .. })]
+    ));
 }
 
 // ── Issue #232: argMax/argMin -- AggIntent::Extension, not a first-class
@@ -2108,7 +2269,7 @@ async fn arg_max_lowers_to_an_extension_intent() {
     assert!(
         matches!(
             measures.as_slice(),
-            [AggIntent::Extension { ext_kind, .. }] if ext_kind == "arg_max"
+            [Slot::Value(AggIntent::Extension { ext_kind, .. })] if ext_kind == "arg_max"
         ),
         "expected Extension {{ ext_kind: \"arg_max\", .. }}, got {measures:?}"
     );
@@ -2122,7 +2283,7 @@ async fn arg_min_lowers_to_its_own_extension_kind() {
     assert!(
         matches!(
             measures.as_slice(),
-            [AggIntent::Extension { ext_kind, .. }] if ext_kind == "arg_min"
+            [Slot::Value(AggIntent::Extension { ext_kind, .. })] if ext_kind == "arg_min"
         ),
         "expected Extension {{ ext_kind: \"arg_min\", .. }}, got {measures:?}"
     );
@@ -2136,7 +2297,7 @@ async fn arg_max_payload_preserves_both_column_names() {
     // `lower_arg_selector`'s doc.
     let qe = lower_clickhouse("SELECT argMax(service, latency) AS m FROM metrics").await;
     let (_, measures) = find_aggregate(&qe).expect("expected an Aggregate");
-    let AggIntent::Extension { payload, .. } = &measures[0] else {
+    let Slot::Value(AggIntent::Extension { payload, .. }) = &measures[0] else {
         panic!("expected an Extension intent, got {:?}", measures[0]);
     };
     let column = |key: &str| serde_json::from_value::<ColumnRef>(payload[key].clone()).unwrap();
@@ -2673,7 +2834,7 @@ async fn composite_distinct_counts_tuples() {
         unreachable!()
     };
     assert!(
-        matches!(measures.as_slice(), [AggIntent::Cardinality { cols, .. }] if cols == &[0, 1]),
+        matches!(measures.as_slice(), [Slot::Value(AggIntent::Cardinality { cols, .. })] if cols == &[0, 1]),
         "{measures:?}"
     );
 
@@ -2686,7 +2847,7 @@ async fn composite_distinct_counts_tuples() {
         unreachable!()
     };
     assert!(
-        matches!(measures.as_slice(), [AggIntent::Cardinality { cols, .. }] if cols == &[0]),
+        matches!(measures.as_slice(), [Slot::Value(AggIntent::Cardinality { cols, .. })] if cols == &[0]),
         "{measures:?}"
     );
 }
@@ -2760,7 +2921,10 @@ async fn conditional_count_lowers_to_a_filtered_measure() {
     assert!(
         matches!(
             measures.as_slice(),
-            [AggIntent::Count, AggIntent::Sum { col: Some(3) }]
+            [
+                Slot::Value(AggIntent::Count),
+                Slot::Value(AggIntent::Sum { col: Some(3) })
+            ]
         ),
         "{measures:?}"
     );
@@ -2812,7 +2976,7 @@ async fn count_of_a_nullable_expression_filters_nulls() {
     assert!(
         matches!(
             find_aggregate(&qe).unwrap().1.as_slice(),
-            [AggIntent::Count]
+            [Slot::Value(AggIntent::Count)]
         ),
         "still a row count"
     );
@@ -2882,7 +3046,7 @@ async fn a_qualified_group_key_binds_its_join_side() {
     else {
         unreachable!()
     };
-    let [key] = reduction.expect_reduce().keys() else {
+    let [key] = reduction.expect_value().expect_reduce().keys() else {
         panic!("one key: {reduction:?}")
     };
     let metrics_columns = 4;
@@ -2918,7 +3082,7 @@ async fn descending_percentile_reads_from_the_top() {
         .await;
         let (_, measures) = find_aggregate(&qe).expect("aggregate");
         assert!(
-            matches!(measures.as_slice(), [AggIntent::Quantile { q, .. }] if (*q - expected).abs() < 1e-12),
+            matches!(measures.as_slice(), [Slot::Value(AggIntent::Quantile { q, .. })] if (*q.expect_value() - expected).abs() < 1e-12),
             "{order}: {measures:?}"
         );
     }
@@ -3014,7 +3178,10 @@ async fn qualified_reducer_argument_over_a_join_reads_its_own_side() {
         else {
             unreachable!()
         };
-        let cols: Vec<_> = measures.iter().flat_map(|a| a.input_cols()).collect();
+        let cols: Vec<_> = measures
+            .iter()
+            .flat_map(|a| a.expect_value().input_cols())
+            .collect();
         assert_eq!(cols, [side], "{sql}");
     }
 }
@@ -3113,50 +3280,190 @@ async fn a_cast_to_varchar_lowers_to_utf8() {
 fn trailing_window(node: &OperatorNode) -> Option<(std::time::Duration, &OperatorNode)> {
     if let NonASAPOp::TimeRange { range, kind, child } = op(node) {
         assert_eq!(*kind, asap_types::ir::TimeRangeKind::Range);
-        return Some((*range, child));
+        return Some((*range.expect_value(), child));
     }
     node.children().into_iter().find_map(|c| trailing_window(c))
 }
 
+/// The trailing window of `sql` lowered with `exact_bounds` or not: its
+/// range and end offset in ms (the `TimeShift` under the range, 0 without
+/// one), whether its boundary rows were approximated, and the predicates
+/// left on the `Scan`.
+async fn trailing_window_lowered(sql: &str, exact_bounds: bool) -> (u128, i64, bool, usize) {
+    let (qe, approximated) = lower_with_bounds(sql, &catalog(), exact_bounds)
+        .await
+        .unwrap_or_else(|e| panic!("lower failed for {sql:?}: {e}"));
+    let (range, mut child) =
+        trailing_window(&qe).unwrap_or_else(|| panic!("no TimeRange for {sql}: {qe:#?}"));
+    let mut offset_ms = 0;
+    if let NonASAPOp::TimeShift {
+        shift,
+        child: shifted,
+    } = op(child)
+    {
+        assert_eq!(shift.at, None, "{sql}");
+        offset_ms = shift.offset_ms;
+        child = shifted;
+    }
+    let NonASAPOp::Scan { predicates, .. } = op(child) else {
+        panic!("TimeRange must sit on the Scan for {sql}: {child:#?}");
+    };
+    (range.as_millis(), offset_ms, approximated, predicates.len())
+}
+
 // A trailing window on the table's time column is the query's lookback, the
 // same `TimeRange` a PromQL range selector lowers to, so Pass 2 can build it
-// in tumbling windows and Stage 2 at ingestion time. Other conjuncts stay on the `Scan`.
+// in tumbling windows and Stage 2 at ingestion time. Other conjuncts stay on
+// the `Scan`.
+//
+// By default every form reads `(T - w, T]`, so each reuses the views of any
+// `w`-wide window; where SQL's bounds select other rows on a boundary (a
+// closed start leaves out the row at `T - w`, an open end takes in the row at
+// `T`), the lowering says so (the query's accuracy note).
+//
+// With `exact_bounds` each bound keeps its openness: times are whole
+// milliseconds, so a closed start reads 1 ms more (`BETWEEN`, `>=`), and an
+// open end (`< now()`) is a window ending 1 ms earlier, a `TimeShift` of 1 ms
+// under the range (as PromQL's `m[w] offset 1ms`).
 #[tokio::test]
 async fn trailing_window_on_the_time_column_lowers_to_a_time_range() {
-    for (sql, window_ms) in [
+    // (query, default range, boundary rows approximated by default, exact
+    // range, exact end offset)
+    for (sql, default_ms, approximated, exact_ms, exact_offset_ms) in [
         (
             "SELECT service, COUNT(DISTINCT bytes) FROM metrics \
              WHERE ts >= now() - INTERVAL '5 minutes' AND service = 'api' GROUP BY service",
             300_000,
+            true,
+            300_001,
+            0,
         ),
         (
             "SELECT COUNT(*) FROM metrics WHERE ts > now() - INTERVAL '15 minutes'",
             900_000,
+            false,
+            900_000,
+            0,
         ),
         (
             "SELECT COUNT(*) FROM metrics WHERE now() - INTERVAL '1 hour' <= ts",
             3_600_000,
+            true,
+            3_600_001,
+            0,
         ),
+        (
+            "SELECT COUNT(*) FROM metrics WHERE now() - INTERVAL '1 hour' < ts",
+            3_600_000,
+            false,
+            3_600_000,
+            0,
+        ),
+        // `[T - 90 s, T]`, exactly `(T - 90.001 s, T]`.
         (
             "SELECT COUNT(*) FROM metrics \
              WHERE ts BETWEEN now() - INTERVAL '90 seconds' AND now()",
             90_000,
+            true,
+            90_001,
+            0,
+        ),
+        (
+            "SELECT COUNT(*) FROM metrics \
+             WHERE ts > now() - INTERVAL '10 seconds' AND ts <= now()",
+            10_000,
+            false,
+            10_000,
+            0,
+        ),
+        // The half-open `[T - 30 s, T)`, exactly `(T - 30.001 s, T - 1 ms]`.
+        (
+            "SELECT COUNT(*) FROM metrics \
+             WHERE ts >= now() - INTERVAL '30 seconds' AND ts < now()",
+            30_000,
+            true,
+            30_000,
+            1,
+        ),
+        (
+            "SELECT COUNT(*) FROM metrics \
+             WHERE now() > ts AND ts >= now() - INTERVAL '30 seconds'",
+            30_000,
+            true,
+            30_000,
+            1,
+        ),
+        (
+            "SELECT COUNT(*) FROM metrics \
+             WHERE ts > now() - INTERVAL '30 seconds' AND ts < now()",
+            30_000,
+            true,
+            29_999,
+            1,
         ),
     ] {
-        let qe = lower(sql).await;
-        let (range, child) =
-            trailing_window(&qe).unwrap_or_else(|| panic!("no TimeRange for {sql}: {qe:#?}"));
-        assert_eq!(range.as_millis(), window_ms, "{sql}");
-        let NonASAPOp::Scan { predicates, .. } = op(child) else {
-            panic!("TimeRange must sit on the Scan for {sql}: {child:#?}");
-        };
         let rest = usize::from(sql.contains("service = 'api'"));
         assert_eq!(
-            predicates.len(),
-            rest,
-            "only the window leaves the Scan: {sql}"
+            trailing_window_lowered(sql, false).await,
+            (default_ms, 0, approximated, rest),
+            "by default: {sql}"
+        );
+        assert_eq!(
+            trailing_window_lowered(sql, true).await,
+            (exact_ms, exact_offset_ms, false, rest),
+            "with exact_bounds: {sql}"
         );
     }
+    // With exact bounds, `(T - 1 ms, T)` holds no whole millisecond: it is
+    // no window, and stays a `Scan` predicate.
+    let empty = "SELECT COUNT(*) FROM metrics \
+                 WHERE ts > now() - INTERVAL '0.001 seconds' AND ts < now()";
+    let (qe, _) = lower_with_bounds(empty, &catalog(), true).await.unwrap();
+    assert!(trailing_window(&qe).is_none(), "{qe:#?}");
+}
+
+// A workload entry's `exact_bounds` reaches the lowering, and each lowered
+// entry carries its accuracy note: `>=` read as `(T - w, T]` by default
+// notes its boundary row; with `exact_bounds` it reads `w + 1 ms` and has no
+// note; `>` selects exactly `(T - w, T]` either way and has none.
+#[tokio::test]
+async fn a_workload_entry_chooses_exact_bounds_and_carries_its_accuracy_note() {
+    let entry = |query: &str, exact_bounds: bool| {
+        format!(
+            r#"{{"query": {query:?}, "demand": {{"fixed_interval_at": {{"interval": 60000, "evaluation_phase": 0}}}},
+                "requirements": {{"exact_bounds": {exact_bounds}}},
+                "predictability": {{"predictable": {{"known_at": null}}}}}}"#
+        )
+    };
+    let at_least = "SELECT COUNT(*) FROM metrics WHERE ts >= now() - INTERVAL '5 minutes'";
+    let after = "SELECT COUNT(*) FROM metrics WHERE ts > now() - INTERVAL '5 minutes'";
+    let workload: PlanningWorkload = serde_json::from_str(&format!(
+        r#"{{"query_workload": {{"language": {{"sql": "datafusion_sql"}},
+              "repeating_queries": [{}, {}, {}]}}}}"#,
+        entry(at_least, false),
+        entry(at_least, true),
+        entry(after, false)
+    ))
+    .unwrap();
+    let lowered = lower_sql_workload(&workload, &catalog()).await.unwrap();
+    let windows: Vec<_> = lowered
+        .iter()
+        .map(|lowered| {
+            let QueryRoot::Operator(root) = &lowered.root else {
+                panic!("a SQL root is an operator")
+            };
+            let (range, _) = trailing_window(root).expect("a TimeRange");
+            (range.as_millis(), lowered.accuracy_note)
+        })
+        .collect();
+    assert_eq!(
+        windows,
+        [
+            (300_000, Some(AccuracyNote::TrailingWindowBoundaryRows)),
+            (300_001, None),
+            (300_000, None),
+        ]
+    );
 }
 
 // Conditions that are not a trailing window on the time column stay `Scan`
@@ -3258,6 +3565,153 @@ async fn an_absolute_timestamp_filter_compares_the_column_with_a_timestamp_liter
                 semantics: ExprSemantics::Sql,
             }],
             "{sql}"
+        );
+    }
+}
+
+/// The fixed range `TimeRange(Range, w)` over `TimeShift { at: @ T }` over
+/// the table `Scan` a query reads, as `(w in ms, T in ms, the Scan)`, or
+/// `None` when the query's leaf is not one.
+fn fixed_range(node: &OperatorNode) -> Option<(u128, i64, &OperatorNode)> {
+    if let NonASAPOp::TimeRange { range, kind, child } = op(node) {
+        let NonASAPOp::TimeShift { shift, child: scan } = op(child) else {
+            return None;
+        };
+        assert_eq!(*kind, asap_types::ir::TimeRangeKind::Range);
+        assert_eq!(shift.offset_ms, 0);
+        let Some(asap_types::ir::operator::AtModifier::Timestamp(at_ms)) = shift.at else {
+            panic!("a fixed range is anchored at a timestamp: {shift:?}");
+        };
+        return Some((range.expect_value().as_millis(), at_ms, scan));
+    }
+    node.children().into_iter().find_map(|c| fixed_range(c))
+}
+
+/// 2025-10-01 00:00:10 UTC in ms since the epoch.
+const OCT_1_2025_00_00_10_MS: i64 = 1_759_276_810_000;
+
+// Two constant bounds on the table's time column are a fixed range
+// `(start, end]`: the same `TimeRange(end - start)` under `@ end` that
+// PromQL's `m[w] @ T` lowers to, so the range can be built once from the
+// rows of exactly that range. The bounds are literals, cast datetime strings
+// or either shifted by a fixed interval (`DATEADD` under the ClickHouse
+// dialect). Each bound keeps its openness on the ms grid, so the range holds
+// exactly the rows SQL selects: `>= a` starts it at `a - 1 ms`, `> a` at `a`,
+// `<= b` ends it at `b`, `< b` at `b - 1 ms`, and `BETWEEN` is inclusive on
+// both ends. Other conjuncts stay on the `Scan`.
+#[tokio::test]
+async fn a_fixed_range_on_the_time_column_lowers_to_an_anchored_time_range() {
+    let b = "'2025-10-01 00:00:10'";
+    const B: i64 = OCT_1_2025_00_00_10_MS;
+    // (the query, the range's width and end in ms)
+    for (sql, window_ms, end_ms) in [
+        (
+            format!(
+                "SELECT service, SUM(latency) AS s FROM metrics \
+                 WHERE ts BETWEEN DATEADD(s, -10, {b}) AND {b} GROUP BY service"
+            ),
+            10_001,
+            B,
+        ),
+        (
+            "SELECT COUNT(*) FROM metrics \
+             WHERE ts BETWEEN '2025-10-01 00:00:00' AND '2025-10-01 00:00:10'"
+                .to_string(),
+            10_001,
+            B,
+        ),
+        (
+            format!(
+                "SELECT COUNT(*) FROM metrics \
+                 WHERE ts >= CAST({b} AS TIMESTAMP) - INTERVAL 1 MINUTE AND ts < {b}"
+            ),
+            60_000,
+            B - 1,
+        ),
+        (
+            format!(
+                "SELECT COUNT(*) FROM metrics \
+                 WHERE ts > TIMESTAMP '2025-10-01 00:00:00' AND ts <= {b} AND service = 'api'"
+            ),
+            10_000,
+            B,
+        ),
+        (
+            format!(
+                "SELECT COUNT(*) FROM metrics \
+                 WHERE {b} >= ts AND service = 'api' AND DATEADD(hh, -1, {b}) < ts"
+            ),
+            3_600_000,
+            B,
+        ),
+        (
+            format!("SELECT COUNT(*) FROM metrics WHERE ts BETWEEN {b} AND {b}"),
+            1,
+            B,
+        ),
+    ] {
+        let qe = lower_clickhouse(&sql).await;
+        let (range_ms, at_ms, scan) =
+            fixed_range(&qe).unwrap_or_else(|| panic!("no fixed range for {sql}: {qe:#?}"));
+        assert_eq!((range_ms, at_ms), (window_ms, end_ms), "{sql}");
+        let NonASAPOp::Scan { predicates, .. } = op(scan) else {
+            panic!("the anchor must sit on the Scan for {sql}: {scan:#?}");
+        };
+        let rest = usize::from(sql.contains("service = 'api'"));
+        assert_eq!(
+            predicates.len(),
+            rest,
+            "only the bounds leave the Scan: {sql}"
+        );
+    }
+}
+
+// Bounds that are not a fixed range on the time column stay `Scan`
+// predicates: one bound alone, an empty or reversed range, a bound with a
+// part of a ms (truncated, it would move the bound), a bound that
+// reads `now()` (next to a constant one), a month (no fixed length), a
+// range on another column, two lower bounds, and a range on a table
+// without a time index.
+#[tokio::test]
+async fn other_constant_time_bounds_stay_scan_predicates() {
+    let catalog = catalog().with_table(
+        "events",
+        Schema::new(vec![
+            col("ts", DataType::Timestamp),
+            col("service", DataType::Utf8),
+        ]),
+    );
+    let b = "'2025-10-01 00:00:10'";
+    for sql in [
+        format!("SELECT COUNT(*) FROM metrics WHERE ts >= {b}"),
+        format!("SELECT COUNT(*) FROM metrics WHERE ts > {b} AND ts < {b}"),
+        format!("SELECT COUNT(*) FROM metrics WHERE ts > '2025-10-01 00:00:00.0005' AND ts <= {b}"),
+        format!("SELECT COUNT(*) FROM metrics WHERE ts BETWEEN {b} AND '2025-10-01 00:00:00'"),
+        format!("SELECT COUNT(*) FROM metrics WHERE ts >= {b} AND ts < now()"),
+        format!(
+            "SELECT COUNT(*) FROM metrics \
+             WHERE ts > CAST({b} AS TIMESTAMP) - INTERVAL 1 MONTH AND ts <= {b}"
+        ),
+        format!(
+            "SELECT COUNT(*) FROM metrics \
+             WHERE CAST(bytes AS TIMESTAMP) > '2025-10-01 00:00:00' \
+             AND CAST(bytes AS TIMESTAMP) <= {b}"
+        ),
+        format!(
+            "SELECT COUNT(*) FROM metrics \
+             WHERE ts > '2025-10-01 00:00:00' AND ts > '2025-10-01 00:00:05' AND ts <= {b}"
+        ),
+        format!("SELECT COUNT(*) FROM events WHERE ts BETWEEN '2025-10-01 00:00:00' AND {b}"),
+    ] {
+        let qe = lower_sql_dialect(&sql, &catalog, SqlDialect::ClickhouseSQL)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(fixed_range(&qe).is_none(), "{sql}: {qe:#?}");
+        assert!(
+            OperatorNode::reachable(&qe)
+                .iter()
+                .all(|node| !matches!(node.non_asap(), Some(NonASAPOp::TimeShift { .. }))),
+            "{sql}: {qe:#?}"
         );
     }
 }

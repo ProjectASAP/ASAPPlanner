@@ -139,6 +139,7 @@ impl TryFrom<UncheckedOperator> for Operator {
                 latest_per_series,
                 tumbling_window_ends,
                 cover_level,
+                anchored_at_ms,
             } => {
                 let time_range = Operator::time_range(
                     input(0)?,
@@ -152,13 +153,19 @@ impl TryFrom<UncheckedOperator> for Operator {
                     Some(ends) if ends.from_epoch => {
                         time_range.with_tumbling_window_ends_from_epoch(ends.width_ms)?
                     }
-                    Some(ends) => time_range.with_tumbling_window_ends(ends.width_ms)?,
+                    Some(ends) => {
+                        time_range.with_tumbling_window_ends(ends.width_ms, ends.shift_ms)?
+                    }
                     None => time_range,
                 };
-                match cover_level {
+                let time_range = match cover_level {
                     Some(selection) => {
                         time_range.with_cover_level(selection.level_widths_ms, selection.level)?
                     }
+                    None => time_range,
+                };
+                match anchored_at_ms {
+                    Some(at_ms) => time_range.anchored_at(at_ms)?,
                     None => time_range,
                 }
             }
@@ -174,7 +181,15 @@ impl TryFrom<UncheckedOperator> for Operator {
                 value,
                 groups,
                 window,
-            } => Operator::window(input(0)?, *intent, coordinate, value, groups, window)?,
+                anchored_at_ms,
+            } => {
+                let operator =
+                    Operator::window(input(0)?, *intent, coordinate, value, groups, window)?;
+                match anchored_at_ms {
+                    Some(at_ms) => operator.anchored_at(at_ms)?,
+                    None => operator,
+                }
+            }
             Kind::Aggregate {
                 groups,
                 measures,
@@ -220,6 +235,7 @@ impl TryFrom<UncheckedOperator> for Operator {
                 groups,
                 filter,
                 emit_empty_global,
+                nan_ranked_last,
             } => with_filter(
                 Operator::per_group_summary_build(
                     input(0)?,
@@ -231,7 +247,8 @@ impl TryFrom<UncheckedOperator> for Operator {
                 )?,
                 filter,
             )?
-            .with_emit_empty_global(emit_empty_global, None)?,
+            .with_emit_empty_global(emit_empty_global, None)?
+            .with_nan_ranked_last(nan_ranked_last),
             Kind::PerGroupKeyedSummaryBuild {
                 family,
                 parameters,
@@ -292,6 +309,25 @@ impl TryFrom<UncheckedOperator> for Operator {
                 }
             }
             Kind::Evaluation { state, query } => Operator::evaluation(input(0)?, state, query)?,
+            Kind::SummaryJoin {
+                state,
+                partition_keys,
+                query,
+                parameter,
+            } => {
+                let operator = Operator::summary_join(
+                    input(0)?,
+                    input(1)?,
+                    partition_keys,
+                    query,
+                    parameter,
+                    output.clone(),
+                )?;
+                if !matches!(operator.kind, Kind::SummaryJoin { state: s, .. } if s == state) {
+                    return Err(invalid("summary join state column differs"));
+                }
+                operator
+            }
         }
         .with_output_schema(output)?;
         if serde_json::to_value(&op.kind).map_err(|error| invalid(&error.to_string()))?

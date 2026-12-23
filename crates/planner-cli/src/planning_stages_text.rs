@@ -40,7 +40,7 @@ use asap_cost::PlanCost;
 use asap_types::ir::flat::flatten;
 use asap_types::ir::operator::Source;
 use asap_types::ir::QueryRoot;
-use asap_types::plan::materialized_view::MaterializedView;
+use asap_types::plan::materialized_view::{MaterializedView, ViewRetention};
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAG;
 use asap_types::stages::{
     AggregateCoverage, CandidateForMemoGroup, CandidateForMemoGroupId, ColumnLineage,
@@ -906,6 +906,7 @@ fn root_prune_reason_name(reason: &RootPruneReason) -> &'static str {
         RootPruneReason::BelowRequiredAccuracy { .. } => "BelowRequiredAccuracy",
         RootPruneReason::MetricRule { .. } => "MetricRule",
         RootPruneReason::NoGuarantee { .. } => "NoGuarantee",
+        RootPruneReason::ValuesOfUnknownSign { .. } => "ValuesOfUnknownSign",
         RootPruneReason::ValuesPerEvaluationUnknown { .. } => "ValuesPerEvaluationUnknown",
         RootPruneReason::HeapSmallerThanTopK { .. } => "HeapSmallerThanTopK",
         RootPruneReason::ChainWidthDoesNotDivideEvaluationGrid { .. } => {
@@ -998,8 +999,13 @@ pub fn root_prune_reason_text(reason: &RootPruneReason) -> String {
         RootPruneReason::NoGuarantee { .. } => {
             "the readout's error has no bound at the failure probability its queries require: \
              no metric, or no guarantee known to hold there (a randomized sketch under an exact \
-             target's δ 0; HLL, whose failure probability is unknown; DDSketch over values not \
-             of one sign)"
+             target's δ 0; HLL, whose failure probability is unknown)"
+                .to_owned()
+        }
+        RootPruneReason::ValuesOfUnknownSign { .. } => {
+            "the readout's guarantee holds only over values of one sign, and the sign of the \
+             state's values is unknown: no column_signs declared for the source column it is \
+             built from, or a computed value whose sign no source fact declares"
                 .to_owned()
         }
         RootPruneReason::ValuesPerEvaluationUnknown { query, .. } => {
@@ -1094,6 +1100,7 @@ fn write_pass2_pruned(out: &mut String, logical: &LogicalASAPMemoCandidates, ver
                     consumer, input, ..
                 }
                 | RootPruneReason::NoGuarantee { consumer, input }
+                | RootPruneReason::ValuesOfUnknownSign { consumer, input }
                 | RootPruneReason::InputHasNoProducer { consumer, input }
                 | RootPruneReason::AboveReaderThreshold { consumer, input } => {
                     let _ = write!(line, "at {} input {input}: ", candidate_id_text(*consumer));
@@ -1535,7 +1542,14 @@ fn write_selection(
                     vec![
                         format!("n{}", view.node_id),
                         format!("{:?}", view.refresh()),
-                        format!("retention {} ms", view.retention_ms()),
+                        match view.retention() {
+                            ViewRetention::BackFromNewestEvaluationMs(ms) => {
+                                format!("retention {ms} ms")
+                            }
+                            ViewRetention::UntilPlanRemoved => {
+                                "kept until the plan is removed".to_string()
+                            }
+                        },
                     ]
                 })
                 .collect();

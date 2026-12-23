@@ -6,10 +6,41 @@ use asap_types::ir::operator::arguments::{BinaryOpKind, PromQLVectorSetOpKind};
 use asap_types::ir::operator::{AggIntent, Reduction};
 use asap_types::ir::scalar::expr_ir::ArithmeticOpKind;
 use asap_types::ir::scalar::{resolve_column_ref, ColumnRef, ScalarValue};
-use asap_types::ir::schema::FieldDataType;
+use asap_types::ir::schema::{DataType, FieldDataType};
+use asap_types::ir::Slot;
 use asap_types::ir::{ASAPOp, BinaryOperator, NonASAPOp, Operator, ScalarExpr};
 use asap_types::stages::{ColumnLineage, Memo, MemoGroupId};
 use asap_types::summary_type::{ExactKind, SummaryInputExpr};
+use asap_types::workload::FreeVariableDomain;
+
+/// The most rows `group` returns per evaluation when the bound comes from
+/// a free variable relation: a free variable relation's `max_rows`, carried up through a
+/// per-binding readout (one row per binding row) and the operators that
+/// return at most their input's rows (`Filter`, `Project`, `Dedup`, an
+/// `Aggregate`). Example: the rows of a per-binding readout over `$Y`, at
+/// most 3. `None` for any other input, such as the rows of `auth ⋉ Y`
+/// (bounded by `auth`, not by `$Y`): an absolute-error sum over them has no
+/// contract.
+fn rows_bounded_by_a_free_variable_relation(memo: &Memo, group: MemoGroupId) -> Option<f64> {
+    match &memo.groups()[group.0 as usize].expression {
+        Operator::NonASAP(NonASAPOp::FreeVariableRelation { id, .. }) => {
+            match &memo.free_variable(id)?.domain {
+                FreeVariableDomain::Relation { max_rows, .. } => Some(*max_rows as f64),
+                FreeVariableDomain::Choice { .. } => None,
+            }
+        }
+        Operator::ASAP(ASAPOp::SummaryJoin { outer, .. }) => {
+            rows_bounded_by_a_free_variable_relation(memo, *outer)
+        }
+        Operator::NonASAP(
+            NonASAPOp::Filter { child, .. }
+            | NonASAPOp::Project { child, .. }
+            | NonASAPOp::Dedup { child, .. }
+            | NonASAPOp::Aggregate { child, .. },
+        ) => rows_bounded_by_a_free_variable_relation(memo, *child),
+        _ => None,
+    }
+}
 
 /// $g_c$'s linear bound for errors in `metric`, each input's and the
 /// output's: $\beta_{c,i}$ and $b_{c,i}$ per input, read from the
@@ -19,7 +50,17 @@ use asap_types::summary_type::{ExactKind, SummaryInputExpr};
 /// (the metric rule). No factor is guessed; every contract keeps the metric
 /// (concepts doc, section 4, "Local propagation"):
 /// - value-preserving (`Sort`, `TimeRange`, `TimeShift`, `TimeRangeCover`, `Concat`, a
-///   readout, a finalize, a `SummaryMerge`): $\beta = 1$ in any metric;
+///   readout, a finalize, a `SummaryMerge`): $\beta = 1$ in any metric; a
+///   `Limit` too, as each value it keeps is an input value, while which
+///   rows it keeps may be chosen by estimates (an `ORDER BY` an estimate):
+///   it reads its input whole and chooses its values by estimate
+///   ([`crate::estimate_dependence::values_chosen_by_estimate`]). This
+///   bounds the values of the rows it keeps only: the row set may differ
+///   from the exact top k, as a top-k readout's may (#743), and an exact
+///   column read over those rows (`avg(other_col)` over them) can be off
+///   by any amount; a
+///   per-binding readout (`SummaryJoin`): 1 on its states, 0 on its
+///   binding rows;
 /// - PromQL `and`, `unless` and `or`, which copy values and choose series
 ///   by labels only, and `label_replace` / `label_join` of labels
 ///   ([`set_operator_error_factors`], [`reads_an_estimate`]): $\beta = 1$
@@ -34,10 +75,15 @@ use asap_types::summary_type::{ExactKind, SummaryInputExpr};
 ///   literal (`q * 2`, `q / 1000`);
 /// - a `Filter` whose predicate reads only columns copied from a source
 ///   (lineage `SourceColumn`, labels and keys): $\beta = 1$ in any metric;
+/// - a semi- or anti-join with a free variable relation whose predicate reads only
+///   such columns of its left input (a key selection, `host IN $Y`):
+///   $\beta = 1$ in any metric;
 /// - an `Aggregate` (or exact accumulator build) of counts ($\beta = 0$),
 ///   min and max (absolute or relative, $\beta = 1$), avg (absolute,
 ///   $\beta = 1$) and sum and avg of values of one sign (relative,
-///   $\beta = 1$, [`values_of_one_sign`]), without measure filters or
+///   $\beta = 1$, [`values_of_one_sign`]), and sum over at most n rows a
+///   free variable relation bounds (absolute, $\beta = n$,
+///   [`rows_bounded_by_a_free_variable_relation`]), without measure filters or
 ///   `HAVING`, whose group-by keys are copied from a source as a
 ///   `Filter`'s predicate columns are (a count by an estimate has no
 ///   bound);
@@ -47,8 +93,9 @@ use asap_types::summary_type::{ExactKind, SummaryInputExpr};
 ///   ($(1+x)(1+y)-1 \le (1+b)\,x + y$ for $y \le b$), with $b$ =
 ///   [`RELATIVE_OPERAND_VALIDITY_CAP`].
 ///
-/// Every other operator (a filter comparing a computed value, a ranking,
-/// a `sum` of values of unknown sign or in absolute error, a comparison,
+/// Every other operator (a filter comparing a computed value, a top-k
+/// `Aggregate`, a SQL window ranking such as `ROW_NUMBER` or `RANK`, a
+/// `sum` of values of unknown sign or in absolute error, a comparison,
 /// another function) has none.
 pub(crate) fn error_contract(
     memo: &Memo,
@@ -67,6 +114,7 @@ pub(crate) fn error_contract(
             NonASAPOp::Scan { .. }
             | NonASAPOp::Values { .. }
             | NonASAPOp::Sort { .. }
+            | NonASAPOp::Limit { .. }
             | NonASAPOp::TimeRange { .. }
             | NonASAPOp::TimeShift { .. }
             | NonASAPOp::TimeRangeCover { .. }
@@ -86,6 +134,32 @@ pub(crate) fn error_contract(
             NonASAPOp::Filter { pred, child } => (pred.0.operator_refs().is_empty()
                 && copied_from_a_source(memo, *child, pred.0.columns_referenced()))
             .then(|| uniform(1.0)),
+            // A key selection: a semi- or anti-join with a free variable relation
+            // comparing only left columns copied from a source keeps or
+            // drops whole rows, as a key filter does.
+            NonASAPOp::Join { .. } => {
+                let join = op.free_variable_join_where(|right| {
+                    memo.groups()[right.0 as usize]
+                        .expression
+                        .is_free_variable_relation()
+                })?;
+                let width = memo.groups()[join.left.0 as usize]
+                    .group_properties
+                    .schema
+                    .fields
+                    .len();
+                (join.pred.0.operator_refs().is_empty()
+                    && copied_from_a_source(
+                        memo,
+                        *join.left,
+                        join.pred
+                            .0
+                            .columns_referenced()
+                            .into_iter()
+                            .filter(|&column| column < width),
+                    ))
+                .then(|| uniform(1.0))
+            }
             NonASAPOp::Aggregate {
                 measures,
                 filters,
@@ -95,18 +169,27 @@ pub(crate) fn error_contract(
                 ..
             } if filters.iter().all(Option::is_none)
                 && !measures.is_empty()
-                && keys_copied_from_a_source(memo, *child, reduction) =>
+                && keys_copied_from_a_source(memo, *child, reduction.expect_value()) =>
             {
                 let child_schema = &memo.groups()[child.0 as usize].group_properties.schema;
                 let mut factor: f64 = 0.0;
                 for measure in measures {
                     match measure {
-                        AggIntent::Count => {}
-                        AggIntent::Min { .. } | AggIntent::Max { .. } if extremum_metric => {
+                        Slot::Value(AggIntent::Count) => {}
+                        Slot::Value(AggIntent::Min { .. }) | Slot::Value(AggIntent::Max { .. })
+                            if extremum_metric =>
+                        {
                             factor = factor.max(1.0)
                         }
-                        AggIntent::Avg { .. } if absolute => factor = factor.max(1.0),
-                        AggIntent::Sum { col } | AggIntent::Avg { col }
+                        Slot::Value(AggIntent::Avg { .. }) if absolute => factor = factor.max(1.0),
+                        // A sum of at most n values a free variable relation bounds
+                        // errs by at most the sum of their errors.
+                        Slot::Value(AggIntent::Sum { .. }) if absolute => {
+                            factor =
+                                factor.max(rows_bounded_by_a_free_variable_relation(memo, *child)?)
+                        }
+                        Slot::Value(AggIntent::Sum { col })
+                        | Slot::Value(AggIntent::Avg { col })
                             if metric == AccuracyMetric::Relative
                                 && col
                                     .or_else(|| {
@@ -168,6 +251,12 @@ pub(crate) fn error_contract(
             | ASAPOp::FinalizeExactAccumulator { .. }
             | ASAPOp::SummaryMerge { .. }
             | ASAPOp::SummaryMergeWindows { .. } => Some(uniform(1.0)),
+            // A per-binding readout copies each estimate it reads from its
+            // states; its binding rows carry no estimate.
+            ASAPOp::SummaryJoin { .. } => Some(ErrorContract {
+                error_factor_per_input: vec![1.0, 0.0],
+                linear_bound_holds_up_to_per_input: vec![None, None],
+            }),
             ASAPOp::SummaryAgg {
                 summary_type: FieldDataType::ExactAggregate(kind, _),
                 input,
@@ -185,7 +274,8 @@ pub(crate) fn error_contract(
             } if keys_copied_from_a_source(memo, *child, reduction) => match kind {
                 ExactKind::Count => Some(uniform(0.0)),
                 ExactKind::Min | ExactKind::Max if extremum_metric => Some(uniform(1.0)),
-                ExactKind::Sum if metric == AccuracyMetric::Relative => {
+                ExactKind::Avg if absolute => Some(uniform(1.0)),
+                ExactKind::Sum | ExactKind::Avg if metric == AccuracyMetric::Relative => {
                     let SummaryInputExpr::Column(column) = &input.weight else {
                         return None;
                     };
@@ -273,7 +363,8 @@ fn reads_an_estimate(memo: &Memo, child: MemoGroupId, expr: &ScalarExpr<MemoGrou
 }
 
 /// Whether a `Project` item `expr` keeps the error in `metric` of the
-/// column it reads, with $\beta = 1$: a copy of a column or a literal, or
+/// column it reads, with $\beta = 1$: a copy of a column or a literal, a
+/// column cast to Float64, or
 /// the series identity without its metric name (`promql_drop_metric_name`,
 /// which changes a label, not a value), in any metric; a 1-Lipschitz
 /// function of a column ([`one_lipschitz`]) in absolute error; a column's
@@ -282,6 +373,16 @@ fn reads_an_estimate(memo: &Memo, child: MemoGroupId, expr: &ScalarExpr<MemoGrou
 fn keeps_error<C>(expr: &ScalarExpr<C>, metric: AccuracyMetric) -> bool {
     match expr {
         ScalarExpr::Column(_) | ScalarExpr::Literal(_) => true,
+        // A count's Int64 value read as a PromQL Float64 sample is the
+        // same number.
+        ScalarExpr::Cast {
+            expr,
+            to: DataType::Float64,
+            try_cast: false,
+        } => matches!(**expr, ScalarExpr::Column(_)),
+        // `coalesce(x, 0)` is `x` where `x` has a value, and exact where
+        // it has none (a sum over no row).
+        _ if function_of_a_column_and_literals(expr, &["coalesce"]) => true,
         ScalarExpr::FunctionCall { name, args } if name == "promql_drop_metric_name" => {
             matches!(args[..], [ScalarExpr::Column(_)])
         }

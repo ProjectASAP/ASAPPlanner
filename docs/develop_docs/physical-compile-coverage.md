@@ -211,7 +211,7 @@ Totals after this change: 21 Supported, 5 Partial, 3 Missing, 2 Runtime.
 | Row | Change |
 |---|---|
 | 1 | PromQL `stddev`, `stdvar`, `group` and `count_values`, with `by` or `without`. `stddev`/`stdvar` use Welford's update, as Prometheus does: `stddev by (job) (m)` over job `a`'s 1, 2 and 4 is the square root of 14/9. `group` is 1 per group. `count_values("v", m)` writes each value as Go's `FormatFloat(v, 'f', -1, 64)` does (`0.30000000000000004`, `1000000000000000000000`, `NaN`, `+Inf`), and its label replaces a grouping or kept label of that name, as in Prometheus. A label the `without` list also names is removed again, so `count_values("zone", m) without (instance, zone)` counts per kept group with no `zone` label. Still Partial. |
-| 2 | `without` grouping over the series identity: `sum without (instance) (m)` groups by every label but `instance` and `__name__`, so `{job=a, instance=1, zone=z}` answers as `{job=a, zone=z}`. The IR marks that kept identity as computed, not copied. `count without (instance) (m)` answers its count as Int64, as `count by` does: the label rewrite that drops `__name__` carries any numeric sample, while an operator that computes on the sample (a binary operator between vectors, `histogram_quantile`, `label_replace`) requires Float64. A ranking (`topk`, `Sort`, `Limit`) partitioned `without` over the identity is refused, since it keeps each row's labels. |
+| 2 | `without` grouping over the series identity: `sum without (instance) (m)` groups by every label but `instance` and `__name__`, so `{job=a, instance=1, zone=z}` answers as `{job=a, zone=z}`. The IR marks that kept identity as computed, not copied. `count without (instance) (m)` answers its count as Int64, as `count by` does: the label rewrite that drops `__name__` carries any numeric sample, while an operator that computes on the sample (a binary operator between vectors, `histogram_quantile`, `label_replace`) requires Float64; the frontend's resolution casts a count to Float64 under a vector binary operator, `label_replace` / `label_join` and a math function. A `Sort` or `Limit` partitioned `without` over the identity keeps each row's labels: it partitions by the rewritten identity in an appended column, which it drops after, so `topk without (instance) (1, m)` ranks `{job=a, instance=1}` and `{job=a, instance=2}` together and answers the full label set of the one it keeps. An exact top-k `Aggregate` partitioned `without` over the identity is refused. |
 | 3 | An exact `topk`, `Aggregate{Reduce, [TopK]}`, lowers to a `Sort` that keeps the first k rows per partition (value descending, NULLs and NaN last; `fetch: Some(k)`, a bounded heap of k rows per partition) and a `Project` of the ranked rows. The current-series top-k (row 21) lowers to the same sort. `topk(2, sum by (job) (rate(c[5m])))` answers the two largest job sums with their jobs; `topk by (job) (1, m)` keeps each series' full labels, `__name__` included. |
 | 29 | SQL `STDDEV`, `STDDEV_SAMP`, `STDDEV_POP`, `VAR_SAMP`, `VAR_POP` and `corr` over Float64 or Int64 columns: NULL for fewer than two values (sample forms) or none (population forms), `corr` NULL for a constant input. |
 
@@ -223,10 +223,14 @@ Totals are unchanged: 21 Supported, 5 Partial, 3 Missing, 2 Runtime.
 |---|---|
 | 1 | An exact per-series range function over raw samples lowers to a per-entity `Aggregate` over the window's `TimeRange`, which `compile` binds natively. A row reduction (`sum/avg/min/max/count/quantile/stddev/stdvar_over_time`, distinct, l2 and entropy) runs on the aggregate operator; a function of each series' time-ordered samples (`rate`, `increase`, `irate`, `delta`, `idelta`, `deriv`, `predict_linear`, `changes`, `resets`, `last/first_over_time`, `mad_over_time`, `ts_of_min/max/first/last_over_time`, `double_exponential_smoothing`, `present_over_time`) runs on the range function kernel, whose window ends a fixed offset before the evaluation time. `timestamp(v)` over an instant selector runs the same way. `rate` and `increase` extrapolate as Prometheus 3.x `extrapolatedRate`, in this kernel and in the exact counter state alike. The result drops `__name__`, except `last_over_time` and `first_over_time`, which keep it as Prometheus does. Still Partial. |
 
-The range function kernel reads the window of a `TimeRange` whose `TimeShift`s
-carry no `@` anchor: `rate(x[5m] @ 300)` does not compile yet, since its
-window is not a fixed offset back from the evaluation time. Any other
-per-entity aggregate, such as `absent_over_time(x[5m])`, fails to compile.
+The range function kernel reads the window of a `TimeRange` over its
+`TimeShift`s. Under one `@ <t>` among them (PromQL `x[5m] @ 300`, or a SQL
+range between two constant bounds), a query run reads the window ending at
+`t`, minus the offsets at and below the anchor, whatever the evaluation time:
+the `TimeRange`, the range function kernel and the exact counter evaluation
+(`rate`, `increase`) all end their window there. A range under `@ <t>` read
+through a subquery is refused at installation. Any other per-entity
+aggregate, such as `absent_over_time(x[5m])`, fails to compile.
 
 Totals are unchanged: 21 Supported, 5 Partial, 3 Missing, 2 Runtime.
 
@@ -261,8 +265,8 @@ In order of runtime usage:
    - Other scalar functions as operands.
    - Subquery operands other than one per-series function; implicit
      subquery resolution, which is a deployment default.
-   - Other functions, such as `absent_over_time`, range functions under an
-     `@` anchor, and math functions.
+   - Other functions, such as `absent_over_time`, a subquery under an `@`
+     anchor, and math functions.
      `absent(v)` is covered: it lowers to an `Aggregate` by no key with an
      `Absent` measure carrying the labels of `v`'s equality matchers, and
      compiles to the executor's `Absent` operator, which emits one sample of

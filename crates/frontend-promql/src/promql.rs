@@ -58,6 +58,7 @@
 //! | `<selector> offset <d>` / `<selector> @ <ts>` | `TimeShift{shift}` over the selector's `Scan` — pass-through schema; a ranged selector shifts under its `TimeRange` (issue #40) |
 //! | `<selector> @ start()`/`end()` (also a subquery's) | `TimeShift{at: Start \| End}` above the selector `X`, lowered without the `@` (its offset stays in `X`), so `X` is the group of the same selector without `@` |
 
+use asap_types::ir::Slot;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
@@ -95,6 +96,9 @@ pub(crate) struct PromqlLowerer<'a> {
     /// What a bare instant selector over a metric looks back; `None` when
     /// the metric declares no sample interval.
     sample_interval_of: &'a dyn Fn(&str) -> Option<Duration>,
+    /// The query's range-evaluation span in ms, 0 for an instant query:
+    /// `@ start()` is the request's end minus it ([`Self::anchored`]).
+    span_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -133,9 +137,12 @@ impl PromqlLowerer<'_> {
     /// [`WorkloadError::MissingSampleInterval`] when it is `None`.
     /// `metric_type_of(m)` is `m`'s declared type: a native histogram is
     /// rejected wherever it is read, and `histogram_quantile` input is
-    /// checked by [`check_histogram_quantile_input`].
+    /// checked by [`check_histogram_quantile_input`]. `span_ms` is the
+    /// query's range-evaluation span (0 for an instant query), which
+    /// `@ start()` is lowered with ([`Self::anchored`]).
     pub(crate) fn lower_query(
         query: &str,
+        span_ms: u64,
         sample_interval_of: &dyn Fn(&str) -> Option<Duration>,
         metric_type_of: &dyn Fn(&str) -> Option<PrometheusMetricType>,
     ) -> Result<asap_types::ir::QueryRoot> {
@@ -143,7 +150,13 @@ impl PromqlLowerer<'_> {
         check_depth(&ast, MAX_DEPTH)?;
         let mut metrics = Vec::new();
         collect_metric_names(&ast, &mut metrics);
-        let lowerer = PromqlLowerer { sample_interval_of };
+        let span_ms = i64::try_from(span_ms).map_err(|_| {
+            LoweringError::UnsupportedFeature("a range span over i64::MAX ms".into())
+        })?;
+        let lowerer = PromqlLowerer {
+            sample_interval_of,
+            span_ms,
+        };
         if metrics
             .iter()
             .any(|metric| metric_type_of(metric) == Some(PrometheusMetricType::NativeHistogram))
@@ -235,7 +248,7 @@ impl PromqlLowerer<'_> {
                 };
                 // `offset`/`@` move the whole subquery, including its step grid.
                 let shift = time_shift(sq.offset.as_ref(), sq.at.as_ref())?;
-                Ok(anchored(shift, |shift| {
+                Ok(self.anchored(shift, |shift| {
                     if shift.is_identity() {
                         subquery
                     } else {
@@ -252,13 +265,7 @@ impl PromqlLowerer<'_> {
             }
             Expr::MatrixSelector(ms) => {
                 let (metric, matchers, shift) = vs_parts(&ms.vs)?;
-                Ok(selector(
-                    metric,
-                    matchers,
-                    shift,
-                    ms.range,
-                    TimeRangeKind::Range,
-                ))
+                Ok(self.selector(metric, matchers, shift, ms.range, TimeRangeKind::Range))
             }
             // Scalar-typed, dispatched above; kept for exhaustiveness. String
             // literals only appear as function args (`label_replace`, …), so a
@@ -399,7 +406,7 @@ impl PromqlLowerer<'_> {
             "quantile_over_time" => Ok(Some((
                 AggIntent::Quantile {
                     col: None,
-                    q: num_arg(call, 0)?,
+                    q: Slot::Value(num_arg(call, 0)?),
                 },
                 1,
             ))),
@@ -469,17 +476,30 @@ impl PromqlLowerer<'_> {
             });
         }
 
-        // `without(...)` grouping is modelled only for the reducing aggregations
-        // (sum/avg/count/…), whose grouping lives on an `Aggregate` node. `topk`/
-        // `bottomk` (→ `Sort.partition_by`) and `limitk`/`limit_ratio` (→ `PromqlSeriesSample`)
-        // would need without-partitioning too; reject rather than silently lower
-        // them as a `by` grouping (issue #39).
-        if without && matches!(outer, Outer::TopK { .. } | Outer::Sample { .. }) {
-            return Err(LoweringError::UnsupportedFeature(
-                "`without(...)` is only supported on reducing aggregations, not \
-                 topk/bottomk/limitk"
-                    .into(),
-            ));
+        // `topk without (l) (k, v)` ranks within each group of series that
+        // agree on every label but `l`: an order-by-value ranking whose
+        // `Sort`/`Limit` partition is that `without` grouping, never the
+        // heavy-hitter `TopK` intent, which groups `by` keys only.
+        if without {
+            match outer {
+                Outer::TopK { k, descending } => {
+                    return Ok(ranked_by_value(
+                        GroupKeys::without(keys),
+                        k,
+                        descending,
+                        self.walk(&agg.expr)?,
+                    ))
+                }
+                // `limitk`/`limit_ratio` (→ `PromqlSeriesSample`) would need a
+                // `without` sample partition; reject rather than silently
+                // lower them as a `by` grouping.
+                Outer::Sample { .. } => {
+                    return Err(LoweringError::UnsupportedFeature(
+                        "`without(...)` is not supported on limitk/limit_ratio".into(),
+                    ))
+                }
+                Outer::None | Outer::Reduce(_) => {}
+            }
         }
 
         // Fast path — the argument is a bare selector or a single range-vector
@@ -564,7 +584,7 @@ impl PromqlLowerer<'_> {
         } else if op == token::T_QUANTILE {
             Outer::Reduce(AggIntent::Quantile {
                 col: None,
-                q: num_param(agg)?,
+                q: Slot::Value(num_param(agg)?),
             })
         } else {
             return Err(LoweringError::UnsupportedAggregateOp(format!(
@@ -627,11 +647,13 @@ impl PromqlLowerer<'_> {
                 if descending && (weighted_group_ranking || direct_counter_ranking) {
                     return Ok(outer_aggregate(
                         keys,
-                        AggIntent::TopK { k: k as usize },
+                        AggIntent::TopK {
+                            k: Slot::Value(k as usize),
+                        },
                         child,
                     ));
                 }
-                ranked_by_value(keys, k, descending, child)
+                ranked_by_value(keys.into(), k, descending, child)
             }
         })
     }
@@ -1105,7 +1127,9 @@ impl PromqlLowerer<'_> {
                         // A ranking always reduces (a `by`-empty TopK ranks the
                         // whole input into one ordering, never per-entity).
                         reduction: Reduction::Reduce(keys.into()),
-                        measures: vec![AggIntent::TopK { k: k as usize }],
+                        measures: vec![AggIntent::TopK {
+                            k: Slot::Value(k as usize),
+                        }],
                         // One empty name per measure keeps the intent-keyed
                         // default (`topk_{k}`), as in `outer_aggregate`.
                         output_names: vec![String::new()],
@@ -1114,7 +1138,7 @@ impl PromqlLowerer<'_> {
                         child: Rc::new(base),
                     });
                 }
-                Ok(ranked_by_value(keys, k, descending, base))
+                Ok(ranked_by_value(keys.into(), k, descending, base))
             }
         }
     }
@@ -1133,7 +1157,7 @@ impl PromqlLowerer<'_> {
         intent: AggIntent<ColumnRef>,
     ) -> Result<Unresolved> {
         let child = match inner.window {
-            Some(w) => selector(
+            Some(w) => self.selector(
                 inner.metric,
                 inner.matchers,
                 inner.shift,
@@ -1165,52 +1189,65 @@ impl PromqlLowerer<'_> {
         shift: TimeShift,
     ) -> Result<Unresolved> {
         let interval = self.sample_interval(&metric)?;
-        Ok(selector(
-            metric,
-            matchers,
-            shift,
-            interval,
-            TimeRangeKind::Instant,
-        ))
+        Ok(self.selector(metric, matchers, shift, interval, TimeRangeKind::Instant))
     }
-}
 
-/// A selector over `metric`: the `TimeRange` of `range` and `kind` over its
-/// filtered `Scan`, shifted by `shift` ([`anchored`]).
-fn selector(
-    metric: String,
-    matchers: Vec<Scalar>,
-    shift: TimeShift,
-    range: Duration,
-    kind: TimeRangeKind,
-) -> Unresolved {
-    anchored(shift, |shift| Unresolved::TimeRange {
-        range,
-        kind,
-        child: Rc::new(filtered_source(metric, matchers, shift)),
-    })
-}
+    /// A selector over `metric`: the `TimeRange` of `range` and `kind` over
+    /// its filtered `Scan`, shifted by `shift` ([`Self::anchored`]).
+    fn selector(
+        &self,
+        metric: String,
+        matchers: Vec<Scalar>,
+        shift: TimeShift,
+        range: Duration,
+        kind: TimeRangeKind,
+    ) -> Unresolved {
+        self.anchored(shift, |shift| Unresolved::TimeRange {
+            range,
+            kind,
+            child: Rc::new(filtered_source(metric, matchers, shift)),
+        })
+    }
 
-/// The subtree `lower` builds with `shift`, its `@ start()` / `@ end()`
-/// lifted above it: `lower` gets `shift` without them (only the offset and
-/// an `@ <ts>` stay in the subtree), and `TimeShift { at: Start | End }`
-/// reads its result. The subtree is then the group of the same expression
-/// without `@`, shared with any query over it; in a range query it runs
-/// once per request, at the request's end (or start), and in an instant
-/// query both are the evaluation time.
-fn anchored(shift: TimeShift, lower: impl FnOnce(TimeShift) -> Unresolved) -> Unresolved {
-    match shift.at {
-        Some(at @ (AtModifier::Start | AtModifier::End)) => Unresolved::TimeShift {
+    /// The subtree `lower` builds with `shift`, its `@ start()` / `@ end()`
+    /// lifted above it: `lower` gets `shift` without them (only the offset
+    /// and an `@ <ts>` stay in the subtree), and a `TimeShift { at: End }`
+    /// reads its result. The subtree is then the group of the same
+    /// expression without `@`, shared with any query over it; in a range
+    /// query it runs once per request, and in an instant query at the
+    /// evaluation time.
+    ///
+    /// `@ start()` is the request's end minus the query's span
+    /// ([`Self::span_ms`]), so it is lowered as `@ end() offset <span>`,
+    /// the span on the lifted shift (the user's own `offset` stays in the
+    /// subtree). The shift then says what its anchor resolves to: two
+    /// queries share it, and the nodes above it, only when their anchors
+    /// resolve to the same time.
+    ///
+    /// Example: `sum_over_time(m[1m] @ start() offset 1m)` in a range
+    /// query of span 180 s is `TimeShift { offset_ms: 180_000, at: End }`
+    /// over `sum_over_time(m[1m] offset 1m)`; in an instant query the
+    /// offset is 0, as for `@ end()`.
+    fn anchored(
+        &self,
+        shift: TimeShift,
+        lower: impl FnOnce(TimeShift) -> Unresolved,
+    ) -> Unresolved {
+        let anchor_offset_ms = match shift.at {
+            Some(AtModifier::End) => 0,
+            Some(AtModifier::Start) => self.span_ms,
+            Some(AtModifier::Timestamp(_)) | None => return lower(shift),
+        };
+        Unresolved::TimeShift {
             shift: TimeShift {
-                offset_ms: 0,
-                at: Some(at),
+                offset_ms: anchor_offset_ms,
+                at: Some(AtModifier::End),
             },
             child: Rc::new(lower(TimeShift {
                 offset_ms: shift.offset_ms,
                 at: None,
             })),
-        },
-        _ => lower(shift),
+        }
     }
 }
 
@@ -1420,17 +1457,16 @@ fn mark_without(dag: Unresolved, without: bool) -> Unresolved {
     }
 }
 
-/// Generic `topk`/`bottomk`: `Limit{k, partition_by: keys} → Sort{value,
-/// partition_by: keys}` over `child` — an order-by-value ranking, not a
-/// heavy-hitter intent. Both carry the keys: `topk by (job)` keeps `k` series
-/// per `job`.
+/// Generic `topk`/`bottomk`: `Limit{k, partition_by} → Sort{value,
+/// partition_by}` over `child` — an order-by-value ranking, not a
+/// heavy-hitter intent. Both carry the partition: `topk by (job)` keeps `k`
+/// series per `job`, `topk without (instance)` per set of other labels.
 fn ranked_by_value(
-    keys: Vec<ColumnRef>,
+    partition_by: GroupKeys<ColumnRef>,
     k: u64,
     descending: bool,
     child: Unresolved,
 ) -> Unresolved {
-    let partition_by: GroupKeys<ColumnRef> = keys.into();
     let sorted = Unresolved::Sort {
         keys: vec![UnresolvedSortKey {
             expr: Scalar::Column(ColumnRef::SampleValue),

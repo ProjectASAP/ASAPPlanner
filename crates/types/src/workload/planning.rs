@@ -92,10 +92,68 @@ pub enum WorkloadError {
     /// `rows_per_second`) that is negative or not finite.
     #[error("rate must be finite and non-negative, got {0}")]
     InvalidRate(f64),
+    /// Bad input: a fixed interval's `requested_fraction` outside (0, 1].
+    #[error("requested fraction must be in (0, 1], got {0}")]
+    InvalidRequestedFraction(f64),
+    /// Bad input: the alternatives of exclusive choice `exclusive_choice`
+    /// are on different intervals or phases, or their requested fractions
+    /// (an omitted one being 1) add to more than 1.
+    #[error("exclusive choice {exclusive_choice}: {reason}")]
+    InvalidExclusiveChoice {
+        exclusive_choice: String,
+        reason: String,
+    },
     /// Bad input: a query's `max_latency_ms` that is negative or not
     /// finite.
     #[error("response latency must be finite and non-negative, got {0} ms")]
     InvalidLatency(f64),
+    /// Bad input: a PromQL or MetricsQL query sets `exact_bounds`, which
+    /// only a SQL trailing window reads (a range selector's `(T - w, T]` is
+    /// already exact).
+    #[error("exact_bounds applies only to SQL queries, not to PromQL or MetricsQL")]
+    ExactBoundsOnTimeSeriesQuery,
+    /// Bad input: group latency bound `group_index` names no query, a
+    /// query twice, or a position past the workload's `query_count`.
+    #[error(
+        "group latency bound {group_index} must name each of its queries once, by a position below {query_count}"
+    )]
+    InvalidGroupLatencyQueries {
+        /// Its position in `group_latency_bounds`.
+        group_index: usize,
+        /// The workload's query count.
+        query_count: usize,
+    },
+    /// Bad input: query `query_index` reads free variable `free_variable` bound by
+    /// query `upstream_query_index`, which is not before it.
+    #[error("query {query_index} reads {free_variable} bound by query {upstream_query_index}, which is not before it")]
+    FreeVariableUpstreamNotBefore {
+        free_variable: String,
+        query_index: usize,
+        upstream_query_index: usize,
+    },
+    /// Bad input: the free variable table declares free variable `free_variable` twice.
+    #[error("free variable {free_variable} is declared twice")]
+    FreeVariableDeclaredTwice { free_variable: String },
+    /// Bad input: query `query_index` reads free variable `free_variable`, which the free variable
+    /// table does not declare.
+    #[error("query {query_index} reads free variable {free_variable}, which is not declared")]
+    UndeclaredFreeVariable {
+        free_variable: String,
+        query_index: usize,
+    },
+    /// Bad input: the free variable table declares free variable
+    /// `free_variable`, which no query reads.
+    #[error("free variable {free_variable} is declared but no query reads it")]
+    UnreadFreeVariable { free_variable: String },
+    /// Bad input: free variable `free_variable`'s domain or source is invalid (a
+    /// choice's probabilities, an empty choice, a zero row bound, an
+    /// expected size above the bound, output positions not matching the
+    /// relation's columns).
+    #[error("free variable {free_variable}: {reason}")]
+    InvalidFreeVariableDomain {
+        free_variable: String,
+        reason: String,
+    },
     /// Bad input: a source's stream norm bound that is negative or not
     /// finite.
     #[error("a stream norm must be finite and non-negative, got {0}")]
@@ -146,9 +204,26 @@ pub enum WorkloadError {
         min_abs: f64,
         max_abs: f64,
     },
+    /// Bad input: a `zipf_exponent_per_label` entry that is not finite and
+    /// at least 0.
+    #[error(
+        "source {source_name}: zipf_exponent_per_label for label {label} must be \
+         finite and at least 0, got {exponent}"
+    )]
+    InvalidZipfExponent {
+        source_name: String,
+        label: String,
+        exponent: f64,
+    },
     /// Bad input: a source's `rows_held` of zero.
     #[error("a source's rows_held must be greater than zero")]
     ZeroRowsHeld,
+    /// Bad input: a source's `distinct_series_in_window` that cannot be.
+    #[error("the distinct_series_in_window of source {source_name}: {reason}")]
+    ImpossibleDistinctSeries {
+        source_name: String,
+        reason: &'static str,
+    },
     /// Bad input: a source declares a `series_count` of zero. A source
     /// with no series has nothing to plan for, and `absent(m)` over it
     /// still returns one row.
@@ -176,14 +251,20 @@ mod tests {
                     demand: RepeatedDemand::FixedIntervalAt {
                         interval: RepetitionInterval(10_000),
                         evaluation_phase: TimestampMs(0),
+                        requested_fraction: None,
+                        exclusive_choice: None,
+                        alternative_index: None,
                     },
                     requirements: QueryRequirements {
                         accuracy: AccuracyTarget::max_error(0.01).failure_probability(0.001),
                         max_latency_ms: Some(100.0),
+                        exact_bounds: false,
                     },
                     predictability: Predictability::Predictable { known_at: None },
                     range_evaluation: None,
                 }]),
+                group_latency_bounds: Vec::new(),
+                free_variables: Vec::new(),
             },
             data_workload: Some(DataWorkload {
                 arrival: DataArrival::Ingesting {
@@ -221,6 +302,8 @@ mod tests {
                             distinct_values: 1_000,
                         }],
                         rows_held: Some(1_000_000),
+                        zipf_exponent_per_label: BTreeMap::new(),
+                        distinct_series_in_window: None,
                     },
                 )]),
             }),

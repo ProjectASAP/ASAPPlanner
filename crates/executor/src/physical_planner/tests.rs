@@ -79,15 +79,18 @@ fn a_stored_time_shift_over_a_chain_reads_the_chain_unbounded() {
 /// A global merge (`group_by: Some([])`) of summary states built from a SQL
 /// table's rows reads a `Relation`, so it keeps SQL's one row over no input
 /// rows, also when another summary operator sits between the build and the
-/// merge: `SummaryMerge([]) ← SummarySubtract ← SummaryAgg ← Scan(t)` and
-/// the same with `SummaryJoin`. Over a PromQL series scan the same tree
+/// merge: `SummaryMerge([]) ← SummarySubtract ← SummaryAgg ← Scan(t)`, and
+/// over a key selection (a semi-join of the states with a free variable relation),
+/// which may select no state: the merge returns SQL's one row (a count of
+/// 0). Over a PromQL series scan the same tree
 /// reads an instant vector (no row over an empty vector).
 #[test]
 fn a_global_merge_reads_the_rows_its_states_were_built_from() {
-    use planner_types::ir::operator::arguments::Source;
+    use planner_types::ir::operator::arguments::{JoinKind, Source};
     use planner_types::ir::operator::Reduction as IrReduction;
+    use planner_types::ir::scalar::ScalarValue;
     use planner_types::ir::schema::Schema;
-    use planner_types::ir::Operator as IrOperator;
+    use planner_types::ir::{FreeVariableId, Operator as IrOperator, Predicate, ScalarExpr};
     use planner_types::summary_type::{ExactKind, ExactParams, SummaryUpdate};
     use std::rc::Rc;
     let node = |operator| Rc::new(OperatorNode::with_schema(operator, Schema::default()));
@@ -119,13 +122,17 @@ fn a_global_merge_reads_the_rows_its_states_were_built_from() {
             left: build.clone(),
             right: build.clone(),
         }));
-        let join = node(IrOperator::ASAP(ASAPOp::SummaryJoin {
-            outer: build.clone(),
-            inner: build.clone(),
-            key: 0,
-            summary_type: FieldDataType::ExactAggregate(ExactKind::Sum, ExactParams::Sum),
+        // The states of the keys a free variable relation binds: possibly none.
+        let selected = node(IrOperator::NonASAP(NonASAPOp::Join {
+            kind: JoinKind::Semi,
+            pred: Predicate(ScalarExpr::Literal(ScalarValue::Boolean(true))),
+            left: build.clone(),
+            right: node(IrOperator::NonASAP(NonASAPOp::FreeVariableRelation {
+                id: FreeVariableId::new("t.Y"),
+                schema: Schema::default(),
+            })),
         }));
-        for states in [subtract, join] {
+        for states in [subtract, selected] {
             let merge = OperatorNode::with_schema(
                 IrOperator::ASAP(ASAPOp::SummaryMerge {
                     children: vec![states.clone()],

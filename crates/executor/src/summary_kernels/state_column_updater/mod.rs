@@ -1,6 +1,7 @@
 //! Per-sample construction of a column of summary states, one state per
 //! group: the code the `SummaryAgg` build runs row by row, exposed so a
 //! runtime that ingests sample by sample builds the same states.
+use super::datasketches_kll::ranked_nan;
 use super::exact::ScalarState;
 use super::factory::{create_hydra_cms, create_planner_accumulator, AccumulatorUpdater};
 use super::hydra_cms::{hydra_group_name, hydra_item, hydra_weight, HydraCms, HydraCmsGroup};
@@ -41,6 +42,10 @@ pub struct StateColumnUpdater {
     /// the first: per position, the value type seen (`None` while only NULL
     /// has been). `None` before the first key.
     key_types: Option<Vec<Option<std::mem::Discriminant<Value>>>>,
+    /// Whether a NaN sample ranks above every number in a quantile sketch
+    /// (SQL's `percentile_cont` order) rather than below it (PromQL's,
+    /// the default) ([`Self::with_nan_ranked_last`]).
+    nan_ranked_last: bool,
 }
 
 /// The open states of a [`StateColumnUpdater`], by kind of family.
@@ -71,6 +76,39 @@ enum GroupStates {
         /// Each group's subpopulation name in the grid, by group.
         names: Vec<String>,
     },
+}
+
+/// The update a per-group sketch of `family` takes: a plain Count-Min
+/// counts an item (each row's key, weight 1 unless given); every other
+/// per-group sketch folds one value.
+pub(crate) fn sketch_update(family: &FieldDataType) -> SummaryUpdate {
+    match family {
+        FieldDataType::Sketch(planner_types::summary_type::SketchAlgorithm::CountMinSketch) => {
+            SummaryUpdate {
+                item: Some(planner_types::summary_type::SummaryInputExpr::Column(
+                    ColumnRef::SampleValue,
+                )),
+                weight: planner_types::summary_type::SummaryInputExpr::Constant(1.0),
+            }
+        }
+        _ => SummaryUpdate::column(ColumnRef::SampleValue),
+    }
+}
+
+/// The text a keyed sketch counts `value` under: a string as it is, a
+/// number or a boolean as it prints. A per-binding readout reads an item
+/// by the same text ([`crate::operators`]' `SummaryJoin`).
+pub(crate) fn item_text(value: &Value) -> Result<String, Error> {
+    match value {
+        Value::Utf8(text) => Ok(text.to_string()),
+        Value::Int64(n) => Ok(n.to_string()),
+        Value::Float64(x) => Ok(x.to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
+        Value::Timestamp(t) => Ok(t.to_string()),
+        other => Err(operator_error(format!(
+            "a keyed sketch item cannot be {other:?}"
+        ))),
+    }
 }
 
 fn operator_error(message: impl ToString) -> Error {
@@ -141,7 +179,19 @@ impl StateColumnUpdater {
             counter: counter.then(CounterOrder::default),
             memory_bytes,
             key_types: None,
+            nan_ranked_last: false,
         })
+    }
+
+    /// This updater ranking a NaN sample above every number in a quantile
+    /// sketch, as SQL's `percentile_cont` does over a relation's rows;
+    /// without it, below every number, as PromQL's `quantile_over_time`
+    /// does. Every NaN sample (not a stale marker) takes the matching sign
+    /// ([`crate::summary_kernels::datasketches_kll::ranked_nan`]), whatever
+    /// sign it arrived with; any other state reads either sign as NaN.
+    pub fn with_nan_ranked_last(mut self, nan_ranked_last: bool) -> Self {
+        self.nan_ranked_last = nan_ranked_last;
+        self
     }
 
     /// This updater taking each group's samples in any order within
@@ -172,12 +222,8 @@ impl StateColumnUpdater {
         family: &FieldDataType,
         parameters: Option<&SketchParams>,
     ) -> Result<Box<dyn AccumulatorUpdater>, Error> {
-        create_planner_accumulator(
-            family,
-            parameters,
-            &SummaryUpdate::column(ColumnRef::SampleValue),
-        )
-        .map_err(Error::Invalid)
+        create_planner_accumulator(family, parameters, &sketch_update(family))
+            .map_err(Error::Invalid)
     }
 
     /// The number of groups.
@@ -310,9 +356,10 @@ impl StateColumnUpdater {
 
     /// Add one sample to `group`'s state: `value` observed at
     /// `timestamp_ms` (read only by counters). Bad input for a group never
-    /// added; an operator error when the state cannot take the value (not
-    /// finite for a sketch or a counter, outside a DDSketch's domain, a
-    /// counter sample not after the group's last applied one, or at the time
+    /// added; an operator error when the state cannot take the value (a
+    /// stale marker; NaN or ±Inf for a sketch other than KLL; outside a
+    /// DDSketch's domain; a counter sample not after the group's last
+    /// applied one, or at the time
     /// of a held one ([`Self::with_max_out_of_order_ms`])) or the family is
     /// keyed. The state is then unchanged.
     pub fn update(&mut self, group: u32, value: f64, timestamp_ms: i64) -> Result<(), Error> {
@@ -329,6 +376,14 @@ impl StateColumnUpdater {
         timestamp_ms: i64,
     ) -> Result<(), Error> {
         let index = self.index(group)?;
+        let ranked;
+        let value = match value {
+            Value::Float64(nan) if nan.is_nan() && !crate::values::is_stale_marker(*nan) => {
+                ranked = Value::Float64(ranked_nan(self.nan_ranked_last));
+                &ranked
+            }
+            value => value,
+        };
         if self
             .counter
             .as_ref()
@@ -353,17 +408,31 @@ impl StateColumnUpdater {
                 // The exact kernel's input rule
                 // (`factory::exact_accumulator_input`); a count also counts
                 // a non-NULL value of any other type (SQL `COUNT(col)`).
-                let FieldDataType::ExactAggregate(kind, _) = &self.family else {
-                    unreachable!("exact states belong to an exact family")
-                };
                 match (&states[index], value) {
                     (_, Value::Float64(value)) => {
-                        super::factory::exact_accumulator_input(*kind, *value)
+                        super::factory::exact_accumulator_input(&self.family, *value)
                             .map_err(operator_error)?;
                         states[index].update(*value, timestamp_ms);
                     }
                     (ScalarState::Count(_), _) => states[index].update(0.0, timestamp_ms),
-                    _ => return Err(operator_error("summary update requires Float64")),
+                    // An Int64 column's sum, exact in its integer sum.
+                    (ScalarState::Sum { .. }, Value::Int64(value)) => states[index]
+                        .update_integer(*value)
+                        .map_err(operator_error)?,
+                    // An Int64 (a SQL integer column's min or max) as its
+                    // exact Float64; beyond ±2^53 it has none.
+                    (_, Value::Int64(value)) if value.unsigned_abs() <= 1 << 53 => {
+                        let value = *value as f64;
+                        super::factory::exact_accumulator_input(&self.family, value)
+                            .map_err(operator_error)?;
+                        states[index].update(value, timestamp_ms);
+                    }
+                    (_, Value::Int64(_)) => {
+                        return Err(operator_error(
+                            "an Int64 summary update beyond 2^53 has no exact Float64",
+                        ))
+                    }
+                    _ => return Err(operator_error("summary update requires Float64 or Int64")),
                 }
             }
             GroupStates::Sketches(states) => {
@@ -403,6 +472,21 @@ impl StateColumnUpdater {
                 .count(&names[index], &item, weight)
                 .map_err(operator_error);
         }
+        // A sketch keyed by its items' text (a plain Count-Min over `host`):
+        // the items joined by `;`, as a point count reads them.
+        if let GroupStates::Sketches(states) = &mut self.states {
+            let state = &mut states[index];
+            if !state.is_keyed() {
+                return Err(operator_error("only a keyed summary takes items"));
+            }
+            let key: Vec<String> = items.iter().map(item_text).collect::<Result<_, _>>()?;
+            let before = state.memory_usage_bytes();
+            state
+                .update_keyed(&key, weight, 0)
+                .map_err(operator_error)?;
+            self.memory_bytes = self.memory_bytes - before + state.memory_usage_bytes();
+            return Ok(());
+        }
         let GroupStates::Keyed { states, .. } = &mut self.states else {
             return Err(operator_error("only a keyed summary takes items"));
         };
@@ -423,6 +507,10 @@ impl StateColumnUpdater {
     /// overlap twice, so they are refused as bad input, as are different
     /// families or θ. An operator error when a kernel refuses the merge. On
     /// an error this updater may hold some groups already merged.
+    ///
+    /// For a latest sample (`Last`), of two samples at one time this
+    /// updater's wins: merge shards in the order their samples arrived,
+    /// since shards have no order between them.
     pub fn merge(&mut self, mut other: Self) -> Result<(), Error> {
         if self.family != other.family || self.parameters != other.parameters {
             return Err(Error::Invalid(

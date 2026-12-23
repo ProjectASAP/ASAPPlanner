@@ -59,6 +59,7 @@
 
 use asap_types::ir::operator::AggIntent;
 use asap_types::ir::schema::FieldDataType;
+use asap_types::ir::{ScalarExpr, Slot};
 use asap_types::summary_type::{
     ExactKind, SamplingKind, SamplingParams, SketchParams, StatModelKind, StatModelParams,
     WaveletKind, WaveletParams,
@@ -68,6 +69,102 @@ use crate::node::cost_terms::{CostConstant, NodeCostTerms};
 use crate::node::state_bytes::StateInputRows;
 use crate::StateFamily;
 
+/// A row a scan reads from the reference executor's store, beside its
+/// bytes (priced apart, `ResourceSpeed::ms_per_scanned_byte`): the store
+/// hands each batch on whole, so a row costs its batch's share, 0.2 ns in
+/// batches of 10,000 rows and 1.9 ns in batches of 1,000 (2,000,000 rows
+/// of 1,000 to 100,000 series, median of 5 runs on one idle core; the
+/// series count does not change it). A deployment whose store finds and
+/// decodes each series pays per row and per series, which its measured
+/// cost file gives (`OperatorCost::ns_per_series`).
+pub(crate) const SCAN_OPERATIONS_PER_ROW: f64 = 1.0;
+
+/// Per row a filter, or a scan's predicates, reads: evaluating the
+/// predicate and building the kept rows' batch, beside the values it
+/// compares (`FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE`). Fitted with
+/// it on the reference executor over 2,000,000 rows in batches of 10,000:
+/// a one-value IN-list measures 3.5 ns per row, ten values 25.7, a hundred
+/// 244 (a filter node and a scan's predicate alike); in batches of 1,000
+/// each costs about 10 ns per row more.
+pub(crate) const FILTER_OPERATIONS_PER_ROW: f64 = 1.0;
+
+/// Per value a filter compares each row with: an IN-list's values, an
+/// equality's one (see `FILTER_OPERATIONS_PER_ROW`; fitted 2.4).
+pub(crate) const FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE: f64 = 2.4;
+
+/// The most comparisons an IN-list of constants is charged: a longer list is one
+/// hash lookup per row, whatever its length. 1 + 3 x 2.4 = 8.2 ns, where a lookup
+/// measured 3 to 11 ns per row of text with up to 3,000 distinct values and about 7
+/// of integers.
+const MOST_COMPARED_VALUES_OF_AN_IN_LIST: u32 = 3;
+
+/// The operations one row read costs a filter, or a scan's predicates,
+/// evaluating `predicates` (their conjunction): `FILTER_OPERATIONS_PER_ROW`
+/// and `FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE` per value each row is
+/// compared with ([`compared_values`]), and with `bound_values` values when
+/// given: a free variable's key selection pushed into a scan, charged as `key IN
+/// (the bound values)` is. None without a predicate or bound values.
+/// Example: `host IN (2 values)` costs 1 + 2 x 2.4 = 5.8 per row, `host IN
+/// (10 values)` 8.2; `$Y` of 2 hosts and no predicate 5.8, of 5 hosts 8.2.
+pub(crate) fn filter_terms_per_row<'e, C: 'e, Col: 'e>(
+    predicates: impl IntoIterator<Item = &'e ScalarExpr<C, Col>>,
+    bound_values: Option<u64>,
+) -> NodeCostTerms {
+    let mut predicates = predicates.into_iter().peekable();
+    if predicates.peek().is_none() && bound_values.is_none() {
+        return NodeCostTerms::default();
+    }
+    // A free variable's bound values are looked up in a hash set, as an IN-list of
+    // constants is: at most `MOST_COMPARED_VALUES_OF_AN_IN_LIST`.
+    let values: f64 = predicates.map(compared_values).sum::<f64>()
+        + bound_values.map_or(0.0, |values| {
+            (values as f64).min(f64::from(MOST_COMPARED_VALUES_OF_AN_IN_LIST))
+        });
+    let terms = NodeCostTerms::of(CostConstant::FilterOperationsPerRow, 1.0);
+    match values > 0.0 {
+        true => terms.plus(CostConstant::FilterOperationsPerRowPerComparedValue, values),
+        false => terms,
+    }
+}
+
+/// The values a row is compared with evaluating `predicate`: an IN-list's
+/// (of constants at most [`MOST_COMPARED_VALUES_OF_AN_IN_LIST`], one hash
+/// lookup), one per comparison, null test or subquery membership, summed
+/// over a conjunction or disjunction; a literal, a column or a computed
+/// value compares nothing.
+fn compared_values<C, Col>(predicate: &ScalarExpr<C, Col>) -> f64 {
+    match predicate {
+        ScalarExpr::InList { list, .. } => match list
+            .iter()
+            .all(|item| matches!(item, ScalarExpr::Literal(_)))
+        {
+            true => (list.len() as f64).min(f64::from(MOST_COMPARED_VALUES_OF_AN_IN_LIST)),
+            false => list.len() as f64,
+        },
+        ScalarExpr::Compare { .. }
+        | ScalarExpr::IsNull(_)
+        | ScalarExpr::IsNotNull(_)
+        | ScalarExpr::InSubquery { .. }
+        | ScalarExpr::Exists { .. } => 1.0,
+        ScalarExpr::BoolAnd(items) | ScalarExpr::BoolOr(items) => {
+            items.iter().map(compared_values).sum()
+        }
+        ScalarExpr::Not(inner) => compared_values(inner),
+        ScalarExpr::Column(_)
+        | ScalarExpr::Literal(_)
+        | ScalarExpr::Negative { .. }
+        | ScalarExpr::Cast { .. }
+        | ScalarExpr::FunctionCall { .. }
+        | ScalarExpr::Arithmetic { .. }
+        | ScalarExpr::Case { .. }
+        | ScalarExpr::CurrentTimestamp
+        | ScalarExpr::EvalTimestamp
+        | ScalarExpr::QueryParameter { .. }
+        | ScalarExpr::PromqlScalarFromVector(_)
+        | ScalarExpr::ScalarSubquery(_) => 0.0,
+    }
+}
+
 /// A row kept by a time range over raw rows, or a state read by a time
 /// range over a chain's tumbling windows: 9–16 ns per row (median 11) over
 /// 54 time ranges of 30,000 to 36 M rows at 1 Hz and 10 Hz over 100, 1,000
@@ -75,6 +172,20 @@ use crate::StateFamily;
 /// tumbling window chain pays it too, per raw row of its scan's lookback,
 /// which it keeps in its window's range.
 pub(crate) const TIME_RANGE_OPERATIONS_PER_ROW: f64 = 11.0;
+
+/// Per tumbling window a time range or a cover reads from a chain's store,
+/// beside its states' `TIME_RANGE_OPERATIONS_PER_ROW`: each window is its
+/// own batch, which the time range and the merge above it handle one at a
+/// time; a query-time chain builds its windows into one batch and pays
+/// none. 2.4 µs per window: `increase(m[90d])` over one day of 1 min
+/// windows (1,440) answers in 4.0 ms and over 10 min windows (144) in
+/// 0.52 ms with one series per window (2.7 µs per window, 0.32 µs of it
+/// the counter merge's per state); with 10 series 8.2 and 1.07 ms, with
+/// 100 series 48 and 5.5 ms, each further state 0.32 µs. Over 1,000
+/// series a window adds 2.4 ns per state, within the per-state fits above.
+/// A measured entry for the time range is per state: this charge stays
+/// beside it.
+pub(crate) const TIME_RANGE_OPERATIONS_PER_WINDOW: f64 = 2_400.0;
 
 /// Per group of a grouping (a hash aggregate, a summary build or a
 /// tumbling window chain), per batch of raw rows its rows arrive in
@@ -379,7 +490,7 @@ fn cache_miss_fraction(entries: f64, entries_in_cache: f64) -> f64 {
 /// The expected distinct values among `draws` uniform draws from a column
 /// of `values` values: `values · (1 − e^(−draws / values))`. Example:
 /// 12,000 rows of 1,000,000 users hold 11,929 distinct users.
-fn expected_distinct_values(draws: f64, values: f64) -> f64 {
+pub(crate) fn expected_distinct_values(draws: f64, values: f64) -> f64 {
     -values * (-draws / values).exp_m1()
 }
 
@@ -1249,7 +1360,7 @@ pub(crate) fn estimate_terms_per_group(
 /// 28 more.
 pub(crate) fn hash_aggregate_terms_per_row(
     grouping_key_count: u64,
-    measures: &[AggIntent],
+    measures: &[Slot<AggIntent>],
     rows: u64,
     group_count: u64,
     distinct_values: u64,
@@ -1266,7 +1377,7 @@ pub(crate) fn hash_aggregate_terms_per_row(
         .iter()
         .fold(NodeCostTerms::default(), |terms, measure| {
             terms.plus_terms(&aggregate_measure_terms_per_row(
-                measure,
+                measure.expect_value(),
                 rows,
                 group_count,
                 rows_per_group,

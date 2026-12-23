@@ -39,6 +39,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ir::operator::arguments::AtModifier;
+use crate::ir::operator::arguments::JoinKind;
 use crate::ir::operator::asap::ASAPOp;
 use crate::ir::operator::node::Operator;
 use crate::ir::operator::non_asap::NonASAPOp;
@@ -86,6 +88,33 @@ impl TimeWindow {
         let millis = |ms: u64| i64::try_from(ms).unwrap_or(i64::MAX);
         let end = evaluation_time_ms.saturating_sub(millis(self.ends_before_evaluation_ms));
         (end.saturating_sub(millis(self.length_ms)), end)
+    }
+}
+
+/// The rows `(start_ms, end_ms]`, in ms since the Unix epoch, whatever the
+/// evaluation time: the window a `TimeRange` reads under an absolute `@`
+/// anchor ([`absolute_window_computed_from`]).
+///
+/// Example: `m[2m] @ 3420` is `AbsoluteWindow { start_ms: 3_300_000,
+/// end_ms: 3_420_000 }`; with `offset 1m`, 60,000 ms earlier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AbsoluteWindow {
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+impl AbsoluteWindow {
+    /// The time it spans, `end_ms - start_ms` (0 when empty or reversed).
+    pub fn width_ms(&self) -> u64 {
+        u64::try_from(self.end_ms.saturating_sub(self.start_ms)).unwrap_or(0)
+    }
+
+    /// The smallest window holding both.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            start_ms: self.start_ms.min(other.start_ms),
+            end_ms: self.end_ms.max(other.end_ms),
+        }
     }
 }
 
@@ -187,9 +216,18 @@ impl InputTimeAccess {
             Operator::NonASAP(NonASAPOp::PromqlSubquery { .. }) => {
                 reads(InputRows::CurrentTimeOnly)
             }
+            // A semi- or anti-join keeps some of its left input's rows as
+            // they are (a free variable's key selection, `host IN $Y`), so it reads
+            // the rows its readers read: `TimeRange(10m, Semi(Scan, Y))`
+            // scans the last 10 minutes.
+            Operator::NonASAP(NonASAPOp::Join {
+                kind: JoinKind::Semi | JoinKind::Anti,
+                ..
+            }) => reads(InputRows::WhatItsReadersRead),
             Operator::NonASAP(
                 NonASAPOp::Scan { .. }
                 | NonASAPOp::Values { .. }
+                | NonASAPOp::FreeVariableRelation { .. }
                 | NonASAPOp::Filter { .. }
                 | NonASAPOp::Project { .. }
                 | NonASAPOp::Aggregate { .. }
@@ -241,6 +279,23 @@ pub trait TimeIndexedPlan {
     /// `node`'s operator, which the walks down read: a `TimeRange`'s range,
     /// a chain's tumbling window, a `TimeShift`'s offset.
     fn operator_of(&self, node: Self::Node) -> &Operator<Self::Child>;
+
+    /// Whether `node` forwards to its readers the rows it reads, shifted
+    /// back, as far back as they read: a query-time `TimeShift` without `@`
+    /// or a query-time chain ([`InputRows::WhatItsReadersRead`]). A semi- or
+    /// anti-join also reads what its readers read, but outputs only the rows
+    /// a free variable selects.
+    fn forwards_what_it_reads(&self, node: Self::Node) -> bool {
+        self.input_time_access(node).reads == InputRows::WhatItsReadersRead
+            && matches!(
+                self.operator_of(node),
+                Operator::NonASAP(NonASAPOp::TimeShift { .. })
+                    | Operator::ASAP(
+                        ASAPOp::SummaryTumblingWindowChain { .. }
+                            | ASAPOp::SummaryMergeWindows { .. }
+                    )
+            )
+    }
 }
 
 /// The plan as installed and costed: its edges give the readers and
@@ -452,9 +507,125 @@ pub fn windows_computed_from<P: TimeIndexedPlan>(
     Some(windows)
 }
 
+/// The one `@ <t>` the `TimeShift`s directly below `node` are anchored
+/// at, as `(t, the sum of the offsets of that shift and of the shifts
+/// below it)`: a window over them ends that sum before `t` (a shift above
+/// the anchor does not move it). Over Stage 2's output every path down must
+/// give the same pair. `None` when a path has no anchor, two, one at `@
+/// start()` or `@ end()`, the paths disagree, or a sum overflows.
+///
+/// Example: `TimeRange(2m)` over `TimeShift(offset 1m, @ 3420)` over
+/// `TimeShift(30s)`: `(3_420_000, 90_000)`.
+pub(crate) fn anchor_below<P: TimeIndexedPlan>(plan: &P, node: P::Node) -> Option<(i64, i64)> {
+    let mut anchor: Option<(i64, i64)> = None;
+    let mut seen = std::collections::BTreeSet::new();
+    // (a node, the anchor met so far, the offsets counted toward it)
+    let mut pending = vec![(node, None::<i64>, 0i64)];
+    while let Some((current, at_ms, offset_ms)) = pending.pop() {
+        if !seen.insert((current, at_ms, offset_ms)) {
+            continue;
+        }
+        let inputs = plan.inputs_of(current);
+        let mut path_ends = inputs.is_empty();
+        for input in inputs {
+            let Operator::NonASAP(NonASAPOp::TimeShift { shift, .. }) = plan.operator_of(input)
+            else {
+                path_ends = true;
+                continue;
+            };
+            let next = match (shift.at, at_ms) {
+                (None, _) => (at_ms, offset_ms.checked_add(shift.offset_ms)?),
+                (Some(AtModifier::Timestamp(t)), None) => (Some(t), shift.offset_ms),
+                (Some(_), _) => return None,
+            };
+            pending.push((input, next.0, next.1));
+        }
+        if path_ends {
+            let ended = (at_ms?, offset_ms);
+            if anchor.is_some_and(|anchor| anchor != ended) {
+                return None;
+            }
+            anchor = Some(ended);
+        }
+    }
+    anchor
+}
+
+/// Down: whether some window below `node` (each `TimeRange`, and each
+/// chain reached without passing one) is read through a `TimeShift`
+/// anchored with `@`.
+pub(crate) fn anchor_below_any<P: TimeIndexedPlan>(plan: &P, node: P::Node) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = vec![node];
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if plan.operator_of(id).covered_window_ms().is_none() {
+            pending.extend(plan.inputs_of(id));
+            continue;
+        }
+        // The shifts directly below the window.
+        let mut below = plan.inputs_of(id);
+        while let Some(input) = below.pop() {
+            if let Operator::NonASAP(NonASAPOp::TimeShift { shift, .. }) = plan.operator_of(input) {
+                if shift.at.is_some() {
+                    return true;
+                }
+                below.extend(plan.inputs_of(input));
+            }
+        }
+    }
+    false
+}
+
+/// Down: the absolute window of input rows `node`'s result is computed
+/// from when every window below it ([`windows_computed_from`]: each
+/// `TimeRange`, and each chain reached without passing one) is read under
+/// one `@ <t>` with one offset ([`anchor_below`]): their union, ending at
+/// `t` minus that offset. `None` when no window is below it, one is not
+/// read under such an anchor, or two are read under different anchors or
+/// offsets (no one ingestion run builds them).
+///
+/// Example: `sum(TimeRange(2m))` over `TimeShift(@ 3420)`: `(3_300_000,
+/// 3_420_000]`.
+pub fn absolute_window_computed_from<P: TimeIndexedPlan>(
+    plan: &P,
+    node: P::Node,
+) -> Option<AbsoluteWindow> {
+    let mut window: Option<AbsoluteWindow> = None;
+    let mut anchor: Option<(i64, i64)> = None;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = vec![node];
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(length_ms) = plan.operator_of(id).covered_window_ms() else {
+            pending.extend(plan.inputs_of(id));
+            continue;
+        };
+        let (at_ms, offset_ms) = anchor_below(plan, id)?;
+        if anchor
+            .replace((at_ms, offset_ms))
+            .is_some_and(|met| met != (at_ms, offset_ms))
+        {
+            return None;
+        }
+        let end_ms = at_ms.checked_sub(offset_ms)?;
+        let read = AbsoluteWindow {
+            start_ms: end_ms.checked_sub(i64::try_from(length_ms).ok()?)?,
+            end_ms,
+        };
+        window = Some(window.map_or(read, |window| window.union(read)));
+    }
+    window
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::Slot;
 
     const FIVE_MINUTES: TimeWindow = TimeWindow {
         ends_before_evaluation_ms: 0,
@@ -523,13 +694,23 @@ mod tests {
             child: 0,
         });
         let aggregate = non_asap(NonASAPOp::Aggregate {
-            reduction: Reduction::PerEntity,
-            measures: vec![AggIntent::Rate],
+            reduction: Slot::Value(Reduction::PerEntity),
+            measures: vec![Slot::Value(AggIntent::Rate)],
             output_names: vec![String::new()],
             filters: vec![],
             having: None,
             child: 0,
         });
+        // A semi- or anti-join keeps its left rows as they are, so it reads
+        // what its readers read; an inner join pairs rows at t.
+        let join = |kind| {
+            non_asap(NonASAPOp::Join {
+                kind,
+                pred: crate::ir::Predicate(crate::ir::ScalarExpr::Column(0)),
+                left: 0,
+                right: 1,
+            })
+        };
         let stored = Lifetime::AcrossEvaluations(StorageMedium::Memory);
         let once = Lifetime::OneEvaluation(StorageMedium::Memory);
         let access = |reads, shifts_back_ms| InputTimeAccess {
@@ -563,7 +744,7 @@ mod tests {
             ),
             (
                 non_asap(NonASAPOp::TimeRange {
-                    range: Duration::from_secs(300),
+                    range: Slot::Value(Duration::from_secs(300)),
                     kind: TimeRangeKind::Range,
                     child: 0,
                 }),
@@ -580,6 +761,24 @@ mod tests {
             ),
             (subquery, QueryTime, once, access(CurrentTimeOnly, 0)),
             (aggregate, IngestionTime, stored, access(CurrentTimeOnly, 0)),
+            (
+                join(JoinKind::Semi),
+                QueryTime,
+                once,
+                access(WhatItsReadersRead, 0),
+            ),
+            (
+                join(JoinKind::Anti),
+                QueryTime,
+                once,
+                access(WhatItsReadersRead, 0),
+            ),
+            (
+                join(JoinKind::Inner),
+                QueryTime,
+                once,
+                access(CurrentTimeOnly, 0),
+            ),
         ];
         for (operator, timing, lifetime, expected) in table {
             assert_eq!(
@@ -627,11 +826,66 @@ mod tests {
             raw_data,
             // Read only by the walks down, which these tests do not run.
             operator: Operator::NonASAP(NonASAPOp::TimeRange {
-                range: std::time::Duration::from_secs(300),
+                range: Slot::Value(std::time::Duration::from_secs(300)),
                 kind: crate::ir::TimeRangeKind::Range,
                 child: 0,
             }),
         }
+    }
+
+    /// At query time a `TimeShift(1h)` and a chain forward what they read; a
+    /// semi- or anti-join reads what its readers read too, but outputs only
+    /// the rows a free variable selects; a `TimeRange(5m)` reads its own window.
+    #[test]
+    fn a_shift_or_chain_forwards_what_it_reads_and_a_join_does_not() {
+        use crate::ir::operator::Reduction;
+        use crate::ir::scalar::ColumnRef;
+        use crate::ir::schema::FieldDataType;
+        use crate::summary_type::{SketchAlgorithm, SummaryUpdate};
+        let forwards = |operator: Operator<u32>| {
+            let access = InputTimeAccess::of(&operator, ExecutionTiming::QueryTime, Lifetime::None);
+            let plan = Plan {
+                readers: |_: u32| Vec::new(),
+                access: move |_: u32| access,
+                raw_data: false,
+                operator,
+            };
+            plan.forwards_what_it_reads(0)
+        };
+        let shift = Operator::NonASAP(NonASAPOp::TimeShift {
+            shift: crate::ir::operator::arguments::TimeShift {
+                offset_ms: 3_600_000,
+                at: None,
+            },
+            child: 0,
+        });
+        let chain = Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
+            child: 0,
+            summary_type: FieldDataType::Sketch(SketchAlgorithm::KLL),
+            input: SummaryUpdate::column(ColumnRef::SampleValue),
+            reduction: Reduction::PerEntity,
+            filter: None,
+            tumbling_window_width_ms: 60_000,
+        });
+        let join = |kind| {
+            Operator::NonASAP(NonASAPOp::Join {
+                kind,
+                // Which rows it keeps does not matter here.
+                pred: crate::ir::scalar::Predicate(crate::ir::scalar::ScalarExpr::Column(1)),
+                left: 0,
+                right: 1,
+            })
+        };
+        let range = Operator::NonASAP(NonASAPOp::TimeRange {
+            range: Slot::Value(std::time::Duration::from_secs(300)),
+            kind: crate::ir::TimeRangeKind::Range,
+            child: 0,
+        });
+        assert!(forwards(shift));
+        assert!(forwards(chain));
+        assert!(!forwards(join(JoinKind::Semi)));
+        assert!(!forwards(join(JoinKind::Anti)));
+        assert!(!forwards(range));
     }
 
     /// Nodes 0 (a scan) ← 1 `TimeRange(5m)`, and 0 ← 2 `TimeShift(1h)` ← 3

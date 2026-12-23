@@ -16,6 +16,7 @@
 //! `sum by (job)(a or b)` appears in neither side's own matchers.
 
 use asap_types::ir::schema::aggregate_schema::aggregate_output_schema;
+use asap_types::ir::Slot;
 use std::rc::Rc;
 
 use thiserror::Error;
@@ -286,6 +287,14 @@ fn resolve(tree: &UnresolvedOp, usage_derived_schema: &Schema) -> Result<Bound, 
         } => {
             let child = promql_series(child)?;
             let sample = resolve_expr(sample, &child.schema)?;
+            // `timestamp(v)` reads the time, not the sample. The cast keeps
+            // every column in place, so `sample` resolves over it too.
+            let reads_value = resolve_column_ref(&ColumnRef::SampleValue, &child.schema)
+                .is_ok_and(|value| sample.columns_referenced().contains(&value));
+            let child = match reads_value {
+                true => float64_sample(child)?,
+                false => child,
+            };
             Ok(Bound::unqualified(project_sample(
                 child,
                 sample,
@@ -303,7 +312,7 @@ fn resolve(tree: &UnresolvedOp, usage_derived_schema: &Schema) -> Result<Bound, 
             unqualified(NonASAPOp::PromqlRelabel {
                 dst: dst.clone(),
                 value,
-                child: child.node,
+                child: float64_sample(child.node)?,
             })
         }
 
@@ -376,7 +385,13 @@ fn resolve(tree: &UnresolvedOp, usage_derived_schema: &Schema) -> Result<Bound, 
             having,
             child,
         } => {
-            let child = resolve(child, usage_derived_schema)?;
+            let mut child = resolve(child, usage_derived_schema)?;
+            if measures
+                .iter()
+                .any(|m| matches!(m, AggIntent::HistogramQuantile { .. }))
+            {
+                child = Bound::unqualified(float64_sample(child.node)?);
+            }
             let scope = child.scope();
             let reduction = resolve_reduction(reduction, &child)?;
             let measures = measures
@@ -425,8 +440,8 @@ fn resolve(tree: &UnresolvedOp, usage_derived_schema: &Schema) -> Result<Bound, 
                 })
                 .transpose()?;
             let aggregate = node(NonASAPOp::Aggregate {
-                reduction,
-                measures,
+                reduction: Slot::Value(reduction),
+                measures: measures.into_iter().map(Slot::Value).collect(),
                 output_names: output_names.clone(),
                 filters,
                 having,
@@ -549,7 +564,7 @@ fn resolve(tree: &UnresolvedOp, usage_derived_schema: &Schema) -> Result<Bound, 
             let partition_by = resolve_group_keys(partition_by, child.scope())?;
             passing(
                 NonASAPOp::Limit {
-                    n: *n,
+                    n: n.map(Slot::Value),
                     offset: *offset,
                     partition_by,
                     child: child.node,
@@ -578,7 +593,7 @@ fn resolve(tree: &UnresolvedOp, usage_derived_schema: &Schema) -> Result<Bound, 
             let child = resolve(child, usage_derived_schema)?;
             passing(
                 NonASAPOp::TimeRange {
-                    range: *range,
+                    range: Slot::Value(*range),
                     kind: *kind,
                     child: child.node,
                 },
@@ -649,8 +664,8 @@ fn resolve(tree: &UnresolvedOp, usage_derived_schema: &Schema) -> Result<Bound, 
             unqualified(NonASAPOp::BinaryOp {
                 operator: operator.clone(),
                 return_bool: *return_bool,
-                lhs: resolve_root_with_inherited(lhs, &inherited)?.node,
-                rhs: resolve_root_with_inherited(rhs, &inherited)?.node,
+                lhs: float64_sample(resolve_root_with_inherited(lhs, &inherited)?.node)?,
+                rhs: float64_sample(resolve_root_with_inherited(rhs, &inherited)?.node)?,
             })
         }
     }
@@ -790,7 +805,7 @@ fn resolve_group_keys_promql(
 fn labels_removed_by_without(input: &OperatorNode) -> Vec<&str> {
     match input.non_asap() {
         Some(NonASAPOp::Aggregate {
-            reduction: Reduction::Reduce(keys),
+            reduction: Slot::Value(Reduction::Reduce(keys)),
             child,
             ..
         }) if keys.is_without() => keys
@@ -924,6 +939,35 @@ fn lower_scalar_vector(
         }
     };
     project_sample(child, computed, true)
+}
+
+/// `child` with its PromQL sample converted to Float64 when it is Int64, a
+/// count's (`count by (job) (m)`): a vector binary operator, a relabel, a
+/// math function and `histogram_quantile` compute on a Float64 sample, as
+/// every PromQL sample is. Any other child, or one without a sample
+/// column, is returned as is. A child over an open schema (`count without
+/// (instance) (m)`) first gets its series identity, so the cast keeps the
+/// series' labels.
+fn float64_sample(child: Rc<OperatorNode>) -> Result<Rc<OperatorNode>, ResolveDAGError> {
+    use asap_types::ir::schema::DataType;
+    let Ok(value) = resolve_column_ref(&ColumnRef::SampleValue, &child.schema) else {
+        return Ok(child);
+    };
+    if child.schema.fields[value].plain_dtype() != Some(&DataType::Int64) {
+        return Ok(child);
+    }
+    let child = match child.schema.closed {
+        true => child,
+        false => asap_types::ir::schema::series_identity::with_promql_series_identity(&child)
+            .map_err(|e| SchemaDerivationError::InvalidScalarSignature(e.to_string()))?,
+    };
+    let value = resolve_column_ref(&ColumnRef::SampleValue, &child.schema)?;
+    let cast = ScalarExpr::Cast {
+        to: DataType::Float64,
+        try_cast: false,
+        expr: Box::new(ScalarExpr::Column(value)),
+    };
+    project_sample(child, cast, false)
 }
 
 fn project_sample(
@@ -1172,7 +1216,7 @@ mod tests {
         };
         let job = lhs.schema.column_id("job").expect("lhs sees job");
         assert_eq!(rhs.schema.column_id("job"), Some(job));
-        assert_eq!(reduction.expect_reduce().keys(), &[job]);
+        assert_eq!(reduction.expect_value().expect_reduce().keys(), &[job]);
         assert_eq!(resolved.schema.fields[0].name, "job");
     }
 
@@ -1328,7 +1372,7 @@ mod tests {
         let NonASAPOp::Aggregate { reduction, .. } = resolved.expect_non_asap() else {
             panic!("expected Aggregate");
         };
-        assert!(reduction.expect_reduce().keys().is_empty());
+        assert!(reduction.expect_value().expect_reduce().keys().is_empty());
     }
 
     /// The conventional PromQL leaf shape: `(ts: Timestamp, value: Float64)`.

@@ -31,7 +31,11 @@ use crate::{CostInputs, ProducerOutput};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CostConstant {
+    ScanOperationsPerRow,
+    FilterOperationsPerRow,
+    FilterOperationsPerRowPerComparedValue,
     TimeRangeOperationsPerRow,
+    TimeRangeOperationsPerWindow,
     OperationsPerGroupPerRawBatch,
     ChainOperationsPerArrivingRow,
     HashAggregateOperationsPerRow,
@@ -89,7 +93,15 @@ impl CostConstant {
     /// the constant of the same name in `operations_per_unit`.
     pub fn operations_per_unit(self) -> f64 {
         match self {
+            CostConstant::ScanOperationsPerRow => built_in::SCAN_OPERATIONS_PER_ROW,
+            CostConstant::FilterOperationsPerRow => built_in::FILTER_OPERATIONS_PER_ROW,
+            CostConstant::FilterOperationsPerRowPerComparedValue => {
+                built_in::FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE
+            }
             CostConstant::TimeRangeOperationsPerRow => built_in::TIME_RANGE_OPERATIONS_PER_ROW,
+            CostConstant::TimeRangeOperationsPerWindow => {
+                built_in::TIME_RANGE_OPERATIONS_PER_WINDOW
+            }
             CostConstant::OperationsPerGroupPerRawBatch => {
                 built_in::OPERATIONS_PER_GROUP_PER_RAW_BATCH
             }
@@ -358,8 +370,18 @@ pub fn node_cost_terms<'a>(
 ) -> Result<NodeCostTerms, AnalyticalCostError> {
     // Its usage at one execution per second: the terms are computed before
     // the measured table or the calibration factor apply.
-    node_usage_and_cost_terms(node, producers, (1, 1.0), window_ms, None, data, settings)
-        .map(|(_, terms)| terms)
+    node_usage_and_cost_terms(
+        node,
+        producers,
+        (1, 1.0),
+        window_ms,
+        None,
+        data,
+        settings,
+        &[],
+        None,
+    )
+    .map(|(_, terms)| terms)
 }
 
 #[cfg(test)]

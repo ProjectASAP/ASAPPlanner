@@ -1,13 +1,17 @@
 //! The query workload: each query, its requirements and its recurrence.
 
+use std::collections::BTreeMap;
+
 use crate::accuracy::AccuracyTarget;
 use crate::deployment_capabilities::FinalResultsCache;
-use crate::ir::operator::AtModifier;
+use crate::ir::operator::TimeShift;
 use crate::stages::EvaluationGrid;
 use serde::{Deserialize, Serialize};
 
 use super::data::validate_rate;
-use super::{Rate, WorkloadError};
+use super::{
+    FreeVariable, FreeVariableDomain, FreeVariableSource, FreeVariableValue, Rate, WorkloadError,
+};
 
 /// A raw query string in its source language, before any parsing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73,8 +77,9 @@ impl QueryLanguage {
 /// query in the workload.
 ///
 /// JSON: `{"accuracy": {"max_error": 0.01, "accuracy_metric": "rank"}, "max_latency_ms":
-/// 200.0}`. An omitted `accuracy` is [`AccuracyTarget::exact`] and an
-/// omitted `max_latency_ms` imposes no bound.
+/// 200.0, "exact_bounds": true}`. An omitted `accuracy` is
+/// [`AccuracyTarget::exact`], an omitted `max_latency_ms` imposes no bound
+/// and an omitted `exact_bounds` is `false`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryRequirements {
@@ -85,6 +90,20 @@ pub struct QueryRequirements {
     /// bound.
     #[serde(default)]
     pub max_latency_ms: Option<f64>,
+    /// Whether a SQL trailing window keeps each time bound's openness
+    /// exactly. `false` (the default): every form is read as `(T - w, T]`,
+    /// so `ts >= now() - INTERVAL '5 minutes'` is served from the views of
+    /// any 5-minute window; the rows exactly on a bound (`T - 5 min` here)
+    /// are not covered by the accuracy target, and the planned query carries
+    /// that note. `true`: SQL's rows exactly. A closed start (`>=`,
+    /// `BETWEEN`) reads `w + 1 ms` and an open end (`< now()`) shifts the
+    /// window back 1 ms, so neither lines up with the views and both are
+    /// read from raw rows (a deployment that keeps none gets no plan for
+    /// them); only `>` with an optional `<= now()`, already `(T - w, T]`,
+    /// is still served from views. SQL only: a PromQL or MetricsQL workload
+    /// that sets it is rejected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_bounds: bool,
 }
 
 impl Default for QueryRequirements {
@@ -92,7 +111,45 @@ impl Default for QueryRequirements {
         Self {
             accuracy: AccuracyTarget::exact(),
             max_latency_ms: None,
+            exact_bounds: false,
         }
+    }
+}
+
+/// What a query's lowering leaves outside its accuracy target, reported on
+/// the planned query so that a reader of its answer knows.
+///
+/// Example: `SELECT COUNT(*) FROM t WHERE ts >= now() - INTERVAL '10
+/// seconds'` without `exact_bounds` is read as `(T - 10 s, T]`; with a row on
+/// every whole second it counts 10 where SQL counts 11, and its note is
+/// [`AccuracyNote::TrailingWindowBoundaryRows`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccuracyNote {
+    /// A SQL trailing window read as `(T - w, T]` (no
+    /// [`QueryRequirements::exact_bounds`]) although its bounds select other
+    /// rows on a boundary: a closed start (`>=`, `BETWEEN`) leaves out the
+    /// row exactly at `T - w`, an open end (`< now()`) counts the row
+    /// exactly at `T`.
+    TrailingWindowBoundaryRows,
+}
+
+impl AccuracyNote {
+    /// The note as one line for a person reading the plan.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::TrailingWindowBoundaryRows => {
+                "trailing window read as (T - w, T]: boundary rows are not covered by the \
+                 accuracy target (a row exactly at T - w is left out for >= and BETWEEN, a row \
+                 exactly at T is counted for < now()); set exact_bounds to keep each bound"
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for AccuracyNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
     }
 }
 
@@ -159,6 +216,9 @@ pub struct DemandEstimate {
 /// let dashboard = RepeatedDemand::FixedIntervalAt {
 ///     interval: RepetitionInterval(10_000),
 ///     evaluation_phase: TimestampMs(0),
+///     requested_fraction: None,
+///     exclusive_choice: None,
+///     alternative_index: None,
 /// };
 /// let scheduled = RepeatedDemand::Scheduled(vec![
 ///     TimestampMs(100_000),
@@ -176,9 +236,57 @@ pub enum RepeatedDemand {
     FixedIntervalAt {
         interval: RepetitionInterval,
         evaluation_phase: TimestampMs,
+        /// The fraction of these evaluation times at which a request comes
+        /// (an estimate in (0, 1], e.g. a dependent query's trigger
+        /// rate); `None`: every one. Request work is costed at this
+        /// fraction; the evaluation times (the grid) are unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_fraction: Option<f64>,
+        /// The name of the exclusive choice this query is one alternative
+        /// of; `None`: none. At each evaluation time at most one
+        /// alternative of a choice is requested (an uncertain operator
+        /// mined from history: `count` or `distinct` or `quantile(0.99)`),
+        /// each with probability its `requested_fraction`. Without an
+        /// `alternative_index` each query is its own alternative; with one,
+        /// the queries of one index are one alternative, asked together. A
+        /// node several of them read is computed at the sum over its
+        /// alternatives of the largest fraction among each alternative's
+        /// readers ([`exclusive_choice_fraction`]), not the largest overall.
+        /// The queries of one choice share their interval and phase, and
+        /// that sum over all of them is at most 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exclusive_choice: Option<String>,
+        /// Which alternative of `exclusive_choice` this query is, when the
+        /// choice is read by several queries (a SIL named choice): queries
+        /// of one index are asked in the same rounds, queries of different
+        /// indices never. `None`: each query of the choice is an
+        /// alternative of its own (asked alone).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alternative_index: Option<usize>,
     },
     Scheduled(Vec<TimestampMs>),
     EstimatedRate(DemandEstimate),
+}
+
+/// The fraction of times an exclusive choice is asked, from each reader's
+/// alternative index and requested fraction: readers of one index are
+/// asked together, at the largest of their fractions; different indices,
+/// and readers without one, are asked at different times, so they add.
+/// `[(Some(0), 0.6), (Some(0), 0.6), (Some(1), 0.4)]` is 1.0; `[(None, 0.3),
+/// (None, 0.7)]` is 1.0.
+pub fn exclusive_choice_fraction(readers: &[(Option<usize>, f64)]) -> f64 {
+    let mut largest_by_index: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut unindexed = 0.0;
+    for &(index, fraction) in readers {
+        match index {
+            Some(index) => {
+                let largest = largest_by_index.entry(index).or_default();
+                *largest = largest.max(fraction);
+            }
+            None => unindexed += fraction,
+        }
+    }
+    unindexed + largest_by_index.values().sum::<f64>()
 }
 
 /// Normalized execution recurrence shared by batch and repeating workload
@@ -198,6 +306,9 @@ pub enum RepeatedDemand {
 ///     RepeatedDemand::FixedIntervalAt {
 ///         interval: RepetitionInterval(60_000),
 ///         evaluation_phase: TimestampMs(0),
+///         requested_fraction: None,
+///         exclusive_choice: None,
+///         alternative_index: None,
 ///     },
 /// );
 /// ```
@@ -379,6 +490,9 @@ pub struct BatchEntry {
 ///     demand: RepeatedDemand::FixedIntervalAt {
 ///         interval: RepetitionInterval(10_000),
 ///         evaluation_phase: TimestampMs(0),
+///         requested_fraction: None,
+///         exclusive_choice: None,
+///         alternative_index: None,
 ///     },
 ///     requirements: QueryRequirements::default(),
 ///     predictability: Predictability::Predictable { known_at: None },
@@ -419,6 +533,9 @@ pub struct RepeatingEntry {
 ///         RepeatedDemand::FixedIntervalAt {
 ///             interval: RepetitionInterval(10_000),
 ///             evaluation_phase: TimestampMs(0),
+///             requested_fraction: None,
+///             exclusive_choice: None,
+///             alternative_index: None,
 ///         },
 ///     ),
 ///     range_evaluation: None,
@@ -507,18 +624,16 @@ impl QueryWorkloadEntry {
         }
     }
 
-    /// The grid, in ms, of the times its requests anchor `@ end()` or
-    /// `@ start()` (`at`) at: its request end times, shifted back by its
-    /// range-evaluation span for `@ start()`; 1 ms when not known.
+    /// The grid, in ms, of the times its requests evaluate the input of
+    /// `shift` (anchored with `@ end()`, its offset back from the request's
+    /// end) at: gcd(its request end grid, |offset|); 1 ms when not known.
+    /// Front ends lower `@ start()` as `@ end() offset <span>`.
     ///
-    /// Example: a query every 60 s over the last hour: `@ end()` 60,000
-    /// ms, `@ start()` gcd(60,000, 3,600,000) = 60,000 ms.
-    pub fn request_time_grid_ms(&self, at: AtModifier) -> u64 {
+    /// Example: a query every 60 s: `@ end()` 60,000 ms; `@ end() offset
+    /// 90s` gcd(60,000, 90,000) = 30,000 ms.
+    pub fn request_time_grid_ms(&self, shift: TimeShift) -> u64 {
         let end_ms = self.recurrence.evaluation_grid_ms(None).unwrap_or(1);
-        match (at, self.range_evaluation) {
-            (AtModifier::Start, Some(range)) => greatest_common_divisor(end_ms, range.span_ms),
-            _ => end_ms,
-        }
+        greatest_common_divisor(end_ms, shift.offset_ms.unsigned_abs())
     }
 }
 
@@ -576,6 +691,39 @@ pub struct QueryWorkload {
     pub query_batch: Option<Vec<BatchEntry>>,
     /// Queries that repeat on a fixed interval.
     pub repeating_queries: Option<Vec<RepeatingEntry>>,
+    /// Bounds on the latency of groups of queries evaluated in one round
+    /// (a SIL intent's `GROUP (q1, q2) LATENCY <= 15ms`); empty (the
+    /// default) for none. Cost model 1 bounds a group's elapsed time by
+    /// Graham's bound (its critical path plus its work over the free
+    /// cores); cost model 3's `lowest_mean_latency` bounds the summed
+    /// latency of its queries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_latency_bounds: Vec<GroupLatencyBound>,
+    /// The free variables the queries read, each declared once (ids unique); empty
+    /// (the default) for a workload without free variables. A query reads a free variable by
+    /// its id, as `Slot::FreeVariable(id)` or a `FreeVariableRelation { id, .. }` leaf.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub free_variables: Vec<FreeVariable>,
+}
+
+/// A bound on the elapsed time of a group of queries issued together at a
+/// round's tick. Cost model 1 checks Graham's bound of their schedule,
+/// `CP + W / P_eff <= max_latency_ms` (`CP` the longest chain of their
+/// query-time latencies along the queries' dependencies through the free variables
+/// they read (`ParsedWorkload::query_dependencies`), `W` their query-time
+/// work, `P_eff` the cores left by ingest and precompute); cost model 3's
+/// `lowest_mean_latency` checks `Σ_{q ∈ query_indices} L_q ≤
+/// max_latency_ms`, the sum of their latencies (each its freshness wait
+/// plus its query execution). JSON: `{"query_indices": [0, 1],
+/// "max_latency_ms": 15.0}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupLatencyBound {
+    /// The queries, as positions in [`QueryWorkload::entries`]; at least
+    /// one, each at most once.
+    pub query_indices: Vec<usize>,
+    /// The bound, in milliseconds.
+    pub max_latency_ms: f64,
 }
 
 impl QueryWorkload {
@@ -595,8 +743,75 @@ impl QueryWorkload {
     }
 
     pub(crate) fn validate(&self) -> Result<(), WorkloadError> {
+        // Per exclusive choice, its alternatives' (interval, phase) and
+        // each reader's alternative index and fraction.
+        type Readers = Vec<(Option<usize>, f64)>;
+        let mut exclusive_choices: BTreeMap<String, ((u32, u64), Readers)> = BTreeMap::new();
         for entry in self.entries() {
             validate_entry(&entry)?;
+            if entry.requirements.exact_bounds && self.language.reads_time_series() {
+                return Err(WorkloadError::ExactBoundsOnTimeSeriesQuery);
+            }
+            if let QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+                exclusive_choice: None,
+                alternative_index: Some(index),
+                ..
+            }) = &entry.recurrence
+            {
+                return Err(WorkloadError::InvalidExclusiveChoice {
+                    exclusive_choice: String::new(),
+                    reason: format!("alternative {index} of no exclusive choice"),
+                });
+            }
+            if let QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+                interval,
+                evaluation_phase,
+                requested_fraction,
+                exclusive_choice: Some(choice),
+                alternative_index,
+            }) = &entry.recurrence
+            {
+                let schedule = (interval.0, evaluation_phase.0 % u64::from(interval.0));
+                let (first_schedule, readers) = exclusive_choices
+                    .entry(choice.clone())
+                    .or_insert((schedule, Vec::new()));
+                let invalid = |reason: String| WorkloadError::InvalidExclusiveChoice {
+                    exclusive_choice: choice.clone(),
+                    reason,
+                };
+                if *first_schedule != schedule {
+                    return Err(invalid(format!(
+                        "alternatives every {} ms at phase {} ms and every {} ms at phase {} ms",
+                        first_schedule.0, first_schedule.1, schedule.0, schedule.1
+                    )));
+                }
+                readers.push((*alternative_index, requested_fraction.unwrap_or(1.0)));
+                let sum = exclusive_choice_fraction(readers);
+                if sum > 1.0 + 1e-9 {
+                    return Err(invalid(format!(
+                        "the alternatives' requested fractions add to {sum}, more than 1"
+                    )));
+                }
+            }
+        }
+        validate_free_variables(&self.free_variables)?;
+        let query_count = self.entries().count();
+        for (group_index, bound) in self.group_latency_bounds.iter().enumerate() {
+            let mut indices = bound.query_indices.clone();
+            indices.sort_unstable();
+            indices.dedup();
+            if indices.is_empty()
+                || indices.len() != bound.query_indices.len()
+                || indices.last().is_some_and(|&last| last >= query_count)
+            {
+                return Err(WorkloadError::InvalidGroupLatencyQueries {
+                    group_index,
+                    query_count,
+                });
+            }
+            if !bound.max_latency_ms.is_finite() || bound.max_latency_ms < 0.0 {
+                return Err(WorkloadError::InvalidLatency(bound.max_latency_ms));
+            }
         }
         Ok(())
     }
@@ -616,6 +831,12 @@ fn validate_entry(entry: &QueryWorkloadEntry) -> Result<(), WorkloadError> {
             interval: RepetitionInterval(0),
             ..
         }) => return Err(WorkloadError::ZeroRepetitionInterval),
+        QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+            requested_fraction: Some(fraction),
+            ..
+        }) if !(*fraction > 0.0 && *fraction <= 1.0) => {
+            return Err(WorkloadError::InvalidRequestedFraction(*fraction))
+        }
         QueryRecurrence::Repeated(RepeatedDemand::Scheduled(schedule)) if schedule.is_empty() => {
             return Err(WorkloadError::EmptySchedule)
         }
@@ -642,6 +863,84 @@ fn validate_entry(entry: &QueryWorkloadEntry) -> Result<(), WorkloadError> {
     Ok(())
 }
 
+/// Checks the free variable table: each id is declared once, and each domain is
+/// valid. A choice has at least one alternative, no value twice,
+/// probabilities in (0, 1] that add to 1, and quantile levels in [0, 1]
+/// (as a literal level: 0 reads the minimum, 1 the maximum); a
+/// relation has a row bound of at
+/// least 1 and at least its expected rows, and an upstream binds one
+/// output position per relation column. Which queries read a free variable, and
+/// that its upstream comes before them, is checked with the queries' IR
+/// (`ParsedWorkload::validate`).
+fn validate_free_variables(free_variables: &[FreeVariable]) -> Result<(), WorkloadError> {
+    for (index, free_variable) in free_variables.iter().enumerate() {
+        let invalid = |reason: &str| WorkloadError::InvalidFreeVariableDomain {
+            free_variable: free_variable.id.0.clone(),
+            reason: reason.to_string(),
+        };
+        if free_variables[..index]
+            .iter()
+            .any(|other| other.id == free_variable.id)
+        {
+            return Err(WorkloadError::FreeVariableDeclaredTwice {
+                free_variable: free_variable.id.0.clone(),
+            });
+        }
+        match &free_variable.domain {
+            FreeVariableDomain::Choice { alternatives } => {
+                if alternatives.is_empty() {
+                    return Err(invalid("a choice has no alternative"));
+                }
+                if alternatives
+                    .iter()
+                    .any(|a| !(a.probability > 0.0 && a.probability <= 1.0))
+                {
+                    return Err(invalid("a probability is outside (0, 1]"));
+                }
+                let total: f64 = alternatives.iter().map(|a| a.probability).sum();
+                if (total - 1.0).abs() > 1e-9 {
+                    return Err(invalid("the probabilities do not add to 1"));
+                }
+                if alternatives.iter().any(
+                    |a| matches!(a.value, FreeVariableValue::QuantileLevel(q) if !(0.0..=1.0).contains(&q)),
+                ) {
+                    return Err(invalid("a quantile level is outside [0, 1]"));
+                }
+                for (index, alternative) in alternatives.iter().enumerate() {
+                    if alternatives[..index]
+                        .iter()
+                        .any(|other| other.value == alternative.value)
+                    {
+                        return Err(invalid("a value is listed twice"));
+                    }
+                }
+            }
+            FreeVariableDomain::Relation {
+                schema,
+                max_rows,
+                expected_rows,
+                ..
+            } => {
+                if *max_rows == 0 {
+                    return Err(invalid("max_rows is 0"));
+                }
+                if expected_rows.is_some_and(|expected| expected > *max_rows) {
+                    return Err(invalid("expected_rows is above max_rows"));
+                }
+                if let FreeVariableSource::Upstream {
+                    output_positions, ..
+                } = &free_variable.bound_by
+                {
+                    if output_positions.len() != schema.fields.len() {
+                        return Err(invalid("one output position per relation column"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,6 +956,9 @@ mod tests {
             repeated(RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(10_000),
                 evaluation_phase: TimestampMs(0),
+                requested_fraction: None,
+                exclusive_choice: None,
+                alternative_index: None,
             })
             .fixed_interval_ms(),
             Some(10_000)
@@ -665,6 +967,9 @@ mod tests {
             repeated(RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(60_000),
                 evaluation_phase: TimestampMs(5_000),
+                requested_fraction: None,
+                exclusive_choice: None,
+                alternative_index: None,
             })
             .fixed_interval_ms(),
             Some(60_000)
@@ -673,6 +978,9 @@ mod tests {
             repeated(RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(0),
                 evaluation_phase: TimestampMs(0),
+                requested_fraction: None,
+                exclusive_choice: None,
+                alternative_index: None,
             })
             .fixed_interval_ms(),
             None
@@ -740,6 +1048,9 @@ mod tests {
             demand: RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(0),
                 evaluation_phase: TimestampMs(0),
+                requested_fraction: None,
+                exclusive_choice: None,
+                alternative_index: None,
             },
             requirements: QueryRequirements::default(),
             predictability: Predictability::Predictable { known_at: None },
@@ -794,6 +1105,9 @@ mod tests {
             QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(interval_ms),
                 evaluation_phase: TimestampMs(phase_ms),
+                requested_fraction: None,
+                exclusive_choice: None,
+                alternative_index: None,
             })
         };
         // Refreshes every 30 s at phase 0 and steps every 60 s: evaluations
@@ -878,6 +1192,8 @@ mod tests {
             language: QueryLanguage::PromQL,
             query_batch: None,
             repeating_queries: None,
+            group_latency_bounds: Vec::new(),
+            free_variables: Vec::new(),
         }
     }
 
@@ -897,6 +1213,9 @@ mod tests {
             demand: RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(10_000),
                 evaluation_phase: TimestampMs(0),
+                requested_fraction: None,
+                exclusive_choice: None,
+                alternative_index: None,
             },
             requirements: QueryRequirements::default(),
             predictability: Predictability::Predictable { known_at: None },
@@ -998,6 +1317,192 @@ mod tests {
         assert_eq!(workload.validate(), Err(WorkloadError::InvalidRate(-1.0)));
     }
 
+    /// A requested fraction keeps the interval's evaluation grid and is
+    /// left out of the JSON when `None`, so other workloads read and write
+    /// as before.
+    #[test]
+    fn requested_fraction_keeps_the_grid_and_the_json() {
+        let sampled = QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+            interval: RepetitionInterval(10_000),
+            evaluation_phase: TimestampMs(0),
+            requested_fraction: Some(0.1),
+            exclusive_choice: None,
+            alternative_index: None,
+        });
+        assert_eq!(sampled.fixed_interval_ms(), Some(10_000));
+        assert_eq!(sampled.evaluation_grid_ms(None), Some(10_000));
+        let every = RepeatedDemand::FixedIntervalAt {
+            interval: RepetitionInterval(10_000),
+            evaluation_phase: TimestampMs(0),
+            requested_fraction: None,
+            exclusive_choice: None,
+            alternative_index: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&every).unwrap(),
+            serde_json::json!({"fixed_interval_at": {"interval": 10_000, "evaluation_phase": 0}})
+        );
+        let read: RepeatedDemand = serde_json::from_value(serde_json::json!(
+            {"fixed_interval_at": {"interval": 10_000, "evaluation_phase": 0, "requested_fraction": 0.1}}
+        ))
+        .unwrap();
+        assert!(matches!(
+            read,
+            RepeatedDemand::FixedIntervalAt { requested_fraction: Some(f), .. } if f == 0.1
+        ));
+    }
+
+    /// An exclusive choice's marker reads and writes in a fixed interval's
+    /// JSON, left out when `None`.
+    #[test]
+    fn exclusive_choice_reads_and_writes_in_the_json() {
+        let json = serde_json::json!({"fixed_interval_at": {
+            "interval": 10_000, "evaluation_phase": 0,
+            "requested_fraction": 0.3, "exclusive_choice": "q1"}});
+        let read: RepeatedDemand = serde_json::from_value(json.clone()).unwrap();
+        assert!(matches!(
+            &read,
+            RepeatedDemand::FixedIntervalAt { exclusive_choice: Some(choice), .. } if choice == "q1"
+        ));
+        assert_eq!(serde_json::to_value(&read).unwrap(), json);
+    }
+
+    /// The alternatives of one exclusive choice: refused when their
+    /// fractions add to more than 1 (an omitted fraction is 1) or when
+    /// they are on different intervals or phases; accepted otherwise.
+    #[test]
+    fn an_exclusive_choice_is_refused_above_one_or_across_schedules() {
+        let alternative = |interval: u32, phase: u64, fraction: Option<f64>| RepeatingEntry {
+            query: Query("alternative".into()),
+            demand: RepeatedDemand::FixedIntervalAt {
+                interval: RepetitionInterval(interval),
+                evaluation_phase: TimestampMs(phase),
+                requested_fraction: fraction,
+                exclusive_choice: Some("q1".into()),
+                alternative_index: None,
+            },
+            requirements: QueryRequirements::default(),
+            predictability: Predictability::Unknown,
+            range_evaluation: None,
+        };
+        let validate = |entries: Vec<RepeatingEntry>| {
+            let mut workload = base_workload();
+            workload.repeating_queries = Some(entries);
+            workload.validate()
+        };
+        assert_eq!(
+            validate(vec![
+                alternative(10_000, 0, Some(0.4)),
+                alternative(10_000, 0, Some(0.6)),
+            ]),
+            Ok(())
+        );
+        for refused in [
+            vec![
+                alternative(10_000, 0, Some(0.6)),
+                alternative(10_000, 0, Some(0.6)),
+            ],
+            vec![
+                alternative(10_000, 0, None),
+                alternative(10_000, 0, Some(0.1)),
+            ],
+            vec![
+                alternative(10_000, 0, Some(0.4)),
+                alternative(60_000, 0, Some(0.6)),
+            ],
+            vec![
+                alternative(10_000, 0, Some(0.4)),
+                alternative(10_000, 5_000, Some(0.6)),
+            ],
+        ] {
+            assert!(validate(refused.clone()).is_err(), "{refused:?}");
+        }
+    }
+
+    /// The readers of a named choice: per alternative index the largest
+    /// fraction counts, and those add to at most 1. Two readers of each of
+    /// two alternatives (0.6, 0.6, 0.4, 0.4) are accepted; 0.7 and 0.4 are
+    /// refused; one index on two intervals is refused. The index reads and
+    /// writes in the JSON, left out when `None`.
+    #[test]
+    fn a_named_choice_sums_its_alternatives_not_its_readers() {
+        let reader = |index: usize, interval: u32, fraction: f64| RepeatingEntry {
+            query: Query("reader".into()),
+            demand: RepeatedDemand::FixedIntervalAt {
+                interval: RepetitionInterval(interval),
+                evaluation_phase: TimestampMs(0),
+                requested_fraction: Some(fraction),
+                exclusive_choice: Some("ddos.W".into()),
+                alternative_index: Some(index),
+            },
+            requirements: QueryRequirements::default(),
+            predictability: Predictability::Unknown,
+            range_evaluation: None,
+        };
+        let validate = |entries: Vec<RepeatingEntry>| {
+            let mut workload = base_workload();
+            workload.repeating_queries = Some(entries);
+            workload.validate()
+        };
+        assert_eq!(
+            validate(vec![
+                reader(0, 10_000, 0.6),
+                reader(1, 10_000, 0.4),
+                reader(0, 10_000, 0.6),
+                reader(1, 10_000, 0.4),
+            ]),
+            Ok(())
+        );
+        for refused in [
+            vec![reader(0, 10_000, 0.7), reader(1, 10_000, 0.4)],
+            vec![reader(0, 10_000, 0.6), reader(0, 60_000, 0.6)],
+        ] {
+            assert!(validate(refused.clone()).is_err(), "{refused:?}");
+        }
+        // An index names an alternative of a choice: none without one.
+        let mut orphan = reader(0, 10_000, 0.6);
+        if let RepeatedDemand::FixedIntervalAt {
+            exclusive_choice, ..
+        } = &mut orphan.demand
+        {
+            *exclusive_choice = None;
+        }
+        assert!(validate(vec![orphan]).is_err());
+        let json = serde_json::json!({"fixed_interval_at": {
+            "interval": 10_000, "evaluation_phase": 0, "requested_fraction": 0.6,
+            "exclusive_choice": "ddos.W", "alternative_index": 0}});
+        let read: RepeatedDemand = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), json);
+    }
+
+    /// K3: a requested fraction outside (0, 1] is refused.
+    #[test]
+    fn requested_fraction_out_of_range_is_refused() {
+        for fraction in [0.0, 1.5, f64::NAN] {
+            let mut workload = base_workload();
+            workload.repeating_queries = Some(vec![RepeatingEntry {
+                query: Query("sampled".into()),
+                demand: RepeatedDemand::FixedIntervalAt {
+                    interval: RepetitionInterval(10_000),
+                    evaluation_phase: TimestampMs(0),
+                    requested_fraction: Some(fraction),
+                    exclusive_choice: None,
+                    alternative_index: None,
+                },
+                requirements: QueryRequirements::default(),
+                predictability: Predictability::Unknown,
+                range_evaluation: None,
+            }]);
+            assert!(
+                matches!(
+                    workload.validate(),
+                    Err(WorkloadError::InvalidRequestedFraction(_))
+                ),
+                "{fraction}"
+            );
+        }
+    }
+
     /// With final query results cached, a range evaluation repeating at a
     /// whole number of steps keeps its inputs for its refresh interval
     /// beyond their look-back, not for its whole span; otherwise, for the
@@ -1019,6 +1524,9 @@ mod tests {
             QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
                 interval: RepetitionInterval(interval_ms),
                 evaluation_phase: TimestampMs(0),
+                requested_fraction: None,
+                exclusive_choice: None,
+                alternative_index: None,
             })
         };
         let dashboard = entry(every(15_000), Some(hour_at_15s));
