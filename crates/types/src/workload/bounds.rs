@@ -718,6 +718,50 @@ mod tests {
     use super::*;
     use crate::workload::{DataArrival, DurationMs, SourceFacts};
 
+    /// A histogram or summary family's `_sum` adds up its observations,
+    /// which may be negative (a temperature change of -2.0), so it has no
+    /// default sign: `Unknown` unless the family declares one. Its `_count`
+    /// counts observations and stays `NonNegative`.
+    #[test]
+    fn a_family_sum_has_no_default_sign() {
+        for metric_type in [
+            PrometheusMetricType::Histogram,
+            PrometheusMetricType::Summary,
+        ] {
+            let family = |column_signs: &[(&str, ValueSign)]| DataWorkload {
+                sources: BTreeMap::from([(
+                    "temperature_delta".to_string(),
+                    SourceFacts {
+                        metric_type: Some(metric_type),
+                        column_signs: column_signs
+                            .iter()
+                            .map(|&(column, sign)| (column.to_string(), sign))
+                            .collect(),
+                        ..SourceFacts::default()
+                    },
+                )]),
+                ..DataWorkload::default()
+            };
+            let undeclared = family(&[]);
+            assert_eq!(
+                declared_sign(&undeclared, "temperature_delta_sum", "value"),
+                ValueSign::Unknown,
+                "{metric_type:?}"
+            );
+            assert_eq!(
+                declared_sign(&undeclared, "temperature_delta_count", "value"),
+                ValueSign::NonNegative,
+                "{metric_type:?}"
+            );
+            let non_negative = family(&[("value", ValueSign::NonNegative)]);
+            assert_eq!(
+                declared_sign(&non_negative, "temperature_delta_sum", "value"),
+                ValueSign::NonNegative,
+                "{metric_type:?}"
+            );
+        }
+    }
+
     /// The magnitudes over several sources span all of theirs, and are
     /// unknown when any of them declares none for the column.
     #[test]
