@@ -12,7 +12,7 @@ use asap_types::ir::schema::FieldDataType;
 use asap_types::summary_type::{SketchAlgorithm, SketchParams, SketchStatistic};
 
 fn kll() -> FieldDataType {
-    FieldDataType::Sketch(SketchAlgorithm::Kll)
+    FieldDataType::Sketch(SketchAlgorithm::KLL)
 }
 
 fn p99() -> SketchStatistic {
@@ -337,7 +337,7 @@ fn the_returned_guarantee_states_the_recorded_failure_probability() {
 /// for a state merged from that many windows.
 #[test]
 fn a_measured_entry_supplies_a_guarantee_where_theory_states_no_failure_probability() {
-    let hll = FieldDataType::Sketch(SketchAlgorithm::Hll);
+    let hll = FieldDataType::Sketch(SketchAlgorithm::HLL);
     let parameters = SketchParams::Hll { precision: 13 };
     let table = MeasuredSketchAccuracy {
         entries: vec![MeasuredAccuracyEntry {
@@ -380,4 +380,31 @@ fn an_entry_for_a_readout_with_no_metric_is_never_returned() {
         table.measured_guarantee(&univmon, &parameters, &SketchStatistic::Cardinality, 0.01),
         None
     );
+}
+
+/// An entry for a DDSketch α outside (0, 1) is rejected: no sketch is
+/// built with it (the executor refuses it), so no measurement of one can
+/// stand for a θ the planner selects.
+#[test]
+fn an_entry_for_an_invalid_ddsketch_alpha_is_rejected() {
+    for alpha in [0.0, -0.01, 1.0, 1.5, f64::NAN] {
+        let table = MeasuredSketchAccuracy {
+            entries: vec![MeasuredAccuracyEntry {
+                sketch: SketchParams::DDSketch { alpha },
+                statistic: p99(),
+                accuracy_metric: AccuracyMetric::Relative,
+                trials: 1_000,
+                error_at: vec![point(0.01, 0.004)],
+            }],
+        };
+        // NaN != NaN, so match the variant and compare α by its bits.
+        assert!(
+            matches!(
+                table.validate(),
+                Err(MeasuredSketchAccuracyError::InvalidDDSketchAlpha { entry: 0, alpha: rejected })
+                    if rejected.to_bits() == alpha.to_bits()
+            ),
+            "α = {alpha}"
+        );
+    }
 }

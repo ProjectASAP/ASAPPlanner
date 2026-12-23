@@ -4,7 +4,7 @@ use crate::{
     Error,
 };
 use planner_types::ir::operator::Source;
-use planner_types::ir::ScalarExpr;
+use planner_types::ir::{FreeVariableId, ScalarExpr};
 use planner_types::plan::materialized_view::MaterializedView;
 
 /// A deployment's raw data and stored materialized views, as one run reads
@@ -31,17 +31,40 @@ pub trait DataStore {
     /// The stored rows of `view` whose time ranges tile
     /// `request.time_range_ms` exactly, in `request.schema` (a
     /// `SummaryTumblingWindowChain`'s windows, each `(window_end, keys,
-    /// state)`; any other view's group columns and one state column). Exact: the executor never re-filters them,
-    /// so the store never counts an observation twice, never returns
-    /// another definition's state, and never treats missing state as
-    /// empty; it returns an error instead. The states are the store's: a
-    /// run is not charged for them.
+    /// state)`; any other view's group columns and one state column).
+    /// Exact: the executor never re-filters them, so the store never counts
+    /// an observation twice, never returns the state of another view state
+    /// key (`MaterializedView::view_state_key`), including another state
+    /// format, or of another concrete selection, and never treats missing
+    /// state as empty; it returns an error instead. The states and the
+    /// text columns' dictionaries are the store's: a run is not charged for
+    /// them. A store that decodes them per read (a window read back from a
+    /// file) owns that memory and bounds it itself; the run does not charge
+    /// it.
     fn read_materialized_view(
         &self,
         view: &MaterializedView,
         request: &MaterializedViewRequest,
         context: RunContext,
     ) -> Result<OutputStream<'_, Batch>, Error>;
+
+    /// The rows bound to free variable `free_variable` for this run, in `schema` (the
+    /// `FreeVariableRelation`'s): what the free variable's upstream query returned this
+    /// round, or the asker's value. The executor reads them at query time
+    /// only. Default: an error, as a store binds no free variable unless it says so
+    /// ([`super::BoundFreeVariableRelations`] binds them over another store).
+    fn read_free_variable_relation(
+        &self,
+        free_variable: &FreeVariableId,
+        schema: &SchemaRef,
+        context: RunContext,
+    ) -> Result<OutputStream<'_, Batch>, Error> {
+        let _ = (schema, context);
+        Err(Error::Invalid(format!(
+            "free variable {} is not bound",
+            free_variable.0
+        )))
+    }
 }
 
 /// What a raw data slot (a `Scan`) reads in one run.

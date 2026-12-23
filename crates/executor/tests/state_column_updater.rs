@@ -119,13 +119,13 @@ fn value_families() -> Vec<Family> {
         exact(ExactKind::Counter, ExactParams::Counter),
         // `k` above any group's sample count (at most 600): no compaction,
         // so the random compaction coin never flips.
-        sketch(SketchAlgorithm::Kll, SketchParams::Kll { k: 1024 }),
+        sketch(SketchAlgorithm::KLL, SketchParams::Kll { k: 1024 }),
         sketch(
             SketchAlgorithm::DDSketch,
             SketchParams::DDSketch { alpha: 0.01 },
         ),
-        sketch(SketchAlgorithm::Hll, SketchParams::Hll { precision: 10 }),
-        sketch(SketchAlgorithm::Kmv, SketchParams::Kmv { k: 32 }),
+        sketch(SketchAlgorithm::HLL, SketchParams::Hll { precision: 10 }),
+        sketch(SketchAlgorithm::KMV, SketchParams::Kmv { k: 32 }),
         sketch(
             SketchAlgorithm::UnivMon,
             SketchParams::UnivMon {
@@ -142,7 +142,7 @@ fn value_families() -> Vec<Family> {
 fn keyed_families() -> Vec<Family> {
     vec![
         sketch(
-            SketchAlgorithm::CmsWithHeap,
+            SketchAlgorithm::CountMinSketchWithHeap,
             SketchParams::CmsWithHeap {
                 width: 64,
                 depth: 3,
@@ -491,8 +491,13 @@ fn per_sample_updates_keep_each_kernels_input_contract() {
     let group = rate.add_group().unwrap();
     rate.update(group, 1.0, 100).unwrap();
     assert!(rate.update(group, 2.0, 100).is_err());
-    assert!(rate.update(group, f64::INFINITY, 200).is_err());
+    // A Prometheus stale marker ends a series and is not a sample; NaN and
+    // ±Inf are samples, as in PromQL's `rate`.
+    let stale_marker = f64::from_bits(0x7ff0_0000_0000_0002);
+    assert!(rate.update(group, stale_marker, 200).is_err());
     rate.update(group, 3.0, 200).unwrap();
+    rate.update(group, f64::NAN, 300).unwrap();
+    rate.update(group, f64::INFINITY, 400).unwrap();
     let mut dd = updater(&sketch(
         SketchAlgorithm::DDSketch,
         SketchParams::DDSketch { alpha: 0.01 },
@@ -707,10 +712,10 @@ fn an_unknown_group_is_bad_input() {
     sum.update(2, 1.0, 0).unwrap();
 }
 
-/// A HydraCms family: one shared grid for all groups.
+/// A HydraCountMinSketch family: one shared grid for all groups.
 fn hydra_family() -> Family {
     (
-        FieldDataType::Sketch(SketchAlgorithm::HydraCms),
+        FieldDataType::Sketch(SketchAlgorithm::HydraCountMinSketch),
         Some(SketchParams::Hydra(HydraParams::HydraCms {
             width: 64,
             depth: 3,
@@ -865,4 +870,30 @@ fn hydra_updates_keep_the_kernel_input_contract() {
         updater.merge(other),
         Err(asap_executor::Error::Invalid(_))
     ));
+}
+
+// A NaN sample takes the sign of the order its updater ranks NaN in,
+// whatever sign it arrives with: Prometheus' NaN (bits 0x7ff8000000000001,
+// sign clear) ranks below every number in a KLL by default (PromQL's
+// order, rank 0 is NaN) and above every number with `with_nan_ranked_last`
+// (SQL's, rank 0 is 1), as the batch build ranks it.
+#[test]
+fn a_per_sample_nan_ranks_by_its_updater_not_its_sign() {
+    let family = FieldDataType::Sketch(SketchAlgorithm::KLL);
+    let prometheus_nan = f64::from_bits(0x7ff8_0000_0000_0001);
+    let quantiles = |nan_ranked_last: bool| {
+        let mut updater = StateColumnUpdater::new(&family, Some(&SketchParams::Kll { k: 200 }))
+            .unwrap()
+            .with_nan_ranked_last(nan_ranked_last);
+        updater.ensure_groups(1).unwrap();
+        for value in [1.0, prometheus_nan, 2.0] {
+            updater.update(0, value, 0).unwrap();
+        }
+        let state = updater.seal().state(0);
+        [0.0, 1.0].map(|q| state.estimate(&SketchStatistic::Quantile { q }).unwrap())
+    };
+    let promql = quantiles(false);
+    assert!(promql[0].is_nan() && promql[1] == 2.0, "{promql:?}");
+    let sql = quantiles(true);
+    assert!(sql[0] == 1.0 && sql[1].is_nan(), "{sql:?}");
 }

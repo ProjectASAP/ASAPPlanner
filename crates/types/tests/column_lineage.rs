@@ -4,6 +4,7 @@
 //! matchers) is `scan_predicates_lift_and_their_states_merge` in
 //! `memo_aggregate_coverage.rs`. Then a self-join's two scans, and the
 //! lineage and sign of PromQL match-grouping labels.
+use asap_types::ir::Slot;
 use std::collections::BTreeMap;
 
 use asap_types::ir::operator::arguments::{
@@ -62,7 +63,7 @@ fn equals(column: usize, value: &str) -> ScalarExpr<MemoGroupId> {
 fn hll(child: MemoGroupId, keys: Vec<usize>, column: &str) -> Operator<MemoGroupId> {
     Operator::ASAP(ASAPOp::SummaryAgg {
         child,
-        summary_type: FieldDataType::Sketch(SketchAlgorithm::Hll),
+        summary_type: FieldDataType::Sketch(SketchAlgorithm::HLL),
         input: SummaryUpdate::column(ColumnRef::Named(column.into())),
         reduction: Reduction::by(keys),
         filter: None,
@@ -96,8 +97,8 @@ fn an_hll_readout_renamed_to_the_aggregate_column_is_its_candidate() {
         .unwrap();
     let g3 = memo
         .find_or_add_group(Operator::NonASAP(NonASAPOp::Aggregate {
-            reduction: Reduction::by(vec![0]),
-            measures: vec![AggIntent::Cardinality { cols: vec![1] }],
+            reduction: Slot::Value(Reduction::by(vec![0])),
+            measures: vec![Slot::Value(AggIntent::Cardinality { cols: vec![1] })],
             output_names: vec!["approx_distinct(dst)".into()],
             filters: vec![],
             having: None,
@@ -351,7 +352,7 @@ fn a_chain_computes_window_end_and_state_and_its_window_selections_pass_lineage_
     let chain = memo
         .find_or_add_group(Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
             child: series,
-            summary_type: FieldDataType::Sketch(SketchAlgorithm::Kll),
+            summary_type: FieldDataType::Sketch(SketchAlgorithm::KLL),
             input: SummaryUpdate::column(ColumnRef::SampleValue),
             reduction: Reduction::by(vec![2]),
             filter: None,

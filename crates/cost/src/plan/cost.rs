@@ -2,7 +2,7 @@
 //! ([`node_resource_usage_and_cost`]), then the plan's usage, latency and
 //! cost ([`plan_cost`]). Stage 3 costs its candidates with the same
 //! function and rules (`executions_per_second`, `RefreshWindow::computed_from`,
-//! `read_back_ms`, [`raw_data_disk_cost_per_second`],
+//! `read_back_ms`, [`raw_data_cost_per_second`],
 //! [`request_overhead_cost_per_second`]), so its objective is the
 //! `plan_cost` of the plan it selects.
 
@@ -14,32 +14,34 @@ use crate::node::operator_statistics::EdgeStatistics;
 use crate::node::state_bytes::{sketch_state_bytes, state_bytes_per_row, StateInputRows};
 use crate::node::usage::{cost_source, reads_one_batch_of};
 use crate::plan::execution_demand::{computations, evaluation_rate, query_starts};
-use crate::plan::kept_results::{computed_range, held_by_bounded_cache, kept_per_grid};
+use crate::plan::kept_results::{answers_kept, computed_range, held_by_bounded_cache};
 use crate::plan::resident_windows::{
     reader_window_reads_per_second, view_resident_windows, ChainReader, ReadTimes, WindowRead,
     WindowReadsPerSecond,
 };
-use crate::{lookup_at_scale, StateFamily};
 use crate::{
-    node_resource_usage_and_cost, CachedViewWindows, NodeResourceUsageAndCost, ProducerOutput,
+    free_variable_selection_of_scan, node_resource_usage_and_cost, CachedViewWindows,
+    FreeVariableSelectionOfScan, NodeResourceUsageAndCost, ProducerOutput,
 };
+use crate::{lookup_at_scale, StateFamily};
 use crate::{
     AnswerCache, CalibrationFit, CostInputs, CostModel, NodeCost, NodeCostSource, OperatorKind,
     ResourceUsage, ViewWindowCache, MEASURED_COST_SOURCE, MIXED_COST_SOURCE,
 };
+use asap_types::ir::operator::tumbling_window_chain::CoverLevel;
 use asap_types::ir::operator::Source;
 use asap_types::ir::properties::ExecutionTiming;
 use asap_types::ir::NonASAPOp;
-use asap_types::plan::materialized_view::RefreshWindow;
+use asap_types::plan::materialized_view::{ingestion_window_ms, RefreshWindow};
 use asap_types::plan::physical_asap_dag::{
     PhysicalASAPDAG, PhysicalASAPDAGNode, PhysicalASAPNodeId,
     PhysicalASAPOperatorPayload as Payload,
 };
-use asap_types::plan::time_window::{read_back_ms, windows_readers_need};
-use asap_types::stages::{anchor_is_evaluation_time, Lifetime};
+use asap_types::plan::time_window::{read_back_ms, windows_readers_need, TimeIndexedPlan};
+use asap_types::stages::{anchor_is_evaluation_time, Lifetime, StorageMedium};
 use asap_types::summary_type::SketchParams;
 use asap_types::workload::{
-    greatest_common_divisor, AssumedDataFact, DataWorkload, QueryWorkloadEntry,
+    greatest_common_divisor, AssumedDataFact, DataWorkload, FreeVariable, QueryWorkloadEntry,
 };
 
 /// One candidate's usage and cost over the whole workload: `usage` is
@@ -102,7 +104,8 @@ pub struct QueryLatency {
     /// when it reads no view.
     pub precompute_execution_ms: f64,
     /// The request's query-time work, each node it reaches once, plus the
-    /// fixed cost per request and per step.
+    /// fixed cost per request and per step; at least the deployment's
+    /// `DataPlaneExecution::request_latency_floor_ms`.
     pub query_execution_ms: f64,
     /// Its evaluations per second (a range request's steps each count),
     /// its weight in the mean latency.
@@ -168,11 +171,15 @@ pub struct RecommendedThreads {
 /// `entries[q]` says how often query `q` runs and how many steps each run
 /// evaluates; the formulas are scaled by `settings.frozen_calibration_factor`
 /// (1 when unset).
+///
+/// `free_variables` is the workload's free variable table (`QueryWorkload::free_variables`), from
+/// which a free variable relation's rows are costed.
 pub fn plan_cost(
     dag: &PhysicalASAPDAG,
     entries: &[QueryWorkloadEntry],
     data: &DataWorkload,
     settings: &CostInputs,
+    free_variables: &[FreeVariable],
 ) -> Result<(PlanCost, CalibrationFit), (PhysicalASAPNodeId, AnalyticalCostError)> {
     let nodes = &node_map(dag);
     let first = dag.nodes.first().map(|n| n.id).unwrap_or_default();
@@ -198,17 +205,13 @@ pub fn plan_cost(
         .iter()
         .map(|node| (node.id, node.producers()))
         .collect();
-    let first_input_of = |id: PhysicalASAPNodeId| {
-        let input = producers_of[&id].first()?;
-        Some(&nodes[input].payload)
-    };
     // Each node keeping raw rows at ingestion, not stored: what an
     // ingestion-time reader of it reads, one batch
     // ([`reads_one_batch_of`]).
     let one_batch_nodes: HashMap<PhysicalASAPNodeId, PhysicalASAPDAGNode> = dag
         .nodes
         .iter()
-        .filter(|node| node.keeps_raw_rows_at_ingestion(first_input_of(node.id)))
+        .filter(|node| node.keeps_raw_rows_at_ingestion())
         .map(|node| {
             let mut one_batch = node.clone();
             one_batch.lifetime = Lifetime::None;
@@ -248,15 +251,15 @@ pub fn plan_cost(
             let known = grid_of.entry(id).or_insert(0);
             *known = greatest_common_divisor(*known, period_ms);
             let inputs_period_ms = match nodes[&id].payload.request_anchor() {
-                Some(at) => {
+                Some(shift) => {
                     let queries: Vec<&QueryWorkloadEntry> = queries_of[&id]
                         .iter()
                         .filter_map(|&query| entries.get(query))
                         .collect();
-                    match anchor_is_evaluation_time(at, queries.iter().copied()) {
+                    match anchor_is_evaluation_time(shift, queries.iter().copied()) {
                         true => period_ms,
                         false => queries.iter().fold(0, |grid_ms, entry| {
-                            greatest_common_divisor(grid_ms, entry.request_time_grid_ms(at))
+                            greatest_common_divisor(grid_ms, entry.request_time_grid_ms(shift))
                         }),
                     }
                 }
@@ -280,13 +283,20 @@ pub fn plan_cost(
                 phase_ms: 0,
             })
     };
+    // Each node's consumers, for a scan's free variable selection.
+    let mut consumers_of: HashMap<PhysicalASAPNodeId, Vec<PhysicalASAPNodeId>> = HashMap::new();
+    for (&consumer, producers) in &producers_of {
+        for &producer in producers {
+            consumers_of.entry(producer).or_default().push(consumer);
+        }
+    }
     let mut costed: HashMap<PhysicalASAPNodeId, NodeResourceUsageAndCost<'_>> = HashMap::new();
     let mut one_batch: HashMap<PhysicalASAPNodeId, NodeResourceUsageAndCost<'_>> = HashMap::new();
     for node in &dag.nodes {
         let views: Vec<ProducerOutput<'_>> = producers_of[&node.id]
             .iter()
             .map(|p| {
-                let read = match reads_one_batch_of(node, nodes[p], first_input_of(*p)) {
+                let read = match reads_one_batch_of(node, nodes[p]) {
                     true => &one_batch[p],
                     false => &costed[p],
                 };
@@ -294,10 +304,8 @@ pub fn plan_cost(
             })
             .collect();
         let window_ms = match node.output_state.timing {
-            ExecutionTiming::IngestionTime => {
-                dag.refresh_window(node.id).map(|window| window.width_ms)
-            }
-            ExecutionTiming::QueryTime => scan_read_ms(dag, node),
+            ExecutionTiming::IngestionTime => ingestion_window_ms(dag, node.id),
+            ExecutionTiming::QueryTime => raw_read_ms(dag, node),
         };
         let node_costed = node_resource_usage_and_cost(
             node,
@@ -307,6 +315,8 @@ pub fn plan_cost(
             evaluation_grid_of(node.id),
             data,
             settings,
+            free_variables,
+            free_variable_selection_in_plan(dag, nodes, &consumers_of, node),
         )
         .map_err(|error| (node.id, error))?;
         if let Some(unstored) = one_batch_nodes.get(&node.id) {
@@ -318,6 +328,8 @@ pub fn plan_cost(
                 evaluation_grid_of(node.id),
                 data,
                 settings,
+                free_variables,
+                None,
             )
             .map_err(|error| (node.id, error))?;
             one_batch.insert(node.id, batch);
@@ -332,9 +344,11 @@ pub fn plan_cost(
     // Each node's work in ms on one core: one computation at query time,
     // one second of arriving rows at ingestion time.
     let mut work_ms: HashMap<PhysicalASAPNodeId, f64> = HashMap::new();
-    // The raw data query-time scans read, retained on disk: per source, the
-    // largest scan's (bytes, node).
+    // The raw data query-time scans read, retained where the data plane
+    // keeps it: per source, the largest scan's (bytes, node).
     let mut raw_data: HashMap<&Source, (f64, PhysicalASAPNodeId)> = HashMap::new();
+    // Per source, the read that builds the most columns (CPU ms per second, node).
+    let mut columns_built: BTreeMap<&str, (f64, PhysicalASAPNodeId)> = BTreeMap::new();
     // Each in-memory ingestion-time state's bytes per window (what it keeps
     // for one window, its output or an exact aggregate's values).
     let mut maintained: Vec<(PhysicalASAPNodeId, u64)> = Vec::new();
@@ -344,7 +358,7 @@ pub fn plan_cost(
         usage.scanned_bytes_per_second += node_costed.scanned_bytes_per_second;
         fit.add(node_costed.fit);
         work_ms.insert(node.id, node_costed.work_ms_per_execution);
-        output.insert(node.id, node_costed.output);
+        output.insert(node.id, node_costed.output_facts.statistics);
         if let Some(window) = node_costed.maintained {
             maintained.push((node.id, window));
         }
@@ -354,12 +368,20 @@ pub fn plan_cost(
                 *largest = (bytes, node.id);
             }
         }
+        if let Some(build) = node_costed.column_build {
+            let (source, ms_per_second) = (build.source, build.cpu_ms_per_second);
+            let most = columns_built
+                .entry(source)
+                .or_insert((ms_per_second, node.id));
+            if ms_per_second > most.0 {
+                *most = (ms_per_second, node.id);
+            }
+        }
         per_node.insert(node.id, node_costed.cost.clone());
     }
     // The runtime's fixed cost per query request, charged to the node the
     // query reads first and added to its latency below.
     let evaluation_ms = table.ns_per_evaluation * 1e-6;
-    let step_ms = table.ns_per_evaluation_step * 1e-6;
     let starts = query_starts(dag);
     let mut evaluation_ms_per_query = vec![0.0; starts.len()];
     let mut request_ms_per_second = 0.0;
@@ -368,26 +390,20 @@ pub fn plan_cost(
     let mut unattached_request_cost = 0.0;
     let mut has_unattached_request_overhead = false;
     for (query, start) in starts.iter().enumerate() {
-        if evaluation_ms <= 0.0 && step_ms <= 0.0 {
+        if table.ns_per_evaluation <= 0.0 && table.ns_per_evaluation_step <= 0.0 {
             continue;
         }
         let diagnostic_node = start.first().copied().unwrap_or(first);
-        let (requests_per_second, ops_per_second) = request_overhead(entries.get(query), settings)
-            .map_err(|error| (diagnostic_node, error))?;
+        let fixed = request_fixed_cost(entries.get(query), settings);
+        let (requests_per_second, ops_per_second) =
+            request_overhead(entries.get(query), fixed, settings)
+                .map_err(|error| (diagnostic_node, error))?;
         usage.cpu_ops_per_second += ops_per_second;
         request_ms_per_second += evaluation_ms * requests_per_second;
         if !usage.cpu_ops_per_second.is_finite() || !request_ms_per_second.is_finite() {
             return Err((diagnostic_node, AnalyticalCostError::Overflow));
         }
-        evaluation_ms_per_query[query] = evaluation_ms
-            + step_ms
-                * step_rounds(
-                    steps_per_request(
-                        entries.get(query),
-                        settings.data_plane_execution.answer_cache,
-                    ),
-                    settings.data_plane_execution.query_threads,
-                );
+        evaluation_ms_per_query[query] = fixed.latency_ms;
         let Some(&first_read) = start.first() else {
             has_unattached_request_overhead = true;
             if let Some(unit_cost) = unit_costs {
@@ -417,18 +433,40 @@ pub fn plan_cost(
             }
         }
     }
+    for (ms_per_second, id) in columns_built.into_values() {
+        let node = per_node.get_mut(&id).expect("every node is measured");
+        let ops_per_second = ms_per_second / settings.resource_speed.ms_per_cpu_op;
+        usage.cpu_ops_per_second += ops_per_second;
+        node.cpu_core_seconds_per_second += ms_per_second / 1_000.0;
+        node.detail += &format!("; builds its source's columns, {ms_per_second:.3} ms/s");
+        if let (Some(cost), Some(unit_cost)) = (&mut node.cost_per_second, unit_costs) {
+            *cost += unit_cost.cost_per_cpu_op * ops_per_second;
+        }
+    }
     for (bytes, id) in raw_data.into_values() {
         let node = per_node.get_mut(&id).expect("every node is measured");
-        node.memory_and_disk.disk_bytes = node
-            .memory_and_disk
-            .disk_bytes
-            .saturating_add(bytes.round() as u64);
-        node.detail += &format!("; keeps {bytes:.0} bytes of raw data on disk");
-        if let (Some(cost), Some(disk_cost)) = (
+        match settings.data_plane_execution.raw_data_medium {
+            StorageMedium::Disk => {
+                node.memory_and_disk.disk_bytes = node
+                    .memory_and_disk
+                    .disk_bytes
+                    .saturating_add(bytes.round() as u64);
+                node.detail += &format!("; keeps {bytes:.0} bytes of raw data on disk");
+            }
+            StorageMedium::Memory => {
+                node.memory_and_disk.average_memory_bytes += bytes;
+                node.memory_and_disk.peak_memory_bytes = node
+                    .memory_and_disk
+                    .peak_memory_bytes
+                    .saturating_add(bytes.round() as u64);
+                node.detail += &format!("; keeps {bytes:.0} bytes of raw data in memory");
+            }
+        }
+        if let (Some(cost), Some(raw_data_cost)) = (
             &mut node.cost_per_second,
-            raw_data_disk_cost_per_second(bytes, settings),
+            raw_data_cost_per_second(bytes, settings),
         ) {
-            *cost += disk_cost;
+            *cost += raw_data_cost;
         }
     }
     // With k ingest workers, each of the k − 1 beyond the first builds its
@@ -499,27 +537,26 @@ pub fn plan_cost(
     // evaluations read (its longest retention) plus a margin, charged to its
     // root; past the cache's bound, each query's share dropped.
     if let Some(answers) = settings.data_plane_execution.answer_cache {
-        let horizon_ms = dag
+        let longest_retention_ms = dag
             .nodes
             .iter()
             .filter_map(|node| node.retention_ms)
             .max()
-            .unwrap_or(0)
-            .saturating_add(answers.retention_margin_ms);
-        let pool: Vec<(PhysicalASAPNodeId, f64)> = dag
-            .roots
-            .iter()
-            .zip(entries)
-            .map(|(&root, entry)| {
-                let count = kept_per_grid(horizon_ms, entry.evaluation_grid().period_ms);
-                (root, output[&root].bytes as f64 * count)
-            })
-            .collect();
-        let total: f64 = pool.iter().map(|(_, bytes)| bytes).sum();
-        let held = held_by_bounded_cache(total, answers.max_bytes);
-        for (root, bytes) in pool {
-            let bytes = if total > 0.0 {
-                bytes * held / total
+            .unwrap_or(0);
+        let kept = answers_kept(
+            longest_retention_ms,
+            answers,
+            dag.roots.iter().zip(entries).map(|(root, entry)| {
+                (output[root].bytes as f64, entry.evaluation_grid().period_ms)
+            }),
+        );
+        for (&root, entry) in dag.roots.iter().zip(entries) {
+            let bytes = kept.bytes_of(
+                output[&root].bytes as f64,
+                entry.evaluation_grid().period_ms,
+            );
+            let bytes = if kept.total_bytes > 0.0 {
+                bytes * kept.held_bytes / kept.total_bytes
             } else {
                 0.0
             };
@@ -529,7 +566,10 @@ pub fn plan_cost(
                 .memory_and_disk
                 .peak_memory_bytes
                 .saturating_add(bytes as u64);
-            node_cost.detail += &format!("; keeps {bytes:.0} bytes of answers ({horizon_ms} ms)");
+            node_cost.detail += &format!(
+                "; keeps {bytes:.0} bytes of answers ({} ms)",
+                kept.horizon_ms
+            );
             if let (Some(cost), Some(unit_cost)) = (&mut node_cost.cost_per_second, unit_costs) {
                 *cost += unit_cost.cost_per_memory_byte_second * bytes;
             }
@@ -560,7 +600,11 @@ pub fn plan_cost(
     );
     // A query-time reader's time reading windows from disk, per run: in the
     // work each query's latency counts per run of its steps (not its CPU).
-    let mut latency_work_ms = work_ms.clone();
+    // An operator split over threads takes less time than its CPU.
+    let mut latency_work_ms: HashMap<PhysicalASAPNodeId, f64> = work_ms
+        .iter()
+        .map(|(&id, &ms)| (id, ms / per_node[&id].query_time_speedup))
+        .collect();
     for (&reader, &ms) in &reads_from_disk.ms_per_run_by_reader {
         if let Some(work) = latency_work_ms.get_mut(&reader) {
             *work += ms;
@@ -568,8 +612,10 @@ pub fn plan_cost(
     }
     let mut latency = query_latencies(dag, nodes, &latency_work_ms, &groups, entries, settings)
         .map_err(|error| (first, error))?;
+    // Each request takes at least the deployment's least request latency.
+    let floor_ms = settings.data_plane_execution.request_latency_floor_ms;
     for (latency, evaluation_ms) in latency.iter_mut().zip(evaluation_ms_per_query) {
-        latency.query_execution_ms += evaluation_ms;
+        latency.query_execution_ms = (latency.query_execution_ms + evaluation_ms).max(floor_ms);
     }
 
     let execution = &settings.data_plane_execution;
@@ -704,12 +750,14 @@ fn window_cache_charges(
                                     levels.iter().position(|&level| level == node.id),
                                     levels.iter().map(|&level| width_of(level)).collect(),
                                 ) {
-                                    (Some(level), Some(level_widths_ms)) => WindowRead::Cover {
-                                        range_ms: window.length_ms,
-                                        offset_ms: window.ends_before_evaluation_ms,
-                                        level_widths_ms,
-                                        level,
-                                    },
+                                    (Some(level), Some(level_widths_ms)) => {
+                                        WindowRead::Cover(CoverLevel {
+                                            range_ms: window.length_ms,
+                                            offset_ms: window.ends_before_evaluation_ms,
+                                            level_widths_ms,
+                                            level,
+                                        })
+                                    }
                                     _ => WindowRead::Every,
                                 }
                             }
@@ -800,7 +848,10 @@ fn window_cache_charges(
     let mut reads_from_disk = ReadsFromDisk::default();
     for view in views {
         let (id, windows) = (view.id, view.windows);
+        // Decoded bytes are what the cache holds; stored bytes what a cold
+        // read reads from the view's files.
         let bytes = windows.bytes_per_window as f64;
+        let stored_bytes = windows.stored_bytes_per_window as f64;
         let node_cost = per_node.get_mut(&id).expect("every node is measured");
         let mean_resident = view.mean_resident_windows * mean_held_share;
         let most_resident = (view.most_resident_windows as f64 * most_held_share).floor() as u64;
@@ -822,12 +873,12 @@ fn window_cache_charges(
                     * (read.windows_read_per_second - read.windows_read_from_disk_per_second);
             if !counted.contains(&(*reader_node, reader)) {
                 counted.push((*reader_node, reader));
-                read_bytes_per_second += windows_from_disk_per_second * bytes;
+                read_bytes_per_second += windows_from_disk_per_second * stored_bytes;
             }
             if let (Some(reader_node), ReadTimes::Query { .. }) = (reader_node, reader.times) {
                 let runs_per_second =
                     reader.times.requests_per_second() * reader.times.runs_per_request();
-                let ms_per_run = windows_from_disk_per_second * bytes / runs_per_second
+                let ms_per_run = windows_from_disk_per_second * stored_bytes / runs_per_second
                     * settings.resource_speed.ms_per_scanned_byte;
                 let slowest = slowest_ms_per_run.entry(*reader_node).or_insert(0.0);
                 *slowest = slowest.max(ms_per_run);
@@ -885,22 +936,15 @@ struct ReadsFromDisk {
 /// The runtime's fixed overhead of query `entry`'s requests: its requests
 /// per second (once per evaluation of its recurrence, a range query's
 /// steps in one request) and the CPU operations per second they cost,
-/// `measured_operation_costs.ns_per_evaluation` each. `(0, 0)` without an
-/// entry.
+/// `fixed.cpu_ms` each (`fixed`, [`request_fixed_cost`] of `entry`). `(0,
+/// 0)` without an entry.
 fn request_overhead(
     entry: Option<&QueryWorkloadEntry>,
+    fixed: RequestFixedCost,
     settings: &CostInputs,
 ) -> Result<(f64, f64), AnalyticalCostError> {
-    let requests_per_second = evaluation_rate(
-        entry.map(|entry| (&entry.recurrence, None)),
-        settings.non_repeating_query_horizon_seconds,
-    )?;
-    let table = &settings.measured_operation_costs;
-    // The fixed cost per request and per step of it.
-    let evaluation_ms = (table.ns_per_evaluation
-        + table.ns_per_evaluation_step
-            * steps_per_request(entry, settings.data_plane_execution.answer_cache))
-        * 1e-6;
+    let requests_per_second = requests_per_second(entry, settings)?;
+    let evaluation_ms = fixed.cpu_ms;
     Ok((
         requests_per_second,
         evaluation_ms / settings.resource_speed.ms_per_cpu_op * requests_per_second,
@@ -924,7 +968,8 @@ pub fn request_overhead_cost_per_second(
     }
     let mut cost = 0.0;
     for entry in entries {
-        cost += unit_cost.cost_per_cpu_op * request_overhead(Some(entry), settings)?.1;
+        let fixed = request_fixed_cost(Some(entry), settings);
+        cost += unit_cost.cost_per_cpu_op * request_overhead(Some(entry), fixed, settings)?.1;
     }
     match cost.is_finite() {
         true => Ok(cost),
@@ -932,25 +977,88 @@ pub fn request_overhead_cost_per_second(
     }
 }
 
-/// Cost model 1's cost per second of keeping `bytes` of raw data on disk;
-/// `None` under cost models 2 and 3. A plan keeps each source once, for its
-/// scan that keeps the most ([`plan_cost`]).
-pub fn raw_data_disk_cost_per_second(bytes: f64, settings: &CostInputs) -> Option<f64> {
-    settings
-        .cost_model
-        .per_node_unit_costs()
-        .map(|unit_cost| unit_cost.cost_per_disk_byte_second * bytes)
+/// Cost model 1's cost per second of keeping `bytes` of raw data where the
+/// data plane keeps it (`DataPlaneExecution::raw_data_medium`): at the
+/// disk byte cost on disk, at the memory byte cost in memory; `None` under
+/// cost models 2 and 3. A plan keeps each source once, for its scan that
+/// keeps the most ([`plan_cost`]).
+pub fn raw_data_cost_per_second(bytes: f64, settings: &CostInputs) -> Option<f64> {
+    settings.cost_model.per_node_unit_costs().map(|unit_cost| {
+        match settings.data_plane_execution.raw_data_medium {
+            StorageMedium::Disk => unit_cost.cost_per_disk_byte_second * bytes,
+            StorageMedium::Memory => unit_cost.cost_per_memory_byte_second * bytes,
+        }
+    })
 }
 
-/// The window a query-time `Scan` `node` of `dag` reads per execution: the
-/// most offset + range its consumers read ([`read_back_ms`], no
-/// range-evaluation span), once however many consumers read it. `None` for
-/// any other node, or when a consumer reads it whole.
-fn scan_read_ms(dag: &PhysicalASAPDAG, node: &PhysicalASAPDAGNode) -> Option<u64> {
-    if !matches!(node.payload, Payload::NonASAP(NonASAPOp::Scan { .. })) {
+/// How many ms of raw rows query-time `node` of `dag` reads per execution:
+///
+/// - a `Scan` with one reader that reader's range, also behind an offset; a
+///   shared one from the evaluation time back to the furthest any reads
+///   ([`read_back_ms`], no range-evaluation span). Example: `m[5m] offset 1h`
+///   reads 5 minutes alone, and 65 from a scan that `m[5m]` reads too;
+/// - a node that forwards what it reads (a `TimeShift` or chain,
+///   `TimeIndexedPlan::forwards_what_it_reads`) what its readers read, or all
+///   that a shared `Scan` below it has for it.
+///
+/// Stage 3 charges the same lengths (`asap-stage3-plan-selection`'s
+/// `selectable` module doc, "How far back an output goes"). `None` for any
+/// other node, or when a consumer reads it whole.
+fn raw_read_ms(dag: &PhysicalASAPDAG, node: &PhysicalASAPDAGNode) -> Option<u64> {
+    let of_id = |id: PhysicalASAPNodeId| dag.nodes.iter().find(|node| node.id == id);
+    if matches!(node.payload, Payload::NonASAP(NonASAPOp::Scan { .. })) {
+        let one_reader = match (node.lifetime, dag.readers_of(node.id).as_slice()) {
+            (Lifetime::None, &[reader]) if dag.forwards_what_it_reads(reader) => of_id(reader),
+            _ => None,
+        };
+        return match one_reader {
+            Some(reader) => raw_read_ms(dag, reader),
+            None => read_back_ms(dag, node.id, |_| 0),
+        };
+    }
+    if !dag.forwards_what_it_reads(node.id) {
         return None;
     }
-    read_back_ms(dag, node.id, |_| 0)
+    let producer = dag.inputs_of(node.id).first().copied().and_then(of_id)?;
+    let at_query_time = producer.output_state.timing == ExecutionTiming::QueryTime;
+    let is_scan = matches!(producer.payload, Payload::NonASAP(NonASAPOp::Scan { .. }));
+    let shared = producer.lifetime != Lifetime::None;
+    // Both count from the evaluation time, so with the node's own shift.
+    let reaches_back_ms =
+        match at_query_time && shared && (is_scan || dag.forwards_what_it_reads(producer.id)) {
+            true => raw_read_ms(dag, producer),
+            false => read_back_ms(dag, node.id, |_| 0),
+        };
+    let shift_ms = u64::try_from(dag.input_time_access(node.id).shifts_back_ms).ok()?;
+    reaches_back_ms?.checked_sub(shift_ms)
+}
+
+/// The free variable selection pushed into `node` of `dag` ([`FreeVariableSelectionOfScan`]):
+/// `Some` when it is a query-time `Scan` that is not materialized, no
+/// query's root, whose one consumer reads it as the left input of a
+/// semi-join with a free variable relation ([`free_variable_selection_of_scan`]). A shared
+/// scan reads every row its consumers need, so it selects none.
+fn free_variable_selection_in_plan<'a>(
+    dag: &PhysicalASAPDAG,
+    nodes: &HashMap<PhysicalASAPNodeId, &'a PhysicalASAPDAGNode>,
+    consumers_of: &HashMap<PhysicalASAPNodeId, Vec<PhysicalASAPNodeId>>,
+    node: &PhysicalASAPDAGNode,
+) -> Option<FreeVariableSelectionOfScan<'a>> {
+    if dag.roots.contains(&node.id) {
+        return None;
+    }
+    let [consumer] = consumers_of.get(&node.id)?.as_slice() else {
+        return None;
+    };
+    let consumer = nodes[consumer];
+    let input_index = consumer
+        .payload
+        .children()
+        .iter()
+        .position(|&&child| child == node.id)?;
+    free_variable_selection_of_scan(node, &consumer.payload, input_index, |child| {
+        nodes.get(child).map(|node| &node.payload)
+    })
 }
 
 /// The CPU cores a candidate needs at its peak: enough for its
@@ -1002,7 +1110,7 @@ pub fn partial_copy_merge_ms(
     usage: &NodeResourceUsageAndCost<'_>,
     settings: &CostInputs,
 ) -> f64 {
-    let family = usage.family;
+    let family = usage.output_facts.family;
     if family == StateFamily::None {
         return 0.0;
     }
@@ -1020,9 +1128,9 @@ pub fn partial_copy_merge_ms(
         || {
             // A partial copy merges into a state of the same window.
             let state_bytes = state_bytes_per_row(
-                usage.output,
+                usage.output_facts.statistics,
                 &node.output_schema,
-                settings.data_plane_execution.stored_row_bytes_beside_state,
+                &settings.data_plane_execution,
             );
             merge_terms_per_state(family, state_bytes, state_bytes, None, 1).operations()
                 * settings.resource_speed.ms_per_cpu_op
@@ -1053,7 +1161,7 @@ pub fn ingest_threads_building_copies(settings: &CostInputs, ingest_cores: f64) 
 /// mean, and their rounds mixed alike.
 ///
 /// Example: 4/3 steps on one thread: 4/3 rounds; on two threads, 1.
-pub fn step_rounds(steps: f64, query_threads: u32) -> f64 {
+fn step_rounds(steps: f64, query_threads: u32) -> f64 {
     let threads = u64::from(query_threads.max(1));
     let (fewer, more) = (steps.floor(), steps.ceil());
     let rounds = |steps: f64| (steps as u64).div_ceil(threads) as f64;
@@ -1069,6 +1177,54 @@ fn steps_per_request(entry: Option<&QueryWorkloadEntry>, answer_cache: Option<An
     entry
         .and_then(|entry| computed_range(entry, answer_cache))
         .map_or(1.0, |range| range.mean_evaluations_per_request())
+}
+
+/// The runtime's fixed cost of one request of query `entry`:
+/// `MeasuredOperationCosts::ns_per_evaluation` once and
+/// `ns_per_evaluation_step` per step of its range as the data plane
+/// computes it (1 step without a range or an entry).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RequestFixedCost {
+    /// The request's steps: a query-time node not kept across evaluations
+    /// runs once per step, its CPU each time.
+    pub steps: f64,
+    /// Rounds of the request's steps over the query threads
+    /// ([`step_rounds`]): a query-time node not kept across evaluations
+    /// runs once per round on the request's latency path.
+    pub step_rounds: f64,
+    /// The request's fixed latency, ms: its per-step part once per round.
+    pub latency_ms: f64,
+    /// The request's fixed CPU, ms: every step's.
+    pub cpu_ms: f64,
+}
+
+/// [`RequestFixedCost`] of one request of `entry` under `settings`'
+/// measured costs, answer cache and query threads.
+pub fn request_fixed_cost(
+    entry: Option<&QueryWorkloadEntry>,
+    settings: &CostInputs,
+) -> RequestFixedCost {
+    let table = &settings.measured_operation_costs;
+    let steps = steps_per_request(entry, settings.data_plane_execution.answer_cache);
+    let step_rounds = step_rounds(steps, settings.data_plane_execution.query_threads);
+    RequestFixedCost {
+        steps,
+        step_rounds,
+        latency_ms: (table.ns_per_evaluation + table.ns_per_evaluation_step * step_rounds) * 1e-6,
+        cpu_ms: (table.ns_per_evaluation + table.ns_per_evaluation_step * steps) * 1e-6,
+    }
+}
+
+/// Requests per second of query `entry`: once per evaluation of its
+/// recurrence (a range query's steps in one request); 0 without an entry.
+pub fn requests_per_second(
+    entry: Option<&QueryWorkloadEntry>,
+    settings: &CostInputs,
+) -> Result<f64, AnalyticalCostError> {
+    evaluation_rate(
+        entry.map(|entry| (&entry.recurrence, None)),
+        settings.non_repeating_query_horizon_seconds,
+    )
 }
 
 /// Core-seconds per second of the decode and append of arriving samples
@@ -1178,24 +1334,53 @@ fn refresh_groups(
 /// the same instant divided among `precompute_threads` (the v1 linear
 /// upper bound).
 pub(crate) fn group_waits(groups: &[RefreshGroup], precompute_threads: u32) -> Vec<(f64, f64)> {
+    let windows: Vec<RefreshWindow> = groups.iter().map(|group| group.window).collect();
     groups
         .iter()
         .enumerate()
         .map(|(position, group)| {
             let mut queueing = 0.0;
-            for (other_position, other) in groups.iter().enumerate() {
-                if other_position == position {
-                    continue;
-                }
-                if group.reads.contains(&other_position) {
-                    queueing += other.wall_ms_per_window;
-                } else if close_together(group.window, other.window) {
-                    queueing += other.wall_ms_per_window / f64::from(precompute_threads);
-                }
+            for (other, waits_whole_refresh) in refresh_queue(position, &windows, &group.reads) {
+                let other_ms = groups[other].wall_ms_per_window;
+                queueing += if waits_whole_refresh {
+                    other_ms
+                } else {
+                    other_ms / f64::from(precompute_threads)
+                };
             }
             (queueing, group.wall_ms_per_window)
         })
         .collect()
+}
+
+/// The other refresh groups that refresh group `group` queues behind, in
+/// group order (the v1 linear upper bound on its queueing): each with
+/// `true` when `group` reads it (`reads`, the groups `group` reads), so
+/// `group` waits for its whole refresh, and `false` when it only closes at
+/// the same instant ([`close_together`] over `windows`, each group's
+/// window), so `group` waits for its refresh divided among the precompute
+/// threads. Groups neither read nor closing together are left out.
+///
+/// Example: groups of windows 60 s and 300 s at phase 0, neither reading
+/// the other: each queues behind the other with `false`.
+pub fn refresh_queue<'a>(
+    group: usize,
+    windows: &'a [RefreshWindow],
+    reads: &'a BTreeSet<usize>,
+) -> impl Iterator<Item = (usize, bool)> + 'a {
+    windows
+        .iter()
+        .enumerate()
+        .filter(move |&(other, _)| other != group)
+        .filter_map(move |(other, &other_window)| {
+            if reads.contains(&other) {
+                Some((other, true))
+            } else if close_together(windows[group], other_window) {
+                Some((other, false))
+            } else {
+                None
+            }
+        })
 }
 
 /// Each query's latency per request ([`QueryLatency`]), without its fixed
@@ -1229,6 +1414,7 @@ fn query_latencies(
         .into_iter()
         .enumerate()
         .map(|(query, start)| {
+            let step_rounds = request_fixed_cost(entries.get(query), settings).step_rounds;
             let mut latency = QueryLatency {
                 allowed_lateness_ms: execution.allowed_lateness_ms as f64,
                 evaluations_per_second: evaluation_rate(
@@ -1264,13 +1450,7 @@ fn query_latencies(
                 // when kept across evaluations (as `computations` counts it).
                 let per_request = match nodes[&id].lifetime {
                     Lifetime::AcrossEvaluations(_) => 1.0,
-                    Lifetime::None | Lifetime::OneEvaluation(_) => step_rounds(
-                        steps_per_request(
-                            entries.get(query),
-                            settings.data_plane_execution.answer_cache,
-                        ),
-                        settings.data_plane_execution.query_threads,
-                    ),
+                    Lifetime::None | Lifetime::OneEvaluation(_) => step_rounds,
                 };
                 latency.query_execution_ms += work_ms[&id] * per_request;
                 stack.extend(inputs(id));

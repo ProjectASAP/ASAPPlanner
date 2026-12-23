@@ -95,6 +95,14 @@ pub enum ScalarExpr<C = Rc<OperatorNode>, Col = ColumnId> {
     CurrentTimestamp,
     /// PromQL `time()`: the evaluation instant as Unix seconds (`Float64`).
     EvalTimestamp,
+    /// Query parameter `$number` (numbered from 1), as in a prepared
+    /// statement, of the type inferred from the expression it is compared
+    /// with. A SIL free variable: the lowering with free variables replaces it by a
+    /// join with its free variable's relation, so a planned query never holds one.
+    QueryParameter {
+        number: usize,
+        data_type: DataType,
+    },
     /// PromQL `scalar(v)`: the single sample of an instant vector, NaN
     /// otherwise. The referenced operator is a real plan dependency.
     PromqlScalarFromVector(C),
@@ -144,11 +152,21 @@ impl ScalarExpr {
 }
 
 impl<C, Col> ScalarExpr<C, Col> {
-    /// If this expression is a `BoolAnd`, its elements; otherwise `self` alone.
-    pub fn conjuncts(&self) -> &[Self] {
+    /// The conjuncts of this expression: the items of a `BoolAnd`, those of
+    /// nested `BoolAnd`s flattened (`a AND (b AND c)` gives `a`, `b`, `c`);
+    /// otherwise `self` alone.
+    pub fn conjuncts(&self) -> Vec<&Self> {
         match self {
-            ScalarExpr::BoolAnd(v) => v.as_slice(),
-            _ => std::slice::from_ref(self),
+            ScalarExpr::BoolAnd(items) => items.iter().flat_map(Self::conjuncts).collect(),
+            _ => vec![self],
+        }
+    }
+
+    /// The AND of `conjuncts`, or the one conjunct (at least one).
+    pub fn conjunction(mut conjuncts: Vec<Self>) -> Self {
+        match conjuncts.len() {
+            1 => conjuncts.remove(0),
+            _ => ScalarExpr::BoolAnd(conjuncts),
         }
     }
 
@@ -159,6 +177,7 @@ impl<C, Col> ScalarExpr<C, Col> {
             | ScalarExpr::Literal(_)
             | ScalarExpr::CurrentTimestamp
             | ScalarExpr::EvalTimestamp
+            | ScalarExpr::QueryParameter { .. }
             | ScalarExpr::PromqlScalarFromVector(_)
             | ScalarExpr::ScalarSubquery(_)
             | ScalarExpr::Exists { .. } => vec![],
@@ -288,6 +307,10 @@ impl<C, Col> ScalarExpr<C, Col> {
             ScalarExpr::Literal(v) => ScalarExpr::Literal(v.clone()),
             ScalarExpr::CurrentTimestamp => ScalarExpr::CurrentTimestamp,
             ScalarExpr::EvalTimestamp => ScalarExpr::EvalTimestamp,
+            ScalarExpr::QueryParameter { number, data_type } => ScalarExpr::QueryParameter {
+                number: *number,
+                data_type: data_type.clone(),
+            },
             ScalarExpr::PromqlScalarFromVector(node) => {
                 ScalarExpr::PromqlScalarFromVector(f(node)?)
             }
@@ -456,6 +479,7 @@ impl<C: OperatorInput> ScalarExpr<C> {
         Ok(match self {
             ScalarExpr::CurrentTimestamp => (DataType::Timestamp, false),
             ScalarExpr::EvalTimestamp => (DataType::Float64, false),
+            ScalarExpr::QueryParameter { data_type, .. } => (data_type.clone(), false),
             ScalarExpr::Column(id) => match schema.fields.get(*id) {
                 Some(c) => match c.plain_dtype() {
                     Some(dtype) => (dtype.clone(), c.nullable),
@@ -899,6 +923,19 @@ mod tests {
             name: name.into(),
             args,
         }
+    }
+
+    /// `a AND (b AND c)` has the conjuncts `a`, `b` and `c`; an expression
+    /// that is not an `AND` is its own one conjunct.
+    #[test]
+    fn nested_ands_flatten_into_one_list_of_conjuncts() {
+        let (a, b, c) = (int(1), int(2), int(3));
+        let nested = ScalarExpr::BoolAnd(vec![
+            a.clone(),
+            ScalarExpr::BoolAnd(vec![b.clone(), c.clone()]),
+        ]);
+        assert_eq!(nested.conjuncts(), vec![&a, &b, &c]);
+        assert_eq!(a.conjuncts(), vec![&a]);
     }
 
     fn int(v: i64) -> ScalarExpr {

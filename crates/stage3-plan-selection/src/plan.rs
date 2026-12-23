@@ -59,7 +59,8 @@ pub(crate) fn candidate_node(
 }
 
 /// The plan of `solved`, whose output `j` answers `outputs[j]` (a query and
-/// the group its root, or one operator its scalar root, reads). Nodes are
+/// the group its root, or one operator its scalar root, reads), with a root
+/// for each query. Nodes are
 /// numbered producers first. A node whose candidate has $h_v$ retains that
 /// much (`retention_ms`); one that retains rows a consumer reads unbounded
 /// has `retention_ms` `None` and keeps every row.

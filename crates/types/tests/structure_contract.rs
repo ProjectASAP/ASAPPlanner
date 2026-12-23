@@ -1,6 +1,7 @@
 use asap_types::ir::operator::Source;
 use asap_types::ir::scalar::ScalarValue;
 use asap_types::ir::schema::{DataType, Field, Schema};
+use asap_types::ir::Slot;
 use asap_types::ir::{
     ExprSemantics, NonASAPOp, OperatorNode, OperatorResultKind, Predicate, ScalarExpr,
 };
@@ -46,8 +47,8 @@ fn aggregate_output_names_match_measures() {
     use asap_types::ir::operator::{AggIntent, Reduction};
     use asap_types::test_support::forwarders::validate_non_asap_inputs;
     let aggregate = |measures: Vec<AggIntent>, output_names: Vec<String>| NonASAPOp::Aggregate {
-        reduction: Reduction::by(vec![]),
-        measures,
+        reduction: Slot::Value(Reduction::by(vec![])),
+        measures: measures.into_iter().map(Slot::Value).collect(),
         output_names,
         filters: vec![],
         having: None,
@@ -118,7 +119,7 @@ fn state_evaluations_and_passthrough_keep_their_contracts() {
     use asap_types::ir::schema::FieldDataType;
     use asap_types::ir::{ASAPOp, Operator, ProjectItem};
     use asap_types::summary_type::{SketchAlgorithm, SketchStatistic, SummaryUpdate};
-    let family = FieldDataType::Sketch(SketchAlgorithm::Kll);
+    let family = FieldDataType::Sketch(SketchAlgorithm::KLL);
     let state = Rc::new(
         OperatorNode::new(Operator::ASAP(ASAPOp::SummaryAgg {
             child: scan(),

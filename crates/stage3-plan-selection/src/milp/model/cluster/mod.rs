@@ -29,25 +29,24 @@ use good_lp::{
 
 use asap_cost::plan::execution_demand::evaluation_rate;
 use asap_cost::plan::kept_results::computed_range;
-use asap_cost::{close_together, ClusterLimits, CostInputs};
-use asap_types::ir::properties::ExecutionTiming;
-use asap_types::plan::materialized_view::RefreshWindow;
-use asap_types::stages::{MemoGroupId, PhysicalCandidateId};
-use asap_types::workload::DataWorkload;
-
-use super::super::accuracy::{accuracy_constraints, AccuracyRules, AccuracyVariables, ErrorModel};
-use super::super::dominance::{dominated_in_every_quantity, dominated_theta_families, Pairing};
-use super::super::equivalent_contexts::copies_in_equivalent_contexts;
-use super::super::exact_only::exact_only_constraints;
-use super::super::graph::Components;
-use super::super::kept_results::{kept_result_terms, KeptResultVariables};
-use super::super::retention::{resident_window_terms, retention_constraints};
-use super::{
-    acyclicity_constraints, input_satisfaction_constraints, producer_selection_constraints,
-    query_coverage_constraints, selection_cost_per_second, selection_variables, use_constraints,
-    SelectedEdge, SelectionInputs, SelectionMilpError, SelectionVariables, SolvedSelection,
+use asap_cost::{
+    close_together, refresh_queue, request_fixed_cost, requests_per_second, ClusterLimits,
+    CostInputs,
 };
-use crate::cost::ExecutionCosts;
+use asap_types::plan::materialized_view::RefreshWindow;
+use asap_types::stages::MemoGroupId;
+use asap_types::workload::{DataWorkload, GroupLatencyBound};
+
+use super::super::accuracy::AccuracyRules;
+use super::super::dominance::{dominated_in_every_quantity, dominated_theta_families};
+use super::super::kept_results::{kept_result_terms, KeptResultVariables};
+use super::super::retention::{resident_window_terms, store_read_terms};
+use super::{
+    answering_executions, column_of, objective_scale, selected_executions_and_edges,
+    selection_cost_terms, selection_model, solution_columns, structure_constraints,
+    SelectionInputs, SelectionMilpError, SelectionModel, SelectionVariables, SolvedSelection,
+};
+use crate::cost::{ExecutionCosts, OncePerSource};
 use crate::selectable::QueryId;
 
 mod exclusions;
@@ -72,6 +71,9 @@ pub(crate) struct ClusterInputs<'a> {
     pub(crate) limits: &'a ClusterLimits,
     pub(crate) cost_inputs: &'a CostInputs,
     pub(crate) data: &'a DataWorkload,
+    /// The workload's group latency bounds: each a row
+    /// `Σ_{q ∈ group} L_q ≤ bound`.
+    pub(crate) group_latency_bounds: &'a [GroupLatencyBound],
     /// The executions of a feasible plan (cost model 1's), by position: its
     /// weighted latency bounds the optimum (T8).
     pub(crate) feasible_plan: Option<FeasiblePlan>,
@@ -96,6 +98,11 @@ pub enum ClusterLimit {
     /// Query `query`'s `max_latency_ms`.
     QueryLatencyMs {
         query: usize,
+    },
+    /// Group latency bound `group` (`QueryWorkload::group_latency_bounds`):
+    /// the summed latency of its queries.
+    GroupLatencyMs {
+        group: usize,
     },
 }
 
@@ -139,7 +146,7 @@ struct QueryShape {
     /// The request's fixed latency, ms: its per-step part once per round.
     request_ms: f64,
     /// Rounds of steps per request, the steps split over the query
-    /// threads (`asap_cost::step_rounds`): a query-time execution not kept
+    /// threads (`asap_cost::RequestFixedCost::step_rounds`): a query-time execution not kept
     /// across evaluations adds its work once per round to the latency; a
     /// mean over its requests when they compute a fractional mean of steps.
     step_rounds: f64,
@@ -162,6 +169,8 @@ struct Groups {
     /// Groups each group may read (an edge from one of its executions into
     /// one of the group's).
     reads: Vec<BTreeSet<usize>>,
+    /// Per (reading group, read group), the positions of those edges.
+    read_edges: BTreeMap<(usize, usize), Vec<usize>>,
 }
 
 /// Select under cost model 3's `lowest_mean_latency` (module doc).
@@ -170,8 +179,6 @@ pub(crate) fn solve_cluster_selection(
 ) -> Result<ClusterSolved, ClusterSelectionError> {
     let started = Instant::now();
     let selection = &inputs.selection;
-    let selectable = selection.selectable;
-    let executions = selectable.executions();
     let shapes = query_shapes(inputs).map_err(ClusterSelectionError::Milp)?;
     let groups = refresh_groups(inputs);
     // Left out: executions that cannot be costed, those their lifetime
@@ -193,7 +200,7 @@ pub(crate) fn solve_cluster_selection(
     // What can be costed, before any dominance: a feasible plan's
     // executions are all in it.
     let costable = costed.clone();
-    let dominated = dominated_in_every_quantity(selection, &quantities, Pairing::LifetimeTwin);
+    let dominated = dominated_in_every_quantity(selection, &quantities);
     for (costed, dominated) in costed.iter_mut().zip(dominated) {
         *costed &= !dominated;
     }
@@ -223,6 +230,9 @@ pub(crate) fn solve_cluster_selection(
                     query: shape.query.0,
                 });
             }
+        }
+        for group in 0..inputs.group_latency_bounds.len() {
+            limits.push(ClusterLimit::GroupLatencyMs { group });
         }
         limits
     };
@@ -476,7 +486,7 @@ pub(crate) fn solve_cluster_selection(
     let first = match first {
         Ok(first) => first,
         Err(SelectionMilpError::Infeasible) => {
-            return Err(diagnose(&limits, |objective, active| {
+            return Err(diagnose(inputs, &limits, |objective, active| {
                 let (kept, _) = kept_for(active);
                 build_and_solve(
                     inputs,
@@ -507,14 +517,15 @@ pub(crate) fn solve_cluster_selection(
     // the plan so far.
     let full_tie_breaks = !checks.lazy_tie_breaks;
     let mut last = first;
-    for objective in [Objective::Memory, Objective::Disk] {
-        let current = match objective {
-            Objective::Memory => last.memory_bytes,
+    for limit in [ClusterLimit::MemoryBytes, ClusterLimit::DiskBytes] {
+        let objective = Objective::Limit(limit);
+        let current = match limit {
+            ClusterLimit::MemoryBytes => last.memory_bytes,
             _ => last.disk_bytes,
         };
         let fixed = Fixed {
             weighted_latency: Some(weighted),
-            memory: (objective == Objective::Disk).then_some(last.memory_bytes),
+            memory: (limit == ClusterLimit::DiskBytes).then_some(last.memory_bytes),
         };
         let tried = solve(
             model,
@@ -528,8 +539,8 @@ pub(crate) fn solve_cluster_selection(
         solve_count += 1;
         if let Ok(better) = tried {
             solve_ms += better.solve_ms;
-            let found = match objective {
-                Objective::Memory => better.memory_bytes,
+            let found = match limit {
+                ClusterLimit::MemoryBytes => better.memory_bytes,
                 _ => better.disk_bytes,
             };
             if tie_break_improves(
@@ -599,39 +610,19 @@ pub(crate) fn solve_cluster_selection(
         .map(|(shape, latency)| shape.weight * latency)
         .sum::<f64>()
         / weights.max(f64::MIN_POSITIVE);
-    let (_, retention_ms) =
-        selection_cost_per_second(selection, &last.selected, &last.edges, &last.answering);
     let solved = SolvedSelection {
-        executions: last
-            .selected
-            .iter()
-            .map(|&index| executions[index])
-            .collect(),
-        edges: last
-            .edges
-            .iter()
-            .map(|&position| {
-                let edge = selectable.edges()[position];
-                SelectedEdge {
-                    consumer: executions[edge.consumer],
-                    edge: edge.edge,
-                    producer: executions[edge.producer],
-                }
-            })
-            .collect(),
-        outputs: last
-            .answering
-            .iter()
-            .map(|&(_, execution)| executions[execution])
-            .collect(),
-        retention_ms,
         cost_per_second_without_request_overhead: 0.0,
-        milp_optimum_per_second: None,
         variable_count: last.variable_count,
         constraint_count: last.constraint_count,
         construction_ms: (started.elapsed().as_millis() as u64).saturating_sub(solve_ms),
         solve_ms,
         solve_count,
+        ..SolvedSelection::of(
+            selection,
+            last.selected.clone(),
+            last.edges.clone(),
+            last.answering.clone(),
+        )
     };
     let mean_latency_lower_bound_ms =
         (weighted_lower_bound / weights.max(f64::MIN_POSITIVE)).min(mean_latency_ms);
@@ -696,8 +687,10 @@ fn log_duplicates(inputs: &ClusterInputs<'_>, kept: &[bool]) {
 
 /// Which limits alone block every plan: for each, a solve without it that
 /// minimizes its quantity; a limit whose removal admits a plan is listed
-/// with that plan's least need. None: today's `Infeasible`.
+/// with that plan's least need and what the cluster offers of it
+/// ([`available`]). None: today's `Infeasible`.
 fn diagnose(
+    inputs: &ClusterInputs<'_>,
     limits: &[ClusterLimit],
     solve: impl Fn(Objective, &[ClusterLimit]) -> Option<Solution>,
 ) -> ClusterSelectionError {
@@ -717,10 +710,37 @@ fn diagnose(
             .map(|(limit, least_needed)| ClusterLimitShortfall {
                 limit,
                 least_needed,
-                available: f64::NAN,
+                available: available(inputs, limit),
             })
             .collect(),
     )
+}
+
+/// What the cluster offers of `limit`: its memory, disk or cores, the
+/// precompute load bound, or the query's `max_latency_ms`.
+fn available(inputs: &ClusterInputs<'_>, limit: ClusterLimit) -> f64 {
+    let limits = inputs.limits;
+    match limit {
+        ClusterLimit::MemoryBytes => limits.memory_bytes as f64,
+        ClusterLimit::DiskBytes => limits.disk_bytes as f64,
+        ClusterLimit::CpuCores => limits.cpu_cores.map_or(f64::INFINITY, f64::from),
+        ClusterLimit::PrecomputeLoad => {
+            inputs
+                .cost_inputs
+                .data_plane_execution
+                .max_thread_utilization
+        }
+        ClusterLimit::QueryLatencyMs { query } => inputs
+            .selection
+            .entries
+            .get(query)
+            .and_then(|entry| entry.requirements.max_latency_ms)
+            .unwrap_or(f64::INFINITY),
+        ClusterLimit::GroupLatencyMs { group } => inputs
+            .group_latency_bounds
+            .get(group)
+            .map_or(f64::INFINITY, |bound| bound.max_latency_ms),
+    }
 }
 
 /// Each query's weight (its evaluations per second), fixed cost per
@@ -730,7 +750,6 @@ fn diagnose(
 fn query_shapes(inputs: &ClusterInputs<'_>) -> Result<Vec<QueryShape>, SelectionMilpError> {
     let selection = &inputs.selection;
     let selectable = selection.selectable;
-    let table = &inputs.cost_inputs.measured_operation_costs;
     let horizon = inputs.cost_inputs.non_repeating_query_horizon_seconds;
     let mut by_query: BTreeMap<QueryId, Vec<usize>> = BTreeMap::new();
     for (query, answering) in selectable.answering() {
@@ -745,21 +764,13 @@ fn query_shapes(inputs: &ClusterInputs<'_>) -> Result<Vec<QueryShape>, Selection
             let entry = selection.entries.get(query.0);
             // Its range as the data plane computes it (with an answer cache,
             // only its new steps, as `plan_cost` counts them).
-            let answer_cache = inputs.cost_inputs.data_plane_execution.answer_cache;
+            let answer_cache = selection.answer_cache;
             let range = entry.and_then(|entry| computed_range(entry, answer_cache));
             let weight = evaluation_rate(entry.map(|entry| (&entry.recurrence, range)), horizon)
                 .map_err(|error| {
                     SelectionMilpError::Solver(format!("query {}: {error}", query.0))
                 })?;
-            let steps = range.map_or(1.0, |range| range.mean_evaluations_per_request());
-            let step_rounds = asap_cost::step_rounds(
-                steps,
-                inputs.cost_inputs.data_plane_execution.query_threads,
-            );
-            let request_ms =
-                (table.ns_per_evaluation + table.ns_per_evaluation_step * step_rounds) * 1e-6;
-            let request_cpu_ms =
-                (table.ns_per_evaluation + table.ns_per_evaluation_step * steps) * 1e-6;
+            let fixed = request_fixed_cost(entry, inputs.cost_inputs);
             let mut reach = BTreeSet::new();
             let mut edges = Vec::new();
             let mut stack = answering.clone();
@@ -779,9 +790,9 @@ fn query_shapes(inputs: &ClusterInputs<'_>) -> Result<Vec<QueryShape>, Selection
             Ok(QueryShape {
                 query,
                 weight,
-                request_ms,
-                step_rounds,
-                request_cpu_ms,
+                request_ms: fixed.latency_ms,
+                step_rounds: fixed.step_rounds,
+                request_cpu_ms: fixed.cpu_ms,
                 max_latency_ms: entry.and_then(|entry| entry.requirements.max_latency_ms),
                 answering,
                 reach,
@@ -801,11 +812,7 @@ fn memo_group_of(inputs: &ClusterInputs<'_>, index: usize) -> MemoGroupId {
 
 /// Whether execution `index` runs at ingestion time.
 fn at_ingestion(inputs: &ClusterInputs<'_>, index: usize) -> bool {
-    let v = inputs.selection.selectable.executions()[index].candidate;
-    inputs.selection.physical.physical_candidates[v.0]
-        .physical_properties
-        .timing()
-        == ExecutionTiming::IngestionTime
+    super::at_ingestion(&inputs.selection, index)
 }
 
 /// The refresh groups of the ingestion-time executions by refresh window
@@ -818,6 +825,7 @@ fn refresh_groups(inputs: &ClusterInputs<'_>) -> Groups {
         executions: Vec::new(),
         of_execution: HashMap::new(),
         reads: Vec::new(),
+        read_edges: BTreeMap::new(),
     };
     for (index, execution) in selectable.executions().iter().enumerate() {
         if !at_ingestion(inputs, index) {
@@ -839,13 +847,18 @@ fn refresh_groups(inputs: &ClusterInputs<'_>) -> Groups {
         groups.executions[group].push(index);
         groups.of_execution.insert(index, group);
     }
-    for edge in selectable.edges() {
+    for (position, edge) in selectable.edges().iter().enumerate() {
         if let (Some(&consumer), Some(&producer)) = (
             groups.of_execution.get(&edge.consumer),
             groups.of_execution.get(&edge.producer),
         ) {
             if consumer != producer {
                 groups.reads[consumer].insert(producer);
+                groups
+                    .read_edges
+                    .entry((consumer, producer))
+                    .or_default()
+                    .push(position);
             }
         }
     }
@@ -873,8 +886,5 @@ fn share_at_largest_retention_or_zero(costs: &ExecutionCosts, index: usize) -> f
 /// Whether execution `index` runs once per request, not per step: kept
 /// across evaluations.
 fn once_per_request(inputs: &ClusterInputs<'_>, index: usize) -> bool {
-    let v = inputs.selection.selectable.executions()[index].candidate;
-    inputs.selection.physical.physical_candidates[v.0]
-        .physical_properties
-        .is_across_evaluations()
+    super::once_per_request(&inputs.selection, index)
 }

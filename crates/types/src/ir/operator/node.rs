@@ -22,12 +22,14 @@ use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
-use super::arguments::{AtModifier, Source};
+use super::arguments::{AtModifier, JoinKind, Source, TimeShift};
 use super::asap::ASAPOp;
 use super::input::OperatorInput;
 use super::non_asap::NonASAPOp;
+use super::AggIntent;
 use crate::ir::schema::Schema;
 use crate::ir::SchemaDerivationError;
+use crate::ir::{FreeVariableId, Slot};
 
 /// The output category of an operator, derived from the operation and its
 /// inputs. Matching column schemas do not make categories interchangeable.
@@ -109,6 +111,7 @@ impl<C> Operator<C> {
             Operator::NonASAP(
                 NonASAPOp::Scan { .. }
                 | NonASAPOp::Values { .. }
+                | NonASAPOp::FreeVariableRelation { .. }
                 | NonASAPOp::Filter { .. }
                 | NonASAPOp::Project { .. }
                 | NonASAPOp::Aggregate { .. }
@@ -160,9 +163,12 @@ impl<C> Operator<C> {
     pub fn covered_window_ms(&self) -> Option<u64> {
         match self {
             // Saturates, so `Some` means exactly "a window", whatever its length.
-            Operator::NonASAP(
-                NonASAPOp::TimeRange { range, .. } | NonASAPOp::TimeRangeCover { range, .. },
-            ) => Some(u64::try_from(range.as_millis()).unwrap_or(u64::MAX)),
+            Operator::NonASAP(NonASAPOp::TimeRange { range, .. }) => {
+                Some(u64::try_from(range.value()?.as_millis()).unwrap_or(u64::MAX))
+            }
+            Operator::NonASAP(NonASAPOp::TimeRangeCover { range, .. }) => {
+                Some(u64::try_from(range.as_millis()).unwrap_or(u64::MAX))
+            }
             Operator::ASAP(
                 ASAPOp::SummaryTumblingWindowChain {
                     tumbling_window_width_ms,
@@ -176,6 +182,7 @@ impl<C> Operator<C> {
             Operator::NonASAP(
                 NonASAPOp::Scan { .. }
                 | NonASAPOp::Values { .. }
+                | NonASAPOp::FreeVariableRelation { .. }
                 | NonASAPOp::Filter { .. }
                 | NonASAPOp::Project { .. }
                 | NonASAPOp::Aggregate { .. }
@@ -209,18 +216,22 @@ impl<C> Operator<C> {
         }
     }
 
-    /// The anchor of a `TimeShift` with `@ end()` or `@ start()`, whose
-    /// input runs once per request; `None` for any other operator (`@ <ts>`
-    /// included).
-    pub fn request_anchor(&self) -> Option<AtModifier> {
+    /// The shift of a `TimeShift` with `@ end()` or `@ start()`, whose
+    /// input runs once per request at the anchor minus its offset; `None`
+    /// for any other operator (`@ <ts>` included). Front ends lower
+    /// `@ start()` as `@ end() offset <span>`, so the shift says what its
+    /// anchor resolves to: `TimeShift { offset_ms: 180_000, at: End }` is
+    /// 180 s before each request's end.
+    pub fn request_anchor(&self) -> Option<TimeShift> {
         match self {
             Operator::NonASAP(NonASAPOp::TimeShift { shift, .. }) => match shift.at {
-                Some(at @ (AtModifier::End | AtModifier::Start)) => Some(at),
+                Some(AtModifier::End | AtModifier::Start) => Some(*shift),
                 Some(AtModifier::Timestamp(_)) | None => None,
             },
             Operator::NonASAP(
                 NonASAPOp::Scan { .. }
                 | NonASAPOp::Values { .. }
+                | NonASAPOp::FreeVariableRelation { .. }
                 | NonASAPOp::Filter { .. }
                 | NonASAPOp::Project { .. }
                 | NonASAPOp::Aggregate { .. }
@@ -260,17 +271,24 @@ impl<C> Operator<C> {
     /// Whether the window its input covers is also its own, with the same
     /// length: `Filter` and `Project` keep each row and its time;
     /// `TimeShift` moves every row's time by one offset, so the window
-    /// moves but keeps its length. E.g. `Filter <- TimeRange(5m)` and
-    /// `TimeShift(1h) <- TimeRange(5m)` both cover 5 minutes;
-    /// `Aggregate <- TimeRange(5m)` combines rows, so `false`.
+    /// moves but keeps its length; a semi- or anti-join keeps some of its
+    /// left input's rows as they are. E.g. `Filter <- TimeRange(5m)`,
+    /// `TimeShift(1h) <- TimeRange(5m)` and `Semi(TimeRange(5m), Y)` all
+    /// cover 5 minutes; `Aggregate <- TimeRange(5m)` combines rows, so
+    /// `false`.
     pub fn keeps_input_window(&self) -> bool {
         match self {
             Operator::NonASAP(
                 NonASAPOp::Filter { .. } | NonASAPOp::Project { .. } | NonASAPOp::TimeShift { .. },
-            ) => true,
+            )
+            | Operator::NonASAP(NonASAPOp::Join {
+                kind: JoinKind::Semi | JoinKind::Anti,
+                ..
+            }) => true,
             Operator::NonASAP(
                 NonASAPOp::Scan { .. }
                 | NonASAPOp::Values { .. }
+                | NonASAPOp::FreeVariableRelation { .. }
                 | NonASAPOp::Aggregate { .. }
                 | NonASAPOp::Join { .. }
                 | NonASAPOp::SetOp { .. }
@@ -546,6 +564,7 @@ impl OperatorNode {
 
 #[cfg(test)]
 mod tests {
+    use crate::ir::Slot;
     use std::time::Duration;
 
     use super::*;
@@ -589,8 +608,8 @@ mod tests {
 
     fn aggregate() -> Operator<u32> {
         Operator::NonASAP(NonASAPOp::Aggregate {
-            reduction: Reduction::PerEntity,
-            measures: vec![AggIntent::Rate],
+            reduction: Slot::Value(Reduction::PerEntity),
+            measures: vec![Slot::Value(AggIntent::Rate)],
             output_names: vec![String::new()],
             filters: vec![],
             having: None,
@@ -600,7 +619,7 @@ mod tests {
 
     fn time_range_five_minutes() -> Operator<u32> {
         Operator::NonASAP(NonASAPOp::TimeRange {
-            range: Duration::from_secs(300),
+            range: Slot::Value(Duration::from_secs(300)),
             kind: TimeRangeKind::Range,
             child: 0,
         })
@@ -617,7 +636,7 @@ mod tests {
     fn summary_agg() -> Operator<u32> {
         Operator::ASAP(ASAPOp::SummaryAgg {
             child: 0,
-            summary_type: FieldDataType::Sketch(SketchAlgorithm::Kll),
+            summary_type: FieldDataType::Sketch(SketchAlgorithm::KLL),
             input: SummaryUpdate::column(ColumnRef::SampleValue),
             reduction: Reduction::PerEntity,
             filter: None,
@@ -627,7 +646,7 @@ mod tests {
     fn chain_one_minute() -> Operator<u32> {
         Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
             child: 0,
-            summary_type: FieldDataType::Sketch(SketchAlgorithm::Kll),
+            summary_type: FieldDataType::Sketch(SketchAlgorithm::KLL),
             input: SummaryUpdate::column(ColumnRef::SampleValue),
             reduction: Reduction::PerEntity,
             filter: None,
@@ -672,14 +691,27 @@ mod tests {
         }
     }
 
-    /// `Filter`, `Project` and `TimeShift` keep their input's time window;
-    /// an operator that combines rows or covers its own window does not.
+    fn join(kind: JoinKind) -> Operator<u32> {
+        Operator::NonASAP(NonASAPOp::Join {
+            kind,
+            pred: Predicate(ScalarExpr::Column(0)),
+            left: 0,
+            right: 1,
+        })
+    }
+
+    /// `Filter`, `Project`, `TimeShift` and a semi- or anti-join keep their
+    /// input's time window; an operator that combines rows (an inner join
+    /// pairs them) or covers its own window does not.
     #[test]
     fn filters_projections_and_shifts_keep_input_window() {
         let table = [
             (filter(), true),
             (project(), true),
             (time_shift_one_hour(), true),
+            (join(JoinKind::Semi), true),
+            (join(JoinKind::Anti), true),
+            (join(JoinKind::Inner), false),
             (aggregate(), false),
             (time_range_five_minutes(), false),
             (chain_one_minute(), false),
@@ -688,5 +720,130 @@ mod tests {
         for (operator, expected) in table {
             assert_eq!(operator.keeps_input_window(), expected, "{operator:?}");
         }
+    }
+}
+
+/// What a free variable fills where an operator reads it: the kind of value a
+/// `Slot` holds, or the rows of a free variable relation of `schema`. A free variable's
+/// declared domain must be of this kind (`MemoGroupError::FreeVariableKindMismatch`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum FreeVariableUse<'a> {
+    WindowRange,
+    Reduction,
+    Measure,
+    QuantileLevel,
+    RowCount,
+    Relation(&'a Schema),
+}
+
+impl<C> Operator<C> {
+    /// The free variables this operator's own arguments read: every `Slot::FreeVariable`
+    /// among its fields (`TimeRange.range`, `Limit.n`,
+    /// `Aggregate.reduction`, each measure, `Quantile.q`, `TopK.k`) and a
+    /// `FreeVariableRelation`'s id. Not its children's.
+    ///
+    /// Example: `TimeRange { range: FreeVariable("q5.c0"), .. }` reads `{q5.c0}`;
+    /// a `Join` over a `FreeVariableRelation("triage.Y")` reads nothing
+    /// itself (its right child does).
+    pub fn own_free_variables(&self) -> BTreeSet<FreeVariableId> {
+        self.free_variable_uses()
+            .into_iter()
+            .map(|(free_variable, _)| free_variable.clone())
+            .collect()
+    }
+
+    /// Each free variable this operator's own arguments read, with what it fills.
+    pub(crate) fn free_variable_uses(&self) -> Vec<(&FreeVariableId, FreeVariableUse<'_>)> {
+        use NonASAPOp::*;
+        let Operator::NonASAP(op) = self else {
+            return Vec::new();
+        };
+        let mut uses = Vec::new();
+        match op {
+            FreeVariableRelation { id, schema } => {
+                uses.push((id, FreeVariableUse::Relation(schema)))
+            }
+            TimeRange { range, .. } => uses.extend(
+                range
+                    .free_variable()
+                    .map(|h| (h, FreeVariableUse::WindowRange)),
+            ),
+            Limit { n, .. } => uses.extend(
+                n.iter()
+                    .filter_map(Slot::free_variable)
+                    .map(|h| (h, FreeVariableUse::RowCount)),
+            ),
+            Aggregate {
+                reduction,
+                measures,
+                ..
+            } => {
+                uses.extend(
+                    reduction
+                        .free_variable()
+                        .map(|h| (h, FreeVariableUse::Reduction)),
+                );
+                for measure in measures {
+                    match measure {
+                        Slot::FreeVariable(h) => uses.push((h, FreeVariableUse::Measure)),
+                        Slot::Value(AggIntent::Quantile { q, .. }) => uses.extend(
+                            q.free_variable()
+                                .map(|h| (h, FreeVariableUse::QuantileLevel)),
+                        ),
+                        Slot::Value(AggIntent::TopK { k }) => {
+                            uses.extend(k.free_variable().map(|h| (h, FreeVariableUse::RowCount)))
+                        }
+                        Slot::Value(_) => {}
+                    }
+                }
+            }
+            Scan { .. }
+            | Values { .. }
+            | Filter { .. }
+            | Project { .. }
+            | Join { .. }
+            | SetOp { .. }
+            | Concat { .. }
+            | Dedup { .. }
+            | Sort { .. }
+            | BinaryOp { .. }
+            | SQLWindowFunc { .. }
+            | TimeShift { .. }
+            | TimeRangeCover { .. }
+            | PromqlVectorFromScalar(_)
+            | PromqlRelabel { .. }
+            | PromqlInfoEnrich { .. }
+            | PromqlSeriesSample { .. }
+            | PromqlSubquery { .. } => {}
+        }
+        uses
+    }
+}
+
+impl OperatorNode {
+    /// The free variables the tree under this node reads: every node's own free variables
+    /// (`Operator::own_free_variables`), each shared node visited once.
+    pub fn reads_free_variables(&self) -> BTreeSet<FreeVariableId> {
+        let mut free_variables = BTreeSet::new();
+        let mut visited = HashSet::new();
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            if !visited.insert(node as *const OperatorNode) {
+                continue;
+            }
+            free_variables.extend(
+                node.operator
+                    .free_variable_uses()
+                    .into_iter()
+                    .map(|(free_variable, _)| free_variable.clone()),
+            );
+            pending.extend(
+                node.operator
+                    .children()
+                    .into_iter()
+                    .map(|child| child.as_ref()),
+            );
+        }
+        free_variables
     }
 }

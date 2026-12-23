@@ -10,6 +10,7 @@
 //! so it is pruned as unbuildable without guessing its family from its
 //! output schema.
 
+use crate::ir::Slot;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::operator::arguments::Reduction;
@@ -69,7 +70,7 @@ pub struct CandidateExclusion {
 }
 
 /// A statistic read from a sketch algorithm's state, e.g. a quantile from
-/// a KLL. JSON: `{"summary_type": "Kll", "statistic": "Quantile"}`.
+/// a KLL. JSON: `{"summary_type": "KLL", "statistic": "Quantile"}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SketchReadout {
@@ -271,8 +272,8 @@ impl CandidateExclusion {
 /// `SummaryTumblingWindowChain`.
 fn reduction_of<C>(operator: &Operator<C>) -> Option<&Reduction> {
     match operator {
-        Operator::NonASAP(NonASAPOp::Aggregate { reduction, .. })
-        | Operator::ASAP(
+        Operator::NonASAP(NonASAPOp::Aggregate { reduction, .. }) => reduction.value(),
+        Operator::ASAP(
             ASAPOp::SummaryAgg { reduction, .. }
             | ASAPOp::SummaryTumblingWindowChain { reduction, .. },
         ) => Some(reduction),
@@ -282,9 +283,9 @@ fn reduction_of<C>(operator: &Operator<C>) -> Option<&Reduction> {
 
 /// The measures of an `Aggregate`; none for any other operator.
 fn aggregate_measures<C>(operator: &Operator<C>) -> impl Iterator<Item = &AggIntent> {
-    let measures: &[AggIntent] = match operator {
+    let measures: &[Slot<AggIntent>] = match operator {
         Operator::NonASAP(NonASAPOp::Aggregate { measures, .. }) => measures,
         _ => &[],
     };
-    measures.iter()
+    measures.iter().filter_map(Slot::value)
 }

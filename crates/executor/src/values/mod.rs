@@ -10,8 +10,9 @@ mod batch;
 mod mapped_states;
 mod state_column;
 pub use batch::{Batch, BatchColumn};
-pub(crate) use mapped_states::MappedSketchKernel;
-pub use mapped_states::{family_has_mapped_form, state_view_bytes};
+pub use mapped_states::family_has_view_layout;
+#[cfg(test)]
+pub(crate) use mapped_states::{state_view_bytes, MappedSketchKernel};
 pub use state_column::StateColumn;
 pub(crate) use state_column::StateStorage;
 /// Shared ownership of schema metadata; the field model is identical at planning
@@ -246,15 +247,15 @@ pub(super) fn validate_state(
             .downcast_ref::<ExactAccumulator>()
             .is_some_and(|s| s.family() == family && !s.is_keyed()),
         SummaryFamilyType::Sketch(algorithm) => match algorithm {
-            A::HydraCms => state.is::<HydraCmsGroup>(),
-            A::CmsWithHeap => frequency(FrequencyAlgorithm::Cms),
+            A::HydraCountMinSketch => state.is::<HydraCmsGroup>(),
+            A::CountMinSketchWithHeap => frequency(FrequencyAlgorithm::Cms),
             A::CountSketchWithHeap => frequency(FrequencyAlgorithm::CountSketch),
-            A::Kll => state.is::<DatasketchesKLLAccumulator>(),
+            A::KLL => state.is::<DatasketchesKLLAccumulator>(),
             A::DDSketch => state.is::<DDSketchAccumulator>(),
-            A::Hll => state.is::<HllSketchAccumulator>(),
-            A::Kmv => state.is::<KmvAccumulator>(),
+            A::HLL => state.is::<HllSketchAccumulator>(),
+            A::KMV => state.is::<KmvAccumulator>(),
             A::UnivMon => state.is::<UnivMonAccumulator>(),
-            A::Cms => state.is::<CountMinSketchAccumulator>(),
+            A::CountMinSketch => state.is::<CountMinSketchAccumulator>(),
             _ => false,
         },
         _ => false,

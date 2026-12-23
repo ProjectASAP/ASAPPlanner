@@ -56,6 +56,8 @@ pub mod fixtures {
                     range_evaluation: None,
                 }]),
                 repeating_queries: None,
+                group_latency_bounds: Vec::new(),
+                free_variables: Vec::new(),
             },
             data_workload: Some(DataWorkload::sampled_every(
                 asap_frontend_promql::promql_metric_names(query).unwrap_or_default(),
@@ -163,6 +165,7 @@ pub mod planning {
             requirements: asap_types::workload::QueryRequirements {
                 accuracy,
                 max_latency_ms: None,
+                exact_bounds: false,
             },
             predictability: Default::default(),
             recurrence: Default::default(),
@@ -211,7 +214,7 @@ pub mod planning {
         data: &DataWorkload,
         settings: &asap_cost::CostInputs,
     ) -> f64 {
-        let (cost, _) = asap_cost::plan_cost(plan, entries, data, settings).unwrap();
+        let (cost, _) = asap_cost::plan_cost(plan, entries, data, settings, &[]).unwrap();
         cost.cost_per_second.expect("cost model 1 or 2")
     }
 
@@ -365,6 +368,9 @@ pub mod planning {
             ExactKind::Max,
             ExactKind::Counter,
             ExactKind::IRate,
+            ExactKind::Last,
+            ExactKind::LastOrStaleMarker,
+            ExactKind::Avg,
         ];
         for kind in &exact {
             match kind {
@@ -373,7 +379,10 @@ pub mod planning {
                 | ExactKind::Min
                 | ExactKind::Max
                 | ExactKind::Counter
-                | ExactKind::IRate => {}
+                | ExactKind::IRate
+                | ExactKind::Last
+                | ExactKind::LastOrStaleMarker
+                | ExactKind::Avg => {}
             }
         }
         // Every family, and no family (`sketch` and `exact` both `None`).
@@ -399,11 +408,15 @@ pub mod planning {
                     exact,
                     measure: None,
                     ns_per_unit: 0.0,
+                    ns_per_series: 0.0,
                     ns_per_invocation: 0.0,
                     memory_bytes_per_state: None,
+                    stored_bytes_per_state: None,
                     ns_per_state_emitted: 0.0,
                     measured_series_count: None,
                     measures: Vec::new(),
+                    repeated_read: None,
+                    filtered_read: None,
                 })
             })
             .collect();

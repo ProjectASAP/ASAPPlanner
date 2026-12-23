@@ -2,6 +2,7 @@
 //! over its groups; the operations over the whole memo
 //! (concepts doc `memo-groups-properties-requirements.md`, section 3).
 
+use crate::ir::{FreeVariableId, Slot};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod hash_consing;
@@ -16,9 +17,10 @@ use super::group::{
 };
 use crate::accuracy::AccuracyTarget;
 use crate::ir::operator::arguments::{JoinKind, Reduction, Source, SourceColumn};
+use crate::ir::operator::free_variable_join::{free_variable_key_columns, FreeVariableJoin};
 use crate::ir::operator::input::InputOrTemporaryBuild;
 use crate::ir::operator::AggIntent;
-use crate::ir::schema::{DataType, FieldDataType, Schema};
+use crate::ir::schema::{ColumnId, DataType, FieldDataType, Schema};
 use crate::ir::QueryRoot;
 use crate::ir::{ASAPOp, NonASAPOp, Operator, TimeRangeKind};
 use crate::stages::{
@@ -27,10 +29,10 @@ use crate::stages::{
 };
 use crate::summary_type::SketchStatistic;
 use crate::workload::bounds::{declared_max_distinct_per_evaluation, smaller_known, source_name};
-use crate::workload::{series_facts, DataArrival, DataWorkload, SourceFacts};
-use hash_consing::{
-    expression_hash, same_candidate, same_serialized_expression, serialized_expression,
+use crate::workload::{
+    series_facts, DataArrival, DataWorkload, FreeVariable, FreeVariableDomain, SourceFacts,
 };
+use hash_consing::{expression_hash, same_candidate, same_expression};
 
 /// The memo, Stage 0's and Stage 1's one type: the memo groups, each with
 /// its candidates ([`MemoGroup::candidates`]: empty after Stage 0), and each
@@ -46,13 +48,16 @@ pub struct Memo {
     /// The groups [`Self::find_or_add_group`] may return, by
     /// [`expression_hash`] of their expression: every group whose sharing
     /// is legal ([`GroupProperties::shareable_when_equal`](crate::stages::GroupProperties::shareable_when_equal)).
-    groups_by_expression_hash: HashMap<u64, Vec<(MemoGroupId, String)>>,
+    groups_by_expression_hash: HashMap<u64, Vec<MemoGroupId>>,
     /// The data workload's facts per source (`DataWorkload::sources`), fixed
     /// at construction: a `Scan` group's column signs read them.
     pub(super) source_facts: BTreeMap<String, SourceFacts>,
     /// The data workload's arrival (`DataWorkload::arrival`), fixed at
     /// construction ([`Self::data_arrival`]).
     data_arrival: DataArrival,
+    /// The free variables the queries read, by id, fixed at construction: a group's
+    /// `reads_free_variables` and `binding_time` read them.
+    pub(super) free_variables: BTreeMap<FreeVariableId, FreeVariable>,
 }
 
 /// One query of the memo: its root over groups, its accuracy target and
@@ -75,13 +80,35 @@ impl Memo {
     /// (`GroupProperties::column_signs`), and its arrival is `data`'s
     /// ([`Self::data_arrival`]).
     pub fn new(data: &DataWorkload) -> Self {
+        Self::with_free_variables(data, &[])
+    }
+
+    /// [`Self::new`] for queries that read `free_variables`, each declared once: a
+    /// group reading a free variable `free_variables` does not declare is refused
+    /// ([`MemoGroupError::UndeclaredFreeVariable`]).
+    pub fn with_free_variables(data: &DataWorkload, free_variables: &[FreeVariable]) -> Self {
         Self {
             groups: Vec::new(),
             queries: Vec::new(),
             groups_by_expression_hash: HashMap::new(),
             source_facts: data.sources.clone(),
             data_arrival: data.arrival,
+            free_variables: free_variables
+                .iter()
+                .map(|free_variable| (free_variable.id.clone(), free_variable.clone()))
+                .collect(),
         }
+    }
+
+    /// The free variable table the memo was built with, in id order.
+    pub fn free_variables(&self) -> impl Iterator<Item = &FreeVariable> {
+        self.free_variables.values()
+    }
+
+    /// The declaration of free variable `id`, from the free variable table the memo was built
+    /// with; `None` for a free variable it does not declare.
+    pub fn free_variable(&self, id: &FreeVariableId) -> Option<&FreeVariable> {
+        self.free_variables.get(id)
     }
 
     /// How the data the memo's sources hold arrives
@@ -139,6 +166,12 @@ impl Memo {
     /// query's values `n_q` (`workload::bounds::values_per_result`): `GROUP
     /// BY dst` with 300 `dst` values declared returns up to 300.
     pub fn max_values_per_evaluation(&self, group: MemoGroupId) -> Option<u64> {
+        // A per-binding readout: one value per binding row.
+        if let Operator::ASAP(ASAPOp::SummaryJoin { .. }) =
+            &self.groups[group.0 as usize].expression
+        {
+            return self.max_rows_per_evaluation(group);
+        }
         let (keys, input) = self.keys_of_values(group)?;
         let by_keys = match keys {
             // PromQL has no join: a vector binary operator returns at most
@@ -163,14 +196,42 @@ impl Memo {
                         .or_default()
                         .push(column.column.as_str());
                 }
-                columns_per_scan
-                    .into_iter()
-                    .try_fold(1u64, |product, ((source, _), columns)| {
+                let restricted = self.columns_restricted_by_free_variables(input);
+                columns_per_scan.into_iter().try_fold(
+                    1u64,
+                    |product, ((source, scan_ordinal), columns)| {
                         let (facts, _) = series_facts(&self.source_facts, source_name(source))?;
                         let declared = facts.declared_distinct_combinations(&columns);
+                        // A key a free variable restricts takes at most its rows'
+                        // values, the scan's other keys what they declare.
+                        let by_free_variables = restricted
+                            .iter()
+                            .filter(|(column, _)| {
+                                &column.source == source
+                                    && column.scan_ordinal == scan_ordinal
+                                    && columns.contains(&column.column.as_str())
+                            })
+                            .filter_map(|(column, rows)| {
+                                let others: Vec<&str> = columns
+                                    .iter()
+                                    .copied()
+                                    .filter(|other| *other != column.column)
+                                    .collect();
+                                match others.is_empty() {
+                                    true => Some(*rows),
+                                    false => facts
+                                        .declared_distinct_combinations(&others)
+                                        .map(|values| values.saturating_mul(*rows)),
+                                }
+                            })
+                            .min();
                         let series = facts.series_count.filter(|_| source.is_time_series());
-                        product.checked_mul(smaller_known(declared, series)?)
-                    })
+                        product.checked_mul(smaller_known(
+                            smaller_known(declared, by_free_variables),
+                            series,
+                        )?)
+                    },
+                )
             }
             KeysOfValues::ComputedOrTime => None,
         };
@@ -179,6 +240,102 @@ impl Memo {
             self.max_rows_per_evaluation(group),
         );
         smaller_known(by_keys, by_rows)
+    }
+
+    /// Group `group`'s expression as a free variable's key selection (a semi- or
+    /// anti-join whose right input is a free variable relation's group), if it is
+    /// one.
+    pub fn free_variable_join(
+        &self,
+        group: MemoGroupId,
+    ) -> Option<FreeVariableJoin<'_, MemoGroupId>> {
+        match &self.groups[group.0 as usize].expression {
+            Operator::NonASAP(op) => op.free_variable_join_where(|right| {
+                self.groups[right.0 as usize]
+                    .expression
+                    .is_free_variable_relation()
+            }),
+            Operator::ASAP(_) => None,
+        }
+    }
+
+    /// The distinct values the source declares for column `column` of
+    /// `group`, when it is copied unchanged from a source column; `None`
+    /// for a computed column or an undeclared one. Example: `host` of
+    /// `SELECT host, bytes, count(*) FROM flows GROUP BY host, bytes`,
+    /// with 40 `host` values declared, holds at most 40 distinct values,
+    /// whatever `bytes` declares.
+    pub fn declared_distinct_values(&self, group: MemoGroupId, column: ColumnId) -> Option<u64> {
+        let ColumnLineage::SourceColumn(source_column) = self.groups[group.0 as usize]
+            .group_properties
+            .column_lineage
+            .get(column)?
+        else {
+            return None;
+        };
+        let (facts, _) = series_facts(&self.source_facts, source_name(&source_column.source))?;
+        facts.declared_distinct_combinations(&[source_column.column.as_str()])
+    }
+
+    /// The source columns that semi-joins with a free variable relation below
+    /// `group` restrict by an equality, each with the free variable's most rows,
+    /// through operators that keep some of their input's rows (a filter, a
+    /// time range or shift, a projection, a sort, a limit, a dedup, and a
+    /// semi- or anti-join's left input). Example: `job = $J` over a free variable of
+    /// at most 3 rows leaves `job` at most 3 values.
+    fn columns_restricted_by_free_variables(
+        &self,
+        group: MemoGroupId,
+    ) -> Vec<(&SourceColumn, u64)> {
+        let mut restricted = Vec::new();
+        let mut current = group;
+        loop {
+            if let Some(join) = self.free_variable_join(current) {
+                let max_rows = match &self.groups[join.right.0 as usize].expression {
+                    Operator::NonASAP(NonASAPOp::FreeVariableRelation { id, .. }) => match self
+                        .free_variables
+                        .get(id)
+                        .map(|free_variable| &free_variable.domain)
+                    {
+                        Some(FreeVariableDomain::Relation { max_rows, .. }) => Some(*max_rows),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let (JoinKind::Semi, Some(max_rows)) = (&join.kind, max_rows) {
+                    let left_properties = &self.groups[join.left.0 as usize].group_properties;
+                    let width = left_properties.schema.fields.len();
+                    for (column, _) in free_variable_key_columns(&join.pred.0, width) {
+                        if let Some(ColumnLineage::SourceColumn(source_column)) =
+                            left_properties.column_lineage.get(column)
+                        {
+                            restricted.push((source_column, max_rows));
+                        }
+                    }
+                }
+                current = *join.left;
+                continue;
+            }
+            current = match &self.groups[current.0 as usize].expression {
+                Operator::NonASAP(
+                    NonASAPOp::Filter { child, .. }
+                    | NonASAPOp::TimeRange { child, .. }
+                    | NonASAPOp::TimeShift { child, .. }
+                    | NonASAPOp::Project { child, .. }
+                    | NonASAPOp::Sort { child, .. }
+                    | NonASAPOp::Limit { child, .. }
+                    | NonASAPOp::Dedup { child, .. }
+                    // Any other semi- or anti-join (`x IN (SELECT …)`)
+                    // keeps some of its left input's rows too.
+                    | NonASAPOp::Join {
+                        kind: JoinKind::Semi | JoinKind::Anti,
+                        left: child,
+                        ..
+                    },
+                ) => *child,
+                _ => return restricted,
+            };
+        }
     }
 
     /// The most estimates (sketch readout values) one evaluation of the
@@ -230,18 +387,27 @@ impl Memo {
         let facts = |source: &Source| {
             series_facts(&self.source_facts, source_name(source)).map(|(facts, _)| facts)
         };
-        let Operator::NonASAP(op) = &self.groups[group.0 as usize].expression else {
+        let op = match &self.groups[group.0 as usize].expression {
+            Operator::NonASAP(op) => op,
+            // A per-binding readout returns one row per binding row.
+            Operator::ASAP(ASAPOp::SummaryJoin { outer, .. }) => return rows(outer),
             // A state, readout or merge: its rows are not its input's.
-            return None;
+            Operator::ASAP(_) => return None,
         };
         match op {
             NonASAPOp::Scan { source, .. } => facts(source)?.rows_held,
             NonASAPOp::Values { rows, .. } => u64::try_from(rows.len()).ok(),
+            NonASAPOp::FreeVariableRelation { id, .. } => {
+                match &self.free_variables.get(id)?.domain {
+                    FreeVariableDomain::Relation { max_rows, .. } => Some(*max_rows),
+                    FreeVariableDomain::Choice { .. } => None,
+                }
+            }
             NonASAPOp::TimeRange { range, kind, child } => {
                 let window_rows = match &self.groups[child.0 as usize].expression {
                     Operator::NonASAP(NonASAPOp::Scan { source, .. }) => {
                         facts(source).and_then(|facts| {
-                            let window_ms = u64::try_from(range.as_millis()).ok()?;
+                            let window_ms = u64::try_from(range.value()?.as_millis()).ok()?;
                             let in_window = facts.max_rows_in_window(window_ms);
                             match kind {
                                 TimeRangeKind::Range => in_window,
@@ -274,12 +440,33 @@ impl Memo {
             } => {
                 let whole_input = !partition_by.is_without() && partition_by.keys().is_empty();
                 let kept = n
+                    .as_ref()
+                    .and_then(Slot::value)
                     .filter(|_| whole_input)
-                    .and_then(|n| u64::try_from(n).ok());
+                    .and_then(|n| u64::try_from(*n).ok());
                 smaller_known(kept, rows(child))
             }
-            // A global aggregate returns one row even over no rows.
-            NonASAPOp::Aggregate { child, .. } => rows(child).map(|rows| rows.max(1)),
+            // A global aggregate returns one row even over no rows; a global
+            // top-k (SQL `ORDER BY … LIMIT k` over its input) at most k.
+            NonASAPOp::Aggregate {
+                child,
+                reduction,
+                measures,
+                ..
+            } => {
+                let global = reduction
+                    .value()
+                    .and_then(Reduction::group_keys)
+                    .is_some_and(|by| !by.is_without() && by.keys().is_empty());
+                let top_k = measures.iter().find_map(|measure| match measure {
+                    Slot::Value(AggIntent::TopK { k: Slot::Value(k) }) => u64::try_from(*k).ok(),
+                    _ => None,
+                });
+                match (global, top_k) {
+                    (true, Some(k)) => smaller_known(Some(k), rows(child)),
+                    _ => rows(child).map(|rows| rows.max(1)),
+                }
+            }
             NonASAPOp::Join {
                 kind, left, right, ..
             } => {
@@ -356,6 +543,14 @@ impl Memo {
             | Operator::ASAP(ASAPOp::FinalizeExactAccumulator { child, .. }) => {
                 return self.keys_of_values(*child);
             }
+            // A semi- or anti-join keeps some of its left input's rows, so
+            // its values have the left's keys: `HAVING count(*) > $T` over a
+            // `GROUP BY host` returns at most the declared hosts.
+            Operator::NonASAP(NonASAPOp::Join {
+                kind: JoinKind::Semi | JoinKind::Anti,
+                left,
+                ..
+            }) => return self.keys_of_values(*left),
             // A merge's children are states of one definition: its first
             // build's keys stand for all of them.
             Operator::ASAP(ASAPOp::SummaryMerge {
@@ -382,16 +577,20 @@ impl Memo {
                 },
             ) => (reduction, *child, true),
             Operator::NonASAP(NonASAPOp::Aggregate {
-                reduction,
+                reduction: Slot::Value(reduction),
                 measures,
                 child,
                 ..
             }) => (
                 reduction,
                 *child,
-                !measures
-                    .iter()
-                    .any(|m| matches!(m, AggIntent::TopK { .. } | AggIntent::CountValues { .. })),
+                measures.iter().all(|m| {
+                    matches!(
+                        m,
+                        Slot::Value(measure)
+                            if !matches!(measure, AggIntent::TopK { .. } | AggIntent::CountValues { .. })
+                    )
+                }),
             ),
             _ => return None,
         };
@@ -462,7 +661,7 @@ impl Memo {
 
     /// Hash-consing: the group whose expression is `expression` (operator,
     /// arguments and input groups by typed equality, confirmed by equal
-    /// serializations: `same_serialized_expression`), else a
+    /// canonical forms: `same_expression`), else a
     /// new group for it, with the `GroupProperties` `derive_group_properties`
     /// derives from its input groups, listed as a parent of each input
     /// group. A group whose copies may return different rows (an unordered
@@ -490,19 +689,15 @@ impl Memo {
                 format!("reads {missing:?} of {} groups", self.groups.len()),
             ));
         }
-        let serialized = serialized_expression(&expression);
-        let hash = expression_hash(&serialized);
+        let hash = expression_hash(&expression);
         // Only shareable groups are listed by hash, and an equal expression
         // is as shareable as the group it equals, which was validated.
-        if let Some((group, _)) = self
+        if let Some(group) = self
             .groups_by_expression_hash
             .get(&hash)
             .and_then(|groups| {
-                groups.iter().find(|(group, known)| {
-                    same_serialized_expression(
-                        (&self.groups[group.0 as usize].expression, known),
-                        (&expression, &serialized),
-                    )
+                groups.iter().find(|group| {
+                    same_expression(&self.groups[group.0 as usize].expression, &expression)
                 })
             })
         {
@@ -528,7 +723,7 @@ impl Memo {
             self.groups_by_expression_hash
                 .entry(hash)
                 .or_default()
-                .push((id, serialized));
+                .push(id);
         }
         Ok(id)
     }

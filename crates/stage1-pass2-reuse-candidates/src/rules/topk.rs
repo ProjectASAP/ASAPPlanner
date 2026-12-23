@@ -4,6 +4,7 @@
 use crate::rules::candidates::add_candidate_if_output_matches;
 use crate::Pass2RuleError;
 use asap_types::ir::operator::{AggIntent, Reduction};
+use asap_types::ir::Slot;
 use asap_types::ir::{NonASAPOp, Operator};
 use asap_types::stages::{Memo, MemoGroupId, OriginOfCandidateForMemoGroup};
 
@@ -53,7 +54,7 @@ pub(crate) fn add_topk_candidates(memo: &mut Memo) -> Result<(), Pass2RuleError>
             *group,
             Operator::NonASAP(NonASAPOp::Aggregate {
                 child: largest,
-                reduction: Reduction::by((0..keys).collect()),
+                reduction: Slot::Value(Reduction::by((0..keys).collect())),
                 measures,
                 output_names,
                 filters,
@@ -71,7 +72,7 @@ pub(crate) fn add_topk_candidates(memo: &mut Memo) -> Result<(), Pass2RuleError>
 fn topk(operator: &Operator<MemoGroupId>) -> Option<(MemoGroupId, Reduction, usize)> {
     let Operator::NonASAP(NonASAPOp::Aggregate {
         child,
-        reduction: reduction @ Reduction::Reduce(by),
+        reduction: Slot::Value(reduction @ Reduction::Reduce(by)),
         measures,
         filters,
         having: None,
@@ -80,7 +81,8 @@ fn topk(operator: &Operator<MemoGroupId>) -> Option<(MemoGroupId, Reduction, usi
     else {
         return None;
     };
-    let [AggIntent::TopK { k, .. }] = measures.as_slice() else {
+    // A `k` free variable has no one `k` to reuse a narrower top-k for.
+    let [Slot::Value(AggIntent::TopK { k: Slot::Value(k) })] = measures.as_slice() else {
         return None;
     };
     (!by.is_without() && filters.iter().all(Option::is_none))

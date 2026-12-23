@@ -30,6 +30,9 @@ pub struct Batch {
     /// Per Planner field, the states of a summary field; `None` for a plain
     /// field.
     state_columns: Arc<[Option<Arc<StateColumn>>]>,
+    /// Whether the dictionaries of its text columns are held outside the
+    /// run ([`Self::held_outside_run`]), so the run is not charged for them.
+    texts_held_outside_run: bool,
 }
 
 impl std::fmt::Debug for Batch {
@@ -275,6 +278,7 @@ impl Batch {
             schema,
             record_batch,
             state_columns: state_columns.into(),
+            texts_held_outside_run: false,
         })
     }
 
@@ -301,6 +305,7 @@ impl Batch {
             schema: self.schema.clone(),
             record_batch: self.record_batch.slice(offset, length),
             state_columns: self.state_columns.clone(),
+            texts_held_outside_run: self.texts_held_outside_run,
         }
     }
 
@@ -316,6 +321,7 @@ impl Batch {
             schema: self.schema.clone(),
             record_batch,
             state_columns: self.state_columns.clone(),
+            texts_held_outside_run: self.texts_held_outside_run,
         }
         .compacted()
     }
@@ -339,25 +345,22 @@ impl Batch {
             if 2 * indices.len() >= state_column.len() {
                 continue;
             }
-            // Mapped states a deployment holds cost the run nothing:
-            // indices into them are kept as they are.
-            if matches!(state_column.storage(), super::StateStorage::Mapped(_))
-                && state_column.is_held_outside_run()
+            // States in their view layout that something outside the run
+            // holds cost the run nothing: indices into them are kept as
+            // they are.
+            if matches!(
+                state_column.storage(),
+                super::StateStorage::Mapped(_)
+                    | super::StateStorage::Exact(super::state_column::ExactRecords::Mapped(_))
+            ) && state_column.is_held_outside_run()
             {
                 continue;
             }
-            let mut moved = ahash::AHashMap::<u32, u32>::new();
             let mut used = Vec::new();
-            let remapped = indices
-                .values()
-                .iter()
-                .map(|&index| {
-                    *moved.entry(index).or_insert_with(|| {
-                        used.push(index as usize);
-                        (used.len() - 1) as u32
-                    })
-                })
-                .collect::<UInt32Array>();
+            let remapped = UInt32Array::from(remap_each_distinct(indices.values(), |index| {
+                used.push(index as usize);
+                (used.len() - 1) as u32
+            }));
             if used.len() == state_column.len() {
                 continue;
             }
@@ -374,7 +377,7 @@ impl Batch {
                     let (copied, charged) = super::mapped_states::MappedSketches::copied(
                         mapped.kernel(),
                         used.iter().map(|&index| (mapped, index)),
-                    );
+                    )?;
                     StateColumn::stored_views(family, super::StateStorage::Mapped(copied), charged)
                 }
                 // Shared by pointer: stored sketches are not charged again.
@@ -397,7 +400,11 @@ impl Batch {
             return Ok(self);
         }
         let rows = self.num_rows();
-        Self::from_parts(self.schema, arrays, states, rows)
+        let texts_held_outside_run = self.texts_held_outside_run;
+        Ok(Self {
+            texts_held_outside_run,
+            ..Self::from_parts(self.schema, arrays, states, rows)?
+        })
     }
 
     /// The rows `indices` (in that order, repeats allowed), sharing the
@@ -427,15 +434,18 @@ impl Batch {
     /// The columns `columns` of this batch (shared, not copied), as a batch
     /// of `schema`.
     pub(crate) fn project(&self, schema: SchemaRef, columns: &[usize]) -> Result<Self, Error> {
-        Self::from_parts(
-            schema,
-            columns.iter().map(|&c| self.column(c).clone()).collect(),
-            columns
-                .iter()
-                .map(|&c| self.state_column(c).cloned())
-                .collect(),
-            self.num_rows(),
-        )
+        Ok(Self {
+            texts_held_outside_run: self.texts_held_outside_run,
+            ..Self::from_parts(
+                schema,
+                columns.iter().map(|&c| self.column(c).clone()).collect(),
+                columns
+                    .iter()
+                    .map(|&c| self.state_column(c).cloned())
+                    .collect(),
+                self.num_rows(),
+            )?
+        })
     }
 
     /// This batch with column `index` replaced by `array` (a plain column
@@ -516,20 +526,16 @@ impl Batch {
                         .as_any()
                         .downcast_ref::<UInt32Array>()
                         .expect("summary columns hold state indices");
-                    let mut moved = ahash::AHashMap::<u32, u32>::new();
-                    for &index in local.values().iter() {
-                        let new_index = *moved.entry(index).or_insert_with(|| {
-                            selected.push((mapped, index as usize));
-                            (selected.len() - 1) as u32
-                        });
-                        indices.push(new_index);
-                    }
+                    indices.extend(remap_each_distinct(local.values(), |index| {
+                        selected.push((mapped, index as usize));
+                        (selected.len() - 1) as u32
+                    }));
                 }
                 arrays.push(Arc::new(UInt32Array::from(indices)) as ArrayRef);
                 let family = first.family().clone();
                 states.push(Some(Arc::new(if any_run_held {
                     let (copied, charged) =
-                        super::mapped_states::MappedSketches::copied(kernel, selected.into_iter());
+                        super::mapped_states::MappedSketches::copied(kernel, selected.into_iter())?;
                     StateColumn::stored_views(family, super::StateStorage::Mapped(copied), charged)
                 } else {
                     StateColumn::mapped_column(
@@ -538,6 +544,9 @@ impl Batch {
                             kernel,
                             selected.into_iter(),
                         )),
+                        // It points into its inputs' bytes, whose own
+                        // columns report their stored size.
+                        0,
                     )
                 })));
                 continue;
@@ -560,29 +569,25 @@ impl Batch {
                     .as_any()
                     .downcast_ref::<UInt32Array>()
                     .expect("summary columns hold state indices");
-                let mut moved = ahash::AHashMap::<u32, u32>::new();
-                for &index in local.values().iter() {
+                indices.extend(remap_each_distinct(local.values(), |index| {
                     let next = (objects.len() + records.len()) as u32;
-                    let new_index = *moved.entry(index).or_insert_with(|| {
-                        match state_column.storage() {
-                            super::StateStorage::Exact(states) if all_exact => {
-                                records.push(states.get(index as usize))
-                            }
-                            // An object is shared by pointer (not charged
-                            // again when held outside the run); an exact
-                            // record becomes a new object.
-                            super::StateStorage::Objects(_) => objects.push((
-                                state_column.state(index as usize),
-                                state_column.state_held_outside_run(index as usize),
-                            )),
-                            super::StateStorage::Exact(_) | super::StateStorage::Mapped(_) => {
-                                objects.push((state_column.state(index as usize), false))
-                            }
+                    match state_column.storage() {
+                        super::StateStorage::Exact(states) if all_exact => {
+                            records.push(states.get(index as usize))
                         }
-                        next
-                    });
-                    indices.push(new_index);
-                }
+                        // An object is shared by pointer (not charged
+                        // again when held outside the run); an exact
+                        // record becomes a new object.
+                        super::StateStorage::Objects(_) => objects.push((
+                            state_column.state(index as usize),
+                            state_column.state_held_outside_run(index as usize),
+                        )),
+                        super::StateStorage::Exact(_) | super::StateStorage::Mapped(_) => {
+                            objects.push((state_column.state(index as usize), false))
+                        }
+                    }
+                    next
+                }));
             }
             arrays.push(Arc::new(UInt32Array::from(indices)) as ArrayRef);
             let family = first.family().clone();
@@ -722,13 +727,43 @@ impl Batch {
         }
     }
 
+    /// This batch as read from what something outside the run holds (a
+    /// store of tumbling windows, the caller of a plan): its states and its
+    /// text columns' dictionaries are not charged to the run. A store
+    /// shares one dictionary among its windows (the texts of every series
+    /// it holds), so charging it per batch would count it once per window:
+    /// a day of one-minute windows of one series under a 2 MB dictionary
+    /// would be charged 3 GB.
+    ///
+    /// Batches made only of this batch's columns keep the mark: `slice`,
+    /// `filter`, `compacted` and `project`. Batches with a column the run
+    /// built drop it and are charged in full, since under-charging is worse
+    /// than charging a shared dictionary again: `with_appended_column`,
+    /// `with_plain_column`, `take`, `concat` and every batch built from rows
+    /// or new columns.
+    pub(crate) fn held_outside_run(mut self) -> Self {
+        self.mark_states_held_outside_run();
+        self.texts_held_outside_run = true;
+        self
+    }
+
     /// Memory the batch holds, for execution memory reservations: its
     /// column buffers, a fixed slot per row, and each state column once,
-    /// except states held outside the run (see
-    /// `Self::mark_states_held_outside_run`). Constant time in the number
-    /// of rows.
+    /// except states and text dictionaries held outside the run (see
+    /// `Self::held_outside_run`). Constant time in the number of rows.
     pub fn memory_bytes(&self) -> usize {
+        let held_texts: usize = match self.texts_held_outside_run {
+            true => self
+                .record_batch
+                .columns()
+                .iter()
+                .filter_map(|column| text_dictionary_array(&**column))
+                .map(|dictionary| dictionary.values().get_array_memory_size())
+                .sum(),
+            false => 0,
+        };
         self.bytes(StateColumn::charged_state_bytes)
+            .saturating_sub(held_texts)
     }
 
     /// Memory the batch holds, counting every state column in full: what a
@@ -757,6 +792,18 @@ impl Batch {
             + self.num_rows() * ROW_SLOT_BYTES
             + states
     }
+}
+
+/// `indices` renumbered so each distinct index gets the number `add_state`
+/// returns the first time it is met (which also collects that state), and
+/// every repeat the same number. Example: `[7, 3, 7]`, `add_state`
+/// numbering 0, 1, … gives `[0, 1, 0]`, adding states 7 and 3.
+fn remap_each_distinct(indices: &[u32], mut add_state: impl FnMut(u32) -> u32) -> Vec<u32> {
+    let mut renumbered = ahash::AHashMap::<u32, u32>::new();
+    indices
+        .iter()
+        .map(|&index| *renumbered.entry(index).or_insert_with(|| add_state(index)))
+        .collect()
 }
 
 #[cfg(test)]

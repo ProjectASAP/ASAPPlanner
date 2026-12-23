@@ -10,8 +10,8 @@
 
 use crate::plan::kept_results::computed_range;
 use crate::AnswerCache;
-use asap_types::ir::operator::tumbling_window_chain::cover_windows;
-use asap_types::workload::{greatest_common_divisor, QueryWorkloadEntry};
+use asap_types::ir::operator::tumbling_window_chain::CoverLevel;
+use asap_types::workload::{least_common_multiple, QueryWorkloadEntry};
 use std::collections::HashSet;
 
 /// Which windows of a chain one read takes, at the time it reads.
@@ -22,15 +22,9 @@ pub enum WindowRead {
     /// 0 (a read of the current time only) takes the newest window ended
     /// by `t − offset`.
     Range { range_ms: u64, offset_ms: u64 },
-    /// The windows of level `level` that a cover of `range` over
-    /// `level_widths_ms` (widest first) takes at `t`, `offset` before it
-    /// (`(t − offset − range, t − offset]`, [`cover_windows`]).
-    Cover {
-        range_ms: u64,
-        offset_ms: u64,
-        level_widths_ms: Vec<u64>,
-        level: usize,
-    },
+    /// The windows a cover takes from one of its levels at `t`
+    /// ([`CoverLevel::window_ends_at`]).
+    Cover(CoverLevel),
     /// Every retained window: a reader whose reads the model does not
     /// follow.
     Every,
@@ -115,11 +109,7 @@ impl ChainReader {
                 range_ms,
                 offset_ms,
             } => offset_ms + range_ms,
-            WindowRead::Cover {
-                range_ms,
-                offset_ms,
-                ..
-            } => offset_ms + range_ms,
+            WindowRead::Cover(cover) => cover.offset_ms + cover.range_ms,
             WindowRead::Every => return None,
         };
         Some(window_ms + span_ms)
@@ -172,10 +162,8 @@ fn resident_window_count(
             ranges.push((first, last));
         }
     };
-    // Every window ending in `(start, end]`.
-    let interval = |start: i64, end: i64| (start.div_euclid(width) + 1, end.div_euclid(width));
     // Written within the idle time.
-    let (first, last) = interval(idle_start, now_ms);
+    let (first, last) = windows_ending_in(idle_start, now_ms, width);
     add(first, last);
     if let Some(reader) = reader {
         if reader.read == WindowRead::Every {
@@ -201,12 +189,16 @@ fn resident_window_count(
     count
 }
 
+/// Every window ending in `(start, end]`, by index (a window ending at
+/// `k · width` has index `k`), as an inclusive range.
+fn windows_ending_in(start: i64, end: i64, width: i64) -> (i64, i64) {
+    (start.div_euclid(width) + 1, end.div_euclid(width))
+}
+
 /// The windows, by index (a window ending at `k · width` has index `k`), as
 /// inclusive ranges, that `read` takes at time `t`; none for
 /// [`WindowRead::Every`].
 fn windows_read_at(read: &WindowRead, t: i64, width: i64) -> Vec<(i64, i64)> {
-    // Every window ending in `(start, end]`.
-    let interval = |start: i64, end: i64| (start.div_euclid(width) + 1, end.div_euclid(width));
     match read {
         WindowRead::Range {
             range_ms: 0,
@@ -221,30 +213,21 @@ fn windows_read_at(read: &WindowRead, t: i64, width: i64) -> Vec<(i64, i64)> {
             offset_ms,
         } => {
             let end = t - *offset_ms as i64;
-            vec![interval(end - *range_ms as i64, end)]
+            vec![windows_ending_in(end - *range_ms as i64, end, width)]
         }
-        WindowRead::Cover {
-            range_ms,
-            offset_ms,
-            level_widths_ms,
-            level,
-        } => {
-            // A time off the narrowest level's grid reads no cover (the
-            // executor refuses it).
-            let end = t - *offset_ms as i64;
-            cover_windows(end - *range_ms as i64, end, level_widths_ms)
-                .map(|windows| {
-                    windows
-                        .into_iter()
-                        .filter(|(at, _)| at == level)
-                        .map(|(_, end)| {
-                            let index = end.div_euclid(width);
-                            (index, index)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        }
+        // A time off the narrowest level's grid reads no cover (the
+        // executor refuses it).
+        WindowRead::Cover(cover) => cover
+            .window_ends_at(t)
+            .map(|ends| {
+                ends.into_iter()
+                    .map(|end| {
+                        let index = end.div_euclid(width);
+                        (index, index)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         WindowRead::Every => Vec::new(),
     }
 }
@@ -297,15 +280,12 @@ fn resident_windows_over_time(
             ReadTimes::Query { period_ms, .. } => period_ms,
             ReadTimes::Refresh { width_ms } => width_ms,
         }];
-        if let WindowRead::Cover {
-            level_widths_ms, ..
-        } = &reader.read
-        {
-            lengths.extend(level_widths_ms.iter().copied());
+        if let WindowRead::Cover(cover) = &reader.read {
+            lengths.extend(cover.level_widths_ms.iter().copied());
         }
         for length in lengths {
             let length = length.max(1);
-            period = period / greatest_common_divisor(period, length) * length;
+            period = least_common_multiple(period, length);
         }
     }
     const MOST_SAMPLES: u64 = 2_048;
@@ -385,14 +365,11 @@ pub fn reader_window_reads_per_second(
         ReadTimes::Query { phase_ms, .. } => phase_ms % request_period_ms,
         ReadTimes::Refresh { .. } => 0,
     };
-    let mut period = request_period_ms / greatest_common_divisor(request_period_ms, width) * width;
-    if let WindowRead::Cover {
-        level_widths_ms, ..
-    } = &reader.read
-    {
-        for &length in level_widths_ms {
+    let mut period = least_common_multiple(request_period_ms, width);
+    if let WindowRead::Cover(cover) = &reader.read {
+        for &length in &cover.level_widths_ms {
             let length = length.max(1);
-            period = period / greatest_common_divisor(period, length) * length;
+            period = least_common_multiple(period, length);
         }
     }
     let width = width as i64;
@@ -542,12 +519,12 @@ mod tests {
     #[test]
     fn a_cover_keeps_only_the_edges_of_its_narrow_level_resident() {
         let reader = ChainReader {
-            read: WindowRead::Cover {
+            read: WindowRead::Cover(CoverLevel {
                 range_ms: HOUR,
                 offset_ms: 0,
                 level_widths_ms: vec![5 * MIN, S15],
                 level: 1,
-            },
+            }),
             times: every_15s(),
         };
         let now = (100 * HOUR + 105_000) as i64;
@@ -565,12 +542,12 @@ mod tests {
     #[test]
     fn a_cover_under_an_offset_keeps_the_edges_an_hour_back_and_the_newest_resident() {
         let reader = ChainReader {
-            read: WindowRead::Cover {
+            read: WindowRead::Cover(CoverLevel {
                 range_ms: HOUR,
                 offset_ms: HOUR,
                 level_widths_ms: vec![5 * MIN, S15],
                 level: 1,
-            },
+            }),
             times: every_15s(),
         };
         assert_eq!(reader.retained_windows(S15), Some(480));

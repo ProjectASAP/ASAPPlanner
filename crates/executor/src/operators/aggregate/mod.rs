@@ -51,17 +51,26 @@ impl Operator {
                         nullable,
                     )
                 }
+                // Quantile and percentile read Int64 too: a count's values
+                // (PromQL `count`, SQL `COUNT`) are Int64.
                 Reduction::Quantile { column, .. } => {
                     // A NaN q is allowed: Prometheus answers it with NaN.
-                    if plain(&input, *column)?.0 != &DataType::Float64 {
-                        return Err(invalid("quantile requires Float64 input"));
+                    if !matches!(
+                        plain(&input, *column)?.0,
+                        DataType::Int64 | DataType::Float64
+                    ) {
+                        return Err(invalid("quantile requires numeric input"));
                     }
                     (DataType::Float64, false)
                 }
                 Reduction::Percentile { column, q } => {
-                    if plain(&input, *column)?.0 != &DataType::Float64 || !(0.0..=1.0).contains(q) {
+                    if !matches!(
+                        plain(&input, *column)?.0,
+                        DataType::Int64 | DataType::Float64
+                    ) || !(0.0..=1.0).contains(q)
+                    {
                         return Err(invalid(
-                            "a percentile requires Float64 input and a fraction in [0, 1]",
+                            "a percentile requires numeric input and a fraction in [0, 1]",
                         ));
                     }
                     // NULL for a group of NULLs, as SQL `SUM` (and for a
@@ -214,6 +223,7 @@ impl Operator {
                 value,
                 groups,
                 window,
+                anchored_at_ms: None,
             },
             inputs: vec![input],
             output: schema(fields),
@@ -307,11 +317,19 @@ pub(super) fn execute<'a>(
                 value,
                 groups,
                 window,
+                anchored_at_ms,
             } => {
                 let input = collect_batch(input, &operator.inputs[0], &context).await?;
+                // Under `@ <t>`, a query run reads the window back from `t`.
+                let window_context = match (anchored_at_ms, &context.scope) {
+                    (Some(at_ms), crate::runtime::Scope::Query { .. }) => {
+                        context.at_evaluation_time(*at_ms)
+                    }
+                    _ => context.clone(),
+                };
                 let window = window
                     .map(|window| {
-                        crate::operators::time_range::time_window_bounds(window, &context)
+                        crate::operators::time_range::time_window_bounds(window, &window_context)
                     })
                     .transpose()?;
                 let (mut arrays, results) = super::range_function::reduce_batch(
@@ -345,7 +363,7 @@ pub(super) fn execute<'a>(
 }
 
 mod columnar;
-pub(super) mod running;
+pub(crate) mod running;
 // Matches Prometheus `quantile`: NaN for no values or a NaN q, ±Inf outside
 // [0, 1], and NaN samples ordered first.
 pub(in crate::operators) fn quantile(q: f64, mut values: Vec<f64>) -> f64 {
@@ -401,7 +419,7 @@ fn interpolated(q: f64, values: &[f64]) -> f64 {
 
 /// Prometheus `kahansum.Inc`: Kahan-Neumaier compensated addition, with the
 /// compensation cleared once the sum is infinite.
-pub(in crate::operators) fn kahan_inc(inc: f64, sum: f64, c: f64) -> (f64, f64) {
+pub(crate) fn kahan_inc(inc: f64, sum: f64, c: f64) -> (f64, f64) {
     let t = sum + inc;
     let c = if t.is_infinite() {
         0.
@@ -424,7 +442,7 @@ pub(in crate::operators) fn promql_sum(start: f64, values: &[f64]) -> f64 {
 /// Prometheus `avg` and `avg_over_time`: a compensated sum divided by the
 /// count until the running sum would overflow, then an incremental mean.
 /// NaN for no values.
-pub(in crate::operators) fn promql_avg(values: &[f64]) -> f64 {
+pub(crate) fn promql_avg(values: &[f64]) -> f64 {
     let Some((&first, rest)) = values.split_first() else {
         return f64::NAN;
     };

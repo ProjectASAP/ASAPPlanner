@@ -10,7 +10,7 @@ use asap_stage1_pass1_per_computation_candidates::PerComputationCandidateError;
 use asap_types::ir::schema::series_identity::with_promql_series_identity;
 use asap_types::ir::schema::{DataType, Field, Schema};
 use asap_types::ir::QueryRoot;
-use asap_types::stages::InvariantViolation;
+use asap_types::stages::{InvariantViolation, SearchSpacePruning};
 use asap_types::workload::{DataWorkload, PlanningWorkload, QueryWorkloadEntry};
 use serde_json::Value;
 
@@ -63,6 +63,18 @@ pub fn lower_sql_roots(
     workload: &PlanningWorkload,
     catalog: &asap_frontend_sql::SqlCatalog,
 ) -> Result<Vec<QueryRoot>, String> {
+    Ok(lower_sql_queries(workload, catalog)?
+        .into_iter()
+        .map(|lowered| lowered.root)
+        .collect())
+}
+
+/// Lower a SQL workload as [`lower_sql_roots`] does, each root with its
+/// accuracy note ([`asap_frontend_sql::LoweredSqlQuery`]).
+pub fn lower_sql_queries(
+    workload: &PlanningWorkload,
+    catalog: &asap_frontend_sql::SqlCatalog,
+) -> Result<Vec<asap_frontend_sql::LoweredSqlQuery>, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .map_err(|e| e.to_string())?;
@@ -119,7 +131,7 @@ pub fn run_planning_stages_over(
         models,
         PlanSearchSettings {
             inspect: true,
-            check_invariants: false,
+            ..PlanSearchSettings::default()
         },
     )
 }
@@ -136,7 +148,8 @@ pub fn run_search_over(
 }
 
 /// The stages over `roots` up to and including `until`, as the facade runs
-/// them (`run_planning_until`), each stage's output kept, the costly memo
+/// them (`run_planning_until`), each stage's output kept, under the
+/// search-space pruning rules `search_space_pruning`, the costly memo
 /// invariants run when `check_invariants`
 /// (`PlanSearchSettings::check_invariants`). A failure after Pass 1 is
 /// reported in the run, as the facade does.
@@ -145,12 +158,14 @@ pub fn run_stages_until(
     entries: &[QueryWorkloadEntry],
     data: &DataWorkload,
     models: PlanningModels<'_>,
+    search_space_pruning: SearchSpacePruning,
     until: RunUntil,
     check_invariants: bool,
 ) -> Result<PlanningStagesRun, PlanningStagesError> {
     let settings = PlanSearchSettings {
         inspect: true,
         check_invariants,
+        search_space_pruning,
     };
     run_until(roots, entries, data, models, settings, until)
 }

@@ -16,10 +16,8 @@ use asap_types::plan::physical_asap_dag::{
     PhysicalASAPDAG, PhysicalASAPDAGNode, PhysicalASAPNodeId,
 };
 use asap_types::stages::{
-    CandidateForMemoGroupId, Lifetime, Memo, MemoGroupId, PhysicalProperties, PruneReason,
-    StorageMedium, ValueSign,
+    CandidateForMemoGroupId, Lifetime, Memo, PhysicalProperties, PruneReason, StorageMedium,
 };
-use asap_types::summary_type::SketchAlgorithm;
 use asap_types::workload::bounds::source_name;
 use asap_types::workload::{AssumedDataFact, DataFactAssumption, DataWorkload};
 
@@ -51,14 +49,18 @@ pub(super) struct OfferedPhysicalProperties {
 ///   candidate's group is time-independent or an input of one) and, for a
 ///   counter state, when its rows arrive in timestamp order or within a
 ///   known bound ([`ingestion_row_order`] is not `Unordered`);
-/// - `AcrossEvaluations` only when `across_evaluations_offered_for_group`
-///   (a chain, a group on a known grid or a time-independent group, not
-///   read under an absolute `@ T`);
+/// - `AcrossEvaluations` only when `across_evaluations_offered` (a chain,
+///   a group on a known grid or a time-independent group, not read under
+///   an absolute `@ T`, and a candidate a runtime can keep across
+///   evaluations, `group::can_keep_across_evaluations`);
 /// - (IngestionTime, None) not for a summary build (`SummaryAgg`, a chain,
 ///   `MaintainPopulation`): fed at ingestion time, it keeps its state
 ///   between batches, so it is materialized;
 /// - for a `SummaryMergeWindows`, only (IngestionTime, AcrossEvaluations):
-///   it is a chain built from a narrower chain as each window ends.
+///   it is a chain built from a narrower chain as each window ends;
+/// - `OneEvaluation` only when `one_evaluation_offered` (two readers may
+///   read the candidate in one evaluation,
+///   `SearchSpacePruning::one_evaluation_by_readers`).
 ///
 /// A value not offered is not returned, and neither is the invalid
 /// (IngestionTime, OneEvaluation). The prune rules, in order: a Count-Min
@@ -69,7 +71,8 @@ pub(super) fn offered_physical_properties(
     memo: &Memo,
     candidate: CandidateForMemoGroupId,
     ingestion_time_offered_for_group: bool,
-    across_evaluations_offered_for_group: bool,
+    across_evaluations_offered: bool,
+    one_evaluation_offered: bool,
     data: &DataWorkload,
     exclusions: &[DeploymentExclusion],
 ) -> Vec<OfferedPhysicalProperties> {
@@ -93,9 +96,10 @@ pub(super) fn offered_physical_properties(
             ingestion_row_order(summary_type, scanned_sources.iter(), data)
                 != IngestionRowOrder::Unordered
         });
-    let count_min_weights_not_proven_non_negative = build.is_some_and(|(summary_type, _)| {
-        count_min_weights_not_proven_non_negative(memo, candidate.group, summary_type)
-    });
+    let count_min_weights_not_proven_non_negative = build.is_some()
+        && memo.groups()[candidate.group.0 as usize]
+            .group_properties
+            .count_min_weights_not_proven_non_negative();
     let has_ingestion_pipeline = data.arrival.rows_per_second().is_some();
     let builds_summary =
         build.is_some() || matches!(operator, Operator::ASAP(ASAPOp::MaintainPopulation { .. }));
@@ -110,7 +114,10 @@ pub(super) fn offered_physical_properties(
         }
         for lifetime in LIFETIMES {
             let across_evaluations = matches!(lifetime, Lifetime::AcrossEvaluations(_));
-            if across_evaluations && !across_evaluations_offered_for_group {
+            if across_evaluations && !across_evaluations_offered {
+                continue;
+            }
+            if matches!(lifetime, Lifetime::OneEvaluation(_)) && !one_evaluation_offered {
                 continue;
             }
             if builds_summary
@@ -272,27 +279,4 @@ pub fn assumed_in_order_arrival(
             .collect(),
         assumption: DataFactAssumption::InOrderArrival,
     })
-}
-
-/// Whether a build of `summary_type` in group `group` is a Count-Min state
-/// (`Cms`, `CmsWithHeap`, `HydraCms`) whose weights are not proven
-/// non-negative: the state column of its group, which records the sign of
-/// the weights it is updated with (`column_signs`), is not `NonNegative`.
-fn count_min_weights_not_proven_non_negative(
-    memo: &Memo,
-    group: MemoGroupId,
-    summary_type: &FieldDataType,
-) -> bool {
-    if !matches!(
-        summary_type,
-        FieldDataType::Sketch(
-            SketchAlgorithm::Cms | SketchAlgorithm::CmsWithHeap | SketchAlgorithm::HydraCms
-        )
-    ) {
-        return false;
-    }
-    let weight_sign = memo.groups()[group.0 as usize]
-        .group_properties
-        .state_column_sign();
-    weight_sign != Some(ValueSign::NonNegative)
 }

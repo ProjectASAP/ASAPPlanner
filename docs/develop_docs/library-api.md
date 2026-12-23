@@ -57,7 +57,7 @@ tokio = { version = "1", features = ["rt", "macros", "rt-multi-thread"] }
 | `asap_frontend_metricsql::lower_metricsql` | Query string, `AccuracyTarget` | `Result<Rc<OperatorNode>, MetricsqlError>` |
 | `asap_frontend_sql::lower_sql` | Query string, `SqlCatalog`, accuracy | Async `Result<Rc<OperatorNode>, SqlError>`; default SQL dialect is DataFusionSQL |
 | `asap_frontend_sql::lower_sql_dialect` | Same inputs plus `SqlDialect` | Async resolved Pre-ASAP query or error |
-| `asap_frontend_sql::lower_sql_workload` | SQL `PlanningWorkload`, `SqlCatalog`; the workload's `SqlDialect` (DataFusionSQL when the language is not SQL) | Async `Result<Vec<QueryRoot>, (usize, SqlError)>`, one root per entry in `QueryWorkload::entries()` order; the error is the first failing entry's index and its error |
+| `asap_frontend_sql::lower_sql_workload` | SQL `PlanningWorkload`, `SqlCatalog`; the workload's `SqlDialect` (DataFusionSQL when the language is not SQL); each entry's `QueryRequirements::exact_bounds` | Async `Result<Vec<LoweredSqlQuery>, (usize, SqlError)>`, one per entry in `QueryWorkload::entries()` order: its `root` (`QueryRoot`) and its `accuracy_note` (`Option<AccuracyNote>`, `TrailingWindowBoundaryRows` when a trailing window's boundary rows are not covered by the accuracy target); the error is the first failing entry's index and its error |
 
 Lowering resolves the supported source language into the canonical query
 representation: an `asap_types::ir::OperatorNode` DAG containing only
@@ -165,8 +165,8 @@ example, see `lineitem_catalog` in [the planner's end-to-end tests](../../crates
 
 ## Plan a workload through the stages
 
-`asap_planner::e2e_plan` runs the whole planner: the query-language frontends
-(Stage 0), then the default optimization pass `Stage1ToStage3Pass`, which runs
+`asap_planner::e2e_plan` runs the whole planner: Stage 0 (the query-language
+frontends, then hash-consing into the memo), then the default optimization pass `Stage1ToStage3Pass`, which runs
 logical ASAP-aware optimization (Stage 1), physical ASAP-aware optimization
 (Stage 2) and plan selection (Stage 3), each once, with no time limit.
 
@@ -210,7 +210,7 @@ asap_stage3_plan_selection::select_plan(
 | `PlanningModels::new(evidence)` | Your `&dyn AccuracyEvidence` (measured guarantees, e.g. `asap_accuracy::MeasuredSketchAccuracy` loaded from a measured table and validated; `NoMeasuredGuarantees` has none), with default cost inputs and deployment capabilities; `with_ignore_accuracy_guarantees(true)` gives every query no accuracy target |
 | `PlanningModels::builtin()` | No measured accuracy evidence. `with_cost_inputs(&settings)` sets the deployment's `CostInputs`; `with_deployment_capabilities(&capabilities)` sets its `DeploymentCapabilities` (field `deployment_capabilities`) |
 | `DeploymentCapabilities` (`asap_types::deployment_capabilities`, re-exported as `asap_planner::DeploymentCapabilities`) | What the executor supports: `supported_summaries` (`None`, the default, supports every summary the planner builds; otherwise `SupportedSummary { summary_type: SketchAlgorithm, readouts: Vec<StatisticKind> }` entries), `raw_data_retained` (default `true`; when `false`, stored data is refused with `asap_planner::SelectionError::InvalidDeploymentCapabilities`), `query_time_results_retained` (default `false`; when `true`, Stage 2 offers query-time `AcrossEvaluations` for tumbling-window chains), `counter_semantics` (default: resets handled and extrapolated), `state_not_mergeable_across_windows` (default none) and `excluded_candidates` (`CandidateExclusion`s, default none). Every capability left out expands into exclusions (`DeploymentCapabilities::exclusions`, expanded once by the facade): Pass 1 skips the summaries they rule out outright, and Stage 2 applies them as one filter, pruning each matched candidate with `PruneReason::ExcludedByDeployment(source)`; with no plan left, Stage 3's rejection is `RejectionCause::ExcludedByDeployment` |
-| `CostInputs` (`asap_cost`) | `cost_model`, `resource_speed` (`ms_per_cpu_op`, `ms_per_scanned_byte`, `raw_batch_width_ms`: the time one batch of raw rows covers in the data store, default 10,000, an assumed value), `non_repeating_query_horizon_seconds` (default 3,600) and `measured_operation_costs` (`MeasuredOperationCosts`, default empty: `operators`, one `OperatorCost { operator, phase, sketch / exact / measure, ns_per_unit, ns_per_invocation, memory_bytes_per_state }` per measured operator kind, phase and family; `ns_per_evaluation` per query request; an unknown field is refused). A node with an entry is priced from it, a sketch between the two nearest measured sizes; every other node from the formulas times one calibration factor fitted from the measured nodes; each node's `NodeCost::cost_source` says which) |
+| `CostInputs` (`asap_cost`) | `cost_model`, `resource_speed` (`ms_per_cpu_op`, `ms_per_scanned_byte`, `raw_batch_width_ms`: the time one batch of raw rows covers in the data store, default 10,000, an assumed value), `non_repeating_query_horizon_seconds` (default 3,600) and `measured_operation_costs` (`MeasuredOperationCosts`, default empty: `operators`, one `OperatorCost { operator, phase, sketch / exact / measure, ns_per_unit, ns_per_invocation, memory_bytes_per_state, stored_bytes_per_state }` per measured operator kind, phase and family; `ns_per_evaluation` per query request; an unknown field is refused). A node with an entry is priced from it, a sketch between the two nearest measured sizes; every other node from the formulas times one calibration factor fitted from the measured nodes; each node's `NodeCost::cost_source` says which) |
 | `CostModel::UsageOverTime(ResourceUnitCost)` | Cost model 1 (default, `ResourceUnitCost::illustrative()`): unit cost × usage per second; the cheapest valid candidate wins |
 | `CostModel::ProvisionedCapacity(ResourceUnitCost)` | Cost model 2: unit cost × peak memory, peak CPU cores and disk; the cheapest valid candidate wins |
 | `CostModel::ClusterCapacity(ClusterLimits)` | Cost model 3: memory, disk and optional CPU cores are hard limits; `ClusterObjective::{LowestLatency, LeastMemory}` chooses among the candidates that fit |
@@ -244,6 +244,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 requirements: QueryRequirements {
                     accuracy: AccuracyTarget::max_error(0.01).failure_probability(0.001),
                     max_latency_ms: Some(100.0),
+                    exact_bounds: false,
                 },
                 predictability: Default::default(),
                 invocations: 1,
@@ -375,7 +376,7 @@ optional also does not guarantee every planning operation can succeed without it
 | --- | --- |
 | `asap_types::ir::apply_physical_properties(&root, &assignment)` | Complete a `PhysicalPropertiesAssignment` (default: all query time) into the physical properties of every node and validate the data-state edges; `apply_physical_properties_to_roots` does it for a workload; `PlanOutput::physical_asap_dag()` applies the pass's `physical_properties` to a planned workload |
 | `asap_types::plan::physical_asap_dag::compile_physical_asap_dag(&root, &timed)` | Export a DAG as a `PhysicalASAPDAG`, each node with its properties from the completed assignment `timed`; rejects a node it does not list; `compile_physical_asap_workload(&roots, &timed)` exports a batch with one root per query; `.validate()` checks it explicitly |
-| `PhysicalASAPDAG::materialized_views()` and `.raw_data_retention()` (`asap_types::plan::materialized_view`) | What a runtime keeps for an installed DAG, derived from the DAG and the `retention_ms` installation sets: each materialized view (refresh mode, coverage, inputs, the node's `retention_ms`) and how far back each raw-data source is kept for query-time scans (each query-time `Scan`'s `retention_ms`) |
+| `PhysicalASAPDAG::materialized_views()` and `.raw_data_retention()` (`asap_types::plan::materialized_view`) | What a runtime keeps for an installed DAG, derived from the DAG and the `retention_ms` installation sets: each materialized view (refresh mode, coverage, inputs, `retention()`: the node's `retention_ms` back from the newest evaluation, or, for a view refreshed once over an absolute window, until the plan is removed; its JSON then has `retention_ms: null`) and how far back each raw-data source is kept for query-time scans (each query-time `Scan`'s `retention_ms`) |
 
 Choose the export matching your intended handoff: an untimed semantic DAG is not
 interchangeable with a versioned execution contract. Preserve

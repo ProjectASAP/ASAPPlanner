@@ -7,6 +7,7 @@ use super::*;
 use crate::ir::operator::arguments::Reduction;
 use crate::ir::operator::AggIntent;
 use crate::ir::schema::DataType;
+use crate::ir::Slot;
 use crate::stages::{CandidateError, CandidateForMemoGroup, MemoGroupError, ValueSign};
 use crate::test_support::memo_builders::{group, query};
 use crate::test_support::memo_fixtures::{aggregate, range, scan};
@@ -26,7 +27,10 @@ fn memo() -> (Memo, [MemoGroupId; 3]) {
 fn median(child: MemoGroupId) -> Operator<MemoGroupId> {
     aggregate(
         Reduction::PerEntity,
-        AggIntent::Quantile { col: None, q: 0.5 },
+        AggIntent::Quantile {
+            col: None,
+            q: Slot::Value(0.5),
+        },
         child,
     )
 }
@@ -132,7 +136,10 @@ fn a_group_no_query_reaches_fails() {
         &mut memo,
         aggregate(
             Reduction::PerEntity,
-            AggIntent::Quantile { col: None, q: 0.9 },
+            AggIntent::Quantile {
+                col: None,
+                q: Slot::Value(0.9),
+            },
             g1,
         ),
     );

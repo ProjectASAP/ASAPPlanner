@@ -14,12 +14,12 @@ use asap_types::workload::PlanningWorkload;
 use serde_json::{json, Value};
 
 /// A file under the system temp directory, removed when dropped.
-struct TempFile(PathBuf);
+pub(super) struct TempFile(PathBuf);
 
 impl TempFile {
     /// A new file holding `contents`. Tests run as threads of one process,
     /// so the name needs a per-call counter.
-    fn new(contents: &str) -> Self {
+    pub(super) fn new(contents: &str) -> Self {
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -30,11 +30,11 @@ impl TempFile {
         Self(path)
     }
 
-    fn json(value: &Value) -> Self {
+    pub(super) fn json(value: &Value) -> Self {
         Self::new(&value.to_string())
     }
 
-    fn path(&self) -> &str {
+    pub(super) fn path(&self) -> &str {
         self.0.to_str().unwrap()
     }
 }
@@ -673,7 +673,7 @@ fn a_quantile_target_without_a_metric_accepts_rank_or_relative() {
         .get("default_metric")
         .is_some_and(Value::is_null));
     let labels = memo_labels(&unset, "pass1");
-    for family in ["Kll", "DDSketch"] {
+    for family in ["KLL", "DDSketch"] {
         assert!(
             labels.iter().any(|l| l.contains(family)),
             "{family}: {labels:?}"
@@ -687,7 +687,7 @@ fn a_quantile_target_without_a_metric_accepts_rank_or_relative() {
     let rank = query(Some("rank"));
     let accepted = summary(&rank);
     assert!(
-        accepted == "accepted rank (Kll)" || accepted == "accepted exact",
+        accepted == "accepted rank (KLL)" || accepted == "accepted exact",
         "{accepted}"
     );
 }
@@ -823,14 +823,14 @@ fn deployment_capabilities_flag_sets_the_capabilities_and_shows_them() {
         })
     );
     let kll_kept = with_capabilities(
-        r#"{"supported_summaries": [{"summary_type": "Kll", "readouts": ["Quantile"]}],
+        r#"{"supported_summaries": [{"summary_type": "KLL", "readouts": ["Quantile"]}],
             "query_time_results_retained": true}"#,
         &["--ignore-accuracy-guarantees"],
     );
     assert_eq!(
         kll_kept["deployment_capabilities"],
         json!({
-            "supported_summaries": [{ "summary_type": "Kll", "readouts": ["Quantile"] }],
+            "supported_summaries": [{ "summary_type": "KLL", "readouts": ["Quantile"] }],
             "raw_data_retained": true,
             "query_time_results_retained": true,
             "counter_semantics": { "reset_handling": true, "extrapolation": true },
@@ -1071,7 +1071,7 @@ fn undeclared_supported_summaries_default_to_the_executors_families() {
         ],
     );
     let labels = memo_labels(&document, "pass1");
-    for family in ["FinalizeExactAccumulator", "Cms", "UnivMon"] {
+    for family in ["FinalizeExactAccumulator", "CountMinSketch", "UnivMon"] {
         assert!(
             labels.iter().any(|label| label.contains(family)),
             "missing {family}: {labels:?}"
@@ -1740,12 +1740,13 @@ fn memo_section_lists_each_step_and_the_selected_candidates() {
     // The PromQL frontend gives each series its identity as a column, so the
     // two `quantile_over_time(0.5, data[5m])` have a unique key and share one
     // group: 7 groups at Stage 0 (scan, range, two quantile groups, ratio,
-    // sum, avg). Pass 1 adds the summary-state and readout groups (19) and
-    // one candidate per θ of the lists.
+    // sum, avg). Pass 1 adds the summary-state and readout groups (20, the
+    // outer avg's sum-and-count state among them) and one candidate per θ
+    // of the lists.
     assert_eq!(steps[0]["groups"].as_array().unwrap().len(), 7);
     assert_eq!(candidates(&steps[0]), 0);
-    assert_eq!(steps[1]["groups"].as_array().unwrap().len(), 19);
-    assert_eq!(candidates(&steps[1]), 36);
+    assert_eq!(steps[1]["groups"].as_array().unwrap().len(), 20);
+    assert_eq!(candidates(&steps[1]), 38);
     // Every candidate is one operator over its input groups, with one
     // requirement per input, and every group it reads is in the step.
     for step in steps {
@@ -2065,8 +2066,8 @@ fn milp_search_selects_checked_plans_on_ratio_and_rollupheavy() {
     let milp = milp_args(&capabilities);
     let tables = catalog_tables(Path::new(&memo_example("sql/tables.json")));
     for (workload, pruned_family) in [
-        ("promql/ratio-of-quantiles-5m.json", "Kll"),
-        ("sql/rollupheavy-t11-service-endpoint-5m.json", "Hll"),
+        ("promql/ratio-of-quantiles-5m.json", "KLL"),
+        ("sql/rollupheavy-t11-service-endpoint-5m.json", "HLL"),
     ] {
         let path = memo_example(workload);
         let mut args = vec!["--workload", path.as_str()];
@@ -2527,7 +2528,10 @@ fn a_plan_the_executor_cannot_run_is_written_with_a_note() {
     let plan = read_plan_file(file.path());
     assert_eq!(plan.query_texts, [query]);
     assert!(is_the_selected_plan(&plan, &document));
-    assert_eq!(plan.check_compiles().unwrap_err(), reason);
+    assert_eq!(
+        asap_planner::check_plan_compiles(&plan).unwrap_err(),
+        reason
+    );
 }
 
 /// When Stage 3 selects no plan (example 3b under cost model 2, which plan
@@ -2618,7 +2622,7 @@ fn summary_families_come_from_the_deployment_capabilities() {
         planned_with(&["--deployment-capabilities", &every_family]),
         declared["supported_summaries"]
     );
-    let kll = json!([{"summary_type": "Kll", "readouts": ["Quantile"]}]);
+    let kll = json!([{"summary_type": "KLL", "readouts": ["Quantile"]}]);
     let kll_only = TempFile::json(&json!({ "supported_summaries": kll }));
     assert_eq!(
         planned_with(&["--deployment-capabilities", kll_only.path()]),
@@ -2697,4 +2701,35 @@ fn plan_file_flag_misuse_is_a_usage_error() {
         std::fs::read_to_string(file.path()).unwrap(),
         EARLIER_PLAN_FILE
     );
+}
+
+/// A latency target no plan meets is in the planner's normal output: a
+/// line of the text output names the query, the target and the predicted
+/// latency, and the JSON selection section lists it.
+#[test]
+fn an_exceeded_latency_target_is_in_the_text_and_json_output() {
+    let mut entry = every_10s_within_1_percent("sum_over_time(m[5m])");
+    entry["requirements"]["max_latency_ms"] = json!(0.000001);
+    let workload = json!({
+        "query_workload": {"language": "promql", "repeating_queries": [entry]},
+        "data_workload": {
+            "arrival": {"ingesting": {"rows_per_second": 1000.0}},
+            "sources": {"m": {"series_count": 1000, "metric_type": "gauge", "sample_interval": 1000}},
+        },
+    });
+    let file = TempFile::json(&workload);
+    let args = ["--workload", file.path(), "--run-until", "stage3"];
+    let output = planner(&[&args[..], &["--format", "text"]].concat());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{text}");
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("latency target exceeded: query 0"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(line.contains("0.000001 ms"), "{line}");
+    let document = document_of(&args);
+    let allowed = &document["stage3_plan_selection"]["allowed_above_least_latency"];
+    assert_eq!(*allowed, asap_cost::ALLOWED_ABOVE_LEAST_LATENCY);
+    let marked = &document["stage3_plan_selection"]["exceeded_latency_targets"];
+    assert_eq!(marked[0]["target"]["query"], 0, "{marked}");
 }

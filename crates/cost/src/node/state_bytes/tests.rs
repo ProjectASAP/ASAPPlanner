@@ -118,8 +118,9 @@ fn labels(i: u32) -> [String; 3] {
 
 /// The bytes the executor holds per sealed DDSketch state of relative
 /// accuracy `alpha`, one state per entry of `series`: a column of them
-/// sealed (in the view layout), less the column's one offset beyond one
-/// per state, over the states.
+/// sealed (in the view layout), less its 4-byte offsets (one per state
+/// and one more; a state's offset is a byte of its row, not of its
+/// state), over the states.
 fn sealed_ddsketch_bytes(alpha: f64, series: &[Vec<f64>]) -> f64 {
     let family = FieldDataType::Sketch(SketchAlgorithm::DDSketch);
     let mut column =
@@ -131,7 +132,8 @@ fn sealed_ddsketch_bytes(alpha: f64, series: &[Vec<f64>]) -> f64 {
             column.update(group as u32, value, 0).unwrap();
         }
     }
-    (column.seal().state_memory_bytes() - 4) as f64 / series.len() as f64
+    let offsets = 4 * (series.len() + 1);
+    (column.seal().state_memory_bytes() - offsets) as f64 / series.len() as f64
 }
 
 /// A uniform draw in [0, 1) from a fixed hash of `x`.
@@ -248,59 +250,78 @@ fn the_assumed_ddsketch_range_is_named_only_when_the_bytes_use_it() {
     );
 }
 
-/// A KLL state is charged what a sealed `asap_sketchlib` sketch holds for
-/// the samples it saw (the executor shrinks each sketch when it seals a
-/// window): the struct, the boundaries of the levels in use and the
-/// retained items. E.g. a 10 s tumbling window of a series sampled every
-/// 15 s sees one sample: 248 + 16 + 8 = 272 bytes, where an open sketch
-/// holds 872.
+/// A sealed KLL state is charged its view, as the executor seals it
+/// (`Kll::to_view_bytes`): the header, the boundaries of the levels in use
+/// and the retained items. E.g. a 10 s tumbling window of a series sampled
+/// every 15 s sees one sample: 40 + 8 + 8 = 56 bytes, where an owned shrunk
+/// sketch holds 272. A state still receiving values is charged as the open
+/// (unshrunk) owned sketch: 248 + 8 · 62 + 8 · 16 = 872 bytes for that one
+/// sample.
 #[test]
 fn kll_state_bytes_grow_with_the_samples_it_sees() {
     let k = 269;
-    // The library's bytes after `n` samples, shrunk as sealed.
-    let library_bytes = |n: u32| {
-        let mut sketch = asap_sketchlib::Kll::<f64>::with_k(k as i32);
+    // The library's sketch of coin `seed` after `n` samples.
+    let library = |n: u32, seed: u64| {
+        let mut sketch = asap_sketchlib::Kll::<f64>::with_seed(k as usize, 8, seed);
         for i in 0..n {
             sketch.update(&f64::from(i));
         }
+        sketch
+    };
+    let rows = |rows_per_state: Option<u64>| StateInputRows {
+        folded_rows_per_state: rows_per_state.map(|rows: u64| rows as f64),
+        non_negative: true,
+        value_magnitude_range: None,
+        distinct_values: None,
+    };
+    let sealed =
+        |rows_per_state| sketch_state_bytes(&SketchParams::Kll { k }, rows(rows_per_state));
+    let open =
+        |rows_per_state| open_sketch_state_bytes(&SketchParams::Kll { k }, rows(rows_per_state));
+    let view_bytes = |n: u32, seed: u64| library(n, seed).to_view_bytes().len() as u64;
+    let open_bytes = |n: u32, seed: u64| library(n, seed).memory_bytes() as u64;
+    let shrunk_bytes = |n: u32| {
+        let mut sketch = library(n, 1);
         sketch.shrink_to_fit();
         sketch.memory_bytes() as u64
     };
-    let model_bytes = |rows_per_state: Option<u64>| {
-        sketch_state_bytes(
-            &SketchParams::Kll { k },
-            StateInputRows {
-                folded_rows_per_state: rows_per_state.map(|rows: u64| rows as f64),
-                non_negative: true,
-                value_magnitude_range: None,
-                distinct_values: None,
-            },
-        )
-    };
-    assert_eq!(library_bytes(1), 272);
-    // Up to `k` samples nothing compacts, so the sealed sketch holds
-    // exactly the struct, two level boundaries and the samples.
+    assert_eq!(view_bytes(1, 1), 56);
+    assert_eq!(shrunk_bytes(1), 272);
+    assert_eq!(open_bytes(1, 1), 872);
+    // Up to `k` samples nothing compacts: sealed, the view holds every
+    // sample; open, the unshrunk sketch its struct, 62 level slots and a
+    // buffer doubling from 16 items.
     for n in [1, 4, 16, 17, 100, k] {
-        assert_eq!(
-            model_bytes(Some(u64::from(n))),
-            library_bytes(n),
-            "{n} samples"
-        );
+        assert_eq!(sealed(Some(u64::from(n))), view_bytes(n, 1), "{n} samples");
+        assert_eq!(open(Some(u64::from(n))), open_bytes(n, 1), "{n} samples");
     }
-    // Past `k`, the open sketch's grown buffer: at least what the sealed
-    // sketch retains.
+    // Past `k`, the most the compaction schedule leaves over its seeds
+    // (`KLL_SIMULATED_SEEDS`), the library's own coin: sealed, of the
+    // view's levels and items; open, of the buffer and of the compaction
+    // scratch.
     for n in [k + 1, 1_000, 5_000, 100_000] {
-        assert!(
-            library_bytes(n) <= model_bytes(Some(u64::from(n))),
+        let most = |bytes: &dyn Fn(u32, u64) -> u64| {
+            kll::KLL_SIMULATED_SEEDS.map(|seed| bytes(n, seed)).max()
+        };
+        assert_eq!(
+            sealed(Some(u64::from(n))),
+            most(&view_bytes).unwrap(),
             "{n} samples"
         );
+        // The buffer's and the scratch's most can come from two seeds:
+        // at least the most any one seed holds, within 1%.
+        let (open, most_open) = (open(Some(u64::from(n))), most(&open_bytes).unwrap());
+        assert!(
+            most_open <= open && open as f64 <= 1.01 * most_open as f64,
+            "{n} samples: {open} priced, {most_open} held"
+        );
     }
-    // 5,000 rows fill 6 levels: 7 boundaries.
-    assert_eq!(model_bytes(Some(5_000)), 248 + 8 * 7 + 8 * 1_206);
     // A state assumed to see no sample holds at least one; unknown
-    // samples fill every level to its capacity.
-    assert_eq!(model_bytes(Some(0)), 272);
-    assert_eq!(model_bytes(None), 248 + 8 * 62 + 8 * 1_206);
+    // samples fill every level to its capacity, and open, the buffer of
+    // all of them (1,206 items) and the scratch bound `2 (k - 1)`.
+    assert_eq!(sealed(Some(0)), 56);
+    assert_eq!(sealed(None), 40 + 4 * 62 + 8 * 1_206);
+    assert_eq!(open(None), 248 + 8 * 62 + 8 * (1_206 + 2 * 268));
 }
 
 /// Plan selection prices each state the executor builds per group at
@@ -314,13 +335,14 @@ fn kll_state_bytes_grow_with_the_samples_it_sees() {
 /// the sketch's bytes plus the accumulator's own fields, named per
 /// family. It equals the priced bytes where `asap_sketchlib`'s estimate
 /// is exact (Count-Min, Count Sketch, HLL, KMV at `n` distinct items) and
-/// for KLL up to `k` rows. DDSketch is priced at what it is expected to
-/// hold, within 1.5 times either way. For the heap sketches and UnivMon
+/// for KLL up to `k` rows (priced open, unshrunk). DDSketch is priced at
+/// what it is expected to hold, within 1.5 times either way. For the heap sketches and UnivMon
 /// the price bounds it, by at most [`BYTES_AGREEMENT_FACTOR`] times once
 /// the state is full;
 /// UnivMon's price also bounds the bytes its sketch holds.
-/// KLL past `k` rows is priced at an open sketch's grown buffer, at least
-/// what the sealed (shrunk) sketch holds.
+/// KLL past `k` rows is priced at the most an open sketch's buffer and
+/// scratch grow to over 16 coin seeds; the executor's coin is unseeded, so
+/// priced ÷ held is within 0.95 to 1.25.
 ///
 /// HydraCms is left out: plan selection prices an independent Count-Min
 /// per group, the executor one shared grid, so the two agree only at
@@ -337,8 +359,8 @@ fn state_bytes_bound_the_executors_charge() {
     /// How the priced bytes relate to the sketch's.
     enum Priced {
         Exact,
-        /// Exact up to `k` rows (sealed); past them at most the price
-        /// (an open sketch's grown buffer).
+        /// Exact up to `k` rows (open); past them within 0.95 to 1.25
+        /// times the price (the coin is unseeded).
         Kll {
             k: u32,
         },
@@ -366,7 +388,7 @@ fn state_bytes_bound_the_executors_charge() {
     let univmon_key_bounds = 2 * size_of::<usize>();
     let families = [
         (
-            A::Kll,
+            A::KLL,
             SketchParams::Kll { k: 200 },
             Rows::Values,
             Priced::Kll { k: 200 },
@@ -382,7 +404,7 @@ fn state_bytes_bound_the_executors_charge() {
             10_000,
         ),
         (
-            A::Cms,
+            A::CountMinSketch,
             SketchParams::Cms {
                 width: 1_024,
                 depth: 5,
@@ -404,7 +426,7 @@ fn state_bytes_bound_the_executors_charge() {
             10_000,
         ),
         (
-            A::CmsWithHeap,
+            A::CountMinSketchWithHeap,
             SketchParams::CmsWithHeap {
                 width: 16,
                 depth: 1,
@@ -428,7 +450,7 @@ fn state_bytes_bound_the_executors_charge() {
             1_024,
         ),
         (
-            A::Hll,
+            A::HLL,
             SketchParams::Hll { precision: 12 },
             Rows::Values,
             Priced::Exact,
@@ -436,7 +458,7 @@ fn state_bytes_bound_the_executors_charge() {
             10_000,
         ),
         (
-            A::Kmv,
+            A::KMV,
             SketchParams::Kmv { k: 1_024 },
             Rows::Values,
             Priced::Exact,
@@ -501,17 +523,25 @@ fn state_bytes_bound_the_executors_charge() {
                 }
             }
             // As the executor seals a window: a DDSketch into its view
-            // layout, any other sketch shrunk.
-            updater.shrink_to_fit();
-            let state = updater.into_accumulator();
+            // layout, any other sketch shrunk; a KLL or Count-Min
+            // accumulator is the owned sketch before it is sealed into its
+            // view, priced open, so a KLL stays unshrunk.
+            let mut state = updater.into_accumulator();
+            if !matches!(algorithm, A::KLL) {
+                state.shrink_to_fit();
+            }
             let charged = match params {
                 SketchParams::DDSketch { alpha } => {
                     sealed_ddsketch_bytes(*alpha, &[fed]).round() as usize
                 }
                 _ => state.approx_memory_bytes(),
             };
+            let price = match params {
+                SketchParams::Kll { .. } | SketchParams::Cms { .. } => open_sketch_state_bytes,
+                _ => sketch_state_bytes,
+            };
             let priced = fields
-                + sketch_state_bytes(
+                + price(
                     params,
                     StateInputRows {
                         folded_rows_per_state: Some((u64::from(n)) as f64),
@@ -524,8 +554,11 @@ fn state_bytes_bound_the_executors_charge() {
             match priced_as {
                 Priced::Exact => assert_eq!(charged, priced, "{context}"),
                 Priced::Kll { k } if n <= *k => assert_eq!(charged, priced, "{context}"),
-                // Past `k` rows, the open buffer: at least the sealed sketch.
-                Priced::Kll { .. } => assert!(charged <= priced, "{context}, {charged} charged"),
+                // Past `k` rows, the open buffer and scratch over the seeds.
+                Priced::Kll { .. } => assert!(
+                    (0.95..=1.25).contains(&(priced as f64 / charged as f64)),
+                    "{context}, {charged} charged"
+                ),
                 // One value can be a zero, which no store holds.
                 Priced::WideMargin if n == 1 => assert!(charged <= priced, "{context}"),
                 Priced::WideMargin => assert!(
@@ -597,12 +630,12 @@ fn next_uniform(state: &mut u64) -> f64 {
 /// sets. Its charge as the executor seals it (a sketch shrunk, its
 /// `approx_memory_bytes`, but KLL, whose 10,000 rows are past `k` and
 /// priced open; an exact family's sealed column of 1,024 groups,
-/// per group; for HydraCms its shared grid over its 10 groups) is compared
+/// per group; for HydraCountMinSketch its shared grid over its 10 groups) is compared
 /// with `summary_state_bytes` for the same rows. Priced ÷
 /// charged lies within [`BYTES_AGREEMENT_FACTOR`], or the family's row
 /// carries its [`KnownBytesGap`].
 ///
-/// HydraKll is left out: no plan builds it (it has no parameter list,
+/// HydraKLL is left out: no plan builds it (it has no parameter list,
 /// and the executor's factory refuses it).
 #[test]
 fn priced_bytes_agree_with_the_executor() {
@@ -642,25 +675,25 @@ fn priced_bytes_agree_with_the_executor() {
         // coin differs per run: the charge varies by about 0.2% (e.g.
         // 10,376 or 10,392 bytes), well inside `BYTES_AGREEMENT_FACTOR`.
         (
-            sketch(A::Kll),
+            sketch(A::KLL),
             Some(SketchParams::Kll { k: 269 }),
             Rows::Values,
             None,
         ),
         (
-            sketch(A::Hll),
+            sketch(A::HLL),
             Some(SketchParams::Hll { precision: 18 }),
             Rows::Values,
             None,
         ),
         (
-            sketch(A::Kmv),
+            sketch(A::KMV),
             Some(SketchParams::Kmv { k: 106_263 }),
             Rows::Values,
             None,
         ),
         (
-            sketch(A::Cms),
+            sketch(A::CountMinSketch),
             Some(SketchParams::Cms {
                 width: 272,
                 depth: 5,
@@ -678,7 +711,7 @@ fn priced_bytes_agree_with_the_executor() {
             None,
         ),
         (
-            sketch(A::CmsWithHeap),
+            sketch(A::CountMinSketchWithHeap),
             Some(SketchParams::CmsWithHeap {
                 width: 272,
                 depth: 5,
@@ -770,14 +803,20 @@ fn priced_bytes_agree_with_the_executor() {
                 Rows::Keyed => updater.update_keyed(&labels(key), 1.0, 0).unwrap(),
             }
         }
-        // As the executor seals a window, except a KLL past `k` rows,
-        // which is priced as the open sketch a query-time merge holds
-        // (`kll_sealed_bytes`).
-        if !matches!(family, FieldDataType::Sketch(A::Kll)) {
-            updater.shrink_to_fit();
+        // As the executor seals a window, except a KLL. A KLL or
+        // Count-Min accumulator is the owned sketch before it is sealed
+        // into its view: priced open, so a KLL stays unshrunk (its buffer
+        // and, past `k` rows, its compaction scratch).
+        let mut state = updater.into_accumulator();
+        if !matches!(family, FieldDataType::Sketch(A::KLL)) {
+            state.shrink_to_fit();
         }
-        let charged = updater.into_accumulator().approx_memory_bytes() as u64;
-        let priced = summary_state_bytes(&family, params.as_ref(), input_rows(rows_fed)).unwrap();
+        let charged = state.approx_memory_bytes() as u64;
+        let price = match family {
+            FieldDataType::Sketch(A::KLL | A::CountMinSketch) => open_summary_state_bytes,
+            _ => summary_state_bytes,
+        };
+        let priced = price(&family, params.as_ref(), input_rows(rows_fed)).unwrap();
         measured.push((family, priced, charged, known_gap));
     }
     // DDSketch, with no declared range, is priced dense over the assumed
@@ -786,8 +825,8 @@ fn priced_bytes_agree_with_the_executor() {
     // three decades of `Rows::Values`, whose counts fit a byte, the sealed
     // column holds less, within these bands.
     for (rows, band) in [
-        (Rows::LatencyLike, 3.328..=3.678),
-        (Rows::Values, 4.647..=5.137),
+        (Rows::LatencyLike, 3.441..=3.803),
+        (Rows::Values, 4.896..=5.412),
     ] {
         let family = sketch(A::DDSketch);
         let params = SketchParams::DDSketch { alpha: 0.01 };
@@ -824,7 +863,7 @@ fn priced_bytes_agree_with_the_executor() {
         shared_rows: 3,
         shared_columns: 64,
     });
-    let hydra_family = sketch(A::HydraCms);
+    let hydra_family = sketch(A::HydraCountMinSketch);
     let mut grid = create_hydra_cms(&hydra_family, Some(&hydra)).unwrap();
     let hydra_rows_fed = Rows::Keyed.fed();
     let mut seed = 0x5EED_u64;
@@ -868,10 +907,11 @@ fn priced_bytes_agree_with_the_executor() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A per-series state's row holds its window's time and its series key
-/// beside the state (72 bytes by default), and no label text; the state's
-/// own bytes, which a merge is costed by, leave them out. A stored
-/// per-series Sum carrying `job`: 128 bytes per row, 56 of them its state.
+/// A per-series state's row holds, beside the state, its offset and a key
+/// per text column (4 + 2 × 4 = 12 bytes at the defaults), and no label
+/// text; the state's own bytes, which a merge is costed by, leave them out.
+/// A stored per-series Sum carrying `job`: 36 bytes per row, 24 of them its
+/// state.
 #[test]
 fn state_bytes_per_row_leave_out_what_the_row_holds_beside_its_state() {
     use asap_types::ir::schema::{Field, PROMQL_SERIES_IDENTITY};
@@ -890,12 +930,13 @@ fn state_bytes_per_row_leave_out_what_the_row_holds_beside_its_state() {
             false,
         ),
     ]);
-    assert_eq!(state_row_bytes_beside_state(&schema, 72), 72);
+    let execution = crate::DataPlaneExecution::default();
+    assert_eq!(state_row_bytes_beside_state(&schema, &execution), 12);
     let edge = EdgeStatistics {
         rows: 1_000,
-        bytes: 128_000,
+        bytes: 36_000,
     };
-    assert_eq!(state_bytes_per_row(edge, &schema, 72), 56);
+    assert_eq!(state_bytes_per_row(edge, &schema, &execution), 24);
 }
 
 /// `n` values of series `series` with a wide floor: a lognormal of median
@@ -944,9 +985,9 @@ fn counter_near_a_million(series: u64, n: u32) -> Vec<f64> {
 /// stored sparse, priced closely); the count width is bounded by the rows,
 /// which over-charges 256 to 65,535 rows whose largest count fits a byte
 /// up to about 2x (latency-like values in the generator's declared range
-/// 4.7x at 600 rows); narrow values without a declared range (a gauge, a
+/// 4.9x at 600 rows); narrow values without a declared range (a gauge, a
 /// counter's readings, per-series levels) are over-charged by the
-/// wide-spread margin's span, up to 20x at 36,000 rows.
+/// wide-spread margin's span, up to 30x.
 #[test]
 fn ddsketch_state_bytes_by_value_shape_lie_within_their_bands() {
     let alpha = 0.01;
@@ -965,7 +1006,7 @@ fn ddsketch_state_bytes_by_value_shape_lie_within_their_bands() {
             range(2.687e-8, 1_104.2),
             0.95..=5.0,
         ),
-        ("lognormal sigma 1", lognormal, None, 0.95..=5.65),
+        ("lognormal sigma 1", lognormal, None, 0.95..=5.75),
         ("lognormal sigma 2", lognormal_sigma_2, None, 0.95..=3.2),
         (
             "log-uniform 7 decades",
@@ -986,20 +1027,20 @@ fn ddsketch_state_bytes_by_value_shape_lie_within_their_bands() {
             range(1.0, 1e6),
             0.95..=2.0,
         ),
-        ("narrow gauge", narrow_gauge, None, 1.3..=21.2),
+        ("narrow gauge", narrow_gauge, None, 1.3..=27.0),
         (
             "narrow gauge, declared",
             narrow_gauge,
             range(90.0, 110.0),
             0.95..=1.15,
         ),
-        ("counter near 1e6", counter_near_a_million, None, 1.4..=22.9),
-        ("per-series levels", per_series_levels, None, 1.3..=21.2),
+        ("counter near 1e6", counter_near_a_million, None, 1.4..=30.0),
+        ("per-series levels", per_series_levels, None, 1.3..=27.0),
         (
             "per-series levels, column range declared",
             per_series_levels,
             range(1.0, 1e5),
-            1.3..=12.2,
+            1.3..=15.5,
         ),
     ];
     for (name, values, value_magnitude_range, band) in shapes {
@@ -1023,8 +1064,30 @@ fn ddsketch_state_bytes_by_value_shape_lie_within_their_bands() {
     }
 }
 
-/// A stored DDSketch is priced at its view layout and its offset in the
-/// column (88 + 4 bytes), then the occupied buckets dense over the
+/// The view header the price charges is the library's: a one-value
+/// DDSketch's view bytes (header and one 1-byte count padded to 8) are
+/// what a one-row state is priced at; its 4-byte offset in the column is a
+/// byte of its row beside the state.
+#[test]
+fn stored_ddsketch_header_is_the_librarys_view_header() {
+    let alpha = 0.01;
+    let mut sketch = asap_sketchlib::DdSketch::new(alpha);
+    sketch.add(&42.0);
+    let held = sketch.to_view_bytes().len() as u64;
+    let priced = sketch_state_bytes(
+        &SketchParams::DDSketch { alpha },
+        StateInputRows {
+            folded_rows_per_state: Some(1.0),
+            non_negative: true,
+            value_magnitude_range: None,
+            distinct_values: None,
+        },
+    );
+    assert_eq!(priced, held, "priced {priced} B, view layout {held} B");
+}
+
+/// A stored DDSketch is priced at its view layout, the library's 64-byte
+/// header (its 4-byte offset in the column is a byte of its row), then the occupied buckets dense over the
 /// column's range (declared, or the assumed nine decades; plus one bucket
 /// for an unaligned start) or sparse at one bucket per row (4-byte index
 /// and count each), whichever is smaller, at the narrowest count width the
@@ -1032,6 +1095,8 @@ fn ddsketch_state_bytes_by_value_shape_lie_within_their_bands() {
 #[test]
 fn stored_ddsketch_states_are_priced_at_their_view_layout() {
     let alpha = 0.01;
+    // The library's view header: an empty sketch's view holds only it.
+    let fixed = asap_sketchlib::DdSketch::new(alpha).to_view_bytes().len() as u64;
     let priced = |rows_per_state: Option<u64>, non_negative, value_magnitude_range| {
         sketch_state_bytes(
             &SketchParams::DDSketch { alpha },
@@ -1048,34 +1113,37 @@ fn stored_ddsketch_states_are_priced_at_their_view_layout() {
         max_abs: 110.0,
     });
     // One row: one bucket, a 1-byte count dense (padded to 8).
-    assert_eq!(priced(Some(1), true, None), 92 + 8);
+    assert_eq!(priced(Some(1), true, None), fixed + 8);
     // 10 rows over the assumed nine decades: sparse, 10 buckets at most.
-    assert_eq!(priced(Some(10), true, None), 92 + 40 + 16);
+    assert_eq!(priced(Some(10), true, None), fixed + 40 + 16);
     // A gauge's 12 buckets, dense: 1, 2 and 2 bytes per count.
-    assert_eq!(priced(Some(10), true, gauge), 92 + 16);
-    assert_eq!(priced(Some(600), true, gauge), 92 + 24);
-    assert_eq!(priced(Some(36_000), true, gauge), 92 + 24);
+    assert_eq!(priced(Some(10), true, gauge), fixed + 16);
+    assert_eq!(priced(Some(600), true, gauge), fixed + 24);
+    assert_eq!(priced(Some(36_000), true, gauge), fixed + 24);
     // 4 bytes up to u32::MAX rows, then 8 (2^33: past u32::MAX once the
     // rows are rounded within their relative 1e-9, `rows_per_state`).
-    assert_eq!(priced(Some(u64::from(u32::MAX)), true, gauge), 92 + 48);
-    assert_eq!(priced(Some(1 << 33), true, gauge), 92 + 96);
+    assert_eq!(priced(Some(u64::from(u32::MAX)), true, gauge), fixed + 48);
+    assert_eq!(priced(Some(1 << 33), true, gauge), fixed + 96);
     assert!(priced(Some(10), true, None) < priced(Some(100), true, None));
     // Unknown rows: the assumed range, dense at 8 bytes.
     let unknown = priced(None, true, None);
-    assert_eq!((unknown - 92) % 8, 0);
+    assert_eq!((unknown - fixed) % 8, 0);
     assert!(unknown > priced(Some(1_000_000), true, None));
     // Signed values fill two stores.
     assert_eq!(
-        priced(Some(20_000), false, None) - 92,
-        2 * (priced(Some(10_000), true, None) - 92)
+        priced(Some(20_000), false, None) - fixed,
+        2 * (priced(Some(10_000), true, None) - fixed)
     );
 }
 
 /// A DDSketch still receiving values (a chain's current window, a
 /// query-time build, a merge target) is priced open, as the owned sketch
 /// it is: its struct, and per store one 128-slot first block (1 KiB) plus
-/// an 8-byte count per bucket beyond the first, above the stored layout;
-/// every other family is priced the same open or stored.
+/// an 8-byte count per bucket beyond the first, above the stored layout.
+/// A KLL and a Count-Min are also priced open as owned sketches, above
+/// their views (100 rows of KLL k = 200: 248 + 8 · 62 + 8 · 128 = 1,768
+/// bytes open, 40 + 8 + 800 = 848 as a view); every family with no view layout
+/// is priced the same open or stored.
 #[test]
 fn open_ddsketch_states_hold_their_first_blocks() {
     let rows = |non_negative| StateInputRows {
@@ -1092,9 +1160,18 @@ fn open_ddsketch_states_hold_their_first_blocks() {
         assert_eq!((open - struct_bytes) % 8, 0);
     }
     let kll = SketchParams::Kll { k: 200 };
+    assert_eq!(open_sketch_state_bytes(&kll, rows(true)), 1_768);
+    assert_eq!(sketch_state_bytes(&kll, rows(true)), 848);
+    let cms = SketchParams::Cms {
+        width: 64,
+        depth: 3,
+    };
+    assert!(open_sketch_state_bytes(&cms, rows(true)) > sketch_state_bytes(&cms, rows(true)));
+    assert_eq!(sketch_state_bytes(&cms, rows(true)), 32 + 8 * 192);
+    let hll = SketchParams::Hll { precision: 10 };
     assert_eq!(
-        open_sketch_state_bytes(&kll, rows(true)),
-        sketch_state_bytes(&kll, rows(true))
+        open_sketch_state_bytes(&hll, rows(true)),
+        sketch_state_bytes(&hll, rows(true))
     );
 }
 
@@ -1259,8 +1336,8 @@ fn stored_ddsketch_prices_never_fall_below_what_the_executor_holds() {
 
 /// A grouped state's row (no series identity) keeps its window's time and
 /// its group keys beside the state, whatever a per-series row holds (the
-/// input, 4 here, does not apply): a Sum grouped by `job` holds 8 + 16 =
-/// 24 bytes beside its state.
+/// row layout inputs, 8 and 2 here, do not apply): a Sum grouped by `job`
+/// holds 8 + 16 = 24 bytes beside its state.
 #[test]
 fn a_grouped_state_row_keeps_its_group_keys() {
     use asap_types::summary_type::{ExactKind, ExactParams};
@@ -1273,5 +1350,28 @@ fn a_grouped_state_row_keeps_its_group_keys() {
         ),
         Field::new("job", FieldDataType::Plain(DataType::Utf8), false),
     ]);
-    assert_eq!(state_row_bytes_beside_state(&schema, 4), 24);
+    let execution = crate::DataPlaneExecution {
+        state_offset_bytes_per_row: 8,
+        key_bytes_per_label_column: 2,
+        ..crate::DataPlaneExecution::default()
+    };
+    assert_eq!(state_row_bytes_beside_state(&schema, &execution), 24);
+}
+
+/// Two estimates of one state's rows fold the same when they agree within
+/// a relative 1e-3: a merge of states kept by a semi-join derives its rows
+/// per state from two rounded counts (1,795,517 states into 29,925 groups:
+/// 60.00057), the build over the same rows from the rows (60). 60 and 61
+/// rows do not fold the same.
+#[test]
+fn rows_estimated_from_rounded_counts_fold_the_same() {
+    let rows = |rows_per_state| StateInputRows {
+        folded_rows_per_state: Some(rows_per_state),
+        non_negative: true,
+        value_magnitude_range: None,
+        distinct_values: Some(100_000),
+    };
+    assert!(rows(60.0).folds_the_same_as(&rows(60.000_568)));
+    assert!(rows(30_000.0).folds_the_same_as(&rows(30_002.82)));
+    assert!(!rows(60.0).folds_the_same_as(&rows(61.0)));
 }

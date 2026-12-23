@@ -64,18 +64,23 @@
 //! once. Stage 3's cost assumes this grouping; a runtime that splits a group
 //! computes the same states at a higher cost than priced.
 //!
-//! Each view's `coverage` says what its stored state is: a stable id of its
-//! definition (what it computes) and its selection (which rows went in,
-//! with time relative to the evaluation time). Two views with the same
-//! definition id and the same concrete selection (relative time made
-//! absolute at an evaluation) hold the same state, so a runtime may store
-//! it once.
+//! ## Identifying a view
+//!
+//! Within one installed plan a view is `(plan_id, node_id)`
+//! ([`MaterializedView::plan_id`]). What its stored state is, in any plan,
+//! is its [`ViewStateKey`] ([`MaterializedView::view_state_key`]): what it
+//! computes, the format its state is written in ([`STATE_FORMAT_VERSION`]),
+//! the view node's own window and its θ. Its `coverage` adds which rows
+//! went in (the selection, with time relative to the evaluation time).
+//! Two views with the same key and the same concrete selection (relative
+//! time made absolute at an evaluation) hold the same state, so a runtime
+//! may store it once.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::physical_asap_dag::{PhysicalASAPDAGValidationError, PhysicalASAPNodeId, ViewCoverage};
-use super::time_window::{self, TimeIndexedPlan, TimeWindow};
+use super::time_window::{self, AbsoluteWindow, TimeIndexedPlan, TimeWindow};
 use crate::ir::operator::arguments::Source;
 use crate::stages::EvaluationGrid;
 
@@ -86,16 +91,24 @@ use crate::stages::EvaluationGrid;
 pub struct MaterializedView {
     /// The node whose output is materialized.
     pub node_id: PhysicalASAPNodeId,
+    /// The plan it belongs to (`PhysicalASAPDAG::plan_id`): with
+    /// `node_id`, its address in one installed plan.
+    pub(crate) plan_id: String,
+    /// What its stored state is, in any plan: from the view node alone.
+    pub(crate) view_state_key: ViewStateKey,
     /// Which run refreshes it.
     pub(crate) refresh: MaterializedViewRefresh,
-    /// What the stored state is: the node's aggregate coverage.
+    /// What it computes and which rows went in: the node's logical
+    /// aggregate coverage.
     pub(crate) coverage: ViewCoverage,
     /// What its refresh reads.
     pub inputs: MaterializedViewInputs,
-    /// The node's `retention_ms`: how far back from the newest evaluation
-    /// time its stored rows are kept. At least how far back the
-    /// `TimeRange`s and `TimeShift`s above it read.
-    pub(crate) retention_ms: u64,
+    /// How far back from the newest evaluation time its stored rows are
+    /// kept: the node's `retention_ms`, at least how far back the
+    /// `TimeRange`s and `TimeShift`s above it read. `None` for a view
+    /// refreshed once ([`IngestionRefresh::Once`]): kept until the plan is
+    /// removed, whatever the node's `retention_ms`.
+    pub(crate) retention_ms: Option<u64>,
 }
 
 impl MaterializedView {
@@ -104,19 +117,45 @@ impl MaterializedView {
         self.refresh
     }
 
-    /// How far back from the newest evaluation time its stored rows are
-    /// kept.
-    pub fn retention_ms(&self) -> u64 {
-        self.retention_ms
+    /// How long a runtime keeps its stored rows.
+    pub fn retention(&self) -> ViewRetention {
+        match self.retention_ms {
+            Some(ms) => ViewRetention::BackFromNewestEvaluationMs(ms),
+            None => ViewRetention::UntilPlanRemoved,
+        }
     }
-}
 
-#[cfg(any(test, feature = "test-support"))]
-impl MaterializedView {
-    /// What the stored state is.
+    /// The plan the view belongs to (`PhysicalASAPDAG::plan_id`): with
+    /// `node_id`, its address in one installed plan.
+    pub fn plan_id(&self) -> &str {
+        &self.plan_id
+    }
+
+    /// What its stored state is, in any plan: a store keys states by it
+    /// and the concrete selection.
+    pub fn view_state_key(&self) -> &ViewStateKey {
+        &self.view_state_key
+    }
+
+    /// What it computes and which rows went in.
     pub fn coverage(&self) -> &ViewCoverage {
         &self.coverage
     }
+}
+
+/// How long a runtime keeps a view's stored rows
+/// ([`MaterializedView::retention`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewRetention {
+    /// The rows ending in `(newest evaluation - ms, newest evaluation]`:
+    /// the node's `retention_ms`.
+    BackFromNewestEvaluationMs(u64),
+    /// Its one state, until the plan is removed: a view refreshed once
+    /// ([`IngestionRefresh::Once`]), which every evaluation reads whatever
+    /// its time. A runtime ignores the node's `retention_ms` (the one output
+    /// Stage 3 costs); the view's JSON has `retention_ms: null`.
+    UntilPlanRemoved,
 }
 
 /// What a view's refresh reads, each bound as a source of the refresh;
@@ -196,6 +235,28 @@ impl RefreshWindow {
     }
 }
 
+/// The time one ingestion-time execution of `node` in `plan` covers, by the
+/// rule the installed plan refreshes it on
+/// ([`PhysicalASAPDAG::ingestion_refresh`]): its refresh window's width
+/// ([`RefreshWindow::computed_from`]), or, for a node refreshed once, its
+/// absolute window's ([`time_window::absolute_window_computed_from`]).
+/// `None` when neither bounds it. One rule for the cost model, Stage 3 and
+/// the installed plan.
+///
+/// The cost model charges a node refreshed once as one execution over
+/// this width every width, as a periodic node of that width: it keeps one
+/// output, but overcharges a build that runs once (#1691).
+///
+/// Example: `sum(TimeRange(5m))` 300,000; `sum(TimeRange(2m))` over
+/// `TimeShift(@ 3420)` 120,000.
+pub fn ingestion_window_ms<P: TimeIndexedPlan>(plan: &P, node: P::Node) -> Option<u64> {
+    match IngestionRefresh::computed_from(plan, node) {
+        IngestionRefresh::Periodic(window) => Some(window.width_ms),
+        IngestionRefresh::Once(window) => Some(window.width_ms()),
+        IngestionRefresh::NoWindow => None,
+    }
+}
+
 /// The times a refresh window ends at: every `width_ms`, at `phase_ms`.
 ///
 /// Example: `RefreshWindow { width_ms: 300_000, phase_ms: 0 }`, the
@@ -209,15 +270,59 @@ impl From<RefreshWindow> for EvaluationGrid {
     }
 }
 
-/// The views refreshed at ingestion that share one refresh window
+/// The ingestion runs that refresh a view ([`PhysicalASAPDAG::ingestion_refresh`]).
+///
+/// Example: `sum(TimeRange(5m))` is `Periodic((5m, 0))`; `sum(TimeRange(2m))`
+/// over `TimeShift(@ 3420)` is `Once((3_300_000, 3_420_000])`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IngestionRefresh {
+    /// One ingestion run per window of this refresh window, for as long as
+    /// the plan is installed.
+    Periodic(RefreshWindow),
+    /// One ingestion run over this window, once ingestion has sealed its
+    /// end (its rows have arrived); its state is never refreshed again and
+    /// is kept until the plan is removed. A view read under an absolute `@`
+    /// anchor. An evaluation before the run is not ready: there is no
+    /// state to answer from, and a runtime does not answer from part of the
+    /// window. A runtime refuses the plan at install when the window starts
+    /// before the rows it ingests and it keeps no raw data covering the
+    /// window: no ingestion run would see those rows
+    /// ([`PhysicalASAPDAG::raw_data_retention`] keeps none for the build).
+    Once(AbsoluteWindow),
+    /// No ingestion run refreshes it: its window is unbounded, empty, or
+    /// read under different anchors. A group of its own.
+    NoWindow,
+}
+
+impl IngestionRefresh {
+    /// The ingestion runs that refresh `node` in `plan`: one per window of
+    /// its refresh window ([`RefreshWindow::computed_from`]), else one over
+    /// the non-empty absolute window it is computed from
+    /// ([`time_window::absolute_window_computed_from`]). One rule for the
+    /// installed plan ([`PhysicalASAPDAG::ingestion_refresh`]), Stage 2's
+    /// output and the cost model ([`ingestion_window_ms`]).
+    pub fn computed_from<P: TimeIndexedPlan>(plan: &P, node: P::Node) -> Self {
+        if let Some(window) = RefreshWindow::computed_from(plan, node) {
+            return Self::Periodic(window);
+        }
+        match time_window::absolute_window_computed_from(plan, node) {
+            Some(window) if window.width_ms() > 0 => Self::Once(window),
+            Some(_) | None => Self::NoWindow,
+        }
+    }
+}
+
+/// The views refreshed at ingestion that share one refresh
 /// ([`PhysicalASAPDAG::ingestion_refresh_groups`]). A runtime refreshes
-/// them with one ingestion run per window `(e - W, e]`, whose roots are its
-/// views; a view of the group a root reads is computed in the run.
+/// them with one ingestion run per window `(e - W, e]` of a periodic
+/// refresh, or one run over the window of a refresh once; the run's roots
+/// are its views, and a view of the group a root reads is computed in the
+/// run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IngestionRefreshGroup {
-    /// The refresh window of every view of the group; `None` for a view
-    /// whose window is unbounded or empty, which is a group of its own.
-    pub refresh_window: Option<RefreshWindow>,
+    /// The refresh of every view of the group; a `NoWindow` view is a
+    /// group of its own.
+    pub refresh: IngestionRefresh,
     /// The views, in dependency order.
     pub views: Vec<MaterializedView>,
 }
@@ -267,10 +372,11 @@ pub enum InstallableDagError {
     InvalidDag(#[from] PhysicalASAPDAGValidationError),
     /// Unsatisfiable request: the DAG reads raw data through `TimeRange`
     /// `time_range_node_id` in a shape whose window is not a fixed offset
-    /// from the evaluation time (`reason`: a subquery or a `TimeShift`
-    /// above it, or an `@` anchor below it), or that ends after the
-    /// evaluation (a negative offset below it), which no ingestion run can
-    /// refresh in time. Not supported yet.
+    /// from the evaluation time nor fixed by one `@ <t>` (`reason`: a
+    /// subquery or a `TimeShift` above it, or an `@` anchor below a chain or
+    /// a range read through a subquery), or that ends after the evaluation
+    /// (a negative offset below it), which no ingestion run can refresh in
+    /// time. Not supported yet.
     #[error("raw-data window of node {time_range_node_id} is unsupported: {reason}")]
     UnsupportedRawDataWindow {
         time_range_node_id: PhysicalASAPNodeId,
@@ -305,6 +411,16 @@ pub enum InstallableDagError {
         node_id: PhysicalASAPNodeId,
         end_offsets_ms: Vec<u64>,
     },
+    /// Unsatisfiable request: view `node_id` is refreshed in an ingestion
+    /// run but reads a window under an absolute `@` beside a window under
+    /// another anchor or offset, or relative to the evaluation time: no one
+    /// ingestion run, periodic or once, builds them all.
+    #[error(
+        "materialized view {node_id} is built in an ingestion run from a window under an @ \
+         anchor and a window under another anchor or offset, or relative to the evaluation \
+         time, which no one ingestion run builds"
+    )]
+    IngestionBuildReadsWindowsOfDifferentAnchors { node_id: PhysicalASAPNodeId },
     /// Bad input (a plan file): view `node_id` has no `retention_ms`.
     #[error("materialized view {node_id} has no retention_ms")]
     ViewWithoutRetention { node_id: PhysicalASAPNodeId },
@@ -324,4 +440,7 @@ pub enum InstallableDagError {
 }
 
 mod raw_data;
+mod view_state_key;
 mod views;
+
+pub use view_state_key::{ViewStateKey, ViewWindow, STATE_FORMAT_VERSION};

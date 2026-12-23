@@ -1,4 +1,5 @@
 //! MetricsQL lowering semantics: counts, rollup ranges, instant lookback.
+use asap_types::ir::Slot;
 use std::time::Duration;
 
 use asap_frontend_metricsql::{lower_metricsql_query_workload, MetricsqlError};
@@ -28,6 +29,8 @@ fn workload(language: QueryLanguage, query: &str) -> PlanningWorkload {
                 range_evaluation: None,
             }]),
             repeating_queries: None,
+            group_latency_bounds: Vec::new(),
+            free_variables: Vec::new(),
         },
         data_workload: Some(DataWorkload {
             arrival: DataArrival::Unknown,
@@ -52,7 +55,7 @@ fn time_range_under_aggregate(node: &OperatorNode) -> (Duration, TimeRangeKind) 
         panic!("expected a TimeRange, got {child:?}");
     };
     assert!(matches!(child.expect_non_asap(), NonASAPOp::Scan { .. }));
-    (*range, *kind)
+    (*range.expect_value(), *kind)
 }
 
 /// `count(v)` counts series; it is not a distinct count of sample values.
@@ -63,7 +66,7 @@ fn count_counts_series() {
         panic!("expected an aggregate, got {node:?}");
     };
     assert!(
-        matches!(measures.as_slice(), [AggIntent::Count]),
+        matches!(measures.as_slice(), [Slot::Value(AggIntent::Count)]),
         "{measures:?}"
     );
 }

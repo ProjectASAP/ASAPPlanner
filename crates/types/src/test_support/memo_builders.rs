@@ -9,6 +9,7 @@ use crate::ir::operator::arguments::Reduction;
 use crate::ir::operator::AggIntent;
 use crate::ir::schema::series_identity::with_promql_series_identity;
 use crate::ir::schema::{DataType, FieldDataType};
+use crate::ir::Slot;
 use crate::ir::{NonASAPOp, Operator, OperatorNode, ProjectItem, QueryRoot, ScalarExpr};
 use crate::stages::{
     listed_build_parameters, CandidateError, CandidateForMemoGroup, CandidateForMemoGroupId, Memo,
@@ -139,7 +140,9 @@ pub fn sketch_state(
 ) -> MemoGroupId {
     let operator = state_grouped_by(FieldDataType::Sketch(algorithm), reduction, child);
     let state = memo.find_or_add_group(operator.clone()).unwrap();
-    for parameters in listed_build_parameters(&operator) {
+    let listed =
+        listed_build_parameters(&operator, &memo.groups()[state.0 as usize].group_properties);
+    for parameters in listed {
         candidate(memo, state, operator.clone(), parameters);
     }
     state
@@ -201,8 +204,11 @@ pub fn quantile_over_time_readouts(
         memo,
         Operator::NonASAP(NonASAPOp::Aggregate {
             child: window,
-            reduction: Reduction::PerEntity,
-            measures: vec![AggIntent::Quantile { col: None, q }],
+            reduction: Slot::Value(Reduction::PerEntity),
+            measures: vec![Slot::Value(AggIntent::Quantile {
+                col: None,
+                q: Slot::Value(q),
+            })],
             output_names: vec![String::new()],
             filters: vec![None],
             having: None,

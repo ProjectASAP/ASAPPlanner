@@ -2,8 +2,8 @@
 
 ## Overview
 
-This document is for library integrators such as ASAPQuery-backend, not users
-submitting queries through a backend.
+This document is for library integrators, such as a deployment runtime, not
+users submitting queries through a runtime.
 
 ASAPPlanner is a **planning library**. Its input is a planning workload plus
 the deployment's inputs: its accuracy model, cost inputs (the
@@ -61,7 +61,7 @@ flowchart TD
     S1["Stage 1: exact accumulator or plain exact; tumbling windows"]
     S2["Stage 2: each summary build at query time or maintained at ingestion time"]
     S3["Stage 3: check and price every physical candidate; select one"]
-    B["Backend: compile, deploy and execute the selected plan"]
+    B["Deployment runtime: compile, deploy and execute the selected plan"]
     Q --> F
     D --> F
     F --> S1 --> S2 --> S3 --> B
@@ -111,6 +111,8 @@ struct QueryWorkload {
     language: QueryLanguage,
     query_batch: Option<Vec<BatchEntry>>,
     repeating_queries: Option<Vec<RepeatingEntry>>,
+    group_latency_bounds: Vec<GroupLatencyBound>, // default empty
+    free_variables: Vec<FreeVariable>, // default empty
 }
 ```
 
@@ -119,6 +121,8 @@ struct QueryWorkload {
 | `language` | Yes | Source language shared by every entry: PromQL, a SQL dialect, DataFusion, or Elastic DSL. It selects the frontend. A workload in several languages is several `PlanningWorkload`s, one per language, which `asap_planner` plans together (repeated `--workload`). |
 | `query_batch` | Optional | Finite one-time query entries. `None` means there is no batch portion. |
 | `repeating_queries` | Optional | Recurrent query entries. `None` means there is no repeating portion. |
+| `group_latency_bounds` | Optional | Bounds on the summed latency of groups of queries, each `{query_indices, max_latency_ms}` (positions in the entry stream). Cost model 1 keeps each within Graham's bound of its schedule, best effort ([Stage 3 under cost model 1](stage3-cost-model-1-latency-and-raw-rows.md)); cost model 3's `lowest_mean_latency` bounds the summed latency. Example: two queries a round runs one after the other within 15 ms, `{"query_indices": [0, 1], "max_latency_ms": 15.0}`. |
+| `free_variables` | Optional | The free variable table: each free variable the queries' IR reads (a `FreeVariableRelation` leaf or a `Slot::FreeVariable`), once, as `{id, domain, bound_by}`. A row free variable's domain is `Relation {schema, max_rows, expected_rows, holds_heaviest_values}`: `max_rows` is a true bound (accuracy splits a failure probability over it), `expected_rows` an estimate cost reads. `bound_by` is `Asker` or `Upstream {query_index, output_positions}`. Example: `host IN $Y`, `$Y` the top 5 hosts of query 0's column 1: `{"id": "triage.Y", "domain": {"Relation": {"schema": …, "max_rows": 5, "expected_rows": null}}, "bound_by": {"Upstream": {"query_index": 0, "output_positions": [1]}}}`. Each declared free variable must be read, and a free variable an upstream query binds is read only by later queries. |
 
 Both entry collections may be present. `QueryWorkload::entries()` normalizes
 them into one ordered stream: batch entries first, followed by repeating
@@ -158,7 +162,7 @@ struct RepeatingEntry {
 | Field | Required | Purpose | Why it matters / example |
 |---|---:|---|---|
 | `query` | Yes | Raw query text in `QueryWorkload.language`. | `rate(up[5m])` determines the expression to lower and plan. |
-| `demand` | Yes | A nonzero fixed interval with its evaluation phase (`fixed_interval_at`; there is no fixed interval without a phase), nonempty explicit schedule, or evidence-backed estimated rate. | A query every minute produces more expected reads over a horizon than one every hour; its phase fixes the evaluation times that tumbling-window chains must end on. |
+| `demand` | Yes | A nonzero fixed interval with its evaluation phase (`fixed_interval_at`; there is no fixed interval without a phase), nonempty explicit schedule, or evidence-backed estimated rate. A fixed interval may add `requested_fraction` (the fraction of its evaluation times a request comes, in (0, 1]; omitted: every one) `exclusive_choice` (the name of a choice of which at most one alternative is requested at a time) and `alternative_index` (with `exclusive_choice`: which alternative the query is, when several queries read one choice and are asked together; omitted: the query is an alternative of its own). | A query every minute produces more expected reads over a horizon than one every hour; its phase fixes the evaluation times that tumbling-window chains must end on. A query triggered in 10% of the rounds is costed at 10% of its requests; a node shared by two alternatives of one choice, each asked at 0.5, is computed at their sum, 1.0 (they are never asked together), not at the larger 0.5; a node read by two queries of one alternative (same `alternative_index`, 0.6 each) is computed at 0.6. |
 | `requirements` | Yes | Accuracy and response-latency requirements. | An exact dashboard query cannot use an approximate summary solely because it is cheaper. |
 | `predictability` | Yes as a field; `Unknown` is allowed | Records whether future executions are known in advance; independent of recurrence. | Current planner code does not use this field for repeating entries; set `Unknown` if no predictability claim is available. |
 
@@ -172,6 +176,7 @@ its query text. The nested requirement fields expand as follows:
 |---|---|---|
 | `QueryRequirements` | `accuracy` | An `AccuracyTarget`; omitted, it is `AccuracyTarget::exact()`. Set ε (and δ) when approximation is allowed. |
 | `QueryRequirements` | `max_latency_ms` | An optional finite, non-negative maximum in milliseconds for one evaluation; omitted, there is no bound. Either way, a repeating query's evaluation must not take longer than its repeat interval. |
+| `QueryRequirements` | `exact_bounds` | SQL only (rejected on a PromQL or MetricsQL workload); omitted, `false`. `false`: a trailing window (`ts >= now() - INTERVAL 'w'`, `BETWEEN … AND now()`, `ts < now()`) is read as `(T - w, T]` and served from views; rows exactly on a bound are not covered by the accuracy target, and the planned query carries that accuracy note. `true`: each bound keeps its openness; a closed start (`w + 1 ms`) or an open end (1 ms shift) is read from raw rows, with no plan without raw data. See [Pre-ASAP IR, TimeRange](../../develop_docs/pre-asap-ir.md#timerange). |
 
 Frontend lowering produces one Pre-ASAP `Rc<OperatorNode>` root for each normalized
 query entry. The caller must retain each root's association with its workload
@@ -271,7 +276,7 @@ quantile_over_time(0.5, data[5m])` does not tell Planner whether the windows
 are nonempty or their values strictly positive. Such domain facts help prove
 that the denominator is nonzero and derive an approximation error bound;
 they are not themselves the complete accuracy proof. A declared constraint or
-backend observation must cover the relevant data, not just an earlier window.
+runtime observation must cover the relevant data, not just an earlier window.
 
 Evidence is input; a derived guarantee or rejection reason is output. Missing
 facts do not establish either validity or invalidity: Planner cannot claim a
@@ -291,7 +296,7 @@ queries, in `QueryWorkload::entries()` order. Its cost is
 (`accepted_accuracy_per_query`, `pruned_candidates` and the selection MILP's
 size and times), is `run_planning`'s, beside the plan.
 
-Planner selects because it now has the inputs a backend used to own: the
+Planner selects because it now has the inputs a runtime used to own: the
 deployment declares its cost model, measurements and capabilities, and every
 alternative stays visible in `PlanningRun`.
 

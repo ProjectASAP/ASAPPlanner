@@ -7,24 +7,26 @@
 //! that pruned the same candidates in Stage 2 (a throwaway patch, since
 //! deleted); the counts of pruned candidates are the probe's.
 
-use asap_cost::{CostInputs, CostModel, ResourceUnitCost};
 use asap_planner::{
     CandidateExclusion, CounterSemanticsSupport, DeploymentCapabilities, ErrorSelectingPlan,
     ExclusionSource, OperatorKind, PlanningModels, PlanningRun, RejectionCause, Selection,
     SelectionError, SketchAlgorithm, SketchParameterRange, SketchParams, SummaryFamily,
 };
-use asap_planner_cli::planning_stages::{lower_promql_roots, run_planning_stages_over};
+use asap_planner_cli::planning_stages::{lower_promql_roots, run_stages_until, RunUntil};
 use asap_types::deployment_capabilities::CandidateDescription;
 use asap_types::ir::flat::NodeId;
 use asap_types::ir::operator::arguments::Reduction;
 use asap_types::ir::operator::AggIntent;
 use asap_types::ir::properties::ExecutionTiming::{self, IngestionTime, QueryTime};
 use asap_types::ir::schema::FieldDataType;
+use asap_types::ir::Slot;
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator};
 use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPDAGNode};
-use asap_types::stages::{PhysicalProperties, PruneReason};
+use asap_types::stages::{PhysicalProperties, PruneReason, SearchSpacePruning};
 use asap_types::summary_type::ExactKind;
 use asap_types::workload::PlanningWorkload;
+
+use crate::planning_common::cost_inputs_without_disk_cost;
 
 // ---------------------------------------------------------------------------
 // Workloads.
@@ -111,19 +113,27 @@ fn planned(workload: &PlanningWorkload, capabilities: &DeploymentCapabilities) -
     // deployment excludes, and the raw data a query-time scan keeps would
     // make scan twins near-equal in cost, a tie the solver may break
     // either way.
-    let cost_inputs = CostInputs {
-        cost_model: CostModel::UsageOverTime(ResourceUnitCost {
-            cost_per_disk_byte_second: 0.0,
-            ..ResourceUnitCost::illustrative()
-        }),
-        ..CostInputs::default()
-    };
+    let cost_inputs = cost_inputs_without_disk_cost();
     let models = PlanningModels::builtin()
         .with_cost_inputs(&cost_inputs)
         .with_deployment_capabilities(capabilities);
-    run_planning_stages_over(roots, &entries, &data, models)
-        .unwrap()
-        .run
+    // Every lifetime offered (rule 5 off): these tests count the
+    // alternatives each exclusion prunes.
+    let every_alternative = SearchSpacePruning {
+        one_evaluation_by_readers: false,
+        ..SearchSpacePruning::default()
+    };
+    run_stages_until(
+        roots,
+        &entries,
+        &data,
+        models,
+        every_alternative,
+        RunUntil::Stage3,
+        true,
+    )
+    .unwrap()
+    .run
 }
 
 /// The capabilities of the default deployment plus the caller's
@@ -290,12 +300,13 @@ const KLL_PLAN: [(OperatorKind, ExecutionTiming); 5] = [
     (OperatorKind::Project, QueryTime),
 ];
 
-/// The KLL quantile over stored windows: a chain built at ingestion, its
-/// windows merged at query time.
-const STORED_KLL_PLAN: [(OperatorKind, ExecutionTiming); 6] = [
+/// The KLL quantile over stored windows: a chain built at ingestion, a
+/// level merged from its windows, covered at query time.
+const LEVELED_KLL_PLAN: [(OperatorKind, ExecutionTiming); 7] = [
     (OperatorKind::Scan, IngestionTime),
     (OperatorKind::SummaryTumblingWindowChain, IngestionTime),
-    (OperatorKind::TimeRange, QueryTime),
+    (OperatorKind::SummaryMergeWindows, IngestionTime),
+    (OperatorKind::TimeRangeCover, QueryTime),
     (OperatorKind::SummaryMerge, QueryTime),
     (OperatorKind::SummaryEstimate, QueryTime),
     (OperatorKind::Project, QueryTime),
@@ -303,7 +314,7 @@ const STORED_KLL_PLAN: [(OperatorKind, ExecutionTiming); 6] = [
 
 fn kll(k: u32) -> (FieldDataType, Option<SketchParams>) {
     (
-        FieldDataType::Sketch(SketchAlgorithm::Kll),
+        FieldDataType::Sketch(SketchAlgorithm::KLL),
         Some(SketchParams::Kll { k }),
     )
 }
@@ -341,23 +352,19 @@ fn an_exclusion_matching_nothing_changes_nothing() {
 
 /// The answer-10 example: a KLL `k` range moves the quantile's state to a
 /// larger `k`, and its cost never falls as more is excluded. Unrestricted,
-/// the quantile reads stored windows of KLL at k = 1,404 (sealed
-/// sketches, priced at what they retain, cost less to keep than a
-/// query-time k = 547 build costs to run); excluding k up to 1,403 changes
-/// nothing;
-/// excluding k up to 2,862 rules every stored size out, and the quantile is
-/// built at query time at k = 2,863.
+/// the quantile reads stored windows of KLL at k = 547 and a level merged
+/// from them (sealed into their view layout, priced at what they retain;
+/// the open state at what an unshrunk sketch holds); excluding k up to
+/// 1,403 moves it to a query-time build at k = 1,404 (its 60 stored
+/// windows, each charged its read, cost more than building from the raw
+/// rows); excluding k up to 2,862 rules every stored size out, and the
+/// quantile is built at query time at k = 2,863.
 #[test]
 fn a_kll_k_range_moves_the_quantile_to_a_larger_k() {
     let workload = kll_workload();
     let cases = [
-        (None, STORED_KLL_PLAN.as_slice(), 1404, 0.057933),
-        (
-            Some(kll_at_most(1403)),
-            STORED_KLL_PLAN.as_slice(),
-            1404,
-            0.057933,
-        ),
+        (None, LEVELED_KLL_PLAN.as_slice(), 547, 0.033084),
+        (Some(kll_at_most(1403)), KLL_PLAN.as_slice(), 1404, 0.061518),
         (Some(kll_at_most(2862)), KLL_PLAN.as_slice(), 2863, 0.062491),
     ];
     for (exclusion, plan_operators, k, cost) in cases {
@@ -378,7 +385,7 @@ fn a_kll_k_range_moves_the_quantile_to_a_larger_k() {
 fn excluding_every_kll_size_selects_a_plan_without_kll() {
     let workload = kll_workload();
     let by_family = CandidateExclusion {
-        summary_family: Some(SummaryFamily::Sketch(SketchAlgorithm::Kll)),
+        summary_family: Some(SummaryFamily::Sketch(SketchAlgorithm::KLL)),
         ..Default::default()
     };
     for exclusion in [by_family, kll_at_most(2863)] {
@@ -394,8 +401,8 @@ fn excluding_every_kll_size_selects_a_plan_without_kll() {
         );
         assert!(matches!(
             &plan.nodes[2].payload,
-            Operator::NonASAP(NonASAPOp::Aggregate { reduction: Reduction::PerEntity, measures, .. })
-                if measures == &[AggIntent::Quantile { col: None, q: 0.99 }]
+            Operator::NonASAP(NonASAPOp::Aggregate { reduction: Slot::Value(Reduction::PerEntity), measures, .. })
+                if measures == &[AggIntent::Quantile { col: None, q: Slot::Value(0.99) }]
         ));
         assert_eq!(builds(plan), vec![]);
         assert_cost(selection, 0.072584);
@@ -437,7 +444,7 @@ fn the_stored_arm_exclusions_select_an_ingestion_time_chain() {
         builds(plan),
         vec![(FieldDataType::exact(ExactKind::Sum), None)]
     );
-    assert_cost(selection, 0.105237);
+    assert_cost(selection, 0.089245);
     let excluded: usize = (0..4)
         .map(|index| pruned_by(&stored, ExclusionSource::ExcludedCandidate { index }))
         .sum();
@@ -564,8 +571,8 @@ fn a_target_without_mergeable_rate_state_builds_rate_within_one_evaluation() {
         ]
     };
     let cases = [
-        ("rate", "5m", ExactKind::Counter, 0.274034, 0.367670),
-        ("increase", "1h", ExactKind::Counter, 1.374738, 3.953712),
+        ("rate", "5m", ExactKind::Counter, 0.226234, 0.367668),
+        ("increase", "1h", ExactKind::Counter, 0.783345, 3.953688),
     ];
     for (function, range, kind, unrestricted_cost, restricted_cost) in cases {
         let workload = counter_workload(function, range);
@@ -643,7 +650,7 @@ fn excluding_rate_state_alone_rebuilds_it_as_an_aggregate_unless_its_measure_is_
     );
     assert!(matches!(
         &plan.nodes[2].payload,
-        Operator::NonASAP(NonASAPOp::Aggregate { reduction: Reduction::PerEntity, measures, .. })
+        Operator::NonASAP(NonASAPOp::Aggregate { reduction: Slot::Value(Reduction::PerEntity), measures, .. })
             if measures == &[AggIntent::Rate]
     ));
     assert_cost(selection, 0.447669);
@@ -699,7 +706,7 @@ fn counter_semantics_a_target_lacks_rule_out_the_functions_that_need_them() {
         builds(plan),
         vec![(FieldDataType::exact(ExactKind::IRate), None)]
     );
-    assert_cost(selection, 0.367670);
+    assert_cost(selection, 0.367668);
     assert_eq!(
         pruned_by(
             &irate_without_extrapolation,

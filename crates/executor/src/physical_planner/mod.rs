@@ -15,6 +15,7 @@ use planner_types::ir::operator::tumbling_window_chain::CoverLevel;
 use planner_types::ir::operator::{AggIntent, GroupKeys, Reduction as PlannerReduction};
 use planner_types::ir::scalar::{ColumnRef, CompareOpKind};
 use planner_types::ir::schema::{DataType, FieldDataType};
+use planner_types::ir::Slot;
 use planner_types::ir::{
     ASAPOp, NonASAPOp, OperatorNode, OperatorResultKind, ScalarExpr, TimeRangeKind,
 };
@@ -23,10 +24,10 @@ use planner_types::plan::physical_asap_dag::{
     PhysicalASAPDAG, PhysicalASAPDAGNode, PhysicalASAPNodeId,
     PhysicalASAPOperatorPayload as Payload,
 };
-use planner_types::plan::time_window::{InputRows, TimeIndexedPlan};
+use planner_types::plan::time_window::{absolute_window_computed_from, InputRows, TimeIndexedPlan};
 use planner_types::plan::TimeWindow;
 use planner_types::summary_type::{
-    SketchParams, SketchStatistic, SummaryInputExpr, SummaryTypeCapability,
+    ExactKind, SketchParams, SketchStatistic, SummaryInputExpr, SummaryTypeCapability,
 };
 mod logical;
 use std::{
@@ -55,15 +56,18 @@ mod relational;
 mod scalar_refs;
 mod time_window;
 use time_window::{
-    below_time_shifts, counter_window, first_input, node_below_shifts, time_range_window,
-    time_window_operator, window_below, window_read_above, CompileGraph,
+    anchored_range_window, below_time_shifts, counter_window, first_input, node_below_shifts,
+    offset_ms_of_shifts_below, time_range_window, time_window_operator, window_below,
+    window_read_above, CompileGraph,
 };
 
 mod row_values;
 
 /// Compile computation without opening or retaining deployment readers.
 /// Every reachable `Scan` leaf is a raw data slot, read by its `Source`; its
-/// predicates must compile over its schema. Each of `views`
+/// predicates must compile over its schema. Every reachable `FreeVariableRelation`
+/// leaf is a free variable relation slot, read by its free variable from the
+/// run's bindings. Each of `views`
 /// ([`PhysicalASAPDAG::materialized_views`]) is a materialized view slot,
 /// read by its `MaterializedView`, with its node's `output_schema`; nothing
 /// below it is compiled.
@@ -101,6 +105,11 @@ fn helper_id(node: NodeId, index: u64) -> Result<NodeId, Error> {
 /// it never collides with the helpers the node's own lowering numbers from
 /// 0.
 const WITHOUT_PROJECTION_HELPER: u64 = (1 << 16) - 1;
+
+/// The helper index of a `Sort` or `Limit` partitioned `without` over a
+/// series identity: it runs over the partition columns the projection
+/// appends, and the node itself drops them ([`resolve_without`]).
+const WITHOUT_RANKING_HELPER: u64 = 0;
 
 fn compile_internal(
     dag: &PhysicalASAPDAG,
@@ -208,18 +217,51 @@ fn compile_internal(
             // A chain's rows are read through the `TimeRange`s above it,
             // which select its windows; any other view's state is read for
             // the window of data it summarizes. Either is exact, so bounded.
-            let read_window = match node.payload.chain_tumbling_window_width_ms() {
-                Some(_) => window_read_above(id, &graph),
-                None => window_below(id, &graph),
-            }
-            .ok_or_else(|| invalid(format!("materialized view {id} is read unbounded")))?;
+            // A view refreshed once is read at its one absolute window.
+            let (read_window, read_at_ms) = match node.payload.chain_tumbling_window_width_ms() {
+                Some(_) => (window_read_above(id, &graph), None),
+                None => match window_below(id, &graph) {
+                    Some(window) => (Some(window), None),
+                    None => match absolute_window_computed_from(&graph, id) {
+                        Some(window) => (
+                            Some(TimeWindow {
+                                ends_before_evaluation_ms: 0,
+                                length_ms: window.width_ms(),
+                            }),
+                            Some(window.end_ms),
+                        ),
+                        None => (None, None),
+                    },
+                },
+            };
+            let read_window = read_window
+                .ok_or_else(|| invalid(format!("materialized view {id} is read unbounded")))?;
             physical_dag.add_materialized_view(
                 id,
                 compiled::MaterializedViewSlot {
                     view: (*view).clone(),
                     schema: output,
                     read_window,
+                    read_at_ms,
                     cover_reads: cover_reads_of(id, &graph),
+                },
+            )?;
+        } else if let Payload::NonASAP(NonASAPOp::FreeVariableRelation {
+            id: free_variable,
+            schema,
+        }) = &node.payload
+        {
+            // A free variable relation slot reads the rows the run binds to its free variable.
+            if *schema != node.output_schema {
+                return Err(invalid(format!(
+                    "free variable relation {id}: schema differs from its output schema"
+                )));
+            }
+            physical_dag.add_free_variable_relation(
+                id,
+                compiled::FreeVariableRelationSlot {
+                    free_variable: free_variable.clone(),
+                    schema: output,
                 },
             )?;
         } else if let Payload::NonASAP(NonASAPOp::Scan {
@@ -312,12 +354,34 @@ fn compile_internal(
             let node = match resolve_without(node, &schemas)
                 .map_err(|error| invalid(format!("node {id}: {error}")))?
             {
-                Some((rewritten, projection)) => {
+                Some((rewritten, projection, appended)) => {
                     if let Some(projection) = projection {
                         let helper = helper_id(id, WITHOUT_PROJECTION_HELPER)?;
                         schemas = vec![projection.schema()];
                         physical_dag.add(helper, inputs, projection)?;
                         inputs = vec![helper];
+                    }
+                    // A `Sort` or `Limit` partitioned by appended columns
+                    // runs over them; its output drops them.
+                    if appended > 0 {
+                        let mut rewritten = rewritten;
+                        rewritten.output_schema = (*schemas[0]).clone();
+                        let ranked = compile_node(&rewritten, &schemas, false)
+                            .map_err(|error| invalid(format!("node {id}: {error}")))?;
+                        let ranked_schema = ranked.schema();
+                        let kept = ranked_schema.fields.len() - appended;
+                        let columns = (0..kept)
+                            .map(|i| (ranked_schema.fields[i].name.clone(), Expression::Column(i)))
+                            .collect();
+                        let ranking = helper_id(id, WITHOUT_RANKING_HELPER)?;
+                        physical_dag.add(ranking, inputs, ranked)?;
+                        physical_dag.add(
+                            id,
+                            vec![ranking],
+                            Operator::project(ranked_schema, columns)?
+                                .with_output_schema(output)?,
+                        )?;
+                        continue;
                     }
                     resolved = rewritten;
                     &resolved
@@ -328,15 +392,15 @@ fn compile_internal(
             // (none for a `count_values` whose label `without` removes) and
             // the node's own.
             if let Payload::NonASAP(NonASAPOp::Aggregate {
-                reduction: PlannerReduction::Reduce(keys),
+                reduction: Slot::Value(PlannerReduction::Reduce(keys)),
                 measures,
                 filters,
                 having: None,
                 ..
             }) = &node.payload
             {
-                if let [measure @ (AggIntent::TopK { .. } | AggIntent::CountValues { .. })] =
-                    measures.as_slice()
+                if let [measure @ (Slot::Value(AggIntent::TopK { .. })
+                | Slot::Value(AggIntent::CountValues { .. }))] = measures.as_slice()
                 {
                     let [input] = schemas.as_slice() else {
                         return Err(invalid(format!("node {id}: an aggregate reads one input")));
@@ -347,14 +411,14 @@ fn compile_internal(
                         )));
                     }
                     let (helper_operator, operator) = match measure {
-                        AggIntent::TopK { k, .. } => {
+                        Slot::Value(AggIntent::TopK { k, .. }) => {
                             let Some(NonASAPOp::Aggregate { child, .. }) = restored[&id].non_asap()
                             else {
                                 unreachable!("an aggregate restores as an aggregate")
                             };
-                            lower_exact_topk(child, keys, *k as u64, input, &output)
+                            lower_exact_topk(child, keys, *k.expect_value() as u64, input, &output)
                         }
-                        AggIntent::CountValues { label } => {
+                        Slot::Value(AggIntent::CountValues { label }) => {
                             lower_count_values(keys, label, input, &output)
                         }
                         _ => unreachable!("matched a top-k or count_values"),
@@ -459,7 +523,7 @@ fn compile_internal(
             // function kernel. Any other (e.g. `absent_over_time`) fails to
             // compile.
             if let Payload::NonASAP(NonASAPOp::Aggregate {
-                reduction: PlannerReduction::PerEntity,
+                reduction: Slot::Value(PlannerReduction::PerEntity),
                 measures,
                 filters,
                 having: None,
@@ -475,7 +539,7 @@ fn compile_internal(
                 let ([input], [input_id]) = (schemas.as_slice(), inputs.as_slice()) else {
                     return Err(invalid("per-entity aggregate requires one input"));
                 };
-                let columns = measure.input_cols();
+                let columns = measure.expect_value().input_cols();
                 let value = match columns.first() {
                     Some(column) => *column,
                     None => named_column(input, &ColumnRef::SampleValue)?,
@@ -487,35 +551,44 @@ fn compile_internal(
                     .filter(|&column| column != value && column != coordinate)
                     .collect();
                 let reduction = match measure {
-                    AggIntent::Count => Some(Reduction::Count),
-                    AggIntent::Sum { .. } => Some(Reduction::Sum(value)),
-                    AggIntent::Avg { .. } => Some(Reduction::Avg(value)),
-                    AggIntent::Min { .. } => Some(Reduction::Min(value)),
-                    AggIntent::Max { .. } => Some(Reduction::Max(value)),
-                    AggIntent::StdDev { population, .. } => Some(Reduction::StdDev {
+                    Slot::Value(AggIntent::Count) => Some(Reduction::Count),
+                    Slot::Value(AggIntent::Sum { .. }) => Some(Reduction::Sum(value)),
+                    Slot::Value(AggIntent::Avg { .. }) => Some(Reduction::Avg(value)),
+                    Slot::Value(AggIntent::Min { .. }) => Some(Reduction::Min(value)),
+                    Slot::Value(AggIntent::Max { .. }) => Some(Reduction::Max(value)),
+                    Slot::Value(AggIntent::StdDev { population, .. }) => Some(Reduction::StdDev {
                         column: value,
                         population: *population,
                     }),
-                    AggIntent::Variance { population, .. } => Some(Reduction::Variance {
+                    Slot::Value(AggIntent::Variance { population, .. }) => {
+                        Some(Reduction::Variance {
+                            column: value,
+                            population: *population,
+                        })
+                    }
+                    Slot::Value(AggIntent::Quantile { q, .. }) => Some(Reduction::Quantile {
                         column: value,
-                        population: *population,
-                    }),
-                    AggIntent::Quantile { q, .. } => Some(Reduction::Quantile {
-                        column: value,
-                        q: *q,
+                        q: *q.expect_value(),
                     }),
                     // A distinct tuple over every listed column.
-                    AggIntent::Cardinality { .. } => {
+                    Slot::Value(AggIntent::Cardinality { .. }) => {
                         Some(Reduction::Cardinality(if columns.is_empty() {
                             vec![value]
                         } else {
                             columns
                         }))
                     }
-                    AggIntent::FrequencyL2 { .. } => Some(Reduction::FrequencyL2(value)),
-                    AggIntent::FrequencyEntropy { .. } => Some(Reduction::FrequencyEntropy(value)),
+                    Slot::Value(AggIntent::FrequencyL2 { .. }) => {
+                        Some(Reduction::FrequencyL2(value))
+                    }
+                    Slot::Value(AggIntent::FrequencyEntropy { .. }) => {
+                        Some(Reduction::FrequencyEntropy(value))
+                    }
                     // A function of each series' time-ordered samples.
-                    _ if crate::operators::range_function::has_range_function_kernel(measure) => {
+                    _ if crate::operators::range_function::has_range_function_kernel(
+                        measure.expect_value(),
+                    ) =>
+                    {
                         None
                     }
                     _ => {
@@ -532,19 +605,31 @@ fn compile_internal(
                         vec![("value".into(), reduction)],
                     )?,
                     None => {
-                        let window = time_range_window(*input_id, &graph).ok_or_else(|| {
-                            invalid(format!(
-                                "node {id}: per-entity {measure:?} requires a bounded time range input"
-                            ))
-                        })?;
-                        Operator::window(
+                        // The window back from the evaluation time, or from
+                        // `t` under `@ <t>`.
+                        let (window, anchored_at_ms) = match time_range_window(*input_id, &graph) {
+                            Some(window) => (window, None),
+                            None => anchored_range_window(*input_id, &graph)
+                                .map(|(window, at_ms)| (window, Some(at_ms)))
+                                .ok_or_else(|| {
+                                    invalid(format!(
+                                        "node {id}: per-entity {measure:?} requires a bounded \
+                                         time range input"
+                                    ))
+                                })?,
+                        };
+                        let window = Operator::window(
                             input.clone(),
-                            measure.clone(),
+                            measure.expect_value().clone(),
                             coordinate,
                             value,
                             groups,
                             Some(window),
-                        )?
+                        )?;
+                        match anchored_at_ms {
+                            Some(at_ms) => window.anchored_at(at_ms)?,
+                            None => window,
+                        }
                     }
                 };
                 // A PromQL sample is Float64; a count is Int64.
@@ -575,7 +660,7 @@ fn compile_internal(
                     .fields
                     .iter()
                     .any(|field| field.name == promql_rows::SERIES_IDENTITY_COLUMN)
-                    && !measure.keeps_metric_name()
+                    && !measure.expect_value().keeps_metric_name()
                 {
                     // Range functions drop the metric name, as their
                     // summary evaluations do, unless Prometheus keeps it.
@@ -608,27 +693,12 @@ fn compile_internal(
                     .ok_or_else(|| invalid("SummaryMergeWindows reads a chain's window ends"))?;
                 let width_ms = i64::try_from(*tumbling_window_width_ms)
                     .map_err(|_| invalid("tumbling-window width exceeds Int64"))?;
-                let millis =
-                    |ms: u64| i64::try_from(ms).map_err(|_| invalid("a window overflows Int64"));
                 // Refreshed: the narrower windows inside its newest window.
                 // Built for its readers: those inside what they read; the
                 // wider windows reaching past it are partial, and a cover
-                // takes none of them.
-                let (end_offset_ms, length_ms) = match graph.input_time_access(id).reads {
-                    InputRows::LastWindow { length_ms } => (0, millis(length_ms)?),
-                    _ => {
-                        let read = window_read_above(id, &graph).ok_or_else(|| {
-                            invalid(format!(
-                                "node {id}: SummaryMergeWindows built for its readers is read \
-                                 outside the time ranges above it"
-                            ))
-                        })?;
-                        (
-                            millis(read.ends_before_evaluation_ms)?,
-                            millis(read.length_ms)?,
-                        )
-                    }
-                };
+                // takes none of them (so no whole-windows check).
+                let (end_offset_ms, length_ms, _) =
+                    chain_input_window(id, &graph, "SummaryMergeWindows", None)?;
                 let window = Operator::time_range(
                     input.clone(),
                     time,
@@ -671,18 +741,15 @@ fn compile_internal(
             {
                 // Each level by its id, widest first, as the payload lists
                 // them (the inputs may come in another order).
-                let levels = levels
+                let widths = cover_level_widths_ms(levels, &nodes)
+                    .ok_or_else(|| invalid("a time-range cover reads chains"))?;
+                let levels: Vec<(NodeId, SchemaRef)> = levels
                     .iter()
                     .map(|&level| {
                         let level = level as NodeId;
-                        let width = nodes
-                            .get(&level)
-                            .and_then(|level| level.payload.chain_tumbling_window_width_ms())
-                            .ok_or_else(|| invalid("a time-range cover reads chains"))?;
-                        Ok((level, width, Arc::new(nodes[&level].output_schema.clone())))
+                        (level, Arc::new(nodes[&level].output_schema.clone()))
                     })
-                    .collect::<Result<Vec<(NodeId, u64, SchemaRef)>, Error>>()?;
-                let widths: Vec<u64> = levels.iter().map(|(_, width, _)| *width).collect();
+                    .collect();
                 let range_ms = i64::try_from(range.as_millis())
                     .map_err(|_| invalid("a time-range cover overflows Int64"))?;
                 // Under an offset the range ends that much earlier, on every
@@ -695,7 +762,7 @@ fn compile_internal(
                     ));
                 }
                 let mut selected = Vec::with_capacity(levels.len());
-                for (index, (level, _, schema)) in levels.iter().enumerate() {
+                for (index, (level, schema)) in levels.iter().enumerate() {
                     let time = schema
                         .time_index
                         .ok_or_else(|| invalid("a time-range cover reads window ends"))?;
@@ -711,16 +778,11 @@ fn compile_internal(
                             None,
                             None,
                         )?
-                        .with_cover_level(CoverLevel {
-                            range_ms: range_ms as u64,
-                            offset_ms: *offset_ms,
-                            level_widths_ms: widths.clone(),
-                            level: index,
-                        })?,
+                        .with_cover_level(widths.clone(), index)?,
                     )?;
                     selected.push(helper);
                 }
-                let first = levels[0].2.clone();
+                let first = levels[0].1.clone();
                 physical_dag.add(
                     id,
                     selected,
@@ -762,62 +824,52 @@ fn compile_internal(
                 // `Project` it keeps them, and an exact accumulator then
                 // rejects a stale marker passed on unchanged by a `Filter`
                 // or a value-copying `Project` (`factory::not_a_stale_marker`).
+                // A latest sample that a stale marker ends keeps them.
                 let below =
                     node_below_shifts(first_input(id, &dependencies), &nodes, &dependencies);
                 let sample_value = match below.map(|below| &nodes[&below].payload) {
                     Some(Payload::NonASAP(NonASAPOp::Scan {
                         source: planner_types::ir::operator::Source::TimeSeries { .. },
                         ..
-                    })) => Some(named_column(input, &ColumnRef::SampleValue)?),
+                    })) if !keeps_stale_markers(summary_type) => {
+                        Some(named_column(input, &ColumnRef::SampleValue)?)
+                    }
                     _ => None,
                 };
-                let millis = |ms: u64| {
-                    i64::try_from(ms).map_err(|_| invalid("a chain's read overflows Int64"))
+                // Refreshed: its newest window, `(T - length_ms, T]`. Built
+                // for its readers: the windows they read, whole tumbling
+                // windows, read through the shifts below the chain (#1336).
+                // A shift passes its rows through with their own times, so
+                // over `TimeShift(s)` the chain keeps the rows in `(T - o -
+                // s - length_ms, T - o - s]` and stamps each window `s`
+                // later, at an end in `(T - o - length_ms, T - o]`, where the
+                // `TimeRange`s above select it. Refreshed, the ingestion
+                // run's window is the one it builds, whatever the shifts.
+                let (read_end_offset_ms, length_ms, built_for_readers) =
+                    chain_input_window(id, &graph, "a tumbling-window chain", Some(width_ms))?;
+                let shift_ms = match built_for_readers {
+                    true => offset_ms_of_shifts_below(
+                        first_input(id, &dependencies),
+                        &nodes,
+                        &dependencies,
+                    )
+                    .unwrap_or(0),
+                    false => 0,
                 };
-                let (window, built_for_readers) = match graph.input_time_access(id).reads {
-                    // Refreshed: its newest window, `(T - length_ms, T]`.
-                    InputRows::LastWindow { length_ms } => (
-                        Operator::time_range(
-                            input.clone(),
-                            time,
-                            0,
-                            millis(length_ms)?,
-                            sample_value,
-                            None,
-                        )?,
-                        false,
-                    ),
-                    // The windows its readers read, whole tumbling windows.
-                    _ => {
-                        let read = window_read_above(id, &graph).ok_or_else(|| {
-                            invalid(format!(
-                                "node {id}: a tumbling-window chain built for its readers is \
-                                 read outside the time ranges above it"
-                            ))
-                        })?;
-                        let (end_offset_ms, read_width_ms) = (
-                            millis(read.ends_before_evaluation_ms)?,
-                            millis(read.length_ms)?,
-                        );
-                        if end_offset_ms % width_ms != 0 || read_width_ms % width_ms != 0 {
-                            return Err(invalid(format!(
-                                "node {id}: a window ({end_offset_ms} ms back, {read_width_ms} ms \
-                                 wide) is not whole tumbling windows of {width_ms} ms"
-                            )));
-                        }
-                        (
-                            Operator::time_range(
-                                input.clone(),
-                                time,
-                                end_offset_ms,
-                                read_width_ms,
-                                sample_value,
-                                None,
-                            )?
-                            .with_tumbling_window_ends(width_ms)?,
-                            true,
-                        )
-                    }
+                let window = Operator::time_range(
+                    input.clone(),
+                    time,
+                    read_end_offset_ms
+                        .checked_add(shift_ms)
+                        .ok_or_else(|| invalid("a chain's read overflows Int64"))?,
+                    length_ms,
+                    sample_value,
+                    None,
+                )?;
+                let window = if built_for_readers {
+                    window.with_tumbling_window_ends(width_ms, shift_ms)?
+                } else {
+                    window
                 };
                 // The rows the build reads: built for its readers, each
                 // followed by its tumbling window's end, which groups each
@@ -925,14 +977,35 @@ fn compile_internal(
                 let [input_id] = inputs.as_slice() else {
                     return Err(invalid("per-entity summary requires one input"));
                 };
-                let Some(NonASAPOp::TimeRange { child, .. }) = restored[input_id].non_asap() else {
+                // A semi- or anti-join with a free variable relation, above or below
+                // the range, only drops series: the summary reads the range
+                // and the source below it.
+                let Some(NonASAPOp::TimeRange { child, .. }) =
+                    below_free_variable_selections(&restored[input_id]).non_asap()
+                else {
                     return Err(invalid(
                         "per-entity summary requires a resolved raw time range",
                     ));
                 };
+                // A latest sample that a stale marker ends reads its range
+                // with stale markers: a `TimeRange` of its own over the
+                // range's input, and a copy of each free variable semi- or
+                // anti-join above the range over it.
+                if keeps_stale_markers(family) {
+                    inputs = vec![stale_marker_keeping_range(
+                        id,
+                        *input_id,
+                        &graph,
+                        &mut physical_dag,
+                    )?];
+                }
                 // A tumbling window reads its window through `TimeShift`s; the
                 // deployment supplies the shifted raw rows.
-                let source = below_time_shifts(child, |node| node.non_asap(), Ok)?;
+                let source = below_free_variable_selections(below_time_shifts(
+                    child,
+                    |node| node.non_asap(),
+                    Ok,
+                )?);
                 let Some(NonASAPOp::Scan { schema, .. }) = source.non_asap() else {
                     return Err(invalid("per-entity summary requires a resolved source"));
                 };
@@ -1047,7 +1120,7 @@ fn compile_internal(
                     let project =
                         Operator::project(actual, columns)?.with_output_schema(output.clone())?;
                     physical_dag.add(auxiliary, inputs, evaluation)?;
-                    if temporal_evaluation_drops_name(node) {
+                    if temporal_evaluation_drops_name(node, &schemas) {
                         physical_dag.add(auxiliary - 1, vec![auxiliary], project)?;
                         physical_dag.add(
                             id,
@@ -1092,11 +1165,13 @@ fn compile_internal(
             let mut operator = compile_node(node, &schemas, over_relation)
                 .map_err(|error| invalid(format!("node {id}: {error}")))?;
             if operator.is_counter_evaluation() {
-                if let Some((offset, lookback)) = counter_window(id, &nodes, &dependencies)? {
-                    operator = operator.with_counter_window(offset, lookback)?;
+                if let Some((offset, lookback, anchored_at_ms)) =
+                    counter_window(id, &nodes, &dependencies)?
+                {
+                    operator = operator.with_counter_window(offset, lookback, anchored_at_ms)?;
                 }
             }
-            if temporal_evaluation_drops_name(node) {
+            if temporal_evaluation_drops_name(node, &schemas) {
                 physical_dag.add(auxiliary, inputs, operator)?;
                 physical_dag.add(id, vec![auxiliary], Operator::series_without_name(output)?)?;
             } else {
@@ -1123,17 +1198,115 @@ fn input_rows_kind(node: &OperatorNode) -> OperatorResultKind {
         .map_or(node.result_kind, |input| evaluated_rows_kind(*input))
 }
 
+/// Adds to `physical_dag` the rows a per-series `LastOrStaleMarker` build
+/// `id` reads from `input` with stale markers kept, and returns the node
+/// that holds them: `input` is a `TimeRange` over a scan, or free variable
+/// semi- or anti-joins over one (`Semi(TimeRange(Scan), Y)`). The range is
+/// compiled again keeping stale markers (helper 1), then each join, bottom
+/// up, again over it (helpers 2, 3, ...). The plan's own nodes stay as they
+/// are, since another build (`last_over_time`) may read them.
+fn stale_marker_keeping_range(
+    id: NodeId,
+    input: NodeId,
+    graph: &CompileGraph<'_>,
+    physical_dag: &mut CompiledPhysicalDAG,
+) -> Result<NodeId, Error> {
+    let (nodes, dependencies) = (graph.nodes, graph.dependencies);
+    let schemas_of = |inputs: &[NodeId]| {
+        inputs
+            .iter()
+            .map(|input| Arc::new(nodes[input].output_schema.clone()))
+            .collect::<Vec<_>>()
+    };
+    // The joins above the range, top first, and the range.
+    let mut joins = Vec::new();
+    let mut range = input;
+    while let Payload::NonASAP(op) = &nodes[&range].payload {
+        let Some(join) = op.free_variable_join_where(|right| {
+            nodes
+                .get(&(*right as NodeId))
+                .is_some_and(|node| node.payload.is_free_variable_relation())
+        }) else {
+            break;
+        };
+        joins.push(range);
+        range = *join.left as NodeId;
+    }
+    let range_inputs = dependencies.get(&range).cloned().unwrap_or_default();
+    let window = match &nodes[&range].payload {
+        Payload::NonASAP(NonASAPOp::TimeRange { .. }) => {
+            time_window_operator(range, graph, &schemas_of(&range_inputs))
+                .map_err(|error| invalid(format!("node {id}: {error}")))?
+        }
+        _ => None,
+    }
+    .ok_or_else(|| {
+        invalid(format!(
+            "node {id}: a latest sample that a stale marker ends reads a time range over a scan"
+        ))
+    })?;
+    let mut helper = 1;
+    physical_dag.add(
+        helper_id(id, helper)?,
+        range_inputs,
+        window.keeping_stale_markers()?,
+    )?;
+    let mut below = range;
+    for join in joins.into_iter().rev() {
+        // The join's inputs, its left input replaced by the copy below,
+        // whose rows have the left input's schema.
+        let copy_below = helper_id(id, helper)?;
+        let (join_inputs, schemas): (Vec<NodeId>, Vec<SchemaRef>) = dependencies
+            .get(&join)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|input| {
+                let schema = Arc::new(nodes[&input].output_schema.clone());
+                (if input == below { copy_below } else { input }, schema)
+            })
+            .unzip();
+        let operator = compile_node(nodes[&join], &schemas, false)
+            .map_err(|error| invalid(format!("node {id}: {error}")))?;
+        helper += 1;
+        physical_dag.add(helper_id(id, helper)?, join_inputs, operator)?;
+        below = join;
+    }
+    helper_id(id, helper)
+}
+
+/// Whether a build of `family` reads a time series' stale markers: a
+/// latest sample that a stale marker ends (`ExactKind::LastOrStaleMarker`),
+/// as an instant selector reads it. Every other state reads its range
+/// without them.
+fn keeps_stale_markers(family: &FieldDataType) -> bool {
+    matches!(
+        family,
+        FieldDataType::ExactAggregate(ExactKind::LastOrStaleMarker, _)
+    )
+}
+
 // Temporal summary evaluations produce PromQL vectors, whose range functions drop
 // the metric name before matching/filtering. Stored state retains its full identity.
-fn temporal_evaluation_drops_name(node: &PhysicalASAPDAGNode) -> bool {
+// A series' latest sample (`last_over_time`, an instant selector) keeps it.
+fn temporal_evaluation_drops_name(node: &PhysicalASAPDAGNode, inputs: &[SchemaRef]) -> bool {
+    let reads_latest_sample = inputs.first().is_some_and(|input| {
+        input.fields.iter().any(|field| {
+            matches!(
+                field.dtype,
+                FieldDataType::ExactAggregate(ExactKind::Last | ExactKind::LastOrStaleMarker, _)
+            )
+        })
+    });
     node.output_schema
         .fields
         .iter()
         .any(|field| field.name == promql_rows::SERIES_IDENTITY_COLUMN)
-        && matches!(
-            &node.payload,
-            Payload::ASAP(ASAPOp::FinalizeExactAccumulator { .. })
-                | Payload::ASAP(ASAPOp::SummaryEstimate {
+        && match &node.payload {
+            Payload::ASAP(ASAPOp::FinalizeExactAccumulator { .. }) => !reads_latest_sample,
+            payload => matches!(
+                payload,
+                Payload::ASAP(ASAPOp::SummaryEstimate {
                     query: SketchStatistic::Quantile { .. }
                         | SketchStatistic::Cardinality
                         | SketchStatistic::PointCount { .. }
@@ -1145,7 +1318,8 @@ fn temporal_evaluation_drops_name(node: &PhysicalASAPDAGNode) -> bool {
                         | SketchStatistic::TopK { .. },
                     ..
                 })
-        )
+            ),
+        }
 }
 
 /// The IR accepts a `SummaryMerge` over any state family; the executor runs
@@ -1270,6 +1444,26 @@ fn bind_operation(
             Arc::new(node.output_schema.clone()),
         );
     }
+    // A per-binding readout: the states, then the outer rows.
+    if let Payload::ASAP(ASAPOp::SummaryJoin {
+        partition_keys,
+        query,
+        parameter,
+        ..
+    }) = &node.payload
+    {
+        let [inner, outer] = inputs else {
+            return Err(invalid("a per-binding readout reads states and outer rows"));
+        };
+        return Operator::summary_join(
+            inner.clone(),
+            outer.clone(),
+            partition_keys.clone(),
+            *query,
+            *parameter,
+            Arc::new(node.output_schema.clone()),
+        );
+    }
     // SQL `INTERSECT` / `EXCEPT` [ALL]; a `UNION` lowers to several
     // operators ([`lowering`]).
     if let Payload::NonASAP(NonASAPOp::SetOp { kind, all, .. }) = &node.payload {
@@ -1311,7 +1505,7 @@ fn bind_operation(
                 FieldDataType::ExactAggregate(kind, _) => *kind,
                 _ => return Err(invalid("exact finalization requires exact state")),
             };
-            Operator::evaluation(
+            let evaluation = Operator::evaluation(
                 input.clone(),
                 state,
                 SummaryEvaluation::Exact(ExactEvaluation {
@@ -1319,8 +1513,24 @@ fn bind_operation(
                     counter_readout: *counter_readout,
                     lookback_ms: None,
                     offset_ms: 0,
+                    anchored_at_ms: None,
                 }),
-            )
+            )?;
+            // A sum, min or max is Int64 where the Planner types it so (SQL
+            // over an Int64 column), Float64 otherwise; the value replaces
+            // the state column in place.
+            let declared_whole = node.output_schema.fields.get(state).map(|f| &f.dtype)
+                == Some(&FieldDataType::Plain(DataType::Int64));
+            match statistic {
+                planner_types::summary_type::ExactKind::Sum
+                | planner_types::summary_type::ExactKind::Min
+                | planner_types::summary_type::ExactKind::Max
+                    if declared_whole =>
+                {
+                    evaluation.with_whole_exact_value()
+                }
+                _ => Ok(evaluation),
+            }
         }
 
         Payload::NonASAP(operator) => match operator {
@@ -1396,7 +1606,7 @@ fn bind_operation(
                 ..
             } => Operator::limit(
                 input.clone(),
-                n.unwrap_or(usize::MAX) as u64,
+                n.as_ref().map_or(usize::MAX, |n| *n.expect_value()) as u64,
                 *offset as u64,
                 groups(input, partition_by)?,
             ),
@@ -1413,8 +1623,8 @@ fn bind_operation(
                 }
                 // PromQL `absent(v)`: one reduction of every series to at
                 // most one synthesized sample.
-                if let [AggIntent::Absent { labels }] = measures.as_slice() {
-                    if !matches!(reduction, PlannerReduction::Reduce(keys) if *keys == GroupKeys::none())
+                if let [Slot::Value(AggIntent::Absent { labels })] = measures.as_slice() {
+                    if !matches!(reduction, Slot::Value(PlannerReduction::Reduce(keys)) if *keys == GroupKeys::none())
                         || filters.iter().any(Option::is_some)
                     {
                         return Err(invalid("absent reduces by no key, unfiltered"));
@@ -1425,7 +1635,7 @@ fn bind_operation(
                         Arc::new(node.output_schema.clone()),
                     );
                 }
-                let PlannerReduction::Reduce(keys) = reduction else {
+                let Slot::Value(PlannerReduction::Reduce(keys)) = reduction else {
                     return Err(invalid(
                         "per-entity aggregate requires an explicit entity binding",
                     ));
@@ -1433,7 +1643,7 @@ fn bind_operation(
                 // PromQL `histogram_quantile` over classic buckets: one
                 // histogram per label set but `le`, interpolated as
                 // Prometheus does. The frontend groups `without (le)`.
-                if let [AggIntent::HistogramQuantile { q, le }] = measures.as_slice() {
+                if let [Slot::Value(AggIntent::HistogramQuantile { q, le })] = measures.as_slice() {
                     if !(keys.is_without()
                         && keys.keys() == [*le]
                         && filters.iter().all(Option::is_none))
@@ -1454,58 +1664,64 @@ fn bind_operation(
                                 .unwrap_or_else(|| named_column(input, &ColumnRef::SampleValue))
                         };
                         let m = match m {
-                            AggIntent::Count => Reduction::Count,
-                            AggIntent::Cardinality { cols, .. } => {
+                            Slot::Value(AggIntent::Count) => Reduction::Count,
+                            Slot::Value(AggIntent::Cardinality { cols, .. }) => {
                                 Reduction::Cardinality(if cols.is_empty() {
                                     vec![column(None)?]
                                 } else {
                                     cols.clone()
                                 })
                             }
-                            AggIntent::FrequencyL2 { col, .. } => {
+                            Slot::Value(AggIntent::FrequencyL2 { col, .. }) => {
                                 Reduction::FrequencyL2(column(*col)?)
                             }
-                            AggIntent::FrequencyEntropy { col, .. } => {
+                            Slot::Value(AggIntent::FrequencyEntropy { col, .. }) => {
                                 Reduction::FrequencyEntropy(column(*col)?)
                             }
-                            AggIntent::Sum { col } => Reduction::Sum(column(*col)?),
-                            AggIntent::Avg { col } => Reduction::Avg(column(*col)?),
-                            AggIntent::Min { col } => Reduction::Min(column(*col)?),
-                            AggIntent::Max { col } => Reduction::Max(column(*col)?),
-                            AggIntent::StdDev { col, population } => Reduction::StdDev {
-                                column: column(*col)?,
-                                population: *population,
-                            },
-                            AggIntent::Variance { col, population } => Reduction::Variance {
-                                column: column(*col)?,
-                                population: *population,
-                            },
-                            AggIntent::PearsonCorr { left, right } => Reduction::PearsonCorr {
-                                left: *left,
-                                right: *right,
-                            },
-                            AggIntent::Group => Reduction::Group,
+                            Slot::Value(AggIntent::Sum { col }) => Reduction::Sum(column(*col)?),
+                            Slot::Value(AggIntent::Avg { col }) => Reduction::Avg(column(*col)?),
+                            Slot::Value(AggIntent::Min { col }) => Reduction::Min(column(*col)?),
+                            Slot::Value(AggIntent::Max { col }) => Reduction::Max(column(*col)?),
+                            Slot::Value(AggIntent::StdDev { col, population }) => {
+                                Reduction::StdDev {
+                                    column: column(*col)?,
+                                    population: *population,
+                                }
+                            }
+                            Slot::Value(AggIntent::Variance { col, population }) => {
+                                Reduction::Variance {
+                                    column: column(*col)?,
+                                    population: *population,
+                                }
+                            }
+                            Slot::Value(AggIntent::PearsonCorr { left, right }) => {
+                                Reduction::PearsonCorr {
+                                    left: *left,
+                                    right: *right,
+                                }
+                            }
+                            Slot::Value(AggIntent::Group) => Reduction::Group,
                             // PromQL `quantile by (G) (φ, v)` exactly: the
                             // group's values, interpolated as Prometheus does
                             // (NaN first). A filtered one has no kernel: the IR
                             // declares it NULL for a group with no matching
                             // row, where Prometheus gives NaN.
-                            AggIntent::Quantile { col, q, .. }
+                            Slot::Value(AggIntent::Quantile { col, q, .. })
                                 if !over_relation
                                     && filters.get(index).is_none_or(Option::is_none) =>
                             {
                                 Reduction::Quantile {
                                     column: column(*col)?,
-                                    q: *q,
+                                    q: *q.expect_value(),
                                 }
                             }
                             // A SQL percentile (`approx_percentile_cont`)
                             // exactly: `percentile_cont`, NULL for a group
                             // with no (matching) value.
-                            AggIntent::Quantile { col, q, .. } if over_relation => {
+                            Slot::Value(AggIntent::Quantile { col, q, .. }) if over_relation => {
                                 Reduction::Percentile {
                                     column: column(*col)?,
-                                    q: *q,
+                                    q: *q.expect_value(),
                                 }
                             }
                             _ => {
@@ -1537,6 +1753,14 @@ fn bind_operation(
             filter,
             ..
         }) => {
+            // Only an unfiltered per-series build reads its range with stale
+            // markers (`stale_marker_keeping_range`): refused elsewhere, not
+            // answered without them.
+            if keeps_stale_markers(family) {
+                return Err(invalid(
+                    "a latest sample that a stale marker ends is built per series, unfiltered",
+                ));
+            }
             let build = summary_agg_build(
                 input,
                 family,
@@ -1643,10 +1867,11 @@ fn summary_agg_build(
             groups,
         )?
         .with_emit_empty_global(global && over_relation, None)
+        .map(|build| build.with_nan_ranked_last(over_relation))
     };
     if matches!(
         family,
-        FieldDataType::Sketch(planner_types::summary_type::SketchAlgorithm::HydraCms)
+        FieldDataType::Sketch(planner_types::summary_type::SketchAlgorithm::HydraCountMinSketch)
     ) {
         crate::capability::validate_summary_kernel(family, parameters, update)
             .map_err(Error::Invalid)?;
@@ -1746,7 +1971,7 @@ fn unkeyed_frequency_family(family: &FieldDataType) -> bool {
     matches!(family, FieldDataType::Sketch(kind) if matches!(
         kind,
         planner_types::summary_type::SketchAlgorithm::UnivMon
-            | planner_types::summary_type::SketchAlgorithm::Hll
+            | planner_types::summary_type::SketchAlgorithm::HLL
     ))
 }
 fn summary_column(input: &SchemaRef) -> Result<usize, Error> {
@@ -1876,25 +2101,32 @@ fn lower_count_values(
 /// identity, or label map, keeps every label but the excluded ones and
 /// `__name__`: the returned projection rewrites it in place first, for an
 /// aggregation (an `Aggregate` or a `SummaryAgg`), whose output keeps that
-/// label set. A ranking (a top-k, `Sort` or `Limit`) keeps each row's
-/// labels, so it is refused one.
+/// label set. A `Sort` or `Limit` keeps each row's labels, so the
+/// projection appends each rewritten label set as a partition column
+/// instead, and returns how many it appended: the caller drops them after
+/// the node. `topk without (instance) (1, m)` partitions
+/// `{__name__=m, job=a, instance=1}` by `{job=a}`. A top-k `Aggregate`
+/// over a series identity is refused one.
 fn resolve_without(
     node: &PhysicalASAPDAGNode,
     inputs: &[SchemaRef],
-) -> Result<Option<(PhysicalASAPDAGNode, Option<Operator>)>, Error> {
+) -> Result<Option<(PhysicalASAPDAGNode, Option<Operator>, usize)>, Error> {
     let (keys, output_has_one_label_set_per_group) = match &node.payload {
         // `histogram_quantile` reads its `without([le])` grouping itself.
         Payload::NonASAP(NonASAPOp::Aggregate { measures, .. })
-            if matches!(measures.as_slice(), [AggIntent::HistogramQuantile { .. }]) =>
+            if matches!(
+                measures.as_slice(),
+                [Slot::Value(AggIntent::HistogramQuantile { .. })]
+            ) =>
         {
             return Ok(None)
         }
         Payload::NonASAP(NonASAPOp::Aggregate {
-            reduction: PlannerReduction::Reduce(keys),
+            reduction: Slot::Value(PlannerReduction::Reduce(keys)),
             measures,
             ..
         }) => {
-            let ranking = matches!(measures.as_slice(), [AggIntent::TopK { .. }]);
+            let ranking = matches!(measures.as_slice(), [Slot::Value(AggIntent::TopK { .. })]);
             (keys, !ranking)
         }
         Payload::ASAP(ASAPOp::SummaryAgg {
@@ -1927,7 +2159,7 @@ fn resolve_without(
     // twice here changes nothing.
     let replaced = match &node.payload {
         Payload::NonASAP(NonASAPOp::Aggregate { measures, .. }) => match measures.as_slice() {
-            [AggIntent::CountValues { label }] => Some(label.clone()),
+            [Slot::Value(AggIntent::CountValues { label })] => Some(label.clone()),
             _ => None,
         },
         _ => None,
@@ -1935,8 +2167,12 @@ fn resolve_without(
     let removed: Vec<String> = excluded.iter().cloned().chain(replaced).collect();
     let kept =
         planner_types::ir::schema::aggregate_schema::without_kept_columns(input, keys.keys());
+    let ranks_rows = matches!(
+        node.payload,
+        Payload::NonASAP(NonASAPOp::Sort { .. } | NonASAPOp::Limit { .. })
+    );
     let mut rewrites = false;
-    let columns = (0..input.fields.len())
+    let columns: Vec<(String, Expression)> = (0..input.fields.len())
         .map(|i| {
             let field = &input.fields[i];
             let expression =
@@ -1963,16 +2199,43 @@ fn resolve_without(
             (field.name.clone(), expression)
         })
         .collect();
-    if rewrites && !output_has_one_label_set_per_group {
-        return Err(invalid(
-            "a without partition over series identity needs each row's labels kept",
-        ));
-    }
+    let (columns, kept, appended) = match (rewrites, output_has_one_label_set_per_group) {
+        (false, _) | (true, true) => (columns, kept, 0),
+        (true, false) if ranks_rows => {
+            // The rows keep their label sets; each kept label-set column's
+            // rewrite is appended and partitions in its place.
+            let mut all: Vec<(String, Expression)> = (0..input.fields.len())
+                .map(|i| (input.fields[i].name.clone(), Expression::Column(i)))
+                .collect();
+            let mut partition = Vec::with_capacity(kept.len());
+            for (i, (_, expression)) in columns.into_iter().enumerate() {
+                if !kept.contains(&i) {
+                    continue;
+                }
+                match expression {
+                    Expression::Column(_) => partition.push(i),
+                    rewritten => {
+                        partition.push(all.len());
+                        all.push((format!("__without_partition_{i}"), rewritten));
+                    }
+                }
+            }
+            let appended = all.len() - input.fields.len();
+            (all, partition, appended)
+        }
+        (true, false) => {
+            return Err(invalid(
+                "a without top-k over series identity needs each row's labels kept",
+            ))
+        }
+    };
     let mut node = node.clone();
     let kept = GroupKeys::by(kept);
     match &mut node.payload {
-        Payload::NonASAP(NonASAPOp::Aggregate { reduction, .. })
-        | Payload::ASAP(ASAPOp::SummaryAgg { reduction, .. }) => {
+        Payload::NonASAP(NonASAPOp::Aggregate { reduction, .. }) => {
+            *reduction = Slot::Value(PlannerReduction::Reduce(kept))
+        }
+        Payload::ASAP(ASAPOp::SummaryAgg { reduction, .. }) => {
             *reduction = PlannerReduction::Reduce(kept)
         }
         Payload::NonASAP(
@@ -1983,7 +2246,7 @@ fn resolve_without(
     let projection = rewrites
         .then(|| Operator::project(input.clone(), columns))
         .transpose()?;
-    Ok(Some((node, projection)))
+    Ok(Some((node, projection, appended)))
 }
 fn groups(input: &SchemaRef, groups: &GroupKeys) -> Result<Vec<usize>, Error> {
     if groups.is_without() {
@@ -2125,6 +2388,59 @@ mod tests;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
+/// The widths of a cover's levels `levels`, in its order (widest first);
+/// `None` when one is not a chain.
+fn cover_level_widths_ms(
+    levels: &[PhysicalASAPNodeId],
+    nodes: &BTreeMap<NodeId, &PhysicalASAPDAGNode>,
+) -> Option<Vec<u64>> {
+    levels
+        .iter()
+        .map(|&level| {
+            nodes
+                .get(&(level as NodeId))
+                .and_then(|node| node.payload.chain_tumbling_window_width_ms())
+        })
+        .collect()
+}
+
+/// The window a chain-shaped node `id` (a chain, or `SummaryMergeWindows`,
+/// named `what` in errors) reads from its input, `(T - end_offset_ms -
+/// length_ms, T - end_offset_ms]`, as `(end_offset_ms, length_ms,
+/// built_for_readers)`. Refreshed: its newest window, `(0, length_ms,
+/// false)`. Built for its readers: the window they read
+/// ([`window_read_above`]), refused unless whole windows of
+/// `whole_windows_of_ms` when that is given.
+fn chain_input_window(
+    id: NodeId,
+    graph: &CompileGraph<'_>,
+    what: &str,
+    whole_windows_of_ms: Option<i64>,
+) -> Result<(i64, i64, bool), Error> {
+    let millis = |ms: u64| i64::try_from(ms).map_err(|_| invalid("a chain's read overflows Int64"));
+    if let InputRows::LastWindow { length_ms } = graph.input_time_access(id).reads {
+        return Ok((0, millis(length_ms)?, false));
+    }
+    let read = window_read_above(id, graph).ok_or_else(|| {
+        invalid(format!(
+            "node {id}: {what} built for its readers is read outside the time ranges above it"
+        ))
+    })?;
+    let (end_offset_ms, length_ms) = (
+        millis(read.ends_before_evaluation_ms)?,
+        millis(read.length_ms)?,
+    );
+    if let Some(width_ms) = whole_windows_of_ms {
+        if end_offset_ms % width_ms != 0 || length_ms % width_ms != 0 {
+            return Err(invalid(format!(
+                "node {id}: a window ({end_offset_ms} ms back, {length_ms} ms wide) is not \
+                 whole tumbling windows of {width_ms} ms"
+            )));
+        }
+    }
+    Ok((end_offset_ms, length_ms, true))
+}
+
 /// How the covers reading `id` read it, when every compiled reader of it
 /// is a `TimeRangeCover`: per cover, its range, its levels' widths and
 /// `id`'s index among them (each distinct read once). A query run then
@@ -2144,19 +2460,10 @@ fn cover_reads_of(id: NodeId, graph: &CompileGraph<'_>) -> Option<Vec<CoverLevel
         else {
             return None;
         };
-        let level_widths_ms = levels
-            .iter()
-            .map(|&level| {
-                graph
-                    .nodes
-                    .get(&(level as NodeId))
-                    .and_then(|node| node.payload.chain_tumbling_window_width_ms())
-            })
-            .collect::<Option<Vec<u64>>>()?;
         let read = CoverLevel {
             range_ms: u64::try_from(range.as_millis()).ok()?,
             offset_ms: *offset_ms,
-            level_widths_ms,
+            level_widths_ms: cover_level_widths_ms(levels, graph.nodes)?,
             level: levels.iter().position(|&level| level as NodeId == id)?,
         };
         if !reads.contains(&read) {
@@ -2164,4 +2471,17 @@ fn cover_reads_of(id: NodeId, graph: &CompileGraph<'_>) -> Option<Vec<CoverLevel
         }
     }
     (!reads.is_empty()).then_some(reads)
+}
+
+/// `node`, or the left input below the semi- and anti-joins with a free variable
+/// relation at `node`: each keeps some of its left input's rows (series)
+/// as they are. Example: `Semi(TimeRange(Scan), FreeVariableRelation(web.H))`
+/// gives `TimeRange(Scan)`.
+fn below_free_variable_selections(
+    mut node: &std::rc::Rc<OperatorNode>,
+) -> &std::rc::Rc<OperatorNode> {
+    while let Some(join) = node.non_asap().and_then(NonASAPOp::free_variable_join) {
+        node = join.left;
+    }
+    node
 }

@@ -5,7 +5,7 @@ use super::*;
 fn sketch_kernels_need_their_own_parameters() {
     use planner_types::summary_type::{ExactKind, ExactParams, SummaryUpdate};
     let update = SummaryUpdate::column(planner_types::ir::scalar::ColumnRef::SampleValue);
-    let kll = SummaryFamilyType::Sketch(SketchAlgorithm::Kll);
+    let kll = SummaryFamilyType::Sketch(SketchAlgorithm::KLL);
     let k200 = SketchParams::Kll { k: 200 };
     assert!(create_planner_accumulator(&kll, Some(&k200), &update).is_ok());
     assert!(create_planner_accumulator(&kll, None, &update).is_err());
@@ -21,7 +21,7 @@ fn sketch_kernels_need_their_own_parameters() {
 #[test]
 fn hydra_cms_builds_one_shared_grid() {
     use planner_types::summary_type::{HydraParams, SummaryInputExpr, SummaryUpdate};
-    let family = SummaryFamilyType::Sketch(SketchAlgorithm::HydraCms);
+    let family = SummaryFamilyType::Sketch(SketchAlgorithm::HydraCountMinSketch);
     let hydra = SketchParams::Hydra(HydraParams::HydraCms {
         width: 128,
         depth: 3,
@@ -156,4 +156,60 @@ fn exact_accumulators_take_non_finite_values_as_promql_does() {
     ] {
         assert!(finalized(kind, &[1.0, stale]).is_err(), "{kind:?}");
     }
+}
+
+/// A KLL takes a NaN sample and ranks it by the sign the build gives it
+/// ([`crate::summary_kernels::datasketches_kll::ranked_nan`]): over `70, 80,
+/// NaN, 100, 110, 120`, PromQL's order (NaN first) answers NaN at rank 0,
+/// the median as the order statistic 80 (Prometheus interpolates 90) and
+/// 120 at rank 1; SQL's (NaN last) 70, 100 and NaN. The same whether built
+/// at once or merged from two windows split at any sample, owned or read
+/// from its view bytes, and a NaN reads back as `f64::NAN`. A stale marker
+/// is still refused, and DDSketch still refuses NaN.
+#[test]
+fn a_kll_ranks_a_nan_sample_where_its_language_does() {
+    use crate::summary_kernels::datasketches_kll::ranked_nan;
+    use crate::values::Value;
+    use asap_sketchlib::KllView;
+    use planner_types::summary_type::SketchStatistic;
+    let build = |values: &[f64]| {
+        let mut updater = KllAccumulatorUpdater::new(200);
+        for value in values {
+            updater.update_value(&Value::Float64(*value), 0).unwrap();
+        }
+        updater.take_accumulator()
+    };
+    let quantile =
+        |state: &dyn AggregateCore, q| state.estimate(&SketchStatistic::Quantile { q }).unwrap();
+    // `None` for NaN, which no `==` matches.
+    let read = |value: f64| (!value.is_nan()).then_some(value);
+    for (ranked_last, expected) in [
+        (false, [None, Some(80.0), Some(120.0)]),
+        (true, [Some(70.0), Some(100.0), None]),
+    ] {
+        let samples = [70.0, 80.0, ranked_nan(ranked_last), 100.0, 110.0, 120.0];
+        for split in 0..=samples.len() {
+            let state = build(&samples[..split])
+                .merge_with(build(&samples[split..]).as_ref())
+                .unwrap();
+            let owned = [0.0, 0.5, 1.0].map(|q| quantile(state.as_ref(), q));
+            assert_eq!(owned.map(read), expected, "{ranked_last} split {split}");
+            assert!(owned.iter().all(|v| v.is_sign_positive() || !v.is_nan()));
+            let kll = state
+                .as_any()
+                .downcast_ref::<crate::summary_kernels::DatasketchesKLLAccumulator>()
+                .unwrap();
+            let view_bytes = kll.sketch().to_view_bytes();
+            let view = KllView::from_bytes(&view_bytes).unwrap();
+            let viewed = [0.0, 0.5, 1.0].map(|q| view.quantile(q));
+            assert_eq!(viewed.map(read), expected, "{ranked_last} split {split}");
+        }
+    }
+    let stale = f64::from_bits(crate::values::STALE_MARKER);
+    assert!(KllAccumulatorUpdater::new(200)
+        .validate_single_input(stale)
+        .is_err());
+    assert!(DDSketchAccumulatorUpdater::new(0.01)
+        .validate_single_input(f64::NAN)
+        .is_err());
 }

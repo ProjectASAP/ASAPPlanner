@@ -225,10 +225,12 @@ fn witness_of(relation: Relation, workload: FuzzWorkload) -> Witness {
 /// latest samples (a 15 s range), too few rows for a sketch, and plans an
 /// exact quantile. p90 per (city, host) over 1 h at 100,000 rows/s
 /// (4 cities x 5 hosts, ε 0.05, δ 0.01) reads a KLL tumbling-window
-/// chain, and p90 per city rolls up from it.
+/// chain, and p90 per city rolls up from it. The deployment builds only
+/// KLL: a DDSketch, which costs less, would be selected otherwise.
 #[test]
 fn sketch_rollup_witness_costs_for_a_grouped_quantile() {
     use asap_types::accuracy::AccuracyTarget;
+    use asap_types::summary_type::SketchAlgorithm;
     let mut workload = seed("issue902.json");
     let per_city_and_host = SqlSpec {
         table: "metrics".into(),
@@ -248,9 +250,10 @@ fn sketch_rollup_witness_costs_for_a_grouped_quantile() {
         }},
     }))
     .expect("the data facts deserialize");
+    workload.sketch_families = Some(vec![SketchAlgorithm::KLL]);
     match check(Relation::CoarserGrouping, workload, 0) {
         Outcome::Holds(m) | Outcome::Violated(m) => {
-            assert!(m.base_plan.contains("Kll"), "{}", m.base_plan);
+            assert!(m.base_plan.contains("KLL"), "{}", m.base_plan);
             assert_eq!(
                 m.witness.and_then(|w| w.derivation),
                 Some(Witness::SketchRollup {
@@ -302,8 +305,10 @@ fn smaller_topk_witness_costs_over_the_same_input() {
 }
 
 /// (l): a filtered share of a grouped rate reads the rate from q's result
-/// (ASAPWorkloads #12); the plain graft cannot cost (its numerator is an
-/// unplanned raw rate), so the witness planned with the operand must.
+/// (ASAPWorkloads #12): a witness builds and costs. The numerator's label
+/// matcher keeps its share of the rows (IN-list selectivity), so the plain
+/// graft over the raw rate of that one label value can be the cheapest, and
+/// the witness plans with the operand costed.
 #[test]
 fn ratio_witness_costs_over_the_shared_rate() {
     let q = promql(
@@ -313,7 +318,7 @@ fn ratio_witness_costs_over_the_shared_rate() {
     );
     assert!(matches!(
         witness_of(Relation::BinaryOverResult, generated(q, false)),
-        Witness::GraftWithOperand { .. }
+        Witness::GraftWithOperand { .. } | Witness::Graft { .. }
     ));
 }
 
@@ -359,10 +364,12 @@ fn threshold_witness_costs_over_the_result() {
     ));
 }
 
-/// An exact `sum by (labels) (sum_over_time(m_gauge[30m]))` every minute at
+/// An exact `sum by (labels) (sum_over_time(m_gauge[5m]))` every minute at
 /// phase 0 over 1,000 series sampled every second: reading a chain of
-/// tumbling windows is cheaper than scanning 30 minutes of raw data, so
-/// `W`'s plan reads one.
+/// tumbling windows is cheaper than scanning 5 minutes of raw data, so
+/// `W`'s plan reads one, through a `TimeRange`. (At 30 minutes, a plan of
+/// wider chain levels with a cover over them is cheaper, and the relation
+/// needs a `TimeRange` over one chain, so this uses 5 minutes.)
 fn summed_over_a_chain(labels: &[&str]) -> FuzzWorkload {
     use asap_devtools::planner_fuzz::generate::generated_workload;
     use asap_devtools::planner_fuzz::{FuzzQuery, Language};
@@ -375,7 +382,7 @@ fn summed_over_a_chain(labels: &[&str]) -> FuzzWorkload {
     ) else {
         unreachable!("a PromQL spec")
     };
-    spec.window_ms = 1_800_000;
+    spec.window_ms = 300_000;
     let mut query = FuzzQuery::generated(
         QuerySpec::Promql(spec),
         AccuracyTarget::exact(),
@@ -385,6 +392,9 @@ fn summed_over_a_chain(labels: &[&str]) -> FuzzWorkload {
     query.entry.demand = RepeatedDemand::FixedIntervalAt {
         interval: RepetitionInterval(60_000),
         evaluation_phase: TimestampMs(0),
+        requested_fraction: None,
+        exclusive_choice: None,
+        alternative_index: None,
     };
     generated_workload(Language::Promql, vec![query], 1_000, 1_000)
 }

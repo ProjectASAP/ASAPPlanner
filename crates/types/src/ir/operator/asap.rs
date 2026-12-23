@@ -2,6 +2,7 @@
 //! The summary type (family and algorithm) is an operator argument; θ is a
 //! candidate's logical property.
 
+use crate::ir::Slot;
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -12,11 +13,14 @@ use super::non_asap::NonASAPOp;
 use super::tumbling_window_chain::is_time_indexed_state;
 use crate::ir::operator::arguments::Reduction;
 use crate::ir::operator::maintained_population::{MaintainedPopulation, PopulationStatistic};
+use crate::ir::scalar::column_resolution::resolve_column_ref;
 use crate::ir::schema::aggregate_schema::{aggregate_output, OutputColumnSource};
 use crate::ir::schema::{ColumnId, DataType, Field, FieldDataType, Schema};
 use crate::ir::SchemaDerivationError;
-use crate::summary_type::SummaryTypeCapability;
-use crate::summary_type::{CounterReadout, SketchStatistic, SummaryUpdate};
+use crate::summary_type::{
+    CounterReadout, SketchStatistic, StatisticKind, SummaryInputExpr, SummaryUpdate,
+};
+use crate::summary_type::{Readout, SummaryTypeCapability};
 
 /// Why an ASAP operator cannot be used yet.
 pub const UNIMPLEMENTED_ASAP_OP: &str =
@@ -75,7 +79,11 @@ pub enum ASAPOp<C = Rc<OperatorNode>> {
         /// merged states are keyed by, in output order. Every input state
         /// whose values in these columns match goes into one output state,
         /// so states keyed by `(region, job)` merge into one per `job`.
-        /// `None` keeps the input's groups.
+        /// `None` keeps the input's groups. `Some([])` over states built
+        /// from a relation (a SQL global aggregate) returns one row even
+        /// over no input state: the empty state, read as SQL's global
+        /// aggregate over no row (a count of 0), e.g. when a key selection
+        /// selects no state.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group_by: Option<Vec<ColumnId>>,
     },
@@ -124,11 +132,31 @@ pub enum ASAPOp<C = Rc<OperatorNode>> {
         summary_input: C,
         key: ColumnId,
     },
+    /// A per-binding readout (free variables rule R3): for each row of `outer`, one
+    /// count read from the state of `inner` that row selects, at the
+    /// readout parameter taken from the row's `parameter` column. Output:
+    /// `outer`'s columns, then the count. Example: `count(*) … WHERE host
+    /// IN $Y` over one Count-Min over `host` reads `ItemFrequency` once per
+    /// row of `Y`, the item being that row's `host`; `count(*) … WHERE
+    /// bytes > $T` over one KLL over `bytes` reads `Rank` at `$T`'s row,
+    /// the count of values above the threshold (the KLL's exact count n
+    /// minus its rank at it).
     SummaryJoin {
+        /// The binding rows: a free variable relation, or rows over it.
         outer: C,
+        /// The states: `SummaryAgg` rows, one per value of their partition
+        /// columns.
         inner: C,
-        key: ColumnId,
-        summary_type: FieldDataType,
+        /// Pairs of (`outer` column, `inner` partition column) selecting
+        /// each outer row's state; empty when `inner` holds one state.
+        partition_keys: Vec<(ColumnId, ColumnId)>,
+        /// What is read from the selected state: `ItemFrequency` (the
+        /// count of the row's item) or `Rank` (the count of values above
+        /// the row's threshold).
+        query: StatisticKind,
+        /// The `outer` column that binds the readout parameter: the item of
+        /// `ItemFrequency`, the threshold of `Rank`.
+        parameter: ColumnId,
     },
     Extension {
         child: C,
@@ -156,7 +184,8 @@ impl<C> ASAPOp<C> {
                 vec![summary_input]
             }
             SummarySubtract { left, right } => vec![left, right],
-            SummaryJoin { outer, inner, .. } => vec![outer, inner],
+            // The states first: a readout's state input is its first.
+            SummaryJoin { outer, inner, .. } => vec![inner, outer],
             SummaryMerge { children, .. } => children.iter().collect(),
         }
     }
@@ -242,14 +271,22 @@ impl<C> ASAPOp<C> {
             SummaryJoin {
                 outer,
                 inner,
-                key,
-                summary_type: family,
-            } => SummaryJoin {
-                outer: f(outer),
-                inner: f(inner),
-                key: *key,
-                summary_type: family.clone(),
-            },
+                partition_keys,
+                query,
+                parameter,
+            } => {
+                // In `children()` order (the states first): a caller may map
+                // the children to inputs it takes in that order.
+                let inner = f(inner);
+                let outer = f(outer);
+                SummaryJoin {
+                    outer,
+                    inner,
+                    partition_keys: partition_keys.clone(),
+                    query: *query,
+                    parameter: *parameter,
+                }
+            }
             Extension { child, name } => Extension {
                 child: f(child),
                 name: name.clone(),
@@ -289,10 +326,6 @@ impl<I: OperatorInput> ASAPOp<I> {
                 ..
             }
             | ASAPOp::SummaryTumblingWindowChain {
-                summary_type: family,
-                ..
-            }
-            | ASAPOp::SummaryJoin {
                 summary_type: family,
                 ..
             } => Some(family),
@@ -339,6 +372,11 @@ impl<I: OperatorInput> ASAPOp<I> {
                     SketchStatistic::FrequencyL2 => ("frequency_l2", DataType::Float64),
                     SketchStatistic::FrequencyEntropy => ("frequency_entropy", DataType::Float64),
                     SketchStatistic::TopK { .. } => ("topk", DataType::Utf8),
+                    SketchStatistic::Rank { .. } => ("rank", DataType::Float64),
+                    SketchStatistic::GSum => ("gsum", DataType::Float64),
+                    SketchStatistic::Membership { .. } => ("membership", DataType::Bool),
+                    SketchStatistic::PartialKeySum { .. } => ("count", DataType::Int64),
+                    SketchStatistic::Sample => ("sample", DataType::Float64),
                 };
                 if matches!(
                     summary_build(summary_input),
@@ -431,9 +469,10 @@ impl<I: OperatorInput> ASAPOp<I> {
                         }
                     };
                     let measure = match evaluation {
-                        PopulationStatistic::Quantile { q } => {
-                            AggIntent::Quantile { q: *q, col: column }
-                        }
+                        PopulationStatistic::Quantile { q } => AggIntent::Quantile {
+                            q: Slot::Value(*q),
+                            col: column,
+                        },
                         PopulationStatistic::Sum => AggIntent::Sum { col: column },
                         PopulationStatistic::Count => AggIntent::Count,
                         PopulationStatistic::Average => AggIntent::Avg { col: column },
@@ -441,8 +480,8 @@ impl<I: OperatorInput> ASAPOp<I> {
                     };
                     crate::ir::NonASAPOp::Aggregate {
                         child: source.clone(),
-                        reduction: Reduction::Reduce(keys),
-                        measures: vec![measure],
+                        reduction: Slot::Value(Reduction::Reduce(keys)),
+                        measures: vec![Slot::Value(measure)],
                         output_names: vec![String::new()],
                         filters: vec![],
                         having: None,
@@ -473,10 +512,19 @@ impl<I: OperatorInput> ASAPOp<I> {
                     (None, _) => input.clone(),
                 }
             }
-            SummarySubtract { .. }
-            | SummaryDelete { .. }
-            | SummaryJoin { .. }
-            | Extension { .. } => return Err(Self::unimplemented()),
+            SummaryJoin { outer, .. } => {
+                self.validate_inputs()?;
+                // A count of an item, or of values above a threshold.
+                let mut schema = outer.schema().clone();
+                schema
+                    .fields
+                    .push(Field::plain("count", DataType::Int64, false));
+                schema.unique_keys.clear();
+                schema
+            }
+            SummarySubtract { .. } | SummaryDelete { .. } | Extension { .. } => {
+                return Err(Self::unimplemented())
+            }
         })
     }
 
@@ -490,8 +538,11 @@ impl<I: OperatorInput> ASAPOp<I> {
             | SummaryMerge { .. }
             | SummarySubtract { .. }
             | SummaryDelete { .. }
-            | SummaryJoin { .. }
             | Extension { .. } => OperatorResultKind::State,
+            SummaryJoin { outer, .. } => match outer.result_kind() {
+                OperatorResultKind::State => OperatorResultKind::Relation,
+                kind => kind,
+            },
             SummaryEstimate { summary_input, .. } => source_kind(summary_input),
             FinalizeExactAccumulator { child, .. } | EvaluatePopulation { child, .. } => {
                 source_kind(child)
@@ -683,6 +734,39 @@ impl<I: OperatorInput> ASAPOp<I> {
                     return Err(SchemaDerivationError::InvalidScalarSignature(
                         "population input differs from its membership contract".into(),
                     ));
+                }
+                Ok(())
+            }
+            SummaryJoin {
+                outer,
+                inner,
+                partition_keys,
+                query,
+                parameter,
+            } => {
+                needs_state(inner, "SummaryJoin")?;
+                let invalid =
+                    |message: &str| SchemaDerivationError::InvalidScalarSignature(message.into());
+                let answers = inner.schema().fields.iter().any(|field| {
+                    !field.is_plain()
+                        && SummaryTypeCapability::readout_capabilities(&field.dtype)
+                            .iter()
+                            .any(|readout| readout.readout == Readout::Statistic(*query))
+                });
+                if !answers || !matches!(query, StatisticKind::ItemFrequency | StatisticKind::Rank)
+                {
+                    return Err(invalid(
+                        "per-binding readout does not match its summary type",
+                    ));
+                }
+                let outer_width = outer.schema().fields.len();
+                let inner_fields = &inner.schema().fields;
+                if *parameter >= outer_width
+                    || partition_keys.iter().any(|&(o, i)| {
+                        o >= outer_width || !inner_fields.get(i).is_some_and(|f| f.is_plain())
+                    })
+                {
+                    return Err(invalid("per-binding readout column outside its inputs"));
                 }
                 Ok(())
             }
@@ -879,65 +963,89 @@ fn chain_schema(
     Ok(schema)
 }
 
+/// The exact `Aggregate` that finalizing the state `build` builds (a
+/// `SummaryAgg` or `SummaryTumblingWindowChain` of an exact summary type)
+/// with `counter_readout` computes, over the build's input: the build's
+/// reduction, one unnamed measure (the kind's [`ExactKind::measure`] of the
+/// column the build reads, `None` for an input that is no column), filtered
+/// by the build's filter. For a chain it is the aggregate of one window,
+/// whose value column a finalize outputs. `Ok(None)` for any other build.
+/// Errors when the build's column does not resolve, or when
+/// `counter_readout` does not fit the kind (a counter needs one, any other
+/// kind takes none). Example: finalizing `SummaryAgg[Counter](m[5m])` with
+/// `CounterReadout::Rate` computes `Aggregate(Rate)` over `m[5m]`.
+///
+/// [`ExactKind::measure`]: crate::summary_type::ExactKind::measure
+pub(crate) fn finalized_aggregate<J: OperatorInput>(
+    build: &ASAPOp<J>,
+    counter_readout: Option<CounterReadout>,
+) -> Result<Option<NonASAPOp<J>>, SchemaDerivationError> {
+    let (ASAPOp::SummaryAgg {
+        child: source,
+        summary_type: FieldDataType::ExactAggregate(kind, _),
+        input,
+        reduction,
+        filter,
+    }
+    | ASAPOp::SummaryTumblingWindowChain {
+        child: source,
+        summary_type: FieldDataType::ExactAggregate(kind, _),
+        input,
+        reduction,
+        filter,
+        ..
+    }) = build
+    else {
+        return Ok(None);
+    };
+    let column = match &input.weight {
+        SummaryInputExpr::Column(col) => Some(
+            resolve_column_ref(col, source.schema())
+                .map_err(|e| SchemaDerivationError::InvalidScalarSignature(e.to_string()))?,
+        ),
+        _ => None,
+    };
+    let measure = kind.measure(column, counter_readout).ok_or_else(|| {
+        SchemaDerivationError::InvalidScalarSignature(
+            "an exact state's finalize reads a counter readout only from a counter".into(),
+        )
+    })?;
+    Ok(Some(NonASAPOp::Aggregate {
+        child: source.clone(),
+        reduction: Slot::Value(reduction.clone()),
+        measures: vec![Slot::Value(measure)],
+        output_names: vec![String::new()],
+        // A filtered SUM/MIN/MAX is NULL for a group without a matching
+        // row.
+        filters: vec![filter.clone()],
+        having: None,
+    }))
+}
+
 /// The schema `FinalizeExactAccumulator` derives over state of
 /// `state_schema` that `build` (the state's `SummaryAgg`, if any) builds:
-/// each exact aggregate replaced by the value it finalizes to, a counter
-/// state read as `counter_readout`.
+/// each exact aggregate replaced by the value it finalizes to
+/// ([`finalized_aggregate`]), a counter state read as `counter_readout`.
 fn finalized_schema<J: OperatorInput>(
     build: Option<&ASAPOp<J>>,
     state_schema: &Schema,
     counter_readout: Option<CounterReadout>,
 ) -> Result<Schema, SchemaDerivationError> {
-    let value_result = if let Some(
-        ASAPOp::SummaryAgg {
-            child: source,
-            summary_type: FieldDataType::ExactAggregate(kind, _),
-            input,
-            reduction,
-            filter,
-            ..
+    let aggregate = build
+        .map(|build| finalized_aggregate(build, counter_readout))
+        .transpose()?
+        .flatten();
+    let value_result = match &aggregate {
+        Some(aggregate @ NonASAPOp::Aggregate { reduction, .. }) => {
+            let aggregate_schema = aggregate.output_schema()?;
+            match reduction.expect_value() {
+                Reduction::PerEntity => aggregate_schema
+                    .column_id("value")
+                    .and_then(|i| aggregate_schema.fields.get(i).cloned()),
+                Reduction::Reduce(_) => aggregate_schema.fields.last().cloned(),
+            }
         }
-        | ASAPOp::SummaryTumblingWindowChain {
-            child: source,
-            summary_type: FieldDataType::ExactAggregate(kind, _),
-            input,
-            reduction,
-            filter,
-            ..
-        },
-    ) = build
-    {
-        use crate::summary_type::SummaryInputExpr;
-        let column = match &input.weight {
-            SummaryInputExpr::Column(col) => Some(
-                crate::ir::scalar::column_resolution::resolve_column_ref(col, source.schema())
-                    .map_err(|e| SchemaDerivationError::InvalidScalarSignature(e.to_string()))?,
-            ),
-            _ => None,
-        };
-        let aggregate_schema = crate::ir::NonASAPOp::Aggregate {
-            child: source.clone(),
-            reduction: reduction.clone(),
-            measures: vec![kind.measure(column, counter_readout).ok_or_else(|| {
-                SchemaDerivationError::InvalidScalarSignature(
-                    "an exact state's finalize reads a counter readout only from a counter".into(),
-                )
-            })?],
-            output_names: vec![String::new()],
-            // A filtered SUM/MIN/MAX is NULL for a
-            // group without a matching row.
-            filters: vec![filter.clone()],
-            having: None,
-        }
-        .output_schema()?;
-        match reduction {
-            Reduction::PerEntity => aggregate_schema
-                .column_id("value")
-                .and_then(|i| aggregate_schema.fields.get(i).cloned()),
-            Reduction::Reduce(_) => aggregate_schema.fields.last().cloned(),
-        }
-    } else {
-        None
+        _ => None,
     };
     let mut out = state_schema.clone();
     for f in &mut out.fields {
@@ -998,7 +1106,8 @@ fn finalized_data_type(kind: &crate::summary_type::ExactKind) -> DataType {
 }
 
 /// The states `node` selects from when it keeps whole summary states (its
-/// output is state): a `Filter` by their plain columns, or a `TimeRange` or
+/// output is state): a `Filter` or a semi- or anti-join by their plain
+/// columns, or a `TimeRange` or
 /// `TimeShift` over a time-indexed state, which selects windows. `None` for
 /// any other input.
 pub fn selected_from<I: OperatorInput>(node: &I) -> Option<I> {
@@ -1008,6 +1117,13 @@ pub fn selected_from<I: OperatorInput>(node: &I) -> Option<I> {
             | NonASAPOp::TimeRange { child, .. }
             | NonASAPOp::TimeShift { child, .. },
         ) if node.result_kind() == OperatorResultKind::State => Some(child),
+        // A semi- or anti-join with a free variable relation by the states' keys
+        // selects the bound keys' states.
+        Operator::NonASAP(NonASAPOp::Join { left, .. })
+            if node.result_kind() == OperatorResultKind::State =>
+        {
+            Some(left)
+        }
         // A cover selects windows of its narrowest level (and of wider
         // levels of the same build).
         Operator::NonASAP(NonASAPOp::TimeRangeCover { levels, .. }) => levels.last().cloned(),

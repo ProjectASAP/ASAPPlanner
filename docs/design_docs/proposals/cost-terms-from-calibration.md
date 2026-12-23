@@ -116,7 +116,10 @@ the windows written within the idle time of those the read's retention
 need keeps. $r_v$ costs more the larger it is, so at the optimum it is
 the most over the selected reads, what `plan_cost` charges. The mean
 counts are in cost model 1's objective, the most in cost model 3's memory
-row.
+row. The MILP holds $r_v$ as $R_v s_v$, with $s_v \in [0, 1]$ and $R_v$
+the most windows any kept read keeps, so that the solver's presolve does
+not take $r_v$ for an integer column; it holds $h_v$ the same way, as a
+share of its longest need.
 
 On the dashboard above, the plan's predicted memory goes from 5,475 MiB
 to 292 MiB against a measured 570 MiB working set (the rest of
@@ -187,7 +190,11 @@ with `max_bytes`, `file_span_ms` and `retention_margin_ms` optional.
 ingestion-time view's node charges its windows in files (retained, plus
 the file slack) as disk and its
 window being built as memory, and reports `cached_windows:
-Option<CachedViewWindows { bytes_per_window, width_ms, retained }>`.
+Option<CachedViewWindows { bytes_per_window, stored_bytes_per_window,
+width_ms, retained }>`: decoded bytes per window for what the cache holds,
+and the bytes per window in the view's files (its states at the measured
+`stored_bytes_per_state`, else the decoded bytes) for disk, disk writes and
+cold reads.
 
 `crates/cost/src/plan/resident_windows.rs`: `ChainReader { read:
 WindowRead, times: ReadTimes }` with `retained_windows(width_ms)`;

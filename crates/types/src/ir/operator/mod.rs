@@ -16,6 +16,7 @@
 pub mod agg_intent;
 pub mod arguments;
 pub mod asap;
+pub mod free_variable_join;
 pub mod input;
 pub mod kind;
 pub mod maintained_population;
@@ -30,5 +31,8 @@ pub use arguments::{
     PromQLVectorSetOpKind, Reduction, RelationalSetOpKind, SampleKind, Source, TimeShift,
     VectorGrouping, VectorMatch, VectorMatchKind, WindowFrame, WindowFrameBound, WindowFrameOffset,
     WindowFrameUnits, WindowFuncKind,
+};
+pub use free_variable_join::{
+    free_variable_join_commutes_with_window, free_variable_key_columns, FreeVariableJoin,
 };
 pub use kind::OperatorKind;

@@ -1,6 +1,7 @@
 //! A cluster's finest common group $G^*$, which every member can roll up
 //! from.
 
+use asap_types::ir::Slot;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::rules::candidates::add_candidate_if_output_matches;
@@ -94,14 +95,20 @@ pub(super) fn finest_common_group(
     key_columns.sort_unstable();
     let mut expression = base.expression.clone();
     match &mut expression {
-        Operator::ASAP(ASAPOp::SummaryAgg { reduction, .. })
-        | Operator::NonASAP(NonASAPOp::Aggregate { reduction, .. }) => {
+        Operator::ASAP(ASAPOp::SummaryAgg { reduction, .. }) => {
             *reduction = Reduction::by(key_columns)
+        }
+        Operator::NonASAP(NonASAPOp::Aggregate { reduction, .. }) => {
+            *reduction = Slot::Value(Reduction::by(key_columns))
         }
         _ => unreachable!("a member is a SummaryAgg or an Aggregate"),
     }
     let finest = memo.find_or_add_group(expression.clone())?;
-    for theta in listed_build_parameters(&expression) {
+    let listed = listed_build_parameters(
+        &expression,
+        &memo.groups()[finest.0 as usize].group_properties,
+    );
+    for theta in listed {
         add_candidate_if_output_matches(
             memo,
             finest,

@@ -110,13 +110,15 @@ pub fn with_promql_series_identity(
                     schema.add_unique_key(vec![schema.fields.len() - 1, time]);
                 }
             }
-            Operator::NonASAP(NonASAPOp::Sort { partition_by, .. })
-                if partition_by.is_without() =>
-            {
-                return Err(NotApplicable(
-                    "dynamic without ranking requires label-set projection".into(),
-                ));
+            // A semi- or anti-join with a free variable relation keeps some of its
+            // left input's rows (series) as they are, identity included;
+            // the free variable relation's rows carry no series.
+            Operator::NonASAP(NonASAPOp::FreeVariableRelation { .. }) => {
+                cache.insert(Rc::as_ptr(node), Rc::clone(node));
+                return Ok(Rc::clone(node));
             }
+            Operator::NonASAP(join @ NonASAPOp::Join { .. })
+                if join.free_variable_join().is_some() => {}
             Operator::NonASAP(
                 NonASAPOp::TimeRange { .. }
                 | NonASAPOp::Limit { .. }
@@ -269,6 +271,8 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
+    use crate::ir::Slot;
+
     use super::{renumber, with_promql_series_identity, SeriesIdentityError};
     use crate::ir::operator::arguments::{GroupKeys, Reduction, Source};
     use crate::ir::operator::AggIntent;
@@ -297,13 +301,13 @@ mod tests {
             ),
         });
         let instant = node(NonASAPOp::TimeRange {
-            range: Duration::from_secs(300),
+            range: Slot::Value(Duration::from_secs(300)),
             kind: TimeRangeKind::Instant,
             child: scan,
         });
         node(NonASAPOp::Aggregate {
-            reduction: Reduction::Reduce(GroupKeys::without(vec![2])),
-            measures: vec![AggIntent::Sum { col: None }],
+            reduction: Slot::Value(Reduction::Reduce(GroupKeys::without(vec![2]))),
+            measures: vec![Slot::Value(AggIntent::Sum { col: None })],
             output_names: vec![String::new()],
             filters: vec![None],
             having,
@@ -417,5 +421,65 @@ mod tests {
         )))
         .unwrap();
         assert!(with_promql_series_identity(&root).is_ok());
+    }
+
+    /// `rate(m{instance=~"$H"}[5m])` with its free variable: a semi-join of the
+    /// scan with the free variable relation `web.H` below the range. Realization
+    /// carries the identity through the join (it keeps its left input's
+    /// rows) and moves the predicate's free variable column past it: `instance =
+    /// H.instance` reads `Column(2) = Column(3)` before and `Column(2) =
+    /// Column(4)` after.
+    #[test]
+    fn realization_carries_the_identity_through_a_free_variable_semi_join() {
+        use crate::ir::operator::JoinKind;
+        let scan = node(NonASAPOp::Scan {
+            source: Source::TimeSeries { metric: "m".into() },
+            predicates: vec![],
+            schema: Schema::with_time_index(
+                vec![
+                    Field::plain("ts", DataType::Timestamp, false),
+                    Field::plain("value", DataType::Float64, false),
+                    Field::plain("instance", DataType::Utf8, true),
+                ],
+                0,
+                vec![],
+            ),
+        });
+        let free_variable = crate::test_support::free_variables::free_variable_relation(
+            "web.H",
+            &Schema::new(vec![Field::plain("instance", DataType::Utf8, false)]),
+        );
+        let eq = |free_variable_column| {
+            Predicate(ScalarExpr::Compare {
+                left: Box::new(ScalarExpr::Column(2)),
+                op: CompareOpKind::Eq,
+                right: Box::new(ScalarExpr::Column(free_variable_column)),
+                semantics: ExprSemantics::Sql,
+            })
+        };
+        let selected = node(NonASAPOp::Join {
+            kind: JoinKind::Semi,
+            pred: eq(3),
+            left: scan,
+            right: free_variable,
+        });
+        let root = node(NonASAPOp::TimeRange {
+            range: Slot::Value(Duration::from_secs(300)),
+            kind: TimeRangeKind::Range,
+            child: selected,
+        });
+        let realized = with_promql_series_identity(&root).expect("realizes");
+        assert!(realized.schema.has_promql_series_identity());
+        let Some(NonASAPOp::TimeRange { child, .. }) = realized.non_asap() else {
+            panic!("a range");
+        };
+        let Some(NonASAPOp::Join { pred, left, .. }) = child.non_asap() else {
+            panic!("a semi-join");
+        };
+        assert_eq!(pred, &eq(4));
+        assert_eq!(
+            left.schema.fields.last().unwrap().name,
+            PROMQL_SERIES_IDENTITY
+        );
     }
 }

@@ -165,6 +165,8 @@ impl FuzzWorkload {
                 },
                 query_batch: None,
                 repeating_queries: Some(self.queries.iter().map(|q| q.entry.clone()).collect()),
+                group_latency_bounds: Vec::new(),
+                free_variables: Vec::new(),
             },
             data_workload: Some(self.data.clone()),
         }
@@ -521,8 +523,14 @@ impl Planner {
         }
         .map_err(|e| e.to_string())?;
         let (plan, _) = run.run.selection.map_err(|e| format!("selection: {e}"))?;
-        let (cost, _) = plan_cost(&plan, &entries, &data, &cost_inputs)
-            .map_err(|(node, e)| format!("plan cost, node {node}: {e}"))?;
+        let (cost, _) = plan_cost(
+            &plan,
+            &entries,
+            &data,
+            &cost_inputs,
+            &planning.query_workload.free_variables,
+        )
+        .map_err(|(node, e)| format!("plan cost, node {node}: {e}"))?;
         let cost_per_second = cost
             .cost_per_second
             .ok_or("no cost per second (cost model 3)")?;
@@ -639,7 +647,7 @@ impl Planner {
             if planned.node_of.contains_key(&Rc::as_ptr(tree)) {
                 continue;
             }
-            let range_ms = u64::try_from(range.as_millis()).unwrap_or(u64::MAX);
+            let range_ms = u64::try_from(range.expect_value().as_millis()).unwrap_or(u64::MAX);
             for &child in nodes[id].payload.clone().children() {
                 if let Some(retention_ms) = &mut nodes[child].retention_ms {
                     *retention_ms = (*retention_ms).max(range_ms);
@@ -656,8 +664,14 @@ impl Planner {
         }
         let dag = PhysicalASAPDAG::new(nodes, operator_roots, scalar_roots)
             .map_err(|e| format!("witness: {e}"))?;
-        let (cost, _) = plan_cost(&dag, &entries, &workload.data, &self.cost_inputs())
-            .map_err(|(node, e)| format!("witness: node {node}: {e}"))?;
+        let (cost, _) = plan_cost(
+            &dag,
+            &entries,
+            &workload.data,
+            &self.cost_inputs(),
+            &workload.planning_workload().query_workload.free_variables,
+        )
+        .map_err(|(node, e)| format!("witness: node {node}: {e}"))?;
         let cost_per_second = cost
             .cost_per_second
             .ok_or("no cost per second (cost model 3)")?;

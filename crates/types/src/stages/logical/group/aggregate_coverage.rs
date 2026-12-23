@@ -1,5 +1,5 @@
 //! Aggregate coverage, a memo-group property: what an aggregate (a summary
-//! state or an exact `Aggregate`) covers ([`AggregateCoverage`]):
+//! state, an exact `Aggregate`, or an exact state finalized to one) covers ([`AggregateCoverage`]):
 //! `definition` (what it computes, its inputs named by memo group) and
 //! `selection` (which output rows of that computation it took, in the
 //! selection algebra of [`crate::ir::properties::selection`]). Design:
@@ -20,6 +20,7 @@
 //! `definition` as a residual, so two states are merged only when they
 //! compute the same thing over disjoint rows.
 
+use crate::ir::Slot;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
@@ -27,8 +28,8 @@ use thiserror::Error;
 
 use super::column_properties::{project_lineage, ColumnLineage};
 use super::MemoGroupAsInput;
-use crate::ir::operator::arguments::{AtModifier, Reduction, SourceColumn, TimeShift};
-use crate::ir::operator::asap::{selected_from, summary_agg_layout, ASAPOp};
+use crate::ir::operator::arguments::{AtModifier, JoinKind, Reduction, SourceColumn, TimeShift};
+use crate::ir::operator::asap::{finalized_aggregate, selected_from, summary_agg_layout, ASAPOp};
 use crate::ir::operator::input::{InputOrTemporaryBuild, OperatorInput};
 use crate::ir::operator::node::{Operator, OperatorResultKind};
 use crate::ir::operator::non_asap::{NonASAPOp, TimeRangeKind};
@@ -36,11 +37,11 @@ use crate::ir::properties::selection::{
     constraint_of, union, Constraint, IntervalConstraintLimit, SelectionBox,
 };
 use crate::ir::scalar::expr_ir::ScalarValue;
-use crate::ir::scalar::{Predicate, ScalarExpr};
-use crate::ir::schema::ColumnId;
+use crate::ir::scalar::{ColumnRef, Predicate, ScalarExpr};
+use crate::ir::schema::{ColumnId, FieldDataType};
 use crate::ir::SchemaDerivationError;
 use crate::stages::MemoGroupId;
-use crate::summary_type::{MergeInputRule, SummaryTypeCapability};
+use crate::summary_type::{ExactKind, MergeInputRule, SummaryInputExpr, SummaryTypeCapability};
 
 /// What an aggregate computes, with every lifted selection removed, its
 /// inputs named by memo group.
@@ -85,7 +86,9 @@ impl AggregateCoverage {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CoverageError {
     /// The node has no coverage: it is no aggregate (`SummaryAgg`,
-    /// `Aggregate`, `SummaryTumblingWindowChain`, `SummaryMerge`), or a
+    /// `Aggregate`, `SummaryTumblingWindowChain`, `SummaryMerge`, a
+    /// `FinalizeExactAccumulator` of an exact `SummaryAgg` whose input is a
+    /// column or that counts rows), or a
     /// `TimeRange`/`TimeShift` over a chain whose windows are not one
     /// interval on the timestamp column. A caller bug, or bad input when it
     /// is a merge's input.
@@ -145,13 +148,15 @@ fn stored_coverage<'m>(input: &MemoGroupAsInput<'m>) -> Option<&'m AggregateCove
 }
 
 /// Coverage of what a memo group computes with `operator` over its input
-/// groups: a
-/// `SummaryAgg`, an exact `Aggregate`, a
-/// `SummaryTumblingWindowChain` (a build over its input, the timestamp
-/// column unconstrained), a `TimeRange` or `TimeShift` over a chain (the
-/// chain's coverage with the windows' interval on the timestamp column),
-/// a `SummaryMerge`, or a `Filter` that keeps whole states of a grouped
-/// `SummaryAgg`. So `SummaryMerge(TimeRange(W, TimeShift(o, Chain[w](X))))`
+/// groups: a `SummaryAgg`, an exact `Aggregate`, a
+/// `FinalizeExactAccumulator` of an exact `SummaryAgg` whose input is a
+/// column or that counts rows (the coverage of the `Aggregate` it finalizes
+/// to), a `SummaryTumblingWindowChain` (a build
+/// over its input, the timestamp column unconstrained), a `TimeRange` or
+/// `TimeShift` over a chain (the chain's coverage with the windows'
+/// interval on the timestamp column), a `SummaryMerge`, or a `Filter` that
+/// keeps whole states of a grouped `SummaryAgg`. So
+/// `SummaryMerge(TimeRange(W, TimeShift(o, Chain[w](X))))`
 /// covers what `SummaryAgg(TimeRange(W, TimeShift(o, X)))` does. A merge
 /// reads its inputs' stored coverage and fails
 /// unless every input has the same definition and their selections are
@@ -174,7 +179,7 @@ pub(super) fn aggregate_coverage<'m>(
         Operator::NonASAP(NonASAPOp::TimeRange { .. } | NonASAPOp::TimeShift { .. })
             if operator.output_kind() == OperatorResultKind::State =>
         {
-            of_window_selection(operator)
+            of_window_selection(operator, 0)
         }
         // The windows tiling the range, from levels of one build: what the
         // same range over its narrowest level selects, under its offset as
@@ -186,9 +191,9 @@ pub(super) fn aggregate_coverage<'m>(
         }) => {
             let narrowest = *levels.last().ok_or(CoverageError::NoCoverage)?;
             let offset_ms = i64::try_from(*offset_ms).map_err(|_| CoverageError::NoCoverage)?;
-            of_window_selection_shifted(
+            of_window_selection(
                 &Operator::NonASAP(NonASAPOp::TimeRange {
-                    range: *range,
+                    range: Slot::Value(*range),
                     kind: TimeRangeKind::Range,
                     child: narrowest,
                 }),
@@ -200,6 +205,32 @@ pub(super) fn aggregate_coverage<'m>(
         Operator::ASAP(ASAPOp::SummaryMergeWindows { child, .. }) => stored_coverage(child)
             .cloned()
             .ok_or(CoverageError::NoCoverage),
+        Operator::NonASAP(NonASAPOp::Join {
+            kind,
+            pred,
+            left,
+            right,
+        }) if operator.output_kind() == OperatorResultKind::State => {
+            of_key_selection(kind, pred, left, right)
+        }
+        // Key-selecting filter over a chain's windows: their coverage, its
+        // selection narrowed by the predicate's constraints.
+        Operator::NonASAP(NonASAPOp::Filter { pred, child })
+            if operator.output_kind() == OperatorResultKind::State
+                && matches!(
+                    child.operator(),
+                    Operator::NonASAP(
+                        NonASAPOp::TimeRange { .. }
+                            | NonASAPOp::TimeShift { .. }
+                            | NonASAPOp::TimeRangeCover { .. }
+                    )
+                ) =>
+        {
+            let coverage = stored_coverage(child)
+                .cloned()
+                .ok_or(CoverageError::NoCoverage)?;
+            narrowed_by(coverage, pred, &child.group_properties().column_lineage)
+        }
         Operator::NonASAP(_) => match selected_build(operator)? {
             Some(build) => of_summary_agg(&build),
             None => Err(CoverageError::NoCoverage),
@@ -224,8 +255,141 @@ pub(super) fn aggregate_coverage<'m>(
                 Some(keys) => regrouped(merged, &children[0], keys),
             }
         }
+        // A finalized exact state covers what the aggregate it finalizes
+        // to covers: `FinalizeExactAccumulator[Rate]` of
+        // `SummaryAgg[Counter](m[5m])` covers what `Aggregate(Rate)(m[5m])`
+        // does.
+        Operator::ASAP(ASAPOp::FinalizeExactAccumulator {
+            child,
+            counter_readout,
+        }) => {
+            let operator = child.operator();
+            let Operator::ASAP(
+                build @ ASAPOp::SummaryAgg {
+                    summary_type: FieldDataType::ExactAggregate(kind, _),
+                    input,
+                    ..
+                },
+            ) = &operator
+            else {
+                return Err(CoverageError::NoCoverage);
+            };
+            // A latest sample that a stale marker ends is no aggregate a
+            // front end writes (`last_over_time` skips stale markers).
+            if *kind == ExactKind::LastOrStaleMarker {
+                return Err(CoverageError::NoCoverage);
+            }
+            // The aggregate as the front ends write it: its measure reads
+            // the sample value as no column. A state of an input that is no
+            // column computes no aggregate, unless it counts rows.
+            let reads_sample_value = match &input.weight {
+                SummaryInputExpr::Column(column) => *column == ColumnRef::SampleValue,
+                _ if *kind == ExactKind::Count => false,
+                _ => return Err(CoverageError::NoCoverage),
+            };
+            // The group's schema derived from the same aggregate, so this
+            // does too: an error here is a caller bug.
+            let Ok(Some(mut aggregate)) = finalized_aggregate(build, *counter_readout) else {
+                debug_assert!(false, "a finalize whose schema derives has an aggregate");
+                return Err(CoverageError::NoCoverage);
+            };
+            if let NonASAPOp::Aggregate {
+                measures, filters, ..
+            } = &mut aggregate
+            {
+                if reads_sample_value {
+                    // `finalized_aggregate` made this kind's measure with
+                    // this readout, so one exists without a column too.
+                    measures[0] = Slot::Value(
+                        kind.measure(None, *counter_readout)
+                            .expect("a measure for this kind and readout"),
+                    );
+                }
+                // No filter list when unfiltered.
+                filters.retain(Option::is_some);
+            }
+            aggregate_coverage(&Operator::NonASAP(aggregate))
+        }
         Operator::ASAP(_) => Err(CoverageError::NoCoverage),
     }
+}
+
+/// The coverage of a semi- or anti-join keeping the states of `left` whose
+/// keys a free variable relation `right` binds (free variables rule R4): `left`'s, with the
+/// join, over the rows the states are built from, as the first operator
+/// below the build. So `SummaryAgg(by (host, user))(TimeRange(10m, auth))`
+/// semi-joined with `Y` on `host` covers what `SummaryAgg(by (host,
+/// user))(TimeRange(10m, auth ⋉ Y))` does, and regrouped by `user` what
+/// the count by `user` over the hosts in `Y` does.
+fn of_key_selection<'m>(
+    kind: &JoinKind,
+    pred: &Predicate<MemoGroupAsInput<'m>>,
+    left: &MemoGroupAsInput<'m>,
+    right: &MemoGroupAsInput<'m>,
+) -> Result<AggregateCoverage, CoverageError> {
+    let mut coverage = stored_coverage(left)
+        .cloned()
+        .ok_or(CoverageError::NoCoverage)?;
+    let rows = build_input(left).ok_or(CoverageError::NoCoverage)?;
+    let state_fields = &left.schema().fields;
+    let row_fields = &rows.schema().fields;
+    let mut unmapped = None;
+    // A state key column is the input column of the same name; a free variable
+    // relation column follows the rows' columns.
+    let rows_pred = pred.0.map_columns(&mut |column| {
+        if column >= state_fields.len() {
+            return row_fields.len() + column - state_fields.len();
+        }
+        row_fields
+            .iter()
+            .position(|field| field.name == state_fields[column].name)
+            .unwrap_or_else(|| {
+                unmapped = Some(column);
+                column
+            })
+    });
+    if let Some(key) = unmapped {
+        return Err(CoverageError::NotAGroupKey { key });
+    }
+    // The join is the first operator below the build (the definition's
+    // first unlifted operator).
+    let below_the_build = 1.min(coverage.definition.unlifted_operators.len());
+    coverage.definition.unlifted_operators.insert(
+        below_the_build,
+        Operator::NonASAP(NonASAPOp::Join {
+            kind: kind.clone(),
+            pred: Predicate(
+                rows_pred
+                    .map_operator_refs(&mut |input: &MemoGroupAsInput<'m>| Some(input.group_id)),
+            ),
+            left: None,
+            right: Some(right.group_id),
+        }),
+    );
+    Ok(coverage)
+}
+
+/// `coverage` with each box narrowed by `pred`'s conjuncts, each a
+/// constraint on a source column of the states' rows (`lineage`); no
+/// coverage when a conjunct is not one or a box would select nothing it
+/// can state. Example: `host IN (h0, h1)` over the windows of a (host,
+/// user) count adds `host IN (h0, h1)` to the windows' selection.
+fn narrowed_by<C>(
+    mut coverage: AggregateCoverage,
+    pred: &Predicate<C>,
+    lineage: &[ColumnLineage],
+) -> Result<AggregateCoverage, CoverageError> {
+    let lineage: Vec<Option<ColumnLineage>> = lineage.iter().cloned().map(Some).collect();
+    for conjunct in pred.0.conjuncts() {
+        let (column, constraint) = constraint_of(conjunct).ok_or(CoverageError::NoCoverage)?;
+        let column = source_column(&lineage, column).ok_or(CoverageError::NoCoverage)?;
+        for selection in &mut coverage.selection {
+            let combined = combined_with(selection.columns.get(&column), constraint.clone())
+                .ok_or(CoverageError::NoCoverage)?;
+            selection.columns.insert(column.clone(), combined);
+        }
+    }
+    Ok(coverage)
 }
 
 /// For a `Filter` that keeps whole states of a grouped `SummaryAgg` by
@@ -379,8 +543,13 @@ fn regrouped(
     let mapped = keys
         .iter()
         .map(|&key| {
+            // The group key of the same lineage: a state's keys in their
+            // order, after a chain's `window_end`.
             let column = match reduction {
-                Reduction::Reduce(by) if !by.is_without() => by.keys().get(key).copied(),
+                Reduction::Reduce(by) if !by.is_without() => by.keys().iter().copied().find(|&c| {
+                    state.column_lineage.get(key).is_some()
+                        && state.column_lineage.get(key) == rows_lineage.get(c)
+                }),
                 // A per-series state keeps its input's columns in place.
                 Reduction::PerEntity => Some(key),
                 Reduction::Reduce(_) => None,
@@ -729,7 +898,7 @@ fn time_constraint<C>(links: &[Operator<C>]) -> Option<Constraint> {
     for link in links {
         match link {
             Operator::NonASAP(NonASAPOp::TimeRange { range, kind, .. }) => {
-                if *kind != TimeRangeKind::Range || width.replace(*range).is_some() {
+                if *kind != TimeRangeKind::Range || width.replace(*range.value()?).is_some() {
                     return None;
                 }
             }
@@ -766,17 +935,15 @@ fn time_constraint<C>(links: &[Operator<C>]) -> Option<Constraint> {
 
 /// The coverage of `selection`, a `TimeRange` or `TimeShift` over a chain
 /// (through more of them): the chain's coverage with the interval they
-/// select on the timestamp column of the chain's input, in every box.
+/// select on the timestamp column of the chain's input, in every box
+/// (when it does not combine with the chain's constraint on that column,
+/// the chain's selection with the `TimeRange` and `TimeShift`s unlifted
+/// below the build: `TimeRange(10m, Chain[w](Filter(ts > T0, X)))` covers
+/// what `SummaryAgg(TimeRange(10m, Filter(ts > T0, X)))` does);
+/// moved `offset_ms` earlier (0: not moved), as by a `TimeShift` of that
+/// offset just below `selection`: a `TimeRangeCover`'s range over its
+/// narrowest level, under the cover's offset.
 fn of_window_selection(
-    selection: &Operator<MemoGroupAsInput<'_>>,
-) -> Result<AggregateCoverage, CoverageError> {
-    of_window_selection_shifted(selection, 0)
-}
-
-/// [`of_window_selection`] of `selection` moved `offset_ms` earlier, as by a
-/// `TimeShift` of that offset just below it: a `TimeRangeCover`'s range
-/// over its narrowest level, under the cover's offset.
-fn of_window_selection_shifted(
     selection: &Operator<MemoGroupAsInput<'_>>,
     offset_ms: i64,
 ) -> Result<AggregateCoverage, CoverageError> {
@@ -812,19 +979,34 @@ fn of_window_selection_shifted(
     let chain = stored_coverage(&below).ok_or(CoverageError::NoCoverage)?;
     let time_column = time_column_of_build_input(&below).ok_or(CoverageError::NoCoverage)?;
     let constraint = time_constraint(&links).ok_or(CoverageError::NoCoverage)?;
-    let selection = chain
+    let selection: Option<Vec<SelectionBox>> = chain
         .selection
         .iter()
         .map(|selection_box| {
             let mut columns = selection_box.columns.clone();
-            let combined = combined_with(columns.get(&time_column), constraint.clone())
-                .ok_or(CoverageError::NoCoverage)?;
+            let combined = combined_with(columns.get(&time_column), constraint.clone())?;
             columns.insert(time_column.clone(), combined);
-            Ok(SelectionBox { columns })
+            Some(SelectionBox { columns })
         })
-        .collect::<Result<_, _>>()?;
+        .collect();
+    if let Some(selection) = selection {
+        return Ok(AggregateCoverage {
+            definition: chain.definition.clone(),
+            selection,
+        });
+    }
+    // The interval does not combine with the chain's own constraint on the
+    // timestamp column (a fixed bound against one relative to the
+    // evaluation time): the windows stay unlifted, below the build, as
+    // `of_aggregate` keeps them for the same `SummaryAgg` over the rows.
+    let mut definition = chain.definition.clone();
+    let below_the_build = 1.min(definition.unlifted_operators.len());
+    definition.unlifted_operators.splice(
+        below_the_build..below_the_build,
+        links.iter().map(|link| link.map_children(|_| None)),
+    );
     Ok(AggregateCoverage {
-        definition: chain.definition.clone(),
-        selection,
+        definition,
+        selection: chain.selection.clone(),
     })
 }

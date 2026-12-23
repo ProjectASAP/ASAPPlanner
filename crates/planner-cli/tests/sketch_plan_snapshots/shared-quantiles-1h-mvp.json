@@ -14,26 +14,25 @@
         "materialized_views": []
       },
       "node_id": 1,
+      "plan_id": "d819419d7c65dcf094799c55ab8d600a",
       "refresh": "at_ingestion",
-      "retention_ms": 3600000
-    },
-    {
-      "coverage": {
+      "retention_ms": 3600000,
+      "view_state_key": {
         "definition_id": "5597d603bdf9f1a148d7c7e5344c1a97",
-        "selection": [
-          {
-            "columns": []
+        "logical_properties": {
+          "parameters": {
+            "DDSketch": {
+              "alpha": 0.05
+            }
           }
-        ]
-      },
-      "inputs": {
-        "materialized_views": [
-          1
-        ]
-      },
-      "node_id": 2,
-      "refresh": "at_ingestion",
-      "retention_ms": 3600000
+        },
+        "state_format_version": 3,
+        "window": {
+          "tumbling": {
+            "width_ms": 60000
+          }
+        }
+      }
     }
   ],
   "queries": [
@@ -58,8 +57,8 @@
       }
     ],
     "cost": {
-      "cost_per_second": 5.75663144566e-6,
-      "cpu_core_seconds_per_second": 0.4651982,
+      "cost_per_second": 2.68360857255e-6,
+      "cpu_core_seconds_per_second": 0.2054494,
       "per_node": {
         "0": {
           "cost_per_second": 9.44496e-8,
@@ -76,11 +75,11 @@
           "timing": "ingestion_time"
         },
         "1": {
-          "cost_per_second": 5.48171428163e-6,
+          "cost_per_second": 2.4937719977e-6,
           "cost_source": "analytical",
-          "cpu_core_seconds_per_second": 0.448586666667,
-          "detail": "build DDSketch in tumbling windows of 60000 ms for 10000 groups: 2000000 rows x 210 ops, 1000 group visits, 166.7 states emitted; x 1.0000/s; keeps 380640000 bytes",
-          "ingest_cpu_core_seconds_per_second": 0.44817,
+          "cpu_core_seconds_per_second": 0.188586666667,
+          "detail": "build DDSketch in tumbling windows of 60000 ms for 10000 groups: 2000000 rows x 80 ops, 1000 group visits, 166.7 states emitted; x 1.0000/s; keeps 324560000 bytes",
+          "ingest_cpu_core_seconds_per_second": 0.18817,
           "multiplier": 1,
           "operator": "SummaryTumblingWindowChain",
           "priced_outside_measured_scale": false,
@@ -90,48 +89,34 @@
           "timing": "ingestion_time"
         },
         "2": {
-          "cost_per_second": 9.35420175405e-8,
+          "cost_per_second": 1.26382566412e-9,
           "cost_source": "analytical",
-          "cpu_core_seconds_per_second": 0.0005,
-          "detail": "merge tumbling windows of 60000 ms into 300000 ms for 10000 groups: 166.7 states merged, 33.3 states emitted; x 1.0000/s; keeps 76440000 bytes",
+          "cpu_core_seconds_per_second": 0.0001124,
+          "detail": "time range 3600s: 60 tumbling windows of states; x 0.0167/s; holds 496 bytes for 6.744 ms",
           "ingest_cpu_core_seconds_per_second": 0.0,
           "multiplier": 1,
-          "operator": "SummaryMergeWindows",
+          "operator": "TimeRange",
           "priced_outside_measured_scale": false,
-          "query_ms_per_step": 0.0,
-          "refresh_cpu_ms_per_window": 150.0,
-          "refresh_wall_ms_per_window": 150.0,
-          "timing": "ingestion_time"
+          "query_ms_per_step": 6.744,
+          "refresh_cpu_ms_per_window": 0.0,
+          "refresh_wall_ms_per_window": 0.0,
+          "timing": "query_time"
         },
         "3": {
-          "cost_per_second": 3.13332818846e-10,
+          "cost_per_second": 8.10014011891e-8,
           "cost_source": "analytical",
-          "cpu_core_seconds_per_second": 0.0000278666666667,
-          "detail": "time range cover 3600s: 11.20 + 4.00 tumbling windows of states per level; x 0.0167/s; holds 588 bytes for 1.672 ms",
+          "cpu_core_seconds_per_second": 0.00718333333333,
+          "detail": "merge 600000 states into 10000; x 0.0167/s; holds 28080000 bytes for 431.000 ms",
           "ingest_cpu_core_seconds_per_second": 0.0,
           "multiplier": 1,
-          "operator": "TimeRangeCover",
+          "operator": "SummaryMerge",
           "priced_outside_measured_scale": false,
-          "query_ms_per_step": 1.672,
+          "query_ms_per_step": 431.0,
           "refresh_cpu_ms_per_window": 0.0,
           "refresh_wall_ms_per_window": 0.0,
           "timing": "query_time"
         },
         "4": {
-          "cost_per_second": 7.34904656746e-8,
-          "cost_source": "analytical",
-          "cpu_core_seconds_per_second": 0.00651666666667,
-          "detail": "merge 152000 states into 10000; x 0.0167/s; holds 28960000 bytes for 391.000 ms",
-          "ingest_cpu_core_seconds_per_second": 0.0,
-          "multiplier": 1,
-          "operator": "SummaryMerge",
-          "priced_outside_measured_scale": false,
-          "query_ms_per_step": 391.0,
-          "refresh_cpu_ms_per_window": 0.0,
-          "refresh_wall_ms_per_window": 0.0,
-          "timing": "query_time"
-        },
-        "5": {
           "cost_per_second": 6.559e-9,
           "cost_source": "analytical",
           "cpu_core_seconds_per_second": 0.000583333333333,
@@ -145,7 +130,7 @@
           "refresh_wall_ms_per_window": 0.0,
           "timing": "query_time"
         },
-        "6": {
+        "5": {
           "cost_per_second": 1.87400000613e-12,
           "cost_source": "analytical",
           "cpu_core_seconds_per_second": 1.66666666667e-7,
@@ -159,7 +144,7 @@
           "refresh_wall_ms_per_window": 0.0,
           "timing": "query_time"
         },
-        "7": {
+        "6": {
           "cost_per_second": 6.559e-9,
           "cost_source": "analytical",
           "cpu_core_seconds_per_second": 0.000583333333333,
@@ -173,7 +158,7 @@
           "refresh_wall_ms_per_window": 0.0,
           "timing": "query_time"
         },
-        "8": {
+        "7": {
           "cost_per_second": 1.87400000613e-12,
           "cost_source": "analytical",
           "cpu_core_seconds_per_second": 1.66666666667e-7,
@@ -190,41 +175,41 @@
       },
       "source": "analytical-cost-v2 (illustrative statistics)",
       "usage": {
-        "average_memory_bytes": 457268722.683,
-        "cpu_ops_per_second": 458798200.0,
+        "average_memory_bytes": 324761708.056,
+        "cpu_ops_per_second": 199049400.0,
         "disk_bytes": 0,
         "latency_per_query": [
           {
             "allowed_lateness_ms": 0.0,
             "evaluations_per_second": 0.0166666666667,
-            "latency_ms": 602.682,
+            "latency_ms": 497.754,
             "precompute_execution_ms": 25.0,
-            "precompute_queueing_ms": 150.0,
-            "query_execution_ms": 427.682
+            "precompute_queueing_ms": 0.0,
+            "query_execution_ms": 472.754
           },
           {
             "allowed_lateness_ms": 0.0,
             "evaluations_per_second": 0.0166666666667,
-            "latency_ms": 602.682,
+            "latency_ms": 497.754,
             "precompute_execution_ms": 25.0,
-            "precompute_queueing_ms": 150.0,
-            "query_execution_ms": 427.682
+            "precompute_queueing_ms": 0.0,
+            "query_execution_ms": 472.754
           }
         ],
         "peak_cpu_cores": 3,
-        "peak_memory_bytes": 486040684,
-        "precompute_load": 0.000916666666667,
+        "peak_memory_bytes": 352640592,
+        "precompute_load": 0.000416666666667,
         "recommended_configuration": {
           "ingest": {
-            "predicted_busy_thread_seconds_per_second": 0.45657,
+            "predicted_busy_thread_seconds_per_second": 0.19657,
             "recommended_threads": 1
           },
           "precompute": {
-            "predicted_busy_thread_seconds_per_second": 0.000916666666667,
+            "predicted_busy_thread_seconds_per_second": 0.000416666666667,
             "recommended_threads": 1
           },
           "query": {
-            "predicted_busy_thread_seconds_per_second": 0.00771153333333,
+            "predicted_busy_thread_seconds_per_second": 0.00846273333333,
             "recommended_threads": 1
           }
         },
@@ -325,7 +310,7 @@
           "consumer": 3,
           "data_state": {
             "primitive": "SummaryState",
-            "timing": "ingestion_time"
+            "timing": "query_time"
           },
           "grouping": "NotApplicable",
           "intermediate_schema": {
@@ -366,95 +351,7 @@
           "window": "NotApplicable"
         },
         {
-          "consumer": 3,
-          "data_state": {
-            "primitive": "SummaryState",
-            "timing": "ingestion_time"
-          },
-          "grouping": "NotApplicable",
-          "intermediate_schema": {
-            "closed": true,
-            "fields": [
-              {
-                "dtype": {
-                  "Plain": "timestamp"
-                },
-                "name": "window_end",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "Sketch": "DDSketch"
-                },
-                "name": "state",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "Plain": "utf8"
-                },
-                "name": "$promql_series_identity",
-                "nullable": false
-              }
-            ],
-            "time_index": 0,
-            "unique_keys": [
-              [
-                0,
-                2
-              ]
-            ]
-          },
-          "producer": 1,
-          "role": "Input",
-          "window": "NotApplicable"
-        },
-        {
           "consumer": 4,
-          "data_state": {
-            "primitive": "SummaryState",
-            "timing": "query_time"
-          },
-          "grouping": "NotApplicable",
-          "intermediate_schema": {
-            "closed": true,
-            "fields": [
-              {
-                "dtype": {
-                  "Plain": "timestamp"
-                },
-                "name": "window_end",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "Sketch": "DDSketch"
-                },
-                "name": "state",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "Plain": "utf8"
-                },
-                "name": "$promql_series_identity",
-                "nullable": false
-              }
-            ],
-            "time_index": 0,
-            "unique_keys": [
-              [
-                0,
-                2
-              ]
-            ]
-          },
-          "producer": 3,
-          "role": "Input",
-          "window": "NotApplicable"
-        },
-        {
-          "consumer": 5,
           "data_state": {
             "primitive": "SummaryState",
             "timing": "query_time"
@@ -475,6 +372,50 @@
                   "Sketch": "DDSketch"
                 },
                 "name": "state",
+                "nullable": false
+              },
+              {
+                "dtype": {
+                  "Plain": "utf8"
+                },
+                "name": "$promql_series_identity",
+                "nullable": false
+              }
+            ],
+            "time_index": 0,
+            "unique_keys": [
+              [
+                2,
+                0
+              ]
+            ]
+          },
+          "producer": 3,
+          "role": "Input",
+          "window": "NotApplicable"
+        },
+        {
+          "consumer": 5,
+          "data_state": {
+            "primitive": "Raw",
+            "timing": "query_time"
+          },
+          "grouping": "NotApplicable",
+          "intermediate_schema": {
+            "closed": true,
+            "fields": [
+              {
+                "dtype": {
+                  "Plain": "timestamp"
+                },
+                "name": "ts",
+                "nullable": false
+              },
+              {
+                "dtype": {
+                  "Plain": "float64"
+                },
+                "name": "quantile",
                 "nullable": false
               },
               {
@@ -500,50 +441,6 @@
         {
           "consumer": 6,
           "data_state": {
-            "primitive": "Raw",
-            "timing": "query_time"
-          },
-          "grouping": "NotApplicable",
-          "intermediate_schema": {
-            "closed": true,
-            "fields": [
-              {
-                "dtype": {
-                  "Plain": "timestamp"
-                },
-                "name": "ts",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "Plain": "float64"
-                },
-                "name": "quantile",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "Plain": "utf8"
-                },
-                "name": "$promql_series_identity",
-                "nullable": false
-              }
-            ],
-            "time_index": 0,
-            "unique_keys": [
-              [
-                2,
-                0
-              ]
-            ]
-          },
-          "producer": 5,
-          "role": "Input",
-          "window": "NotApplicable"
-        },
-        {
-          "consumer": 7,
-          "data_state": {
             "primitive": "SummaryState",
             "timing": "query_time"
           },
@@ -581,12 +478,12 @@
               ]
             ]
           },
-          "producer": 4,
+          "producer": 3,
           "role": "Input",
           "window": "NotApplicable"
         },
         {
-          "consumer": 8,
+          "consumer": 7,
           "data_state": {
             "primitive": "Raw",
             "timing": "query_time"
@@ -625,7 +522,7 @@
               ]
             ]
           },
-          "producer": 7,
+          "producer": 6,
           "role": "Input",
           "window": "NotApplicable"
         }
@@ -795,71 +692,6 @@
         },
         {
           "id": 2,
-          "lifetime": {
-            "AcrossEvaluations": "Memory"
-          },
-          "output_schema": {
-            "closed": true,
-            "fields": [
-              {
-                "dtype": {
-                  "Plain": "timestamp"
-                },
-                "name": "window_end",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "Sketch": "DDSketch"
-                },
-                "name": "state",
-                "nullable": false
-              },
-              {
-                "dtype": {
-                  "Plain": "utf8"
-                },
-                "name": "$promql_series_identity",
-                "nullable": false
-              }
-            ],
-            "time_index": 0,
-            "unique_keys": [
-              [
-                0,
-                2
-              ]
-            ]
-          },
-          "output_state": {
-            "primitive": "SummaryState",
-            "timing": "ingestion_time"
-          },
-          "parameters": {
-            "DDSketch": {
-              "alpha": 0.05
-            }
-          },
-          "payload": {
-            "ASAP": {
-              "SummaryMergeWindows": {
-                "child": 1,
-                "tumbling_window_width_ms": 300000
-              }
-            }
-          },
-          "retention_ms": 3600000,
-          "view_coverage": {
-            "definition_id": "5597d603bdf9f1a148d7c7e5344c1a97",
-            "selection": [
-              {
-                "columns": []
-              }
-            ]
-          }
-        },
-        {
-          "id": 3,
           "lifetime": "None",
           "output_schema": {
             "closed": true,
@@ -905,11 +737,9 @@
           },
           "payload": {
             "NonASAP": {
-              "TimeRangeCover": {
-                "levels": [
-                  2,
-                  1
-                ],
+              "TimeRange": {
+                "child": 1,
+                "kind": "range",
                 "range": {
                   "nanos": 0,
                   "secs": 3600
@@ -919,7 +749,7 @@
           }
         },
         {
-          "id": 4,
+          "id": 3,
           "lifetime": {
             "OneEvaluation": "Memory"
           },
@@ -969,14 +799,14 @@
             "ASAP": {
               "SummaryMerge": {
                 "children": [
-                  3
+                  2
                 ]
               }
             }
           }
         },
         {
-          "id": 5,
+          "id": 4,
           "lifetime": "None",
           "output_schema": {
             "closed": true,
@@ -1023,13 +853,13 @@
                     "q": 0.9
                   }
                 },
-                "summary_input": 4
+                "summary_input": 3
               }
             }
           }
         },
         {
-          "id": 6,
+          "id": 5,
           "lifetime": "None",
           "output_schema": {
             "closed": true,
@@ -1071,7 +901,7 @@
           "payload": {
             "NonASAP": {
               "Project": {
-                "child": 5,
+                "child": 4,
                 "cols": [
                   {
                     "alias": "ts",
@@ -1097,7 +927,7 @@
           }
         },
         {
-          "id": 7,
+          "id": 6,
           "lifetime": "None",
           "output_schema": {
             "closed": true,
@@ -1144,13 +974,13 @@
                     "q": 0.5
                   }
                 },
-                "summary_input": 4
+                "summary_input": 3
               }
             }
           }
         },
         {
-          "id": 8,
+          "id": 7,
           "lifetime": "None",
           "output_schema": {
             "closed": true,
@@ -1192,7 +1022,7 @@
           "payload": {
             "NonASAP": {
               "Project": {
-                "child": 7,
+                "child": 6,
                 "cols": [
                   {
                     "alias": "ts",
@@ -1219,8 +1049,8 @@
         }
       ],
       "roots": [
-        8,
-        6
+        7,
+        5
       ],
       "scalar_roots": []
     }

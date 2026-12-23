@@ -16,24 +16,25 @@
 //!   H$ the largest retention any read needs: exact for binary $z$ as $w$'s
 //!   quantity is positive. A bound is $\min$ as above.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use good_lp::{constraint, variable, Constraint, Expression, ProblemVariables, Variable};
 
-use asap_cost::plan::kept_results::{held_by_bounded_cache, kept_per_grid};
+use asap_cost::plan::kept_results::{answers_kept, held_by_bounded_cache, kept_per_grid};
 use asap_types::stages::PhysicalCandidateId;
 
 use super::model::SelectionInputs;
+use super::retention::RetentionShare;
 use crate::cost::ExecutionCosts;
 use crate::retention::ms_to_seconds;
 use crate::selectable::QueryId;
 
 /// The variables the terms read: $x$ by execution, $z$ by (query,
-/// execution), $h_v$ in seconds by candidate.
+/// execution), $h_v$ by candidate ([`RetentionShare`]).
 pub(crate) struct KeptResultVariables<'a> {
     pub(crate) x: &'a [Variable],
     pub(crate) z: &'a BTreeMap<(QueryId, usize), Variable>,
-    pub(crate) h: &'a BTreeMap<PhysicalCandidateId, Variable>,
+    pub(crate) h: &'a BTreeMap<PhysicalCandidateId, RetentionShare>,
 }
 
 /// The result cache's and the answer cache's terms of `costs`' quantity
@@ -53,7 +54,7 @@ pub(crate) fn kept_result_terms(
     };
     let mut terms = Vec::new();
     // Kept query-time results under a bound: min(S, B) in place of S.
-    if let Some(max_bytes) = costs
+    if let Some(max_bytes) = inputs
         .kept_query_time_results
         .and_then(|results| results.max_bytes)
     {
@@ -74,7 +75,7 @@ pub(crate) fn kept_result_terms(
         }
     }
     // Answers, over the plan's longest retention H.
-    if let Some(answers) = costs.answer_cache {
+    if let Some(answers) = inputs.answer_cache {
         let longest = variables
             .h
             .keys()
@@ -82,8 +83,8 @@ pub(crate) fn kept_result_terms(
             .max()
             .unwrap_or(0);
         let horizon = problem.add(variable().min(0).max(ms_to_seconds(longest)));
-        for &h in variables.h.values() {
-            rows.push(constraint!(horizon >= h));
+        for h in variables.h.values() {
+            rows.push(constraint!(horizon >= h.seconds()));
         }
         let mut pool = Expression::default();
         let mut largest = 0.0;
@@ -174,35 +175,28 @@ pub(crate) fn kept_results_quantity(
     costs: &ExecutionCosts,
     selected: &[usize],
     answering: &[(QueryId, usize)],
-    retention_ms: &HashMap<PhysicalCandidateId, u64>,
+    retention_ms: &BTreeMap<PhysicalCandidateId, u64>,
 ) -> f64 {
     let Some(per_byte) = costs.per_kept_byte else {
         return 0.0;
     };
     let mut quantity = 0.0;
-    if let Some(results) = costs.kept_query_time_results {
+    if let Some(results) = inputs.kept_query_time_results {
         let sum: f64 = selected
             .iter()
             .filter_map(|&index| costs.kept_result_bytes_per_execution.get(index))
             .sum();
         quantity += per_byte * (held_by_bounded_cache(sum, results.max_bytes) - sum);
     }
-    if let Some(answers) = costs.answer_cache {
-        let horizon_ms = retention_ms
-            .values()
-            .copied()
-            .max()
-            .unwrap_or(0)
-            .saturating_add(answers.retention_margin_ms);
-        let sum: f64 = answering
-            .iter()
-            .filter_map(|&(query, index)| {
-                let entry = inputs.entries.get(query.0)?;
-                let bytes = costs.answer_bytes_per_execution.get(index)?;
-                Some(bytes * kept_per_grid(horizon_ms, entry.evaluation_grid().period_ms))
-            })
-            .sum();
-        quantity += per_byte * held_by_bounded_cache(sum, answers.max_bytes);
+    if let Some(answers) = inputs.answer_cache {
+        let longest_retention_ms = retention_ms.values().copied().max().unwrap_or(0);
+        let answer_bytes_and_period_ms = answering.iter().filter_map(|&(query, index)| {
+            let entry = inputs.entries.get(query.0)?;
+            let bytes = costs.answer_bytes_per_execution.get(index)?;
+            Some((*bytes, entry.evaluation_grid().period_ms))
+        });
+        let kept = answers_kept(longest_retention_ms, answers, answer_bytes_and_period_ms);
+        quantity += per_byte * kept.held_bytes;
     }
     quantity
 }

@@ -6,7 +6,7 @@
 
 use super::views::ViewIndex;
 use super::{InstallableDagError, RawDataRetention};
-use crate::ir::operator::arguments::Source;
+use crate::ir::operator::arguments::{AtModifier, Source};
 use crate::ir::operator::node::Operator;
 use crate::ir::operator::non_asap::NonASAPOp;
 use crate::ir::properties::execution_data_state::ExecutionTiming;
@@ -24,6 +24,13 @@ impl PhysicalASAPDAG {
     /// source read only at ingestion time is absent. Checks that each scan
     /// read through windows has a retention covering what the `TimeRange`s
     /// and `TimeShift`s above it read back.
+    ///
+    /// A source read only by views refreshed once
+    /// ([`IngestionRefresh::Once`](super::IngestionRefresh::Once)) is
+    /// absent: their one ingestion run reads arriving rows. When such a
+    /// window starts before the rows a runtime ingests, the runtime refuses
+    /// the plan at install unless it keeps raw data covering the window
+    /// itself; nothing here asks it to.
     pub fn raw_data_retention(&self) -> Result<Vec<RawDataRetention>, InstallableDagError> {
         let index = ViewIndex::new(self);
         let mut retention: Vec<RawDataRetention> = Vec::new();
@@ -118,28 +125,21 @@ impl PhysicalASAPDAGNode {
     /// and not raw data kept for its source (a `Scan`), so it keeps what
     /// its `retention_ms` covers.
     ///
-    /// Example: a stored chain or `TimeShift` is a view; a `Scan` kept at
-    /// ingestion time is not.
+    /// Example: a stored chain, or a `TimeShift` over one, is a view; a
+    /// `Scan` kept at ingestion time is not.
     pub fn is_view(&self) -> bool {
         matches!(self.lifetime, Lifetime::AcrossEvaluations(_)) && !is_raw_data_scan(self)
     }
 
     /// Whether it keeps raw rows stored at ingestion time across
-    /// evaluations: a `Scan`, or a `TimeShift` without `@` whose input
-    /// (`input`, its first producer's operator) is a `Scan`. Its readers
-    /// read the rows it retains; an ingestion-time reader reads one batch
-    /// of them (`asap_cost::reads_one_batch_of`).
-    pub fn keeps_raw_rows_at_ingestion<C>(&self, input: Option<&Operator<C>>) -> bool {
+    /// evaluations: a `Scan` (installation refuses any other node keeping
+    /// raw rows as a view, [`InstallableDagError::ViewReadsUnwindowedSource`]).
+    /// Its readers read the rows it retains; an ingestion-time reader reads
+    /// one batch of them (`asap_cost::reads_one_batch_of`).
+    pub fn keeps_raw_rows_at_ingestion(&self) -> bool {
         self.output_state.timing == ExecutionTiming::IngestionTime
             && matches!(self.lifetime, Lifetime::AcrossEvaluations(_))
-            && match &self.payload {
-                Operator::NonASAP(NonASAPOp::Scan { .. }) => true,
-                Operator::NonASAP(NonASAPOp::TimeShift { shift, .. }) => {
-                    shift.at.is_none()
-                        && matches!(input, Some(Operator::NonASAP(NonASAPOp::Scan { .. })))
-                }
-                _ => false,
-            }
+            && matches!(self.payload, Operator::NonASAP(NonASAPOp::Scan { .. }))
     }
 }
 
@@ -177,7 +177,11 @@ impl ViewIndex<'_> {
     /// Checks that `time_range` (a `TimeRange`, or a
     /// `SummaryTumblingWindowChain`'s tumbling window) reads the `Scan`
     /// below it through `TimeShift`s without `@` summing to a non-negative
-    /// offset, or says why its shape is unsupported. A `TimeRange` run at
+    /// offset (a `TimeRange` also through one `@ <t>`, which fixes its
+    /// window: a query run evaluates it at `t`, an ingestion run refreshes
+    /// it once over that window), and semi- or anti-joins with a free variable relation (each keeps
+    /// some of its left input's rows as they are, with their times: the
+    /// window is its left input's), or says why its shape is unsupported. A `TimeRange` run at
     /// ingestion time may have no `TimeShift` or subquery above it; a query
     /// run evaluates one, and a chain's windows are selected by the
     /// `TimeRange`s above it.
@@ -196,22 +200,41 @@ impl ViewIndex<'_> {
         {
             return Err(unsupported("a subquery or a TimeShift above the range"));
         }
+        // A range under `@ <t>` reads a fixed window, and no offset below
+        // it ends it after the evaluation: a query run evaluates it at `t`,
+        // and an ingestion run refreshes it once, over exactly that window
+        // (`IngestionRefresh::Once`). At query time the `Scan` below still
+        // reads and keeps every row of its source, not only the window
+        // (#1249). A subquery or a shift above the range evaluates it at
+        // other times, which the executor does not run under an anchor.
+        let anchor_evaluated =
+            matches!(node.payload, Operator::NonASAP(NonASAPOp::TimeRange { .. }))
+                && !self.re_timed_from_above.contains(&time_range);
+        let mut anchored = false;
         let mut end_offset_ms = 0i64;
         let mut current = time_range;
         loop {
-            current = self.only_input(current).ok_or(unsupported(
+            let below = match self.free_variable_join(current) {
+                Some(join) => Some(*join.left),
+                None => self.only_input(current),
+            };
+            current = below.ok_or(unsupported(
                 "an operator with several inputs below the range",
             ))?;
             match self.relational(current) {
+                Some(_) if self.free_variable_join(current).is_some() => {}
                 Some(NonASAPOp::TimeShift { shift, .. }) if shift.at.is_some() => {
-                    return Err(unsupported("an @ anchor below the range"))
+                    match (shift.at, anchor_evaluated && !anchored) {
+                        (Some(AtModifier::Timestamp(_)), true) => anchored = true,
+                        _ => return Err(unsupported("an @ anchor below the range")),
+                    }
                 }
                 Some(NonASAPOp::TimeShift { shift, .. }) => {
                     end_offset_ms = end_offset_ms
                         .checked_add(shift.offset_ms)
                         .ok_or(unsupported("window offset overflows"))?;
                 }
-                Some(NonASAPOp::Scan { .. }) if end_offset_ms < 0 => {
+                Some(NonASAPOp::Scan { .. }) if end_offset_ms < 0 && !anchored => {
                     return Err(unsupported("a negative offset below the range"))
                 }
                 Some(NonASAPOp::Scan { .. }) => return Ok(()),

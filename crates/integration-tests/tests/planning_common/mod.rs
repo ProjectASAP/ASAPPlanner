@@ -1,7 +1,7 @@
 //! Helpers shared by the planning tests that load a workload fixture, plan it
 //! through the production stages, and compare costs, or that run PromQL or
 //! SQL workloads through Pass 2.
-use asap_cost::CostInputs;
+use asap_cost::{CostInputs, CostModel, ResourceUnitCost};
 use asap_devtools::planner_fuzz::{read_seed_file, FuzzSettings, FuzzWorkload, Planner};
 use asap_planner::{PlanSearchSettings, PlanningModels};
 use asap_planner_cli::planning_stages::{
@@ -170,9 +170,32 @@ fn pass2_of(
         &entries,
         &data,
         PlanningModels::builtin(),
+        Default::default(),
         RunUntil::Pass2,
         true,
     )
     .unwrap();
     run.run.logical_asap_candidates.unwrap()
+}
+
+/// The default cost inputs with `cost_per_disk_byte_second` 0: for tests
+/// whose plans differ in CPU, not in the raw data a plan keeps on disk
+/// (which would make a query-time scan's twins near-equal in cost, a tie
+/// the solver may break either way).
+pub fn cost_inputs_without_disk_cost() -> CostInputs {
+    CostInputs {
+        cost_model: CostModel::UsageOverTime(ResourceUnitCost {
+            cost_per_disk_byte_second: 0.0,
+            ..ResourceUnitCost::illustrative()
+        }),
+        ..CostInputs::default()
+    }
+}
+
+/// The exclusions of a deployment that runs neither wider tumbling-window
+/// levels nor covers over them: both operators, as a runtime lacking them
+/// declares.
+pub fn without_wider_levels() -> Vec<asap_planner::CandidateExclusion> {
+    serde_json::from_str(r#"[{"operator": "SummaryMergeWindows"}, {"operator": "TimeRangeCover"}]"#)
+        .unwrap()
 }

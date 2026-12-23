@@ -56,7 +56,7 @@ To run it, see [RUNNING.md](RUNNING.md).
   when a node that is not materialized is computed once per consumer).
   Each lane is the whole workload's DAG, so a node shared by several queries
   appears once and says `shared ×n`. Summary builds print their summary type
-  (`summary: Kll`, `summary: exact Sum`) and grouping; a
+  (`summary: KLL`, `summary: exact Sum`) and grouping; a
   `SummaryTumblingWindowChain` prints its tumbling-window width. A
   standalone scalar query (`time()`, `scalar(v)`, `1 + 2`) is a dashed
   `Scalar` node over the nodes it reads. Query roots have a thick border.
@@ -150,7 +150,9 @@ whole document):
   `multiplier` and `detail`), `accepted_accuracy_per_query` (`summary`),
   `pruned_candidates` (as Stage 2's), `milp_variables`,
   `milp_constraints`, `materialized_views` (`node_id`, a plan node, `refresh`,
-  `coverage.definition_id`, `inputs` and `retention_ms`),
+  `plan_id`, `view_state_key` (`definition_id`, `window`,
+  `logical_properties`), `coverage.definition_id`, `inputs` and
+  `retention_ms`),
   `materialized_views_error` (the plan is invalid: its views cannot be
   derived), `planner_executor_can_run` (whether the
   Planner's executor compiles the plan) with `planner_executor_error` when
@@ -206,6 +208,12 @@ them can take several minutes.
 `memo-examples/` holds smaller `PlanningWorkload` files, each the smallest
 subset of an ASAPQuery paper workload template that shows one kind of
 sharing; open one with **Open stage document or workload…**.
+
+The two paper sets (paper-rangeheavy-first7, paper-rollupheavy-first7; one
+workload each) are the first seven queries of the paper's W-RangeHeavy
+(PromQL) and W-RollupHeavy (SQL, with its `tables.json`) workloads, with
+their data workloads unchanged. They are planned with raw data retained,
+since without it W-RangeHeavy's first seven queries have no feasible plan.
 
 ## Document format
 

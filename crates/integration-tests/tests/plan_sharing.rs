@@ -342,7 +342,7 @@ fn per_series_states_over_different_labels_keep_their_own_chains() {
     assert_eq!(chains.len(), 2, "a chain per label set: {chains:?}");
     let planning = w.planning_workload();
     let entries: Vec<_> = planning.query_workload.entries().collect();
-    asap_planner::installable_plan_of(plan, &entries).expect("the executor compiles the plan");
+    asap_planner::installable_plan_of(plan, &entries, &[]).expect("the executor compiles the plan");
 }
 
 /// `sum by (region, service) (increase(c[30m]))` and `increase(c[6h])`
@@ -364,6 +364,7 @@ fn per_series_states_over_different_labels_add_no_shared_chain() {
         &entries,
         &w.data,
         asap_planner::PlanningModels::builtin(),
+        Default::default(),
         asap_planner_cli::planning_stages::RunUntil::Pass2,
         true,
     )

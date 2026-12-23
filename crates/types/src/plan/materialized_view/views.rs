@@ -7,10 +7,11 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    IngestionRefreshGroup, InstallableDagError, MaterializedView, MaterializedViewInputs,
-    MaterializedViewRefresh, RefreshWindow,
+    IngestionRefresh, IngestionRefreshGroup, InstallableDagError, MaterializedView,
+    MaterializedViewInputs, MaterializedViewRefresh, RefreshWindow, ViewStateKey,
 };
 use crate::ir::operator::asap::ASAPOp;
+use crate::ir::operator::free_variable_join::FreeVariableJoin;
 use crate::ir::operator::node::Operator;
 use crate::ir::operator::non_asap::NonASAPOp;
 use crate::ir::properties::execution_data_state::ExecutionTiming;
@@ -38,9 +39,13 @@ impl PhysicalASAPDAG {
         for view in &views {
             // A view read at a time not relative to the evaluation (`@`) is
             // read unbounded, which no retention covers; it is not checked.
+            // A view refreshed once is kept until the plan is removed.
+            let Some(retention_ms) = view.retention_ms else {
+                continue;
+            };
             if index
                 .read_back_ms(view.node_id)
-                .is_some_and(|read_back_ms| view.retention_ms < read_back_ms)
+                .is_some_and(|read_back_ms| retention_ms < read_back_ms)
             {
                 return Err(InstallableDagError::ViewRetentionTooShort {
                     node_id: view.node_id,
@@ -51,9 +56,10 @@ impl PhysicalASAPDAG {
     }
 
     /// The views refreshed at ingestion, by refresh group: the views with
-    /// one [`RefreshWindow`] ([`Self::refresh_window`]) form one group,
-    /// which a runtime refreshes with one ingestion run per window
-    /// ([`IngestionRefreshGroup`]). Each group lists its views in dependency
+    /// one [`IngestionRefresh`] ([`Self::ingestion_refresh`]) form one
+    /// group, which a runtime refreshes with one ingestion run per window,
+    /// or once ([`IngestionRefreshGroup`]); a `NoWindow` view is a group
+    /// of its own. Each group lists its views in dependency
     /// order and comes after the groups whose views it reads. Errs as
     /// [`Self::materialized_views`].
     pub fn ingestion_refresh_groups(
@@ -75,19 +81,20 @@ impl PhysicalASAPDAG {
             .cloned()
             .collect();
         let mut groups: Vec<IngestionRefreshGroup> = Vec::new();
-        let mut group_by_window: HashMap<RefreshWindow, usize> = HashMap::new();
+        let mut group_by_refresh: HashMap<IngestionRefresh, usize> = HashMap::new();
         let mut group_by_view: HashMap<PhysicalASAPNodeId, usize> = HashMap::new();
         for view in views {
-            let refresh_window = self.refresh_window(view.node_id);
-            let group = match refresh_window.and_then(|window| group_by_window.get(&window)) {
+            let refresh = self.ingestion_refresh(view.node_id);
+            let shared = refresh != IngestionRefresh::NoWindow;
+            let group = match group_by_refresh.get(&refresh).filter(|_| shared) {
                 Some(&group) => group,
                 None => {
                     groups.push(IngestionRefreshGroup {
-                        refresh_window,
+                        refresh,
                         views: Vec::new(),
                     });
-                    if let Some(window) = refresh_window {
-                        group_by_window.insert(window, groups.len() - 1);
+                    if shared {
+                        group_by_refresh.insert(refresh, groups.len() - 1);
                     }
                     groups.len() - 1
                 }
@@ -136,6 +143,12 @@ impl PhysicalASAPDAG {
     /// this DAG). O(nodes + edges) per window walked.
     pub fn refresh_window(&self, node: PhysicalASAPNodeId) -> Option<RefreshWindow> {
         RefreshWindow::computed_from(self, node)
+    }
+
+    /// The ingestion runs that refresh `node`
+    /// ([`IngestionRefresh::computed_from`] over this DAG).
+    pub fn ingestion_refresh(&self, node: PhysicalASAPNodeId) -> IngestionRefresh {
+        IngestionRefresh::computed_from(self, node)
     }
 }
 
@@ -237,6 +250,19 @@ impl<'a> ViewIndex<'a> {
         }
     }
 
+    /// Node `id` as a free variable's key selection (a semi- or anti-join with a
+    /// free variable relation), if it is one.
+    pub(super) fn free_variable_join(
+        &self,
+        id: PhysicalASAPNodeId,
+    ) -> Option<FreeVariableJoin<'a, PhysicalASAPNodeId>> {
+        self.relational(id)?.free_variable_join_where(|right| {
+            self.nodes
+                .get(right)
+                .is_some_and(|node| node.payload.is_free_variable_relation())
+        })
+    }
+
     pub(super) fn only_input(&self, id: PhysicalASAPNodeId) -> Option<PhysicalASAPNodeId> {
         match self.inputs.get(&id).map(Vec::as_slice) {
             Some([input]) => Some(*input),
@@ -256,11 +282,22 @@ impl<'a> ViewIndex<'a> {
             .filter(|node| node.is_view())
             .map(|node| node.id)
             .collect();
+        let plan_id = self.dag.plan_id();
         let mut derived = Vec::new();
         for &id in self.children_first.iter().filter(|id| views.contains(id)) {
             let node = self.nodes[&id];
             let inputs = self.inputs_of_view(id, &views)?;
             let refreshed_at_ingestion = node.output_state.timing == ExecutionTiming::IngestionTime;
+            if refreshed_at_ingestion
+                && self.dag.ingestion_refresh(id) == IngestionRefresh::NoWindow
+                && time_window::anchor_below_any(self.dag, id)
+            {
+                return Err(
+                    InstallableDagError::IngestionBuildReadsWindowsOfDifferentAnchors {
+                        node_id: id,
+                    },
+                );
+            }
             if refreshed_at_ingestion {
                 // An ingestion run builds the windows ending at its end, so
                 // every window the view reads must end at one offset.
@@ -287,16 +324,23 @@ impl<'a> ViewIndex<'a> {
                     reason: "the plan node carries no view_coverage".into(),
                 }
             })?;
+            let view_state_key = ViewStateKey::of_view(node, &coverage, &self.nodes);
             derived.push(MaterializedView {
                 node_id: id,
+                plan_id: plan_id.clone(),
+                view_state_key,
                 refresh: if refreshed_at_ingestion {
                     MaterializedViewRefresh::AtIngestion
                 } else {
                     MaterializedViewRefresh::OnFirstRead
                 },
+                // A view refreshed once is kept until the plan is removed.
+                retention_ms: match self.dag.ingestion_refresh(id) {
+                    IngestionRefresh::Once(_) if refreshed_at_ingestion => None,
+                    _ => Some(node.retention_ms.unwrap_or(0)),
+                },
                 coverage,
                 inputs,
-                retention_ms: node.retention_ms.unwrap_or(0),
             });
         }
         Ok(derived)

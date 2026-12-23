@@ -1,11 +1,16 @@
 use super::*;
+use asap_types::ir::operator::AtModifier;
 use asap_types::ir::NonASAPOp;
+use asap_types::ir::Slot;
 use asap_types::workload::{DemandEstimate, Rate, RepetitionInterval, TimestampMs};
 
 fn fixed(interval: u32, phase: u64) -> QueryRecurrence {
     QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
         interval: RepetitionInterval(interval),
         evaluation_phase: TimestampMs(phase),
+        requested_fraction: None,
+        exclusive_choice: None,
+        alternative_index: None,
     })
 }
 
@@ -232,7 +237,7 @@ fn scan() -> Operator<PhysicalASAPNodeId> {
 
 fn last(seconds: u64, child: PhysicalASAPNodeId) -> Operator<PhysicalASAPNodeId> {
     Operator::NonASAP(asap_types::ir::NonASAPOp::TimeRange {
-        range: std::time::Duration::from_secs(seconds),
+        range: Slot::Value(std::time::Duration::from_secs(seconds)),
         kind: asap_types::ir::TimeRangeKind::Range,
         child,
     })
@@ -305,26 +310,31 @@ fn a_range_query_computes_its_at_end_subtree_once_per_request() {
     }
 }
 
-/// `m[5m]` below a `TimeShift` anchored with `at`, the shift a
-/// `OneEvaluation` result read by every query (`roots`).
-fn anchored_dag(at: AtModifier, roots: Vec<PhysicalASAPNodeId>) -> PhysicalASAPDAG {
+/// `TimeShift { offset_ms, at: End }`, `@ end() offset <offset>` (front
+/// ends lower `@ start()` as `@ end() offset <span>`), over `child`.
+fn at_end_offset(offset_ms: i64, child: PhysicalASAPNodeId) -> Operator<PhysicalASAPNodeId> {
     use asap_types::ir::operator::TimeShift;
+    Operator::NonASAP(NonASAPOp::TimeShift {
+        shift: TimeShift {
+            offset_ms,
+            at: Some(AtModifier::End),
+        },
+        child,
+    })
+}
+
+/// `m[5m]` below `@ end() offset <offset_ms>`, the shift a `OneEvaluation`
+/// result read by every query (`roots`).
+fn anchored_dag(offset_ms: i64, roots: Vec<PhysicalASAPNodeId>) -> PhysicalASAPDAG {
     use asap_types::stages::StorageMedium;
     let query_time = ExecutionTiming::QueryTime;
-    let shift = Operator::NonASAP(NonASAPOp::TimeShift {
-        shift: TimeShift {
-            offset_ms: 0,
-            at: Some(at),
-        },
-        child: 1,
-    });
     PhysicalASAPDAG::new(
         vec![
             node(0, scan(), query_time, Lifetime::None),
             node(1, last(300, 0), query_time, Lifetime::None),
             node(
                 2,
-                shift,
+                at_end_offset(offset_ms, 1),
                 query_time,
                 Lifetime::OneEvaluation(StorageMedium::Memory),
             ),
@@ -347,7 +357,7 @@ fn a_shared_one_evaluation_at_end_shift_runs_its_input_once_per_request() {
     };
     let recurrence = [fixed(300_000, 0), fixed(300_000, 0)];
     let rates = computations(
-        &anchored_dag(AtModifier::End, vec![2, 2]),
+        &anchored_dag(0, vec![2, 2]),
         &entries(&recurrence, Some(span)),
         None,
         3600.0,
@@ -361,65 +371,89 @@ fn a_shared_one_evaluation_at_end_shift_runs_its_input_once_per_request() {
     }
 }
 
-/// Two range queries every 60 s at a 30 s step, over 1 h and over 90 s,
-/// below one `@ start()` shift: one context (one evaluation grid, one
-/// anchor), whose requests start at `k · 60 s` and `k · 60 s + 30 s`: the
-/// input runs 2/60 per second. Over 1 h and over 2 m, one request needs
-/// the input at two start times, its end less 1 h and its end less 2 m:
-/// still 2/60. The same query twice runs once, and so does one schedule
-/// written at phases 10 s and 70 s.
+/// A range query every 60 s at a 30 s step over 90 s, its `@ start()`
+/// lowered as `@ end() offset 90s`: its input runs once per request, at
+/// `k · 60 s − 90 s`, on the grid gcd(60 s, 90 s) = 30 s. The same query
+/// twice runs it once per request (#1294).
 #[test]
-fn at_start_inputs_run_once_per_request_of_each_span() {
-    let with_span = |span_ms| QueryWorkloadEntry {
+fn an_offset_at_end_input_runs_once_per_request_on_its_request_time_grid() {
+    let entry = QueryWorkloadEntry {
         query: asap_types::workload::Query("q".into()),
         requirements: Default::default(),
         predictability: Default::default(),
         recurrence: fixed(60_000, 0),
         range_evaluation: Some(RangeEvaluation {
             step_ms: 30_000,
-            span_ms,
+            span_ms: 90_000,
         }),
     };
-    let entries = [with_span(3_600_000), with_span(90_000)];
-    let rates = computations(
-        &anchored_dag(AtModifier::Start, vec![2, 2]),
-        &entries,
-        None,
-        3600.0,
-    )
-    .unwrap();
+    let shift = |offset_ms| asap_types::ir::operator::TimeShift {
+        offset_ms,
+        at: Some(AtModifier::End),
+    };
+    assert_eq!(entry.request_time_grid_ms(shift(90_000)), 30_000);
+    assert_eq!(entry.request_time_grid_ms(shift(0)), 60_000);
+    let twice = [entry.clone(), entry];
+    let rates = computations(&anchored_dag(90_000, vec![2, 2]), &twice, None, 3600.0).unwrap();
     for id in [0, 1] {
         assert_eq!(rates[&id].0, 1);
-        close(rates[&id].1, 2.0 / 60.0);
+        close(rates[&id].1, 1.0 / 60.0);
     }
-    close(
-        context_executions_per_second(Some(AtModifier::End), &entries, None, 3600.0).unwrap(),
-        1.0 / 60.0,
+}
+
+/// `sum_over_time(m[5m] @ end()) - sum_over_time(m[5m] @ start())` in one
+/// range query of span 600 s: two shifts over one `m[5m]`, `@ end()` and
+/// `@ end() offset 600s`. Their inputs are computed at two times of each
+/// request, so `consumers` keeps the query once per shift, and `m[5m]` is
+/// computed in two contexts, each once per request (#1294).
+#[test]
+fn consumers_separate_two_shifts_of_one_query_by_offset() {
+    use asap_types::ir::operator::TimeShift;
+    let query_time = ExecutionTiming::QueryTime;
+    let dag = PhysicalASAPDAG::new(
+        vec![
+            node(0, scan(), query_time, Lifetime::None),
+            node(1, last(300, 0), query_time, Lifetime::None),
+            node(2, at_end_offset(0, 1), query_time, Lifetime::None),
+            node(3, at_end_offset(600_000, 1), query_time, Lifetime::None),
+            node(
+                4,
+                Operator::NonASAP(NonASAPOp::Concat {
+                    children: vec![2, 3],
+                }),
+                query_time,
+                Lifetime::None,
+            ),
+        ],
+        vec![4],
+        vec![],
+    )
+    .unwrap();
+    let span = RangeEvaluation {
+        step_ms: 60_000,
+        span_ms: 600_000,
+    };
+    let entries = entries(&[fixed(300_000, 0)], Some(span));
+    let shift = |offset_ms| TimeShift {
+        offset_ms,
+        at: Some(AtModifier::End),
+    };
+    assert_eq!(
+        consumers(&dag, &entries)[&1],
+        [
+            Consumer::QueryRequest {
+                query: 0,
+                shift: shift(0)
+            },
+            Consumer::QueryRequest {
+                query: 0,
+                shift: shift(600_000)
+            },
+        ]
     );
-    let same_start = [with_span(3_600_000), with_span(120_000)];
-    close(
-        context_executions_per_second(Some(AtModifier::Start), &same_start, None, 3600.0).unwrap(),
-        2.0 / 60.0,
-    );
-    let twice = [with_span(120_000), with_span(120_000)];
-    close(
-        context_executions_per_second(Some(AtModifier::Start), &twice, None, 3600.0).unwrap(),
-        1.0 / 60.0,
-    );
-    let mut phase_70s = with_span(120_000);
-    phase_70s.recurrence = fixed(60_000, 70_000);
-    let mut phase_10s = with_span(120_000);
-    phase_10s.recurrence = fixed(60_000, 10_000);
-    close(
-        context_executions_per_second(
-            Some(AtModifier::Start),
-            &[phase_10s, phase_70s],
-            None,
-            3600.0,
-        )
-        .unwrap(),
-        1.0 / 60.0,
-    );
+    let rates = computations(&dag, &entries, None, 3600.0).unwrap();
+    assert_eq!(rates[&1].0, 2);
+    close(rates[&1].1, 2.0 / 300.0);
 }
 
 // Invalid fixed intervals and estimated rates still produce the evaluator's error.
@@ -447,7 +481,7 @@ fn invalid_recurrence_is_rejected() {
 #[test]
 fn an_instant_at_end_input_runs_in_the_evaluation_context() {
     let rates = computations(
-        &anchored_dag(AtModifier::End, vec![2, 1]),
+        &anchored_dag(0, vec![2, 1]),
         &entries(&[fixed(60_000, 0), fixed(60_000, 0)], None),
         None,
         3600.0,
@@ -511,6 +545,7 @@ fn an_ingestion_time_reader_of_raw_rows_kept_at_ingestion_reads_one_batch() {
             &entries(&[fixed(60_000, 0)], None),
             &data,
             &crate::CostInputs::default(),
+            &[],
         )
         .unwrap();
         cost.per_node[&1].cost_per_second.unwrap()
@@ -556,4 +591,195 @@ fn a_query_time_node_runs_at_the_steps_a_request_computes() {
     close(rate(one_evaluation, answers), 4.0 / 20.0);
     close(rate(across, None), 1.0 / 20.0);
     close(rate(across, answers), 1.0 / 20.0);
+}
+
+/// K1: a fixed interval requested at a fraction of its evaluation times
+/// is evaluated at that fraction of the interval's rate; on one schedule
+/// with a query requested every time, every time (the larger).
+#[test]
+fn requested_fraction_scales_the_evaluation_rate() {
+    let sampled = QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+        interval: RepetitionInterval(10_000),
+        evaluation_phase: TimestampMs(0),
+        requested_fraction: Some(0.1),
+        exclusive_choice: None,
+        alternative_index: None,
+    });
+    close(
+        evaluation_rate([(&sampled, None)], 3600.0).unwrap(),
+        0.1 / 10.0,
+    );
+    let every = fixed(10_000, 0);
+    close(
+        evaluation_rate([(&sampled, None), (&every, None)], 3600.0).unwrap(),
+        1.0 / 10.0,
+    );
+}
+
+/// A fixed interval requested at `fraction` of its times, one alternative
+/// of the exclusive choice `group` when given.
+fn alternative(fraction: f64, group: Option<&str>) -> QueryRecurrence {
+    QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+        interval: RepetitionInterval(10_000),
+        evaluation_phase: TimestampMs(0),
+        requested_fraction: Some(fraction),
+        exclusive_choice: group.map(str::to_string),
+        alternative_index: None,
+    })
+}
+
+/// A reader of alternative `index` of the named choice `ddos.W`, requested
+/// at `fraction` of its times.
+fn named_alternative(fraction: f64, index: usize) -> QueryRecurrence {
+    QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
+        interval: RepetitionInterval(10_000),
+        evaluation_phase: TimestampMs(0),
+        requested_fraction: Some(fraction),
+        exclusive_choice: Some("ddos.W".into()),
+        alternative_index: Some(index),
+    })
+}
+
+/// Readers of one alternative of a named choice are asked together: a
+/// node `q1#0` and `q3#0` (0.6 each) both read is computed at 0.6, not 1.2;
+/// one `q1#0` (0.6) and `q3#1` (0.4) read is computed at 1.0. A reader at
+/// a lower fraction of the same alternative (q3 triggered 0.1 of q1's
+/// rounds: 0.06) adds nothing to 0.6.
+#[test]
+fn readers_of_one_alternative_are_computed_once() {
+    let (q1_0, q3_0, q3_1) = (
+        named_alternative(0.6, 0),
+        named_alternative(0.6, 0),
+        named_alternative(0.4, 1),
+    );
+    close(
+        evaluation_rate([(&q1_0, None), (&q3_0, None)], 3600.0).unwrap(),
+        0.6 / 10.0,
+    );
+    close(
+        evaluation_rate([(&q1_0, None), (&q3_1, None)], 3600.0).unwrap(),
+        1.0 / 10.0,
+    );
+    let triggered = named_alternative(0.06, 0);
+    close(
+        evaluation_rate([(&q1_0, None), (&triggered, None)], 3600.0).unwrap(),
+        0.6 / 10.0,
+    );
+}
+
+/// Exclusive alternatives (one of them asked per round, each with its
+/// fraction) add: a node both read is computed at 0.3 + 0.7 of the
+/// rounds, not at the larger 0.7. Without the marker the readers are
+/// nested (a dependent below its upstream) and the larger stays.
+#[test]
+fn exclusive_alternatives_add_their_fractions() {
+    let (a, b) = (alternative(0.3, Some("q1")), alternative(0.7, Some("q1")));
+    close(
+        evaluation_rate([(&a, None), (&b, None)], 3600.0).unwrap(),
+        1.0 / 10.0,
+    );
+    let (a, b) = (alternative(0.3, None), alternative(0.7, None));
+    close(
+        evaluation_rate([(&a, None), (&b, None)], 3600.0).unwrap(),
+        0.7 / 10.0,
+    );
+}
+
+/// One choice's sum is one reader among the others on its schedule: the
+/// largest of the sum (0.2 + 0.3) and an independent reader (0.4), or of
+/// two choices' sums; a sum above 1 is capped at every round.
+#[test]
+fn an_exclusive_choice_is_one_reader_at_its_summed_fraction() {
+    let (a, b, other) = (
+        alternative(0.2, Some("q1")),
+        alternative(0.3, Some("q1")),
+        alternative(0.4, None),
+    );
+    close(
+        evaluation_rate([(&a, None), (&b, None), (&other, None)], 3600.0).unwrap(),
+        0.5 / 10.0,
+    );
+    let (c, d) = (alternative(0.25, Some("q2")), alternative(0.5, Some("q2")));
+    close(
+        evaluation_rate([(&a, None), (&b, None), (&c, None), (&d, None)], 3600.0).unwrap(),
+        0.75 / 10.0,
+    );
+    let (e, f) = (alternative(0.6, Some("q3")), alternative(0.7, Some("q3")));
+    close(
+        evaluation_rate([(&e, None), (&f, None)], 3600.0).unwrap(),
+        1.0 / 10.0,
+    );
+}
+
+/// A free variable relation is costed at its declared rows, wherever the plan is
+/// costed (`plan_cost` reads them from the free variable table it is given): the
+/// `Dedup` over `$Y` passes the expected 2 rows when `expected_rows` is
+/// declared, else `max_rows` 3, and the 1-row default only without the
+/// declaration.
+#[test]
+fn plan_cost_reads_a_free_variable_relations_declared_rows() {
+    use asap_types::ir::schema::{DataType, Field, Schema};
+    use asap_types::ir::FreeVariableId;
+    use asap_types::workload::{
+        DataWorkload, FreeVariable, FreeVariableDomain, FreeVariableSource,
+    };
+    let hosts = Schema::new(vec![Field::plain("host", DataType::Utf8, false)]);
+    let query_time = ExecutionTiming::QueryTime;
+    let dag = PhysicalASAPDAG::new(
+        vec![
+            node(
+                0,
+                Operator::NonASAP(NonASAPOp::FreeVariableRelation {
+                    id: FreeVariableId::new("triage.Y"),
+                    schema: hosts.clone(),
+                }),
+                query_time,
+                Lifetime::None,
+            ),
+            node(
+                1,
+                Operator::NonASAP(NonASAPOp::Dedup {
+                    cols: vec![0],
+                    child: 0,
+                }),
+                query_time,
+                Lifetime::None,
+            ),
+        ],
+        vec![1],
+        vec![],
+    )
+    .unwrap();
+    let free_variable = |expected_rows| FreeVariable {
+        id: FreeVariableId::new("triage.Y"),
+        domain: FreeVariableDomain::Relation {
+            schema: hosts.clone(),
+            max_rows: 3,
+            expected_rows,
+            holds_heaviest_values: false,
+        },
+        bound_by: FreeVariableSource::Upstream {
+            query_index: 0,
+            output_positions: vec![1],
+        },
+    };
+    let dedup_detail = |free_variables: &[FreeVariable]| {
+        let (cost, _) = crate::plan_cost(
+            &dag,
+            &entries(&[fixed(10_000, 0)], None),
+            &DataWorkload::default(),
+            &crate::CostInputs::default(),
+            free_variables,
+        )
+        .unwrap();
+        cost.per_node[&1].detail.clone()
+    };
+    for (free_variables, passes) in [
+        (vec![free_variable(Some(2))], "pass 2 rows"),
+        (vec![free_variable(None)], "pass 3 rows"),
+        (vec![], "pass 1 rows"),
+    ] {
+        let detail = dedup_detail(&free_variables);
+        assert!(detail.contains(passes), "{detail}");
+    }
 }

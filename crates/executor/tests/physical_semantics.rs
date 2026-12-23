@@ -15,6 +15,7 @@ use planner_types::ir::schema::{DataType, Field, FieldDataType};
 use planner_types::ir::NonASAPOp;
 use planner_types::ir::Predicate;
 use planner_types::ir::ScalarExpr;
+use planner_types::ir::Slot;
 use planner_types::plan::physical_asap_dag::{PhysicalASAPDAGNode, PhysicalASAPOperatorPayload};
 use planner_types::stages::{Lifetime, StorageMedium};
 use std::sync::Arc;
@@ -767,6 +768,56 @@ fn aggregate_empty_and_all_null_follow_asap_contract() {
     assert!(unary(input, vec![], op).is_empty());
 }
 
+// SQL `percentile_cont` and PromQL `quantile` over an Int64 column (a
+// count): group `a` interpolates its non-NULL integers 1, 2 and 4; group
+// `b`, all NULL, has no percentile (NULL), while its quantile reads no
+// value (NaN, as Prometheus' over an empty set).
+#[test]
+fn percentile_and_quantile_aggregate_int64_values() {
+    let input = schema(&[("g", DataType::Utf8, false), ("v", DataType::Int64, true)]);
+    let op = Operator::aggregate(
+        input.clone(),
+        vec![0],
+        vec![
+            ("p".into(), Reduction::Percentile { column: 1, q: 0.5 }),
+            ("q".into(), Reduction::Quantile { column: 1, q: 0.75 }),
+        ],
+    )
+    .unwrap();
+    let row = |group: &str, value: Option<i64>| {
+        vec![
+            Value::Utf8(group.into()),
+            value.map_or(Value::Null, Value::Int64),
+        ]
+    };
+    let mut result = unary(
+        input,
+        vec![vec![
+            row("a", Some(4)),
+            row("a", None),
+            row("a", Some(1)),
+            row("b", None),
+            row("a", Some(2)),
+            row("b", None),
+        ]],
+        op,
+    );
+    result.sort_by_key(|r| r[0].key().unwrap());
+    assert!(
+        matches!(result[0][1], Value::Float64(p) if p == 2.0),
+        "{result:?}"
+    );
+    assert!(
+        matches!(result[0][2], Value::Float64(q) if q == 3.0),
+        "{result:?}"
+    );
+    assert!(matches!(result[1][1], Value::Null), "{result:?}");
+    assert!(
+        matches!(result[1][2], Value::Float64(q) if q.is_nan()),
+        "{result:?}"
+    );
+}
+
 // A precompiled expression with a different input contract must fail during binding.
 #[test]
 fn projection_rejects_expression_bound_to_another_schema() {
@@ -811,8 +862,8 @@ fn global_extrema_bind_with_planner_derived_schema() {
         let node = PhysicalASAPDAGNode {
             id: 1,
             payload: PhysicalASAPOperatorPayload::NonASAP(NonASAPOp::Aggregate {
-                reduction: PlanReduction::Reduce(GroupKeys::by(vec![])),
-                measures: vec![measure],
+                reduction: Slot::Value(PlanReduction::Reduce(GroupKeys::by(vec![]))),
+                measures: vec![Slot::Value(measure)],
                 output_names: vec![result.name],
                 filters: vec![],
                 having: None,
@@ -1010,7 +1061,7 @@ fn kll_partial_merge_and_multiple_evaluations_preserve_population() {
     use planner_types::summary_type::SketchAlgorithm;
 
     let input = schema(&[("v", DataType::Float64, false)]);
-    let family = FieldDataType::Sketch(SketchAlgorithm::Kll);
+    let family = FieldDataType::Sketch(SketchAlgorithm::KLL);
     let mut dag = PhysicalDAG::default();
     for (id, range) in [(0, 0..64), (1, 64..128), (2, 0..128)] {
         let rows = range.map(|n| vec![Value::Float64(n as f64)]).collect();
@@ -1119,7 +1170,7 @@ fn compacted_kll_tumbling_windows_merge_within_the_calibrated_rank_error() {
     let bound = 2.296 / f64::from(K).powf(0.9723);
     let n = (TUMBLING_WINDOW_COUNT * ROWS_PER_TUMBLING_WINDOW) as f64;
     let input = schema(&[("v", DataType::Float64, false)]);
-    let family = FieldDataType::Sketch(SketchAlgorithm::Kll);
+    let family = FieldDataType::Sketch(SketchAlgorithm::KLL);
     let build = || {
         Operator::per_group_summary_build(
             input.clone(),
@@ -1353,6 +1404,7 @@ fn empty_exact_summary_extrema_agree_with_ordinary_aggregation() {
                         counter_readout: None,
                         lookback_ms: None,
                         offset_ms: 0,
+                        anchored_at_ms: None,
                     },
                 ),
             )
@@ -1459,11 +1511,11 @@ fn measure_filters_keep_groups_without_matching_rows() {
     let plain = |t: DataType| FieldDataType::Plain(t);
     let node = planner_node(
         PhysicalASAPOperatorPayload::NonASAP(NonASAPOp::Aggregate {
-            reduction: Plan::Reduce(GroupKeys::by(vec![0])),
+            reduction: Slot::Value(Plan::Reduce(GroupKeys::by(vec![0]))),
             measures: vec![
-                AggIntent::Count,
-                AggIntent::Sum { col: Some(1) },
-                AggIntent::Count,
+                Slot::Value(AggIntent::Count),
+                Slot::Value(AggIntent::Sum { col: Some(1) }),
+                Slot::Value(AggIntent::Count),
             ],
             output_names: vec!["c".into(), "s".into(), "all".into()],
             filters: vec![keep(), keep(), None],
@@ -1493,8 +1545,8 @@ fn filtered_sum_declared_non_null_is_rejected() {
     let (input, _) = filtered_input();
     let node = planner_node(
         PhysicalASAPOperatorPayload::NonASAP(NonASAPOp::Aggregate {
-            reduction: Plan::Reduce(GroupKeys::by(vec![0])),
-            measures: vec![AggIntent::Sum { col: Some(1) }],
+            reduction: Slot::Value(Plan::Reduce(GroupKeys::by(vec![0]))),
+            measures: vec![Slot::Value(AggIntent::Sum { col: Some(1) })],
             output_names: vec!["s".into()],
             filters: vec![keep()],
             having: None,
@@ -1522,7 +1574,7 @@ fn filtered_summary_build_keeps_empty_groups() {
         ExactKind, ExactParams, SketchAlgorithm, SketchStatistic, SummaryUpdate,
     };
     let (input, rows) = filtered_input();
-    let kll = FieldDataType::Sketch(SketchAlgorithm::Kll);
+    let kll = FieldDataType::Sketch(SketchAlgorithm::KLL);
     let count = FieldDataType::ExactAggregate(ExactKind::Count, ExactParams::Count);
     let cases = [
         (
@@ -1662,8 +1714,8 @@ fn exact_aggregate_node(
     PhysicalASAPDAGNode {
         id: 1,
         payload: PhysicalASAPOperatorPayload::NonASAP(NonASAPOp::Aggregate {
-            reduction: PlanReduction::Reduce(GroupKeys::by(vec![])),
-            measures: vec![measure],
+            reduction: Slot::Value(PlanReduction::Reduce(GroupKeys::by(vec![]))),
+            measures: vec![Slot::Value(measure)],
             output_names: vec![name.into()],
             filters: vec![],
             having: None,
@@ -1708,7 +1760,7 @@ fn a_global_aggregate_follows_its_input_rows_kind() {
         (
             AggIntent::Quantile {
                 col: Some(1),
-                q: 0.5,
+                q: Slot::Value(0.5),
             },
             2.0,
         ),

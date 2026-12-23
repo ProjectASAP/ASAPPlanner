@@ -40,7 +40,7 @@ use asap_cost::PlanCost;
 use asap_types::ir::flat::flatten;
 use asap_types::ir::operator::Source;
 use asap_types::ir::QueryRoot;
-use asap_types::plan::materialized_view::MaterializedView;
+use asap_types::plan::materialized_view::{MaterializedView, ViewRetention};
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAG;
 use asap_types::stages::{
     AggregateCoverage, CandidateForMemoGroup, CandidateForMemoGroupId, ColumnLineage,
@@ -333,7 +333,7 @@ pub fn column_lineage_text(
 /// on, and an aggregate's coverage ([`aggregate_coverage_text`]):
 /// `State ts=latency.ts:Unknown state=G4.1:Unknown · depends on the
 /// evaluation time · scans latency · every 60000 ms · covers G1 through
-/// [SummaryAgg Kll] selecting [...]`.
+/// [SummaryAgg KLL] selecting [...]`.
 fn group_properties_text(group: &MemoGroup, grid: Option<Option<&EvaluationGrid>>) -> String {
     let properties = &group.group_properties;
     let columns: Vec<String> = properties
@@ -380,7 +380,7 @@ fn group_properties_text(group: &MemoGroup, grid: Option<Option<&EvaluationGrid>
 /// group (`a scan` when the scan's matchers are lifted too), its
 /// operators not lifted into the selection, top down, and its selection as
 /// JSON, the input group named by `group_id`. Example: `covers G1 through
-/// [SummaryAgg Kll] selecting [{"columns":[...]}]`.
+/// [SummaryAgg KLL] selecting [{"columns":[...]}]`.
 pub fn aggregate_coverage_text(
     coverage: &AggregateCoverage,
     group_id: impl Fn(MemoGroupId) -> u32,
@@ -448,11 +448,11 @@ enum MemoStep<'a> {
 /// ([`write_stored_logical_edges`]), and a pruned one lists none:
 ///
 /// ```text
-/// G9:  SummaryAgg CmsWithHeap  <- G1
-///     [0..279]  Pass1  SummaryAgg CmsWithHeap <- G1  fuses=[G4]
+/// G9:  SummaryAgg CountMinSketchWithHeap  <- G1
+///     [0..279]  Pass1  SummaryAgg CountMinSketchWithHeap <- G1  fuses=[G4]
 ///         θ: depth ∈ {5, 7, 10, 12}, heap_size ∈ {10..10000} (7 values), width ∈ {28..2719} (10 values)
 ///         280 candidates: 278 pruned (BelowRequiredAccuracy 270, MetricRule 8), 2 kept
-///     [57]  Pass1  SummaryAgg CmsWithHeap <- G1  θ=CmsWithHeap(depth=7, heap_size=10, width=544)  fuses=[G4]
+///     [57]  Pass1  SummaryAgg CountMinSketchWithHeap <- G1  θ=CmsWithHeap(depth=7, heap_size=10, width=544)  fuses=[G4]
 ///         input 0 <- G1: ✓ G1[0]
 /// ```
 fn write_memo(out: &mut String, memo: &Memo, step: Option<MemoStep<'_>>, verbose: bool) {
@@ -906,11 +906,14 @@ fn root_prune_reason_name(reason: &RootPruneReason) -> &'static str {
         RootPruneReason::BelowRequiredAccuracy { .. } => "BelowRequiredAccuracy",
         RootPruneReason::MetricRule { .. } => "MetricRule",
         RootPruneReason::NoGuarantee { .. } => "NoGuarantee",
+        RootPruneReason::ValuesOfUnknownSign { .. } => "ValuesOfUnknownSign",
         RootPruneReason::ValuesPerEvaluationUnknown { .. } => "ValuesPerEvaluationUnknown",
         RootPruneReason::HeapSmallerThanTopK { .. } => "HeapSmallerThanTopK",
         RootPruneReason::ChainWidthDoesNotDivideEvaluationGrid { .. } => {
             "ChainWidthDoesNotDivideEvaluationGrid"
         }
+        RootPruneReason::InputHasNoProducer { .. } => "InputHasNoProducer",
+        RootPruneReason::AboveReaderThreshold { .. } => "AboveReaderThreshold",
         RootPruneReason::NoConsumer => "NoConsumer",
     }
 }
@@ -920,7 +923,7 @@ fn candidate_id_text(id: CandidateForMemoGroupId) -> String {
     format!("G{}[{}]", id.group.0, id.index_in_group)
 }
 
-/// A candidate on one line: `SummaryAgg Kll <- G1  θ=Kll(k=269)` (θ only
+/// A candidate on one line: `SummaryAgg KLL <- G1  θ=Kll(k=269)` (θ only
 /// with `parameters`), then `fuses=[..]` and `requires=[..]` when it has
 /// them.
 fn candidate_text(candidate: &CandidateForMemoGroup, parameters: bool) -> String {
@@ -996,8 +999,13 @@ pub fn root_prune_reason_text(reason: &RootPruneReason) -> String {
         RootPruneReason::NoGuarantee { .. } => {
             "the readout's error has no bound at the failure probability its queries require: \
              no metric, or no guarantee known to hold there (a randomized sketch under an exact \
-             target's δ 0; HLL, whose failure probability is unknown; DDSketch over values not \
-             of one sign)"
+             target's δ 0; HLL, whose failure probability is unknown)"
+                .to_owned()
+        }
+        RootPruneReason::ValuesOfUnknownSign { .. } => {
+            "the readout's guarantee holds only over values of one sign, and the sign of the \
+             state's values is unknown: no column_signs declared for the source column it is \
+             built from, or a computed value whose sign no source fact declares"
                 .to_owned()
         }
         RootPruneReason::ValuesPerEvaluationUnknown { query, .. } => {
@@ -1022,6 +1030,12 @@ pub fn root_prune_reason_text(reason: &RootPruneReason) -> String {
         },
         RootPruneReason::HeapSmallerThanTopK { k, .. } => {
             format!("the producer's heap is smaller than the top-{k}")
+        }
+        RootPruneReason::InputHasNoProducer { .. } => "the input has no producer".to_owned(),
+        RootPruneReason::AboveReaderThreshold { .. } => {
+            "another θ of the producer's set, no larger, meets every reader it meets, in every \
+             place it has a candidate (search-space pruning rule threshold_theta)"
+                .to_owned()
         }
         RootPruneReason::NoConsumer => "no consumer, and not a query output".to_owned(),
     }
@@ -1085,7 +1099,10 @@ fn write_pass2_pruned(out: &mut String, logical: &LogicalASAPMemoCandidates, ver
                 | RootPruneReason::ChainWidthDoesNotDivideEvaluationGrid {
                     consumer, input, ..
                 }
-                | RootPruneReason::NoGuarantee { consumer, input } => {
+                | RootPruneReason::NoGuarantee { consumer, input }
+                | RootPruneReason::ValuesOfUnknownSign { consumer, input }
+                | RootPruneReason::InputHasNoProducer { consumer, input }
+                | RootPruneReason::AboveReaderThreshold { consumer, input } => {
                     let _ = write!(line, "at {} input {input}: ", candidate_id_text(*consumer));
                 }
                 RootPruneReason::ValuesPerEvaluationUnknown { consumer, .. } => {
@@ -1525,7 +1542,14 @@ fn write_selection(
                     vec![
                         format!("n{}", view.node_id),
                         format!("{:?}", view.refresh()),
-                        format!("retention {} ms", view.retention_ms()),
+                        match view.retention() {
+                            ViewRetention::BackFromNewestEvaluationMs(ms) => {
+                                format!("retention {ms} ms")
+                            }
+                            ViewRetention::UntilPlanRemoved => {
+                                "kept until the plan is removed".to_string()
+                            }
+                        },
                     ]
                 })
                 .collect();

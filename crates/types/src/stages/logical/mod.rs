@@ -22,8 +22,8 @@ pub use candidate::{
 };
 pub use edge::LogicalEdge;
 pub use group::{
-    ranked_column_of_group, AggregateCoverage, AggregateDefinition, ColumnLineage, CoverageError,
-    GroupProperties, MemoGroup, MemoGroupError, MemoGroupId, ValueSign,
+    ranked_column_of_group, AggregateCoverage, AggregateDefinition, BindingTime, ColumnLineage,
+    CoverageError, GroupProperties, MemoGroup, MemoGroupError, MemoGroupId, ValueSign,
 };
 pub use memo::{
     InvariantCheck, InvariantOrigin, InvariantViolation, Memo, MemoContents, MemoQuery,

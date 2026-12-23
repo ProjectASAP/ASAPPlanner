@@ -17,7 +17,7 @@ pub(crate) mod common;
 use crate::expressions::ordered;
 pub use crate::expressions::Expression;
 use common::*;
-mod aggregate;
+pub(crate) mod aggregate;
 mod bind_scalar_ref;
 mod current_series;
 mod filter;
@@ -153,19 +153,16 @@ enum Kind {
         sample_value: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         latest_per_series: Option<Vec<usize>>,
-        /// Set by [`Operator::with_tumbling_window_ends`].
+        /// Set by [`Operator::with_tumbling_window_ends`] or
+        /// [`Operator::with_tumbling_window_ends_from_epoch`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        tumbling_window_width_ms: Option<i64>,
-        /// Set by [`Operator::with_cover_level`]: keep only the windows a
-        /// `TimeRangeCover` over chains of these widths (widest first) takes
-        /// from level `.1`.
+        tumbling_window_ends: Option<time_range::TumblingWindowEnds>,
+        /// Set by [`Operator::with_cover_level`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        cover_level: Option<planner_types::ir::operator::tumbling_window_chain::CoverLevel>,
-        /// Set by [`Operator::with_tumbling_window_ends_from_epoch`]: the
-        /// tumbling windows are anchored at the epoch, not at the range's
-        /// end.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        tumbling_window_ends_from_epoch: bool,
+        cover_level: Option<time_range::CoverLevelSelection>,
+        /// Set by [`Operator::anchored_at`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchored_at_ms: Option<i64>,
     },
     Limit {
         n: u64,
@@ -187,6 +184,10 @@ enum Kind {
         groups: Vec<usize>,
         /// Back from the evaluation time (`Operator::window`).
         window: Option<planner_types::plan::TimeWindow>,
+        /// Set by [`Operator::anchored_at`]: `window` is back from this time
+        /// in a query run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchored_at_ms: Option<i64>,
     },
     Aggregate {
         groups: Vec<usize>,
@@ -228,6 +229,11 @@ enum Kind {
         /// Only a build with no groups; `false` (no output row) by default.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         emit_empty_global: bool,
+        /// Whether a NaN value ranks above every number in a quantile
+        /// sketch, as SQL's `percentile_cont` ranks it over a relation's
+        /// rows; below every number (PromQL's order) by default.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        nan_ranked_last: bool,
     },
     /// One keyed state per group whose items take a row weight, e.g. a CMS
     /// with heap (built by [`Operator::per_group_keyed_summary_build`]).
@@ -288,6 +294,14 @@ enum Kind {
         state: usize,
         query: SummaryEvaluation,
     },
+    /// A per-binding readout (built by [`Operator::summary_join`]): inputs
+    /// the states (`state` their summary column), then the outer rows.
+    SummaryJoin {
+        state: usize,
+        partition_keys: Vec<(usize, usize)>,
+        query: planner_types::summary_type::StatisticKind,
+        parameter: usize,
+    },
 }
 /// A bound operation has a fully checked input/output contract before execution.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -323,8 +337,14 @@ impl Operator {
     }
 
     /// Set a counter evaluation's logical window: `lookback` long, ending
-    /// `offset` before the evaluation time.
-    pub(crate) fn with_counter_window(mut self, offset: i64, lookback: i64) -> Result<Self, Error> {
+    /// `offset` before the evaluation time, or before `anchored_at_ms` under
+    /// `@` in a query run.
+    pub(crate) fn with_counter_window(
+        mut self,
+        offset: i64,
+        lookback: i64,
+        anchored_at_ms: Option<i64>,
+    ) -> Result<Self, Error> {
         if lookback <= 0 {
             return Err(invalid("counter lookback must be positive"));
         }
@@ -335,6 +355,7 @@ impl Operator {
         {
             evaluation.lookback_ms = Some(lookback);
             evaluation.offset_ms = offset;
+            evaluation.anchored_at_ms = anchored_at_ms;
         }
         Ok(self)
     }
@@ -349,6 +370,7 @@ impl Operator {
                 SummaryEvaluation::Exact(crate::summary_kernels::exact::ExactEvaluation {
                     lookback_ms: Some(lookback),
                     offset_ms,
+                    anchored_at_ms,
                     ..
                 }),
             ..
@@ -359,7 +381,7 @@ impl Operator {
         let end = match context.scope {
             crate::runtime::Scope::Query {
                 evaluation_time_ms, ..
-            } => evaluation_time_ms,
+            } => anchored_at_ms.unwrap_or(evaluation_time_ms),
             crate::runtime::Scope::Ingestion { window_end_ms, .. } => window_end_ms,
         }
         .checked_sub(*offset_ms)
@@ -509,6 +531,7 @@ impl PhysicalOperator<Batch, SchemaRef> for Operator {
                 | Kind::PerGroupKeyedSummaryBuild { .. }
                 | Kind::AllGroupsSummaryBuild { .. }
                 | Kind::SummaryMerge { .. }
+                | Kind::SummaryJoin { .. }
                 | Kind::VectorToScalar { .. }
                 | Kind::Absent { .. }
                 | Kind::TimeRange {
@@ -576,6 +599,7 @@ impl PhysicalOperator<Batch, SchemaRef> for Operator {
             Kind::KeyedEvaluation { .. } => "SummaryEstimate",
             Kind::SummaryMerge { .. } => "SummaryMerge",
             Kind::Evaluation { .. } => "SummaryEvaluation",
+            Kind::SummaryJoin { .. } => "SummaryJoin",
         }
     }
     fn validate_context(&self, context: &RunContext) -> Result<(), Error> {
@@ -639,6 +663,7 @@ impl PhysicalOperator<Batch, SchemaRef> for Operator {
             }
             Kind::Join { .. } | Kind::SemiJoin { .. } => joins::execute(self, inputs, context),
             Kind::SummaryMerge { .. } => summary::execute_merge(self, inputs, context),
+            Kind::SummaryJoin { .. } => summary::execute_join(self, inputs, context),
             Kind::PerGroupSummaryBuild { .. }
             | Kind::Evaluation { .. }
             | Kind::PerGroupKeyedSummaryBuild { .. }

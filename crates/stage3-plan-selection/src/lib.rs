@@ -31,53 +31,50 @@ mod report;
 mod resident_windows;
 mod retention;
 mod selectable;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 use asap_cost::{
-    request_overhead_cost_per_second, ClusterLimits, ClusterObjective, CostInputs, CostModel,
-    LatencyCalibration, ResourceUnitCost,
+    request_overhead_cost_per_second, ClusterObjective, CostInputs, CostModel, LatencyCalibration,
+    ResourceUnitCost,
 };
 use asap_types::deployment_capabilities::FinalResultsCache;
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAG;
-use asap_types::stages::{
-    MemoGroupId, OriginOfCandidateForMemoGroup, PhysicalASAPMemoCandidates, PruneReason,
-    PrunedCandidate,
-};
-use asap_types::workload::{DataWorkload, QueryWorkloadEntry};
+use asap_types::stages::{MemoGroupId, PhysicalASAPMemoCandidates, PruneReason, PrunedCandidate};
+use asap_types::workload::{DataWorkload, GroupLatencyBound, QueryDependency, QueryWorkloadEntry};
 
 use crate::cost::{execution_costs, execution_quantities, Quantity};
 use crate::milp::model::cluster::{
     solve_cluster_selection, ClusterInputs, ClusterSelectionError, FeasiblePlan,
 };
-use crate::milp::model::{solve_selection, SelectionInputs, SelectionMilpError};
+use crate::milp::model::latency_bounds::{any_latency_bound, LatencyBoundInputs};
+use crate::milp::model::latency_search::{solve_within_latency_targets, LatencySelectionError};
+use crate::milp::model::{
+    solve_selection, solve_selection_for, SelectionInputs, SelectionMilpError,
+};
 use crate::plan::plan_of;
-use crate::report::{accepted_accuracy, excluded_by_deployment, infeasible};
+use crate::report::{accepted_accuracy, excluded_by_deployment, infeasible, sign_hint_suffix};
 use crate::selectable::{Execution, QueryId, SelectableExecutions};
 
 pub use milp::model::cluster::{ClusterLimit, ClusterLimitShortfall};
+#[cfg(feature = "test-support")]
+pub use milp::model::{
+    last_selection_milp_blocks_over_one_column, with_selection_milp_solved_whole,
+};
+
+/// The latency targets beyond each query's own `max_latency_ms`: the
+/// workload's group latency bounds (`QueryWorkload::group_latency_bounds`) and
+/// which queries start after which (`ParsedWorkload::query_dependencies`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LatencyTargets<'a> {
+    pub group_latency_bounds: &'a [GroupLatencyBound],
+    pub query_dependencies: &'a [QueryDependency],
+}
+
 pub use report::{
     large_peak_memory_warning, AcceptedAccuracy, ErrorSelectingPlan, OptimalityGap, RejectionCause,
     Selection,
 };
-
-/// What the cluster offers of `limit`: its memory, disk or cores, the
-/// precompute load bound, or the query's `max_latency_ms`.
-fn available(
-    limits: &ClusterLimits,
-    cost_inputs: &CostInputs,
-    entries: &[QueryWorkloadEntry],
-    limit: ClusterLimit,
-) -> f64 {
-    match limit {
-        ClusterLimit::MemoryBytes => limits.memory_bytes as f64,
-        ClusterLimit::DiskBytes => limits.disk_bytes as f64,
-        ClusterLimit::CpuCores => limits.cpu_cores.map_or(f64::INFINITY, f64::from),
-        ClusterLimit::PrecomputeLoad => cost_inputs.data_plane_execution.max_thread_utilization,
-        ClusterLimit::QueryLatencyMs { query } => entries
-            .get(query)
-            .and_then(|entry| entry.requirements.max_latency_ms)
-            .unwrap_or(f64::INFINITY),
-    }
-}
 
 /// Stage 3, plan selection: select one plan among `physical`'s candidates
 /// (module documentation) under `cost_inputs`, and build it: one
@@ -85,7 +82,15 @@ fn available(
 /// selected edges, each node's `selected_physical_candidate` set and each
 /// materialized view node's `view_coverage` from its memo group
 /// (`asap_types::plan::view_coverage`).
-/// `entries[q]` is query `q`'s workload entry; `data` the data workload
+/// `entries[q]` is query `q`'s workload entry; `latency_targets` the
+/// workload's group latency bounds and which queries start after which
+/// ([`LatencyTargets`]). Cost model 1
+/// keeps each query's query-time latency within its `max_latency_ms`, each
+/// group within Graham's bound of its schedule and each round within its
+/// interval; a query's or group's bound that cannot be met is best effort
+/// ([`milp::model::latency_bounds`]); cost model 3's
+/// `lowest_mean_latency` bounds each query's latency and each group's
+/// summed latency. `data` the data workload
 /// with its bounds. `final_results_cache` is whether the deployment's data
 /// plane caches final query results (`DeploymentCapabilities::final_results_cache`):
 /// when it does, a range evaluation repeating on its step grid retains its
@@ -98,10 +103,15 @@ fn available(
 pub fn select_plan(
     physical: &PhysicalASAPMemoCandidates,
     entries: &[QueryWorkloadEntry],
+    latency_targets: LatencyTargets<'_>,
     data: &DataWorkload,
     cost_inputs: &CostInputs,
     final_results_cache: FinalResultsCache,
 ) -> Result<(PhysicalASAPDAG, Selection), ErrorSelectingPlan> {
+    let LatencyTargets {
+        group_latency_bounds,
+        query_dependencies,
+    } = latency_targets;
     cost_inputs
         .validate()
         .map_err(ErrorSelectingPlan::InvalidSettings)?;
@@ -161,29 +171,13 @@ pub fn select_plan(
         node: 0,
         error,
     })?;
-    let mut costs = execution_costs(
+    let costs = execution_costs(
         physical,
         &selectable,
         entries,
         data,
         cost_inputs_for_structure,
     );
-    // Cost model 3's latency selection does not take wider tumbling-window
-    // levels and covers yet: its model over them is not bounded (a 10,000
-    // series dashboard did not solve in minutes). They are left out, so it
-    // selects among the single-chain plans it did before them.
-    if cluster_limits.is_some() {
-        let memo = &physical.logical_candidates.memo;
-        for (index, execution) in selectable.executions().iter().enumerate() {
-            let logical = physical.physical_candidates[execution.candidate.0].logical_candidate_id;
-            if memo.candidate(logical).origin == OriginOfCandidateForMemoGroup::MultiLevelWindows {
-                costs.per_execution[index] = Err(
-                    "wider tumbling-window levels are not selected under lowest_mean_latency yet"
-                        .into(),
-                );
-            }
-        }
-    }
     // A query output is answered by an execution that could be costed and
     // that its query may read (X).
     selectable.retain_answering(|query, index, execution| {
@@ -198,21 +192,29 @@ pub fn select_plan(
         .iter()
         .find(|(_, executions)| executions.is_empty())
     {
-        return Err(
-            excluded_by_deployment(&physical.pruned_candidates, Some(query.0), &costs)
-                .unwrap_or_else(|| infeasible(&costs)),
-        );
+        let sign_hint_suffix = sign_hint_suffix(&physical.logical_candidates, Some(query.0));
+        return Err(excluded_by_deployment(
+            &physical.pruned_candidates,
+            Some(query.0),
+            &costs,
+            &sign_hint_suffix,
+        )
+        .unwrap_or_else(|| infeasible(&costs, &sign_hint_suffix)));
     }
     let selection_inputs = SelectionInputs {
         physical,
         entries,
         selectable: &selectable,
         costs: &costs,
+        kept_query_time_results: cost_inputs.data_plane_execution.kept_query_time_results,
+        answer_cache: cost_inputs.data_plane_execution.answer_cache,
+        theta_dominance: cost_inputs.latency_selection_checks.theta_dominance,
     };
     let milp_error = |error| match error {
         SelectionMilpError::Infeasible => {
-            excluded_by_deployment(&physical.pruned_candidates, None, &costs)
-                .unwrap_or_else(|| infeasible(&costs))
+            let sign_hint_suffix = sign_hint_suffix(&physical.logical_candidates, None);
+            excluded_by_deployment(&physical.pruned_candidates, None, &costs, &sign_hint_suffix)
+                .unwrap_or_else(|| infeasible(&costs, &sign_hint_suffix))
         }
         SelectionMilpError::Solver(reason) => ErrorSelectingPlan::Solver(reason),
         SelectionMilpError::TargetBelowSolverPrecision {
@@ -223,6 +225,10 @@ pub fn select_plan(
             failure_probability_bound,
         },
     };
+    // Each query's latency as cost model 1's latency rows count it, checked
+    // below against `plan_cost`.
+    #[cfg(debug_assertions)]
+    let mut values_under_targets = None;
     let (
         solved,
         mean_latency_ms,
@@ -231,14 +237,67 @@ pub fn select_plan(
         root_lp,
         optimality_gap,
     ) = match cluster_limits {
-        None => (
-            solve_selection(&selection_inputs).map_err(milp_error)?,
+        None if !any_latency_bound(entries, group_latency_bounds, cost_inputs) => (
+            solve_selection_for(
+                &selection_inputs,
+                cost_inputs.latency_selection_checks.report_root_lp_bound,
+                None,
+            )
+            .map_err(milp_error)?,
             None,
             None,
             0,
             None,
             None,
         ),
+        // Cost model 1 with latency bounds.
+        None => {
+            let quantity = |quantity| {
+                execution_quantities(physical, &selectable, entries, data, cost_inputs, quantity)
+            };
+            let (query_ms, query_cpu_ms, cpu) = (
+                quantity(Quantity::QueryMsPerRun),
+                quantity(Quantity::QueryCpuMsPerRun),
+                quantity(Quantity::CpuCoreSecondsPerSecond),
+            );
+            let bounds = LatencyBoundInputs {
+                query_ms: &query_ms,
+                query_cpu_ms: &query_cpu_ms,
+                cpu: &cpu,
+                group_latency_bounds,
+                query_dependencies,
+                cost_inputs,
+                data,
+            };
+            let selected = solve_within_latency_targets(
+                &selection_inputs,
+                &bounds,
+                cost_inputs.latency_selection_checks.report_root_lp_bound,
+            )
+            .map_err(|error| match error {
+                LatencySelectionError::Milp(error) => milp_error(error),
+                LatencySelectionError::RoundsDoNotFit => no_plan_on_the_cores(
+                    RejectionCause::LatencyOverRepeatInterval,
+                    "no plan fits every round of its clock in its interval",
+                    data,
+                    cost_inputs,
+                ),
+                LatencySelectionError::NotSettled { stage, why } => {
+                    ErrorSelectingPlan::LatencySearchNotSettled { stage, why }
+                }
+                LatencySelectionError::NoFreeCore => no_plan_on_the_cores(
+                    RejectionCause::LatencyBoundExceeded,
+                    "no plan leaves a core for a group with a latency bound",
+                    data,
+                    cost_inputs,
+                ),
+            })?;
+            #[cfg(debug_assertions)]
+            {
+                values_under_targets = Some(selected.values);
+            }
+            (selected.solved, None, None, selected.pruned, None, None)
+        }
         Some(limits) => {
             let quantity = |quantity| {
                 execution_quantities(
@@ -298,20 +357,13 @@ pub fn select_plan(
                 limits,
                 cost_inputs,
                 data,
+                group_latency_bounds,
                 feasible_plan,
             })
             .map_err(|error| match error {
                 ClusterSelectionError::Milp(error) => milp_error(error),
                 ClusterSelectionError::OverLimits(shortfalls) => {
-                    ErrorSelectingPlan::OverClusterLimits(
-                        shortfalls
-                            .into_iter()
-                            .map(|shortfall| ClusterLimitShortfall {
-                                available: available(limits, cost_inputs, entries, shortfall.limit),
-                                ..shortfall
-                            })
-                            .collect(),
-                    )
+                    ErrorSelectingPlan::OverClusterLimits(shortfalls)
                 }
             })?;
             let mut per_query = vec![0.0; entries.len()];
@@ -356,13 +408,34 @@ pub fn select_plan(
         inputs
     };
     #[cfg(debug_assertions)]
-    if let Ok((cost, _)) = asap_cost::plan_cost(&plan, entries, data, &unbounded_cache_inputs) {
+    if let Ok((cost, _)) = asap_cost::plan_cost(
+        &plan,
+        entries,
+        data,
+        &unbounded_cache_inputs,
+        &physical
+            .logical_candidates
+            .memo
+            .free_variables()
+            .cloned()
+            .collect::<Vec<_>>(),
+    ) {
         if let Some(optimum) = solved.milp_optimum_per_second {
             let optimum = optimum + request_overhead_cost_per_second;
             let plan_cost = cost.cost_per_second.unwrap_or(f64::NAN);
             assert!(
                 (optimum - plan_cost).abs() <= 1e-6 * plan_cost.abs().max(1e-9),
                 "the MILP's optimum {optimum}/s is not plan_cost {plan_cost}/s of the selected plan"
+            );
+        }
+        if let Some(values) = &values_under_targets {
+            check_latency_values(
+                values,
+                &plan,
+                &cost,
+                (entries, group_latency_bounds, query_dependencies),
+                data,
+                cost_inputs,
             );
         }
         if let Some(milp_mean_ms) = mean_latency_ms {
@@ -421,8 +494,86 @@ pub fn select_plan(
         selected_plan_mean_latency_ms: mean_latency_ms,
         selected_plan_latency_ms_per_query: latency_ms_per_query,
         milp_root_lp_mean_latency_ms: root_lp,
+        milp_upper_bound_cost_per_second: solved
+            .upper_bound_per_second
+            .map(|bound| bound + request_overhead_cost_per_second),
+        milp_lp_bound_cost_per_second: solved
+            .lp_bound_per_second
+            .map(|bound| bound + request_overhead_cost_per_second),
         optimality_gap,
         executions_pruned_by_latency_bound: pruned_by_latency_bound,
     };
     Ok((plan, selection))
+}
+
+/// No plan is valid for `cause`, as `what` says, on the deployment's cores:
+/// the error, with the cores that decoding arriving samples alone keeps busy.
+fn no_plan_on_the_cores(
+    cause: RejectionCause,
+    what: &str,
+    data: &DataWorkload,
+    cost_inputs: &CostInputs,
+) -> ErrorSelectingPlan {
+    let cores = cost_inputs.data_plane_execution.cpu_cores.unwrap_or(0);
+    let decode = asap_cost::ingest_decode_cpu_core_seconds_per_second(data, cost_inputs);
+    let decoding = match decode > 0.0 {
+        true => format!("; decoding arriving samples alone keeps {decode:.2} of them busy"),
+        false => String::new(),
+    };
+    ErrorSelectingPlan::NoValidCandidate(vec![report::Rejection {
+        id: "the plan".into(),
+        cause,
+        reason: format!("{what} on {cores} cores{decoding}"),
+    }])
+}
+
+/// Debug check: the latencies and background cores the latency rows count
+/// for the selected plan are those the report gives. With a window cache the
+/// rows count the most a query may read from disk, the report the mean, so
+/// they may only be above it.
+#[cfg(debug_assertions)]
+fn check_latency_values(
+    values: &milp::model::latency_bounds::LatencyValues,
+    plan: &PhysicalASAPDAG,
+    cost: &asap_cost::PlanCost,
+    (entries, groups, dependencies): (
+        &[QueryWorkloadEntry],
+        &[GroupLatencyBound],
+        &[QueryDependency],
+    ),
+    data: &DataWorkload,
+    cost_inputs: &CostInputs,
+) {
+    let cached = cost_inputs.data_plane_execution.view_window_cache.is_some();
+    let check = |what: String, rows: f64, report: f64| {
+        let slack = 1e-6 * report.abs().max(1.0);
+        assert!(
+            rows == report || rows >= report - slack && (cached || rows <= report + slack),
+            "{what}: {rows} in the latency rows, {report} in the report"
+        );
+    };
+    for (&query, &rows) in &values.query_ms {
+        let report = cost.usage.latency_per_query[query].query_execution_ms;
+        check(format!("query {query}, ms"), rows, report);
+    }
+    let at_ingestion = cost
+        .per_node
+        .values()
+        .filter(|node| node.timing == asap_types::ir::properties::ExecutionTiming::IngestionTime);
+    let background = at_ingestion
+        .map(|node| node.cpu_core_seconds_per_second)
+        .sum::<f64>()
+        + asap_cost::ingest_decode_cpu_core_seconds_per_second(data, cost_inputs);
+    check(
+        "background cores".into(),
+        values.background_cores,
+        background,
+    );
+    // Every group's reported latency.
+    let reported =
+        asap_cost::group_latencies(plan, cost, entries, groups, dependencies, data, cost_inputs);
+    for (group, predicted) in reported.into_iter().enumerate() {
+        let rows = values.group_ms[group].min(f64::MAX);
+        check(format!("group {group}, ms"), rows, predicted);
+    }
 }

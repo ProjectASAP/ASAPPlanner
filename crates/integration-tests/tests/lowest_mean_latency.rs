@@ -18,8 +18,10 @@ use asap_types::plan::physical_asap_dag::PhysicalASAPOperatorPayload as Payload;
 use serde_json::{json, Value};
 
 use crate::lowest_mean_latency_common::{
-    cluster, cost_inputs, data_plane, every, max_min_table, over_m, plan, planned, usage_over_time,
+    assert_close, cluster, cost_inputs, data_plane, every, max_min_table, over_m, plan, planned,
+    planned_with, usage_over_time, Planned,
 };
+use crate::planning_common::without_wider_levels;
 
 /// `max_over_time(m[5m])` every 10 s.
 fn max_every_10s(max_latency_ms: Option<f64>) -> Value {
@@ -29,14 +31,6 @@ fn max_every_10s(max_latency_ms: Option<f64>) -> Value {
 /// Cost model 3 with `lowest_mean_latency` and no binding limit.
 fn lowest_mean_latency() -> Value {
     cluster("lowest_mean_latency", None, None, None)
-}
-
-/// Assert `actual` is within 1% of `expected` (or 1e-9 absolute).
-fn assert_close(name: &str, actual: f64, expected: f64) {
-    assert!(
-        (actual - expected).abs() <= 0.01 * expected.abs().max(1e-7),
-        "{name}: {actual} is not close to {expected}"
-    );
 }
 
 /// A1. A scan of 30 ms per run, or a chain refreshing at 10 ms of CPU and
@@ -118,7 +112,9 @@ async fn a3_a_tighter_memory_limit_switches_to_a_smaller_state_plan() {
 /// `max_over_time(m[5m] offset 1h)`: the chain's peak memory is the most
 /// windows its reader keeps resident and the one being built, in the
 /// MILP's memory row as in `plan_cost`: a memory limit at that peak keeps
-/// the chain, one byte below it selects the raw read.
+/// the chain, one byte below it selects the raw read. Wider levels are
+/// excluded: with them a 1 min level over the chain, whose cover keeps
+/// fewer windows resident (442,049 bytes against 646,049), is selected.
 #[tokio::test]
 async fn a3_under_a_window_cache_the_memory_limit_counts_resident_windows() {
     let workload = over_m(
@@ -133,14 +129,65 @@ async fn a3_under_a_window_cache_the_memory_limit_counts_resident_windows() {
             data_plane(json!({"view_window_cache": {"idle_ms": 60_000}})),
         )
     };
-    let unlimited = plan(&workload, &settings(None), true).await;
+    let capabilities = DeploymentCapabilities {
+        raw_data_retained: true,
+        excluded_candidates: without_wider_levels(),
+        ..Default::default()
+    };
+    let unlimited = planned_with(&workload, &settings(None), &capabilities)
+        .await
+        .unwrap();
     assert!(unlimited.has_ingestion_views());
     let peak = unlimited.usage("peak_memory_bytes") as u64;
-    let at_peak = plan(&workload, &settings(Some(peak)), true).await;
+    let at_peak = planned_with(&workload, &settings(Some(peak)), &capabilities)
+        .await
+        .unwrap();
     assert!(at_peak.has_ingestion_views(), "the chain fits at its peak");
-    let selected = plan(&workload, &settings(Some(peak - 1)), true).await;
+    let selected = planned_with(&workload, &settings(Some(peak - 1)), &capabilities)
+        .await
+        .unwrap();
     assert!(!selected.has_ingestion_views(), "the raw read");
     assert!(selected.usage("peak_memory_bytes") <= (peak - 1) as f64);
+}
+
+/// A3 with wider levels, same workload and window cache: one byte below
+/// the chain's peak the plan reads a 1 min level through a cover, which
+/// keeps fewer windows resident; a limit at the cover plan's own peak keeps
+/// it, one byte below that selects a plan within the limit without it, so
+/// the MILP's memory row for levels and covers is `plan_cost`'s.
+#[tokio::test]
+async fn a3_under_a_window_cache_the_memory_limit_counts_a_covers_resident_windows() {
+    let workload = over_m(
+        vec![every("max_over_time(m[5m] offset 1h)", 10_000, None)],
+        1000,
+    );
+    let settings = |memory| {
+        cost_inputs(
+            cluster("lowest_mean_latency", memory, None, None),
+            max_min_table(100.0, 10_000.0, 0.0),
+            json!({}),
+            data_plane(json!({"view_window_cache": {"idle_ms": 60_000}})),
+        )
+    };
+    let has_cover = |planned: &Planned| {
+        planned.plan.dag.nodes.iter().any(|node| {
+            matches!(
+                node.payload,
+                Payload::NonASAP(NonASAPOp::TimeRangeCover { .. })
+            )
+        })
+    };
+    let peak = |planned: &Planned| planned.usage("peak_memory_bytes") as u64;
+    let unlimited = plan(&workload, &settings(None), true).await;
+    assert!(!has_cover(&unlimited), "the chain alone is fastest");
+    let cover = plan(&workload, &settings(Some(peak(&unlimited) - 1)), true).await;
+    assert!(has_cover(&cover), "below the chain's peak: the cover");
+    let at_peak = plan(&workload, &settings(Some(peak(&cover))), true).await;
+    assert!(has_cover(&at_peak), "the cover fits at its own peak");
+    let limit = peak(&cover) - 1;
+    let below = plan(&workload, &settings(Some(limit)), true).await;
+    assert!(!has_cover(&below));
+    assert!(peak(&below) <= limit);
 }
 
 /// The A4 and A5 table: each chain refreshes at 2 s per window; each scan
@@ -569,24 +616,19 @@ fn old_table() -> Vec<Value> {
         .collect()
 }
 
-/// R1. Under cost model 1 a latency bound changes nothing: the plan with
-/// a bound tighter than any plan's latency is the plan without one.
+/// R1. Cost model 1 reads a query's latency bound: one tighter than any
+/// plan's is best effort, marked in the report; without a bound nothing is
+/// marked (old cost inputs, without any field this work adds, still load).
 #[tokio::test]
-async fn r1_cost_model_1_enforces_no_latency_bound() {
-    // Cost inputs as written before this work: no new field.
+async fn r1_cost_model_1_marks_an_unmeetable_latency_bound() {
     let settings = cost_inputs(usage_over_time(), old_table(), json!({}), json!({}));
-    let without = plan(&over_m(vec![max_every_10s(None)], 1000), &settings, true).await;
-    let with = plan(
-        &over_m(vec![max_every_10s(Some(0.001))], 1000),
-        &settings,
-        true,
-    )
-    .await;
-    assert_eq!(without.plan.dag, with.plan.dag);
-    assert_eq!(
-        without.report["cost_per_second"],
-        with.report["cost_per_second"]
-    );
+    let free = plan(&over_m(vec![max_every_10s(None)], 1000), &settings, true).await;
+    assert!(free.report["exceeded_latency_targets"].is_null());
+    let bounded = over_m(vec![max_every_10s(Some(0.001))], 1000);
+    let marked = plan(&bounded, &settings, true).await;
+    let targets = &marked.report["exceeded_latency_targets"];
+    assert_eq!(targets[0]["target"], json!({"query": 0}), "{targets}");
+    assert_eq!(targets[0]["max_latency_ms"], json!(0.001), "{targets}");
 }
 
 /// R2. Cost model 2, and cost model 3's other objectives, are still not
@@ -975,10 +1017,14 @@ async fn milp_reads_are_the_reachable_sub_dag() {
 }
 
 /// Latency-bound exclusions are sound: with the bound exactly the selected
-/// plan's latency (the raw read; then, with a heavier refresh, the chain
-/// over its raw rows), that plan is still selected.
+/// plan's latency (the raw read; then, with a heavier refresh, a build
+/// over its raw rows), a plan within the bound is still selected, no
+/// slower than the unbounded selection beyond the solve's 1% stopping gap.
+/// The plans may differ: at 40,000 ns per state, the query-time `SummaryAgg`
+/// selected unbounded (30.301 ms) and the `Aggregate` selected under the
+/// bound (30.300 ms) are within the gap of each other.
 #[tokio::test]
-async fn a18_a_plan_exactly_at_its_bound_is_kept() {
+async fn a18_a_bound_at_the_selected_latency_keeps_a_plan_within_it() {
     for state_ns in [10_000.0, 40_000.0] {
         let settings = cost_inputs(
             lowest_mean_latency(),
@@ -994,7 +1040,15 @@ async fn a18_a_plan_exactly_at_its_bound_is_kept() {
             true,
         )
         .await;
-        assert_eq!(bounded.plan.dag, unbounded.plan.dag, "state {state_ns} ns");
+        let bounded_latency = bounded.query_ms(0, "latency_ms");
+        assert!(
+            bounded_latency <= latency * (1.0 + 1e-9),
+            "state {state_ns} ns: {bounded_latency} ms over the bound {latency} ms"
+        );
+        assert!(
+            bounded_latency >= latency / 1.01,
+            "state {state_ns} ns: {bounded_latency} ms, unbounded {latency} ms"
+        );
     }
 }
 

@@ -429,11 +429,16 @@ pub(crate) fn estimate_operator_with_terms(
             OperatorStatistics::Scan {
                 source_read_bytes, ..
             },
-        ) => ResourceEstimate::new(
-            left.rows as f64,
-            per_row_width(left.rows, left.bytes)?,
-            *source_read_bytes,
-        ),
+        ) => {
+            let terms = NodeCostTerms::of(CostConstant::ScanOperationsPerRow, left.rows as f64);
+            let estimate = ResourceEstimate::new(
+                terms.operations(),
+                per_row_width(left.rows, left.bytes)?,
+                *source_read_bytes,
+            );
+            named_terms = Some(terms);
+            estimate
+        }
         (
             PhysicalOperator::Filter {
                 predicate_operations_per_row,
@@ -1512,12 +1517,24 @@ pub enum AnalyticalCostError {
     InconsistentOperatorStatistics(&'static str),
     /// Bad input: plan selection's measured table has two entries for one
     /// operator, phase and family (named in the message).
-    #[error("measured_operation_costs has two entries for {0}")]
+    #[error("measured_operation_costs has a duplicate: two entries for {0}")]
     DuplicateOperatorCost(String),
+    /// Bad input: a measured cost of reading raw rows (`repeated_read` or
+    /// `filtered_read`) that would be read wrong or in part.
+    #[error("measured_operation_costs: {0}")]
+    InvalidRawReadCost(&'static str),
+    /// Bad input: a query-time speed-up names a state family for an operator
+    /// that never works on summary states, e.g. a `Scan`.
+    #[error("measured_operation_costs {0}: only a summary operator has a state family")]
+    FamilyOnOperatorWithoutStates(String),
     /// Bad input: a measured entry names more than one of a sketch, an
     /// exact accumulator and an aggregate measure.
     #[error("measured_operation_costs entry {0} names more than one family")]
     AmbiguousOperatorCost(String),
+    /// Bad input: a measured entry gives `stored_bytes_per_state` without a
+    /// sketch or an exact accumulator, so it names no state to size.
+    #[error("measured_operation_costs entry {0} gives stored_bytes_per_state but no sketch or exact state")]
+    StoredBytesWithoutState(String),
     /// Bad input: a non-empty measured table with `ms_per_cpu_op` not
     /// positive, so a measured time cannot be counted in CPU operations.
     #[error(

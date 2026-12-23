@@ -1,5 +1,6 @@
 use super::*;
 use crate::ir::properties::ExecutionTiming;
+use crate::ir::Slot;
 use crate::ir::{ASAPOp, Operator};
 use crate::stages::{
     producer_satisfies_physical_requirements, CandidateForMemoGroupId, ExecutionContext, Lifetime,
@@ -79,7 +80,7 @@ fn memo() -> Memo {
             ),
         }))
         .unwrap();
-    let kll = FieldDataType::Sketch(SketchAlgorithm::Kll);
+    let kll = FieldDataType::Sketch(SketchAlgorithm::KLL);
     let build = Operator::ASAP(ASAPOp::SummaryAgg {
         child: scan,
         summary_type: kll.clone(),
@@ -108,7 +109,7 @@ fn memo() -> Memo {
         memo.add_candidate(group, candidate).unwrap();
     }
     let operator = Operator::NonASAP(NonASAPOp::TimeRange {
-        range: std::time::Duration::from_secs(300),
+        range: Slot::Value(std::time::Duration::from_secs(300)),
         kind: TimeRangeKind::Range,
         child: scan,
     });
@@ -762,7 +763,7 @@ fn a_stored_chain_and_an_ingestion_time_result_are_stored_on_their_refresh_windo
     let chain = add(
         Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
             child: shifted.group,
-            summary_type: FieldDataType::Sketch(SketchAlgorithm::Kll),
+            summary_type: FieldDataType::Sketch(SketchAlgorithm::KLL),
             input: SummaryUpdate::column(ColumnRef::SampleValue),
             reduction: Reduction::PerEntity,
             filter: None,

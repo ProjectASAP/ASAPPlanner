@@ -8,7 +8,7 @@ use crate::summary_kernels::{
 use crate::values::is_stale_marker;
 use crate::AggregateCore;
 use planner_types::ir::schema::FieldDataType as SummaryFamilyType;
-use planner_types::summary_type::{SketchAlgorithm, SketchParams};
+use planner_types::summary_type::{ExactKind, SketchAlgorithm, SketchParams};
 
 /// `update_single` for a keyed updater, which takes only `update_keyed`.
 macro_rules! keyed_updater_refuses_update_single {
@@ -72,7 +72,7 @@ pub(crate) fn distinct_item(value: &crate::values::Value) -> Result<DistinctItem
     use crate::values::Value;
     Ok(match value {
         Value::Null => DistinctItem::Skipped,
-        // A sample must be finite, as every sketch kernel requires.
+        // A sample must be finite: NaN and ±Inf have no item hash.
         Value::Float64(value) => {
             finite_input(*value)?;
             DistinctItem::Sample(*value)
@@ -83,8 +83,15 @@ pub(crate) fn distinct_item(value: &crate::values::Value) -> Result<DistinctItem
     })
 }
 
-/// The default input rule of a sketch kernel and a counter: the value must
-/// be finite.
+/// The default input rule of a sketch kernel: the value must be finite.
+/// Unlike an exact state, a sketch has no answer over a NaN sample within
+/// its error bound: PromQL ranks NaN below every number
+/// (`quantile_over_time(0.5, …)` of NaN, 1, 3 is 1) and SQL above every
+/// number, which a DDSketch holds no rank for, and skipping it would shift
+/// every rank by up to the NaN count. So the update fails rather than
+/// answer outside the accuracy target. A KLL ranks NaN and takes it
+/// ([`KllAccumulatorUpdater`]); a Hydra-KLL, whose cells colliding keys
+/// share, still refuses it.
 pub(crate) fn finite_input(value: f64) -> Result<(), String> {
     if value.is_finite() {
         Ok(())
@@ -93,37 +100,36 @@ pub(crate) fn finite_input(value: f64) -> Result<(), String> {
     }
 }
 
-/// The input rule of an exact accumulator of `kind`. A sum, count, min
-/// or max takes any value with PromQL's semantics, since a division by
-/// zero upstream gives one (`q / 0` is +Inf, `0 / 0` NaN): a sum that sees
-/// NaN, or +Inf and -Inf, is NaN; a count counts the value; min and max
-/// skip NaN unless every value is NaN. A stale marker is not a value
-/// ([`not_a_stale_marker`]). A counter's rate or increase needs finite
-/// samples ([`finite_input`]).
+/// The input rule of an exact accumulator of `family`: any value but a
+/// stale marker ([`not_a_stale_marker`]), which only a latest sample that
+/// a stale marker ends (`ExactKind::LastOrStaleMarker`) takes, with PromQL's semantics, since a sample may be
+/// NaN or infinite (a summary quantile with no observations exports NaN;
+/// `q / 0` upstream is +Inf): a sum that sees NaN, or +Inf and -Inf, is
+/// NaN; a count counts the value; min and max skip NaN unless every value
+/// is NaN; a counter's rate or increase is NaN when its first or last
+/// sample is, and a NaN between them is never a reset (`IncreaseAccumulator`);
+/// an `irate` over a NaN is NaN.
 pub(crate) fn exact_accumulator_input(
-    kind: planner_types::summary_type::ExactKind,
+    family: &SummaryFamilyType,
     value: f64,
 ) -> Result<(), String> {
-    use planner_types::summary_type::ExactKind;
-    match kind {
-        ExactKind::Sum | ExactKind::Count | ExactKind::Min | ExactKind::Max => {
-            not_a_stale_marker(value)
-        }
-        ExactKind::Counter | ExactKind::IRate => finite_input(value),
+    match family {
+        SummaryFamilyType::ExactAggregate(ExactKind::LastOrStaleMarker, _) => Ok(()),
+        _ => not_a_stale_marker(value),
     }
 }
 
 /// An error when `value` is a Prometheus stale marker. A stale marker ends
 /// a series and is not a sample: the `TimeRange` a chain builds over its
 /// time series' `Scan` drops it before any accumulator sees it. One that
-/// reaches an exact sum, count, min or max means the chain read the series
+/// reaches an exact sum, count, min or max, or a KLL, means the chain read the series
 /// through another operator (a `Filter` or a `Project` that copies the
 /// value), and it would turn `sum_over_time` into NaN or add one to
 /// `count_over_time` silently.
 fn not_a_stale_marker(value: f64) -> Result<(), String> {
     if is_stale_marker(value) {
         Err(
-            "a stale marker reached an exact accumulator: its chain must read the time \
+            "a stale marker reached a summary accumulator: its chain must read the time \
              series' Scan, whose TimeRange drops stale markers"
                 .to_string(),
         )
@@ -202,10 +208,6 @@ pub trait AccumulatorUpdater: Send {
 
     /// Estimated memory usage in bytes.
     fn memory_usage_bytes(&self) -> usize;
-
-    /// Free what the state holds only for later updates, once no more come
-    /// (its window is sealed). Answers, merges and encodings are unchanged.
-    fn shrink_to_fit(&mut self) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +229,15 @@ impl KllAccumulatorUpdater {
 }
 
 impl AccumulatorUpdater for KllAccumulatorUpdater {
+    /// Any value but a stale marker: a KLL ranks ±Inf at the ends and a
+    /// NaN by its sign, which the build sets to the language's order
+    /// (below every number for PromQL, above for SQL:
+    /// [`DatasketchesKLLAccumulator::update`]), so a NaN sample answers as
+    /// the exact plan does instead of failing the run.
+    fn validate_single_input(&self, value: f64) -> Result<(), String> {
+        not_a_stale_marker(value)
+    }
+
     fn update_single(&mut self, value: f64, _timestamp_ms: i64) -> Result<(), String> {
         self.acc.update(value);
         Ok(())
@@ -254,18 +265,31 @@ impl AccumulatorUpdater for KllAccumulatorUpdater {
     fn memory_usage_bytes(&self) -> usize {
         self.acc.approx_memory_bytes()
     }
-
-    fn shrink_to_fit(&mut self) {
-        self.acc.inner.shrink_to_fit();
-    }
 }
 
 // ---------------------------------------------------------------------------
 // DDSketchAccumulatorUpdater
 // ---------------------------------------------------------------------------
+// Calls of `ddsketch_indexable_bounds` on this thread, for the test that a
+// row's validation does not recompute them.
+#[cfg(test)]
+std::thread_local! {
+    static INDEXABLE_BOUNDS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The smallest and largest magnitudes a DDSketch of `alpha` indexes.
+fn ddsketch_indexable_bounds(alpha: f64) -> (f64, f64) {
+    #[cfg(test)]
+    INDEXABLE_BOUNDS_CALLS.with(|calls| calls.set(calls.get() + 1));
+    asap_sketchlib::sketches::ddsketch::ddsketch_indexable_bounds(alpha)
+}
+
 pub struct DDSketchAccumulatorUpdater {
     acc: DDSketchAccumulator,
     alpha: f64,
+    /// The smallest and largest magnitudes a DDSketch of `alpha` indexes,
+    /// computed once here rather than for each row validated.
+    indexable_magnitudes: (f64, f64),
 }
 
 impl DDSketchAccumulatorUpdater {
@@ -273,6 +297,7 @@ impl DDSketchAccumulatorUpdater {
         Self {
             acc: DDSketchAccumulator::new(alpha),
             alpha,
+            indexable_magnitudes: ddsketch_indexable_bounds(alpha),
         }
     }
 }
@@ -284,8 +309,7 @@ impl AccumulatorUpdater for DDSketchAccumulatorUpdater {
     /// and a nonzero magnitude below it, which the zero bucket would take
     /// without the relative error.
     fn validate_single_input(&self, value: f64) -> Result<(), String> {
-        let (minimum, maximum) =
-            asap_sketchlib::sketches::ddsketch::ddsketch_indexable_bounds(self.alpha);
+        let (minimum, maximum) = self.indexable_magnitudes;
         let magnitude = value.abs();
         if value == 0.0 || (magnitude >= minimum && magnitude <= maximum) {
             Ok(())
@@ -321,10 +345,6 @@ impl AccumulatorUpdater for DDSketchAccumulatorUpdater {
 
     fn memory_usage_bytes(&self) -> usize {
         self.acc.approx_memory_bytes()
-    }
-
-    fn shrink_to_fit(&mut self) {
-        self.acc.inner.shrink_to_fit();
     }
 }
 
@@ -510,7 +530,7 @@ fn cms_dims(params: &SketchParams) -> (usize, usize) {
             (*depth as usize, *width as usize)
         }
         other => unreachable!(
-            "accumulator_spec() paired SketchAlgorithm::Cms/CountSketch with unexpected params: {other:?}"
+            "accumulator_spec() paired SketchAlgorithm::CountMinSketch/CountSketch with unexpected params: {other:?}"
         ),
     }
 }
@@ -526,7 +546,10 @@ pub fn create_planner_accumulator(
     input: &planner_types::summary_type::SummaryUpdate,
 ) -> Result<Box<dyn AccumulatorUpdater>, String> {
     crate::capability::validate_summary_kernel(family, parameters, input)?;
-    if matches!(family, SummaryFamilyType::Sketch(SketchAlgorithm::HydraCms)) {
+    if matches!(
+        family,
+        SummaryFamilyType::Sketch(SketchAlgorithm::HydraCountMinSketch)
+    ) {
         return Err(
             "HydraCms has one state for all groups; build it with `create_hydra_cms`".into(),
         );
@@ -546,7 +569,7 @@ pub fn create_planner_accumulator(
         return Err("a sketch summary needs its parameters θ".into());
     };
     let updater: Box<dyn AccumulatorUpdater> = match (kind, params) {
-        (SketchAlgorithm::Kll, SketchParams::Kll { k, .. }) => {
+        (SketchAlgorithm::KLL, SketchParams::Kll { k, .. }) => {
             if *k > planner_types::summary_type::KLL_MAX_K {
                 return Err("KLL k exceeds runtime bound".into());
             }
@@ -557,7 +580,7 @@ pub fn create_planner_accumulator(
         (SketchAlgorithm::DDSketch, SketchParams::DDSketch { alpha }) => {
             Box::new(DDSketchAccumulatorUpdater::new(*alpha))
         }
-        (SketchAlgorithm::Cms, params @ SketchParams::Cms { .. }) => {
+        (SketchAlgorithm::CountMinSketch, params @ SketchParams::Cms { .. }) => {
             let (r, c) = cms_dims(params);
             Box::new(CmsAccumulatorUpdater::new(r, c)?)
         }
@@ -568,7 +591,7 @@ pub fn create_planner_accumulator(
                     .map_err(|e| e.to_string())?,
             )
         }
-        (SketchAlgorithm::CmsWithHeap | SketchAlgorithm::CountSketchWithHeap, _) => {
+        (SketchAlgorithm::CountMinSketchWithHeap | SketchAlgorithm::CountSketchWithHeap, _) => {
             let (algorithm, width, depth, capacity) =
                 WeightedFrequency::configuration(kind, params).map_err(|e| e.to_string())?;
             Box::new(
@@ -576,10 +599,10 @@ pub fn create_planner_accumulator(
                     .map_err(|e| e.to_string())?,
             )
         }
-        (SketchAlgorithm::Hll, SketchParams::Hll { precision, .. }) => Box::new(HllUpdater {
+        (SketchAlgorithm::HLL, SketchParams::Hll { precision, .. }) => Box::new(HllUpdater {
             acc: HllSketchAccumulator::new(*precision).map_err(|e| e.to_string())?,
         }),
-        (SketchAlgorithm::Kmv, SketchParams::Kmv { k, .. }) => {
+        (SketchAlgorithm::KMV, SketchParams::Kmv { k, .. }) => {
             Box::new(crate::summary_kernels::kmv::KmvAccumulator::new(*k))
         }
         (
@@ -614,7 +637,7 @@ pub fn create_planner_accumulator(
     Ok(updater)
 }
 
-/// Construct the one state a HydraCms family shares across its groups,
+/// Construct the one state a HydraCountMinSketch family shares across its groups,
 /// sized by its θ `parameters` (`SketchParams::Hydra(HydraParams::HydraCms
 /// { .. })`). The update contract is checked with the plan by
 /// `validate_summary_kernel`.
@@ -632,10 +655,7 @@ struct PlannerExactUpdater {
 }
 impl AccumulatorUpdater for PlannerExactUpdater {
     fn validate_single_input(&self, value: f64) -> Result<(), String> {
-        exact_accumulator_input(
-            crate::summary_kernels::exact::statistic_of(self.acc.family()),
-            value,
-        )
+        exact_accumulator_input(self.acc.family(), value)
     }
     fn update_single(&mut self, value: f64, timestamp: i64) -> Result<(), String> {
         self.acc.update(None, value, timestamp);

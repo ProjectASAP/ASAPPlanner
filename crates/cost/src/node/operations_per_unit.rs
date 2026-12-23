@@ -44,9 +44,10 @@
 //! `OPERATIONS_PER_GROUP_PER_RAW_BATCH` once per series and 10 s batch, 17
 //! per row) and sorts each series' 3,600 values (11.8 levels ×
 //! `SORT_OPERATIONS_PER_ROW_PER_LEVEL`, 65): 113 ns per row. A DDSketch built
-//! from the same rows takes 11 + `DDSKETCH_UPDATE_OPERATIONS_PER_ROW` (210) +
-//! 17 = 238 ns per row, about twice the exact plan, as measured (111 and
-//! 229).
+//! from the same rows takes 11 + `DDSKETCH_UPDATE_OPERATIONS_PER_ROW` (80) +
+//! 17 = 108 ns per row, about the exact plan's. Measured: 111 for the exact
+//! plan, and 229 for the DDSketch while each row recomputed its indexable
+//! bounds, which took 131 ns of it (so about 98 without).
 
 // Each rule lists every variant, as in `usage`: a wildcard arm would give a
 // new operator, summary type or sketch a default cost instead of failing
@@ -58,6 +59,7 @@
 
 use asap_types::ir::operator::AggIntent;
 use asap_types::ir::schema::FieldDataType;
+use asap_types::ir::{ScalarExpr, Slot};
 use asap_types::summary_type::{
     ExactKind, SamplingKind, SamplingParams, SketchParams, StatModelKind, StatModelParams,
     WaveletKind, WaveletParams,
@@ -67,6 +69,102 @@ use crate::node::cost_terms::{CostConstant, NodeCostTerms};
 use crate::node::state_bytes::StateInputRows;
 use crate::StateFamily;
 
+/// A row a scan reads from the reference executor's store, beside its
+/// bytes (priced apart, `ResourceSpeed::ms_per_scanned_byte`): the store
+/// hands each batch on whole, so a row costs its batch's share, 0.2 ns in
+/// batches of 10,000 rows and 1.9 ns in batches of 1,000 (2,000,000 rows
+/// of 1,000 to 100,000 series, median of 5 runs on one idle core; the
+/// series count does not change it). A deployment whose store finds and
+/// decodes each series pays per row and per series, which its measured
+/// cost file gives (`OperatorCost::ns_per_series`).
+pub(crate) const SCAN_OPERATIONS_PER_ROW: f64 = 1.0;
+
+/// Per row a filter, or a scan's predicates, reads: evaluating the
+/// predicate and building the kept rows' batch, beside the values it
+/// compares (`FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE`). Fitted with
+/// it on the reference executor over 2,000,000 rows in batches of 10,000:
+/// a one-value IN-list measures 3.5 ns per row, ten values 25.7, a hundred
+/// 244 (a filter node and a scan's predicate alike); in batches of 1,000
+/// each costs about 10 ns per row more.
+pub(crate) const FILTER_OPERATIONS_PER_ROW: f64 = 1.0;
+
+/// Per value a filter compares each row with: an IN-list's values, an
+/// equality's one (see `FILTER_OPERATIONS_PER_ROW`; fitted 2.4).
+pub(crate) const FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE: f64 = 2.4;
+
+/// The most comparisons an IN-list of constants is charged: a longer list is one
+/// hash lookup per row, whatever its length. 1 + 3 x 2.4 = 8.2 ns, where a lookup
+/// measured 3 to 11 ns per row of text with up to 3,000 distinct values and about 7
+/// of integers.
+const MOST_COMPARED_VALUES_OF_AN_IN_LIST: u32 = 3;
+
+/// The operations one row read costs a filter, or a scan's predicates,
+/// evaluating `predicates` (their conjunction): `FILTER_OPERATIONS_PER_ROW`
+/// and `FILTER_OPERATIONS_PER_ROW_PER_COMPARED_VALUE` per value each row is
+/// compared with ([`compared_values`]), and with `bound_values` values when
+/// given: a free variable's key selection pushed into a scan, charged as `key IN
+/// (the bound values)` is. None without a predicate or bound values.
+/// Example: `host IN (2 values)` costs 1 + 2 x 2.4 = 5.8 per row, `host IN
+/// (10 values)` 8.2; `$Y` of 2 hosts and no predicate 5.8, of 5 hosts 8.2.
+pub(crate) fn filter_terms_per_row<'e, C: 'e, Col: 'e>(
+    predicates: impl IntoIterator<Item = &'e ScalarExpr<C, Col>>,
+    bound_values: Option<u64>,
+) -> NodeCostTerms {
+    let mut predicates = predicates.into_iter().peekable();
+    if predicates.peek().is_none() && bound_values.is_none() {
+        return NodeCostTerms::default();
+    }
+    // A free variable's bound values are looked up in a hash set, as an IN-list of
+    // constants is: at most `MOST_COMPARED_VALUES_OF_AN_IN_LIST`.
+    let values: f64 = predicates.map(compared_values).sum::<f64>()
+        + bound_values.map_or(0.0, |values| {
+            (values as f64).min(f64::from(MOST_COMPARED_VALUES_OF_AN_IN_LIST))
+        });
+    let terms = NodeCostTerms::of(CostConstant::FilterOperationsPerRow, 1.0);
+    match values > 0.0 {
+        true => terms.plus(CostConstant::FilterOperationsPerRowPerComparedValue, values),
+        false => terms,
+    }
+}
+
+/// The values a row is compared with evaluating `predicate`: an IN-list's
+/// (of constants at most [`MOST_COMPARED_VALUES_OF_AN_IN_LIST`], one hash
+/// lookup), one per comparison, null test or subquery membership, summed
+/// over a conjunction or disjunction; a literal, a column or a computed
+/// value compares nothing.
+fn compared_values<C, Col>(predicate: &ScalarExpr<C, Col>) -> f64 {
+    match predicate {
+        ScalarExpr::InList { list, .. } => match list
+            .iter()
+            .all(|item| matches!(item, ScalarExpr::Literal(_)))
+        {
+            true => (list.len() as f64).min(f64::from(MOST_COMPARED_VALUES_OF_AN_IN_LIST)),
+            false => list.len() as f64,
+        },
+        ScalarExpr::Compare { .. }
+        | ScalarExpr::IsNull(_)
+        | ScalarExpr::IsNotNull(_)
+        | ScalarExpr::InSubquery { .. }
+        | ScalarExpr::Exists { .. } => 1.0,
+        ScalarExpr::BoolAnd(items) | ScalarExpr::BoolOr(items) => {
+            items.iter().map(compared_values).sum()
+        }
+        ScalarExpr::Not(inner) => compared_values(inner),
+        ScalarExpr::Column(_)
+        | ScalarExpr::Literal(_)
+        | ScalarExpr::Negative { .. }
+        | ScalarExpr::Cast { .. }
+        | ScalarExpr::FunctionCall { .. }
+        | ScalarExpr::Arithmetic { .. }
+        | ScalarExpr::Case { .. }
+        | ScalarExpr::CurrentTimestamp
+        | ScalarExpr::EvalTimestamp
+        | ScalarExpr::QueryParameter { .. }
+        | ScalarExpr::PromqlScalarFromVector(_)
+        | ScalarExpr::ScalarSubquery(_) => 0.0,
+    }
+}
+
 /// A row kept by a time range over raw rows, or a state read by a time
 /// range over a chain's tumbling windows: 9–16 ns per row (median 11) over
 /// 54 time ranges of 30,000 to 36 M rows at 1 Hz and 10 Hz over 100, 1,000
@@ -74,6 +172,20 @@ use crate::StateFamily;
 /// tumbling window chain pays it too, per raw row of its scan's lookback,
 /// which it keeps in its window's range.
 pub(crate) const TIME_RANGE_OPERATIONS_PER_ROW: f64 = 11.0;
+
+/// Per tumbling window a time range or a cover reads from a chain's store,
+/// beside its states' `TIME_RANGE_OPERATIONS_PER_ROW`: each window is its
+/// own batch, which the time range and the merge above it handle one at a
+/// time; a query-time chain builds its windows into one batch and pays
+/// none. 2.4 µs per window: `increase(m[90d])` over one day of 1 min
+/// windows (1,440) answers in 4.0 ms and over 10 min windows (144) in
+/// 0.52 ms with one series per window (2.7 µs per window, 0.32 µs of it
+/// the counter merge's per state); with 10 series 8.2 and 1.07 ms, with
+/// 100 series 48 and 5.5 ms, each further state 0.32 µs. Over 1,000
+/// series a window adds 2.4 ns per state, within the per-state fits above.
+/// A measured entry for the time range is per state: this charge stays
+/// beside it.
+pub(crate) const TIME_RANGE_OPERATIONS_PER_WINDOW: f64 = 2_400.0;
 
 /// Per group of a grouping (a hash aggregate, a summary build or a
 /// tumbling window chain), per batch of raw rows its rows arrive in
@@ -154,10 +266,20 @@ pub(crate) const AGGREGATE_MEASURE_OPERATIONS_PER_ROW: f64 = 4.0;
 pub(crate) const SORT_OPERATIONS_PER_ROW_PER_LEVEL: f64 = 5.5;
 
 /// One row folded into a DDSketch state, beyond
-/// `OPERATIONS_PER_GROUP_PER_RAW_BATCH` (fitted 210.8 on the grid of
-/// `OPERATIONS_PER_GROUP_PER_RAW_BATCH`): a query-time build measures
-/// 0.83–1.45x its charge at 1 Hz and 0.81–0.96x at 10 Hz.
-pub(crate) const DDSKETCH_UPDATE_OPERATIONS_PER_ROW: f64 = 210.0;
+/// `OPERATIONS_PER_GROUP_PER_RAW_BATCH`. It was fitted at 210.8 on the grid
+/// of `OPERATIONS_PER_GROUP_PER_RAW_BATCH`, when each row recomputed the
+/// sketch's indexable bounds twice (one `ln` and two `exp` each): once to
+/// validate the row and once in `asap_sketchlib`'s `DdSketch::try_add`. Both
+/// now compute them once per sketch. That takes 126–131 ns off each row of
+/// `StateColumnUpdater::update` (1,000 groups of 12,000 rows each, rows of
+/// a group together, median of 5 runs on one core of an idle server): 194–199
+/// → 68 ns at α = 0.01 and 0.05, over uniform, lognormal and gauge-walk
+/// values. A KLL's row (k = 132 and 200) measures 67–75 ns, unchanged. So
+/// the constant is the fit less 131, rounded. Rows interleaved across
+/// 10,000 groups, as a chain receives them, measure 237–251 → 114–128 ns
+/// at α = 0.05, against 115–119 for a KLL at k = 132: the cache misses of
+/// interleaving add about 45 ns to both, which no per-row constant charges.
+pub(crate) const DDSKETCH_UPDATE_OPERATIONS_PER_ROW: f64 = 80.0;
 
 /// One row folded into a KLL state, beyond
 /// `OPERATIONS_PER_GROUP_PER_RAW_BATCH` (fitted 83.5 on the grid of
@@ -368,7 +490,7 @@ fn cache_miss_fraction(entries: f64, entries_in_cache: f64) -> f64 {
 /// The expected distinct values among `draws` uniform draws from a column
 /// of `values` values: `values · (1 − e^(−draws / values))`. Example:
 /// 12,000 rows of 1,000,000 users hold 11,929 distinct users.
-fn expected_distinct_values(draws: f64, values: f64) -> f64 {
+pub(crate) fn expected_distinct_values(draws: f64, values: f64) -> f64 {
     -values * (-draws / values).exp_m1()
 }
 
@@ -521,35 +643,48 @@ pub(crate) const EXTREMUM_MERGE_OPERATIONS_PER_STATE: f64 = 125.0;
 /// 346 ns per state over 360,000 states.
 pub(crate) const COUNTER_MERGE_OPERATIONS_PER_STATE: f64 = 350.0;
 
-/// One DDSketch state merged: 1.8 µs per state of 10 rows, 2.5 µs per
-/// state of 600 rows.
-pub(crate) const DDSKETCH_MERGE_OPERATIONS_PER_STATE: f64 = 2_500.0;
+/// One DDSketch state merged: a sealed window is read in its view layout,
+/// which the executor merges in place. Fitted (716, minimizing the squared
+/// log error of each group's time, `MERGE_OPERATIONS_PER_OUTPUT_GROUP` in
+/// place) over 36 merges of 1,000 groups, median of 5 runs: α = 0.01 and
+/// 0.05; uniform, lognormal and gauge-walk values; 360 states of 10 rows,
+/// 60 of 100, 5 of 100, 60 of 600, 12 of 3,000 and 60 of 12,000. They
+/// measure 512–1,393 ns per state, 0.73–1.74x the charge with the group's
+/// term (RMS log error
+/// 0.25, against 1.22 at the earlier 2,500). The higher ratios are at
+/// α = 0.01 over the wider-spread values, whose states hold more buckets.
+pub(crate) const DDSKETCH_MERGE_OPERATIONS_PER_STATE: f64 = 700.0;
 
 /// One KLL state merged, beyond its bytes: the executor merges each input
 /// state into a copy of its group's state, so a merge costs per byte of
 /// the input state (`KLL_MERGE_OPERATIONS_PER_INPUT_BYTE`) and per byte of
 /// the merged state (`KLL_MERGE_OPERATIONS_PER_MERGED_BYTE`), which grows
-/// towards its `k`. The bytes are those the planner charges for each state
-/// (`sketch_state_bytes` of the rows it folds), so the fit is over the
-/// quantity it is applied to. Fitted over `asap_sketchlib`'s KLL at k = 200,
-/// 547 and 1,404, states of 10 to 3,000 rows, 1 to 360 states per group
-/// (1,000 groups, median of 3 runs), minimizing the squared log error:
-/// within 2x of 20 of the 24 points, 0.41–2.4x. Example: merging 360
-/// states of 10 rows (872 B each) per group, charged 17.0 KB merged at
-/// k = 547 and 33.5 KB at k = 1,404 (the library holds 8.9 and 33.5 KB),
-/// is charged 7.7 and 14.9 µs per state, measured 4.3 and 13.0 (4.7 and
-/// 13.3 in the executor): the charge past `k` is the item array's
-/// capacity, so the smaller `k` is over-charged and the two differ by
-/// 1.9x where they measure 3x.
+/// towards its `k`. The bytes are those the planner charged for each state
+/// when fitted (`sketch_state_bytes` of the rows it folds, then a shrunk
+/// owned sketch); a sealed KLL is now charged its smaller view layout and
+/// a merge target its unshrunk sketch, so the byte terms need refitting
+/// against those charges (#1544). Refitted over the executor's `SummaryMerge`
+/// at k = 132, 200, 547 and 1,404: 360 states of 10 rows, 60 of 100, 5 of
+/// 100, 60 of 600, 12 of 3,000 and 60 of 12,000 per group (1,000 groups of
+/// gauge-walk values, median of 5 runs), minimizing the squared log error
+/// of each group's time with `MERGE_OPERATIONS_PER_OUTPUT_GROUP` and
+/// `KLL_MERGE_OPERATIONS_PER_OUTPUT_GROUP` in place. The per-state term
+/// stays at 360: a free fit takes it to 0, with RMS log error 0.292
+/// against 0.297. The byte terms go from 0.1 and 0.43 to 0.31 and 0.47.
+/// RMS log error is 0.375 → 0.297; measured ÷ charged is 0.67–2.18 →
+/// 0.60–1.88. Example: 60 states of 12,000 rows at k = 132 (6,784 B
+/// charged each, 6,832 B merged) measure 6.5 µs per state, now charged 6.0
+/// with the group's terms (4.3 before). The worst point: at k = 1,404, 60 states of 600 rows
+/// measure 37 µs per state, charged 19.6 µs with the group's terms.
 pub(crate) const KLL_MERGE_OPERATIONS_PER_STATE: f64 = 360.0;
 
 /// Per byte of a KLL input state merged (see
 /// `KLL_MERGE_OPERATIONS_PER_STATE`).
-pub(crate) const KLL_MERGE_OPERATIONS_PER_INPUT_BYTE: f64 = 0.1;
+pub(crate) const KLL_MERGE_OPERATIONS_PER_INPUT_BYTE: f64 = 0.31;
 
 /// Per byte of the merged KLL state each input state is merged into (see
 /// `KLL_MERGE_OPERATIONS_PER_STATE`).
-pub(crate) const KLL_MERGE_OPERATIONS_PER_MERGED_BYTE: f64 = 0.43;
+pub(crate) const KLL_MERGE_OPERATIONS_PER_MERGED_BYTE: f64 = 0.47;
 
 /// Per output group of a `SummaryMerge`, beyond its input states' merges:
 /// creating the group's state and its output row. Merging exact
@@ -950,7 +1085,7 @@ fn univmon_expected_layers(layers: u8) -> f64 {
 /// `V h / D` smallest. A counter-matrix sketch (Count-Min, Count Sketch,
 /// UnivMon) merges per counter, and a heap variant also re-estimates its
 /// heap's residents ([`heap_residents`]). Example: a KLL state of 872 bytes merged into one of
-/// 33,512 costs 360 + 0.1 × 872 + 0.43 × 33,512 = 14,857. Five 1-minute
+/// 33,512 costs 360 + 0.31 × 872 + 0.47 × 33,512 = 16,381. Five 1-minute
 /// KMV states at k = 4,323 of 12,000 rows each of 1,000,000 users retain
 /// 4,323 hashes each, drawn from the 362,000 smallest: 3.40 ms per state,
 /// measured 3.12 on the executor.
@@ -1225,7 +1360,7 @@ pub(crate) fn estimate_terms_per_group(
 /// 28 more.
 pub(crate) fn hash_aggregate_terms_per_row(
     grouping_key_count: u64,
-    measures: &[AggIntent],
+    measures: &[Slot<AggIntent>],
     rows: u64,
     group_count: u64,
     distinct_values: u64,
@@ -1242,7 +1377,7 @@ pub(crate) fn hash_aggregate_terms_per_row(
         .iter()
         .fold(NodeCostTerms::default(), |terms, measure| {
             terms.plus_terms(&aggregate_measure_terms_per_row(
-                measure,
+                measure.expect_value(),
                 rows,
                 group_count,
                 rows_per_group,

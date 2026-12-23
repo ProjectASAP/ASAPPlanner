@@ -5,6 +5,7 @@ use asap_types::ir::operator::arguments::Reduction;
 use asap_types::ir::operator::AggIntent;
 use asap_types::ir::scalar::{ColumnRef, CompareOpKind, ScalarValue};
 use asap_types::ir::schema::FieldDataType;
+use asap_types::ir::Slot;
 
 use asap_types::ir::{ASAPOp, ExprSemantics, NonASAPOp, Operator, Predicate};
 use asap_types::stages::{Memo, MemoGroupId, OriginOfCandidateForMemoGroup};
@@ -44,13 +45,13 @@ fn a_filtered_coarse_sketch_state_merges_the_finer_states_through_a_compensating
     let fine = sketch_state(
         &mut memo,
         fine_window,
-        SketchAlgorithm::Kll,
+        SketchAlgorithm::KLL,
         Reduction::by(vec![2, 3]),
     );
     let coarse = sketch_state(
         &mut memo,
         coarse_window,
-        SketchAlgorithm::Kll,
+        SketchAlgorithm::KLL,
         Reduction::by(vec![3]),
     );
     let groups_before = memo.groups().len();
@@ -117,13 +118,13 @@ fn a_narrowing_on_a_column_that_is_no_key_gives_no_rollup() {
     let fine = sketch_state(
         &mut memo,
         all_window,
-        SketchAlgorithm::Kll,
+        SketchAlgorithm::KLL,
         Reduction::by(vec![2, 3]),
     );
     let coarse = sketch_state(
         &mut memo,
         errors_window,
-        SketchAlgorithm::Kll,
+        SketchAlgorithm::KLL,
         Reduction::by(vec![2]),
     );
     for state in [fine, coarse] {
@@ -278,8 +279,8 @@ fn a_rejected_rollup_leaves_no_compensating_filter() {
             memo,
             Operator::NonASAP(NonASAPOp::Aggregate {
                 child: rows,
-                reduction: Reduction::by(keys),
-                measures: vec![AggIntent::Count],
+                reduction: Slot::Value(Reduction::by(keys)),
+                measures: vec![Slot::Value(AggIntent::Count)],
                 output_names: vec!["count".into()],
                 filters: vec![None],
                 having: None,
@@ -339,7 +340,7 @@ fn a_narrower_group_of_the_same_keys_filters_the_wider_state_and_estimate() {
         sketch_state(
             &mut memo,
             window,
-            SketchAlgorithm::Kll,
+            SketchAlgorithm::KLL,
             Reduction::by(vec![2, 3]),
         )
     });
@@ -479,7 +480,7 @@ fn nested_selections_of_the_same_keys_each_filter_every_wider_one() {
         let state = sketch_state(
             &mut memo,
             window,
-            SketchAlgorithm::Kll,
+            SketchAlgorithm::KLL,
             Reduction::by(vec![2]),
         );
         let readout = estimate(&mut memo, state, SketchStatistic::Quantile { q: 0.99 });

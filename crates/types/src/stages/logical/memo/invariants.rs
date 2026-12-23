@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::hash_consing::{same_candidate, serialized_expression};
+use super::hash_consing::{expression_hash, same_candidate, same_expression};
 use super::Memo;
 use crate::ir::schema::Schema;
 use crate::ir::{Operator, QueryRoot};
@@ -303,27 +303,28 @@ impl Memo {
             }
         }
         // 8. Shareable groups are unique by expression and listed by it.
-        let mut by_expression: HashMap<String, usize> = HashMap::new();
+        let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
         for (g, group) in self.groups.iter().enumerate() {
             if !group.group_properties.shareable_when_equal {
                 continue;
             }
-            let serialized = serialized_expression(&group.expression);
-            if let Some(first) = by_expression.insert(serialized.clone(), g) {
+            let hash = expression_hash(&group.expression);
+            let earlier = by_hash.entry(hash).or_default();
+            if let Some(&first) = earlier
+                .iter()
+                .find(|&&first| same_expression(&self.groups[first].expression, &group.expression))
+            {
                 return Err(at_stage(
                     InvariantCheck::DuplicateGroup,
                     g,
                     format!("same expression as group {first}"),
                 ));
             }
+            earlier.push(g);
             let listed = self
                 .groups_by_expression_hash
-                .get(&super::hash_consing::expression_hash(&serialized))
-                .is_some_and(|groups| {
-                    groups
-                        .iter()
-                        .any(|(id, known)| id.0 as usize == g && *known == serialized)
-                });
+                .get(&hash)
+                .is_some_and(|groups| groups.iter().any(|id| id.0 as usize == g));
             if !listed {
                 return Err(at_stage(
                     InvariantCheck::DuplicateGroup,

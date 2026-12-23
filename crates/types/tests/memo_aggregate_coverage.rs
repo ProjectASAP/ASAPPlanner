@@ -8,6 +8,7 @@
 //! G5  Filter(job = "web")(G1);  G6 TimeRange[1m](G5);  G7 SummaryAgg[KLL](G6)
 //! G8  Filter(job = "api" ∧ a + b > 10)(G1);  G9 TimeRange[1m](G8);  G10 SummaryAgg[KLL](G9)
 //! ```
+use asap_types::ir::Slot;
 use std::ops::Bound;
 
 use asap_types::ir::operator::arguments::{AtModifier, Reduction, SourceColumn};
@@ -74,7 +75,7 @@ fn a_plus_b_above_10() -> ScalarExpr<MemoGroupId> {
 }
 
 fn kll_summary_type() -> FieldDataType {
-    FieldDataType::Sketch(SketchAlgorithm::Kll)
+    FieldDataType::Sketch(SketchAlgorithm::KLL)
 }
 
 /// `SummaryAgg[KLL]` of the sample value per series.
@@ -383,6 +384,57 @@ fn a_merge_over_a_chains_windows_covers_the_direct_build() {
     assert_eq!(coverage(&memo, merged), coverage(&memo, g4));
 }
 
+/// A fixed bound on the timestamp column below a trailing window (SQL `ts >
+/// '2026-11-01' AND ts >= now() - INTERVAL '5' MINUTE`) and the window make
+/// no one interval: the window stays unlifted below the build, in the
+/// direct build's coverage and in its chain's windows' alike, so the merge
+/// over the windows is valid and covers the direct build (issue #1648):
+///
+/// ```text
+/// G1 Scan latency;  G2 Filter(ts > 2026-11-01)(G1)
+/// G3 TimeRange[5m](G2);  G4 SummaryAgg[KLL](G3)                  (the query)
+/// G5 Chain[KLL, 1m](G2);  G6 TimeRange[5m](G5)
+/// G4 candidate: SummaryMerge[k=269](G6)
+/// ```
+#[test]
+fn a_fixed_time_bound_below_a_trailing_window_keeps_the_window_unlifted() {
+    const NOV_1_2026_MS: i64 = 1_793_491_200_000;
+    let mut memo = Memo::new(&DataWorkload::default());
+    let g1 = memo.find_or_add_group(latency(vec![])).unwrap();
+    let after_nov_1 = ScalarExpr::Compare {
+        left: Box::new(ScalarExpr::Column(TS)),
+        op: CompareOpKind::Gt,
+        right: Box::new(ScalarExpr::Literal(ScalarValue::Timestamp(NOV_1_2026_MS))),
+        semantics: ExprSemantics::Sql,
+    };
+    let g2 = memo.find_or_add_group(filter(after_nov_1, g1)).unwrap();
+    let g4 = kll_over_last_5m(&mut memo, g2);
+    let g5 = memo.find_or_add_group(kll_chain(MINUTE_MS, g2)).unwrap();
+    let g6 = memo.find_or_add_group(range(5 * MINUTE_MS, g5)).unwrap();
+
+    let after = Constraint::Interval {
+        lower: Bound::Excluded(IntervalConstraintLimit::FixedValue(ScalarValue::Timestamp(
+            NOV_1_2026_MS,
+        ))),
+        upper: Bound::Unbounded,
+    };
+    assert_eq!(time_of(&memo, g4), after);
+    let window_unlifted = range(5 * MINUTE_MS, MemoGroupId(0)).map_children(|_| None);
+    assert_eq!(
+        coverage(&memo, g4).definition().unlifted_operators,
+        [kll_unlifted(), window_unlifted]
+    );
+    assert_eq!(coverage(&memo, g6), coverage(&memo, g4));
+
+    let merge_of_windows = CandidateForMemoGroup::new(
+        merge(vec![g6]),
+        Some(SketchParams::Kll { k: 269 }),
+        OriginOfCandidateForMemoGroup::Pass1,
+        vec![],
+    );
+    memo.add_candidate(g4, merge_of_windows).unwrap();
+}
+
 /// The range and every offset lift into one interval relative to the
 /// evaluation time t; `@ T` fixes the interval in absolute time:
 ///
@@ -555,8 +607,8 @@ fn counter_states_merge_over_windows_disjoint_in_time() {
 fn an_exact_aggregate_has_coverage() {
     let sum_by_job = |child| {
         Operator::NonASAP(NonASAPOp::Aggregate {
-            reduction: Reduction::by(vec![JOB]),
-            measures: vec![AggIntent::Sum { col: Some(1) }],
+            reduction: Slot::Value(Reduction::by(vec![JOB])),
+            measures: vec![Slot::Value(AggIntent::Sum { col: Some(1) })],
             output_names: vec![String::new()],
             filters: vec![],
             having: None,
@@ -682,4 +734,60 @@ fn a_cover_under_an_offset_covers_its_range_that_much_earlier() {
     assert_eq!(time_of(&memo, now), relative(-5 * MINUTE_MS, 0));
     let direct = kll_over_last_5m_of(&mut memo, shift(HOUR_MS, None, g1));
     assert_eq!(coverage(&memo, an_hour_back), coverage(&memo, direct));
+}
+
+/// Known limitation (#1494): `sum(rate(latency{job="api"}[5m]))` from the
+/// scan (the matcher below `rate`, never lifted) and from
+/// `sum by (job) (rate(latency[5m]))` filtered to `job = "api"` (the
+/// filter lifted) aggregate the same rows but get different coverages, so
+/// one stored state gets two keys.
+#[test]
+#[ignore = "known limitation: #1494"]
+fn known_limitation_1494_coverage_does_not_depend_on_where_the_filter_sits() {
+    use asap_types::test_support::memo_fixtures::aggregate;
+    let mut memo = Memo::new(&DataWorkload::default());
+    let sum_of = |memo: &mut Memo, input: MemoGroupId| {
+        memo.find_or_add_group(aggregate(
+            Reduction::by(vec![]),
+            AggIntent::Sum { col: Some(1) },
+            input,
+        ))
+        .unwrap()
+    };
+    let rate_of = |memo: &mut Memo, predicates: Vec<ScalarExpr<MemoGroupId>>| {
+        let series = memo.find_or_add_group(latency(predicates)).unwrap();
+        let window = memo
+            .find_or_add_group(range(5 * MINUTE_MS, series))
+            .unwrap();
+        memo.find_or_add_group(aggregate(Reduction::PerEntity, AggIntent::Rate, window))
+            .unwrap()
+    };
+    // From the scan: the matcher sits below `rate`.
+    let api_rate = rate_of(&mut memo, vec![job_is("api")]);
+    let from_scan = sum_of(&mut memo, api_rate);
+    // From `sum by (job)`: keep job "api" (column 0 of `[job, sum]`), then sum.
+    let rate = rate_of(&mut memo, vec![]);
+    let by_job = memo
+        .find_or_add_group(aggregate(
+            Reduction::by(vec![JOB]),
+            AggIntent::Sum { col: Some(1) },
+            rate,
+        ))
+        .unwrap();
+    let api_row = memo
+        .find_or_add_group(filter(
+            ScalarExpr::Compare {
+                left: Box::new(ScalarExpr::Column(0)),
+                op: CompareOpKind::Eq,
+                right: Box::new(ScalarExpr::Literal(ScalarValue::Utf8("api".into()))),
+                semantics: ExprSemantics::Promql,
+            },
+            by_job,
+        ))
+        .unwrap();
+    let from_rollup = sum_of(&mut memo, api_row);
+    let from_scan = view_coverage(&memo, from_scan).unwrap();
+    let from_rollup = view_coverage(&memo, from_rollup).unwrap();
+    assert_eq!(from_scan.definition_id(), from_rollup.definition_id());
+    assert_eq!(from_scan.selection(), from_rollup.selection());
 }

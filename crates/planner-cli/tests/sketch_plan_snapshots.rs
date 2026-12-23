@@ -5,10 +5,12 @@
 //! sketches (KLL, DDSketch, a CMS heap), share a sketch tumbling-window chain between
 //! queries or nested windows, answer a ratio of two quantiles from one tumbling window
 //! chain, and materialize tumbling windows, under the MVP deployment (raw data not
-//! retained) and raw data retained. A change to cost, accuracy, warnings
-//! or errors fails. A change to sketch kinds, parameters, sizes, sharing,
-//! timing or lifetime alone, at the committed plan's cost, passes (see the
-//! corpus snapshot module docs).
+//! retained) and raw data retained. Any change fails under
+//! `STRICT_SNAPSHOTS=1` (the nightly workflow and every PR's
+//! `sketch-plan-snapshots` job). Without it, a change to
+//! cost, accuracy, warnings or errors fails, and a change to sketch kinds,
+//! parameters, sizes, sharing, timing or lifetime alone, at the committed
+//! plan's cost, passes (see the corpus snapshot module docs).
 //!
 //! Small multi-query workloads (#1278) each exercise one planner behavior:
 //! rollup across label sets, top-k reuse, chain widths and sharing, avg as
@@ -33,7 +35,10 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
-use super::{asap_planner, equal_cost_plan, first_difference, first_differing_path, plan_snapshot};
+use super::{
+    asap_planner, asap_planner_with_env, changed_snapshot_passes, first_difference,
+    first_differing_path, plan_snapshot, strict_snapshots,
+};
 
 fn repository_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -95,6 +100,7 @@ fn sketch_plans_match_snapshots() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let update = std::env::var_os("UPDATE_SNAPSHOTS").is_some();
+    let strict = strict_snapshots();
     // Beside the corpus snapshots' regenerated files, which CI uploads.
     let regenerated = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("corpus_snapshots")
@@ -134,8 +140,11 @@ fn sketch_plans_match_snapshots() {
         let difference = match std::fs::read_to_string(&path) {
             Err(_) => Some("no snapshot".to_owned()),
             Ok(expected) if expected == actual_text => None,
-            Ok(expected) if equal_cost_plan(&expected, &actual_text) => {
-                eprintln!("{id}: plan changed at the committed plan's cost; passes");
+            Ok(expected) if changed_snapshot_passes(&expected, &actual_text, strict) => {
+                eprintln!(
+                    "{id}: plan changed at the committed plan's cost; \
+                     passes (fails with STRICT_SNAPSHOTS=1)"
+                );
                 None
             }
             Ok(expected) => Some(
@@ -167,6 +176,50 @@ fn sketch_plans_match_snapshots() {
         regenerated.display(),
         failures.join("\n\n")
     );
+}
+
+/// The search-space pruning rules and Stage 3's θ-family dominance keep
+/// every optimum: each manifest workload, planned with every rule on (the
+/// default), with every rule off (`--search-space-pruning all=off`) and
+/// with the dominance off (`ASAP_STAGE3_THETA_DOMINANCE=off`), selects
+/// plans of the same cost (to 1e-9 relative), or fails the same way.
+#[test]
+#[ignore = "runs the release planner three times over the sketch workloads: see the module docs"]
+fn pruning_keeps_every_snapshot_optimum() {
+    let _serial = super::SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let scratch = std::env::temp_dir().join(format!("pruning_equality_{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let dir = snapshots_dir();
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+    let cost =
+        |document: &Value| document["stage3_plan_selection"]["cost"]["cost_per_second"].as_f64();
+    let mut failures = Vec::new();
+    for entry in manifest["workloads"].as_array().unwrap() {
+        let id = entry["id"].as_str().unwrap();
+        let args = arguments(&manifest, entry);
+        let pruned = asap_planner(&args, &scratch);
+        let mut off = args.clone();
+        off.extend(["--search-space-pruning".to_owned(), "all=off".to_owned()]);
+        let unpruned = asap_planner(&off, &scratch);
+        let undominated =
+            asap_planner_with_env(&args, &[("ASAP_STAGE3_THETA_DOMINANCE", "off")], &scratch);
+        let error = |document: &Value| document["stage3_plan_selection"]["error"].clone();
+        for (without, other) in [
+            ("the rules", &unpruned),
+            ("θ-family dominance", &undominated),
+        ] {
+            match (cost(&pruned), cost(other)) {
+                (Some(a), Some(b)) if (a - b).abs() <= 1e-9 * a.abs().max(b.abs()) => {}
+                (None, None) if error(&pruned) == error(other) => {}
+                (a, b) => failures.push(format!("{id}: {a:?}/s, {b:?}/s without {without}")),
+            }
+        }
+    }
+    std::fs::remove_dir_all(&scratch).unwrap();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Each manifest entry names a known deployment and an existing input, and

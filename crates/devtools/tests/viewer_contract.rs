@@ -3,6 +3,7 @@
 //! `NonASAPOp` and `ASAPOp` variant — no more (a stale kind the IR no longer
 //! has) and no less (a kind the viewer would render uncategorized).
 
+use asap_types::ir::Slot;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
@@ -45,7 +46,7 @@ fn non_asap_samples() -> Vec<NonASAPOp<()>> {
             child: (),
         },
         NonASAPOp::Aggregate {
-            reduction: Reduction::by(vec![]),
+            reduction: Slot::Value(Reduction::by(vec![])),
             measures: vec![],
             output_names: vec![],
             filters: vec![],
@@ -101,7 +102,7 @@ fn non_asap_samples() -> Vec<NonASAPOp<()>> {
             child: (),
         },
         NonASAPOp::TimeRange {
-            range: Duration::from_secs(60),
+            range: Slot::Value(Duration::from_secs(60)),
             kind: TimeRangeKind::Range,
             child: (),
         },
@@ -139,6 +140,7 @@ fn non_asap_samples() -> Vec<NonASAPOp<()>> {
         match sample {
             NonASAPOp::Scan { .. }
             | NonASAPOp::Values { .. }
+            | NonASAPOp::FreeVariableRelation { .. }
             | NonASAPOp::Filter { .. }
             | NonASAPOp::Project { .. }
             | NonASAPOp::Aggregate { .. }
@@ -232,8 +234,9 @@ fn asap_samples() -> Vec<ASAPOp<()>> {
         ASAPOp::SummaryJoin {
             outer: (),
             inner: (),
-            key: 0,
-            summary_type: family,
+            partition_keys: vec![],
+            query: asap_types::summary_type::StatisticKind::ItemFrequency,
+            parameter: 0,
         },
         ASAPOp::Extension {
             child: (),

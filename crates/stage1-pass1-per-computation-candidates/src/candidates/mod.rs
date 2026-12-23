@@ -20,6 +20,12 @@
 //!   groups of the operators it replaces in `fused_groups` (concepts doc
 //!   §3, "Fused groups").
 //!
+//! - **Latest sample.** An instant selector's rows, each series' latest
+//!   sample in its lookback, are the exact `Last` state of each series over
+//!   the range it looks back over, finalized: a state a tumbling-window
+//!   chain can keep at ingestion time, so the selector needs no raw samples
+//!   at query time.
+//!
 //! Every intermediate result is its own group, and every candidate is one
 //! operator over input groups. A candidate outputs its group's schema
 //! exactly (`add_candidate` checks it), so a readout whose column names
@@ -47,20 +53,24 @@ pub(crate) mod having;
 mod measure_output;
 mod pending;
 
+use asap_types::ir::Slot;
 use std::collections::BTreeMap;
 
 use asap_types::ir::operator::arguments::Reduction;
 use asap_types::ir::operator::AggIntent;
 use asap_types::ir::schema::FieldDataType;
-use asap_types::ir::{ASAPOp, NonASAPOp, Operator, OperatorResultKind, Predicate, ScalarExpr};
+use asap_types::ir::{
+    ASAPOp, NonASAPOp, Operator, OperatorResultKind, Predicate, ScalarExpr, TimeRangeKind,
+};
 use asap_types::stages::{Memo, MemoGroupId};
+use asap_types::summary_type::ExactKind;
 
 use crate::computation_targets::{
     nested_distributive_input, whole_expression_input, ComputationTarget,
     HowToComputeAggregateMeasure,
 };
 use crate::summary_realization::measure_input;
-use crate::{expression, PerComputationCandidateError};
+use crate::{expression, sized_measure, PerComputationCandidateError};
 use having::having_filter_groups;
 use measure_output::{
     accumulator_build, add_output_candidate, join_measures, measure_output, summary_readout,
@@ -101,7 +111,7 @@ pub(crate) fn add_pass1_candidates(
         else {
             continue;
         };
-        let (below, above) = split_having(reduction, having);
+        let (below, above) = split_having(reduction.expect_value(), having);
         // Each consumer `Filter` group whose `HAVING` has key-only conjuncts
         // gets the candidates that compute its rows with them pushed below,
         // after the aggregate's own; the other conjuncts of both stay above,
@@ -112,9 +122,14 @@ pub(crate) fn add_pass1_candidates(
                 pred.0
                     .conjuncts()
                     .iter()
-                    .any(|conjunct| key_only_having(reduction, conjunct))
+                    .any(|conjunct| key_only_having(reduction.expect_value(), conjunct))
             })
-            .map(|(filter, pred)| (filter, split_having(reduction, having.iter().chain([pred]))))
+            .map(|(filter, pred)| {
+                (
+                    filter,
+                    split_having(reduction.expect_value(), having.iter().chain([pred])),
+                )
+            })
             .collect();
         let ways = AggregateWays {
             aggregate_group,
@@ -134,7 +149,75 @@ pub(crate) fn add_pass1_candidates(
             add_aggregate_candidates(memo, &filtered)?;
         }
     }
+    for index in 0..stage0_groups {
+        unless_unsupported(add_latest_sample_candidate(memo, MemoGroupId(index as u32)))?;
+    }
     Ok(())
+}
+
+/// Adds to `group`, when it is an instant selector `TimeRange[Instant,
+/// L](X)` that no reader reads the sample times of, the candidate
+/// `FinalizeExactAccumulator(SummaryAgg[LastOrStaleMarker, per
+/// series](TimeRange[Range, L](X)))`: each series' latest sample in `(T -
+/// L, T]`, as the selector reads it, from a state Pass 2 may keep as a
+/// tumbling-window chain. Its rows carry the evaluation time, not the
+/// sample's, so `timestamp(m)`, which reads the sample's, keeps the
+/// selector. Example: `sum by (job) (m)` reads `m`'s 1 s instant selector,
+/// whose candidate finalizes a `LastOrStaleMarker` state over `m[1s]`. As
+/// the selector does, the state keeps a stale marker (the executor reads
+/// the range for it with stale markers), and a series whose latest sample
+/// is one has no row.
+fn add_latest_sample_candidate(
+    memo: &mut Memo,
+    group: MemoGroupId,
+) -> Result<(), PerComputationCandidateError> {
+    let Operator::NonASAP(NonASAPOp::TimeRange {
+        range,
+        kind: TimeRangeKind::Instant,
+        child,
+    }) = expression(memo, group).clone()
+    else {
+        return Ok(());
+    };
+    // The selector's group is shared by every reader of the same selector,
+    // so one `timestamp(m)` anywhere in the workload removes this candidate
+    // for all of them (`sum(m)` too): conservative, never wrong.
+    let reads_sample_times = memo.groups()[group.0 as usize]
+        .parent_groups()
+        .iter()
+        .any(|&parent| {
+            matches!(expression(memo, parent), Operator::NonASAP(NonASAPOp::Aggregate { measures, .. })
+                if measures.iter().any(|measure| matches!(measure, Slot::Value(AggIntent::TimeFn(_)))))
+        });
+    if reads_sample_times {
+        return Ok(());
+    }
+    let intent = AggIntent::LastOverTime;
+    // The range's rows have the selector's schema: check the state reads
+    // them before adding the range.
+    measure_input(&intent, memo, group, None)?;
+    let range = Operator::NonASAP(NonASAPOp::TimeRange {
+        range,
+        kind: TimeRangeKind::Range,
+        child,
+    });
+    let rows = memo.find_or_add_group(range.clone())?;
+    add_candidate(memo, rows, range, None, Vec::new())?;
+    let measure = SingleMeasure {
+        input: rows,
+        unfiltered_input: rows,
+        reduction: &Reduction::PerEntity,
+        intent: &intent,
+        filter: None,
+    };
+    add_measure_way(
+        memo,
+        Pending::new(memo),
+        &measure,
+        &HowToComputeAggregateMeasure::ExactAccumulator(vec![ExactKind::LastOrStaleMarker]),
+        group,
+        None,
+    )
 }
 
 /// The conjuncts of `havings` over an aggregate's output, in order, split
@@ -248,6 +331,7 @@ fn add_aggregate_candidates(
         unreachable!("add_pass1_candidates passes only aggregate groups");
     };
     let keys: Vec<usize> = reduction
+        .expect_value()
         .group_keys()
         .map_or_else(Vec::new, |by| by.keys().to_vec());
     // A way over the aggregate's input rows, filtered by the key-only
@@ -264,11 +348,18 @@ fn add_aggregate_candidates(
         }
         Ok((pending, input))
     };
+    // Each measure as Pass 1 sizes it: a target exists only for a sized one.
+    let sized: Vec<Option<AggIntent>> = measures
+        .iter()
+        .map(|measure| sized_measure(memo, measure))
+        .collect();
     let measure = |index: usize, input: MemoGroupId| SingleMeasure {
         input,
         unfiltered_input: child,
-        reduction: &reduction,
-        intent: &measures[index],
+        reduction: reduction.expect_value(),
+        intent: sized[index]
+            .as_ref()
+            .expect("a measure with a computation target is sized"),
         filter: filters.get(index).and_then(Option::as_ref),
     };
     let target_of = |index: usize| {
@@ -309,7 +400,7 @@ fn add_aggregate_candidates(
     }
     // The measures are joined back on their group keys: SQL rows grouped
     // `by` keys (PromQL aggregates have one measure each).
-    if !matches!(&reduction, Reduction::Reduce(by) if !by.is_without())
+    if !matches!(&reduction, Slot::Value(Reduction::Reduce(by)) if !by.is_without())
         || memo.groups()[child.0 as usize].group_properties.result_kind
             != OperatorResultKind::Relation
     {
@@ -331,7 +422,13 @@ fn add_aggregate_candidates(
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let output = join_measures(memo, &mut pending, &reduction, ways.result_group, &parts)?;
+        let output = join_measures(
+            memo,
+            &mut pending,
+            reduction.expect_value(),
+            ways.result_group,
+            &parts,
+        )?;
         let group_of =
             add_output_candidate(memo, ways.result_group, pending, output, ways.above, &[])?;
         Ok((
@@ -365,8 +462,8 @@ fn add_aggregate_candidates(
 /// and its filter only when it has one (an unfiltered aggregate lists none),
 /// so it is the same group as an equal Stage 0 aggregate.
 fn single_measure_part(
-    reduction: &Reduction,
-    measures: &[AggIntent],
+    reduction: &Slot<Reduction>,
+    measures: &[Slot<AggIntent>],
     output_names: &[String],
     filters: &[Option<Predicate<MemoGroupId>>],
     index: usize,

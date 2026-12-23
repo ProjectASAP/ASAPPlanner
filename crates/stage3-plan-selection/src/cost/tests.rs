@@ -1,5 +1,6 @@
 //! Tests of [`super::execution_costs`].
 
+use asap_types::ir::Slot;
 use std::time::Duration;
 
 use asap_types::ir::operator::Reduction;
@@ -25,7 +26,7 @@ const DAY_MS: u64 = 86_400_000;
 
 fn range(days: u64, child: MemoGroupId) -> Operator<MemoGroupId> {
     Operator::NonASAP(NonASAPOp::TimeRange {
-        range: Duration::from_millis(days * DAY_MS),
+        range: Slot::Value(Duration::from_millis(days * DAY_MS)),
         kind: TimeRangeKind::Range,
         child,
     })
@@ -59,8 +60,8 @@ fn kll_group(
 /// and a retention cost per ms inflated by those rows).
 #[test]
 fn no_execution_reading_a_producer_costs_less_than_nothing() {
-    let kll = &parameter_list(SketchAlgorithm::Kll)[6];
-    let summary_type = FieldDataType::Sketch(SketchAlgorithm::Kll);
+    let kll = &parameter_list(SketchAlgorithm::KLL)[6];
+    let summary_type = FieldDataType::Sketch(SketchAlgorithm::KLL);
     let mut memo = Memo::new(&DataWorkload::default());
     let scan = scan_group(&mut memo, "m", &[], vec![]);
     let chain = kll_group(
@@ -165,6 +166,9 @@ fn no_execution_reading_a_producer_costs_less_than_nothing() {
         recurrence: QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
             interval: RepetitionInterval(DAY_MS as u32),
             evaluation_phase: TimestampMs(0),
+            requested_fraction: None,
+            exclusive_choice: None,
+            alternative_index: None,
         }),
         range_evaluation: None,
     };

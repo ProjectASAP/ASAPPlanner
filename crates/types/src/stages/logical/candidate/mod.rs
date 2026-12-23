@@ -4,7 +4,9 @@
 use crate::ir::operator::asap::summary_type_of_operator;
 use crate::ir::schema::FieldDataType;
 use crate::ir::Operator;
-use crate::stages::{InvariantViolation, LogicalRequirements, MemoGroupId, RequiredAccuracy};
+use crate::stages::{
+    GroupProperties, InvariantViolation, LogicalRequirements, MemoGroupId, RequiredAccuracy,
+};
 use crate::summary_type::{parameter_list, SketchAlgorithm, SketchParams};
 
 /// One candidate: position `index_in_group` in group `group`'s candidates
@@ -52,7 +54,7 @@ impl CandidateForMemoGroup {
         let input_requirements = vec![LogicalRequirements::default(); operator.children().len()];
         Self {
             expression: CandidateExpression { operator },
-            logical_properties: LogicalProperties { parameters },
+            logical_properties: LogicalProperties::of_parameters(parameters),
             input_requirements,
             fused_groups,
             origin,
@@ -73,10 +75,19 @@ impl CandidateForMemoGroup {
     }
 }
 
-/// The θ of each build candidate of `build`: every listed θ
-/// (`parameter_list`) of a sketch build, `[None]` for any other operator
-/// (an exact build). A group gets one build candidate per entry.
-pub fn listed_build_parameters(build: &Operator<MemoGroupId>) -> Vec<Option<SketchParams>> {
+/// The θ of each build candidate of `build`, whose group has `properties`:
+/// every listed θ (`parameter_list`) of a sketch build, `[None]` for any
+/// other operator (an exact build), and none for a Count-Min state whose
+/// weights are not proven non-negative
+/// (`GroupProperties::count_min_weights_not_proven_non_negative`). A group
+/// gets one build candidate per entry.
+pub fn listed_build_parameters(
+    build: &Operator<MemoGroupId>,
+    properties: &GroupProperties,
+) -> Vec<Option<SketchParams>> {
+    if properties.count_min_weights_not_proven_non_negative() {
+        return Vec::new();
+    }
     match summary_type_of_operator(build) {
         Some(FieldDataType::Sketch(algorithm)) => parameter_list(*algorithm)
             .iter()
@@ -107,6 +118,12 @@ pub enum OriginOfCandidateForMemoGroup {
     Rollup,
     /// A top-k read from another group's ranking.
     TopKReuse,
+    /// A group with free variables computed from a state kept over a static input
+    /// (the lift rule's cut, R1): key selection over a finer state (R4).
+    Lift,
+    /// A semi-join with a free variable relation computed below the `TimeRange`
+    /// over its scan, so the scan's one consumer selects its rows.
+    SemiJoinBelowTimeRange,
 }
 
 /// $e_v = \operatorname{op}_v(G_{v,1}, \dots, G_{v,n})$: one operator, with
@@ -149,7 +166,8 @@ impl CandidateError {
 /// states) carries the θ of the states it reads.
 /// [`Memo::add_candidate`](crate::stages::Memo::add_candidate) checks θ
 /// against the candidate's group's output ([`parameters_fit`]).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LogicalProperties {
     /// $\boldsymbol\theta_v$, from the algorithm's predefined list; `None` for
     /// an exact operator.
@@ -157,6 +175,12 @@ pub struct LogicalProperties {
 }
 
 impl LogicalProperties {
+    /// The logical properties with θ `parameters`, as a plan node carries
+    /// them (`PhysicalASAPDAGNode::parameters`).
+    pub(crate) fn of_parameters(parameters: Option<SketchParams>) -> Self {
+        Self { parameters }
+    }
+
     /// $\boldsymbol\theta_v$.
     pub fn parameters(&self) -> Option<&SketchParams> {
         self.parameters.as_ref()

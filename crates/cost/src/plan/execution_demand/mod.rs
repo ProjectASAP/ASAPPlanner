@@ -10,13 +10,14 @@
 use crate::node::analytical::AnalyticalCostError;
 use crate::plan::kept_results::computed_range;
 use crate::AnswerCache;
-use asap_types::ir::operator::AtModifier;
+use asap_types::ir::operator::TimeShift;
 use asap_types::ir::properties::ExecutionTiming;
 use asap_types::ir::Operator;
 use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_types::stages::{queries_of_context, query_reads, Lifetime};
 use asap_types::workload::{
-    greatest_common_divisor, QueryRecurrence, QueryWorkloadEntry, RangeEvaluation, RepeatedDemand,
+    exclusive_choice_fraction, greatest_common_divisor, QueryRecurrence, QueryWorkloadEntry,
+    RangeEvaluation, RepeatedDemand,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -46,9 +47,21 @@ pub struct ScheduleGroup {
     pub schedule: Schedule,
 }
 
-/// One fixed (interval, phase) schedule's queries: each step in ms they
-/// use with the longest span in ms at that step, and the queries.
-type FixedSchedule = (BTreeMap<u64, u64>, Vec<usize>);
+/// The queries of one fixed (interval, phase) schedule.
+#[derive(Default)]
+struct FixedSchedule<'r> {
+    /// Each step in ms its queries use, with the longest span in ms at
+    /// that step; once per request is the interval with span 0.
+    longest_span_ms_by_step_ms: BTreeMap<u64, u64>,
+    /// The queries, as positions in the query list.
+    queries: Vec<usize>,
+    /// The largest fraction of the schedule's times any query outside an
+    /// exclusive choice is requested at.
+    largest_requested_fraction: f64,
+    /// Per exclusive choice, each reader's alternative index and requested
+    /// fraction ([`exclusive_choice_fraction`]).
+    readers_by_exclusive_choice: BTreeMap<&'r str, Vec<(Option<usize>, f64)>>,
+}
 
 /// The groups of `queries` evaluated together (each a recurrence with its
 /// range evaluation), in the order [`evaluation_rate`] adds them: fixed
@@ -63,16 +76,20 @@ type FixedSchedule = (BTreeMap<u64, u64>, Vec<usize>);
 /// intervals or phases are different groups (an over-estimate for intervals
 /// whose instants coincide, e.g. every 20 s and every 30 s meet every 60 s);
 /// each estimated rate is its own group.
+/// A fixed group is computed at the largest `requested_fraction` of its
+/// queries' times (all of them when none gives one), the readers of one
+/// exclusive choice (`exclusive_choice`, one alternative asked a time)
+/// counting as one query at [`exclusive_choice_fraction`] of theirs: per
+/// alternative (`alternative_index`, else each query alone) the largest
+/// fraction, summed over the alternatives, at most 1.
 /// One-off, scheduled and unknown queries form one batch group: the most
 /// evaluations among them, spread over `non_repeating_query_horizon_seconds`.
 pub fn schedule_groups<'r>(
     queries: impl IntoIterator<Item = (&'r QueryRecurrence, Option<RangeEvaluation>)>,
     non_repeating_query_horizon_seconds: f64,
 ) -> Result<Vec<ScheduleGroup>, AnalyticalCostError> {
-    // Per interval in ms and phase in ms on it, each step in ms its queries
-    // use and the longest span in ms at that step, with the queries; once
-    // per request is the interval with span 0.
-    let mut by_schedule: BTreeMap<(u32, u64), FixedSchedule> = BTreeMap::new();
+    // Per interval in ms and phase in ms on it, its queries.
+    let mut by_schedule: BTreeMap<(u32, u64), FixedSchedule<'r>> = BTreeMap::new();
     let mut estimated = Vec::new();
     let mut invocations = 0.0_f64;
     let mut non_repeating = Vec::new();
@@ -84,6 +101,9 @@ pub fn schedule_groups<'r>(
             QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
                 interval,
                 evaluation_phase,
+                requested_fraction,
+                exclusive_choice,
+                alternative_index,
             }) => {
                 if interval.0 == 0 {
                     return Err(AnalyticalCostError::InvalidRecurrence);
@@ -94,11 +114,32 @@ pub fn schedule_groups<'r>(
                     .map_or((u64::from(interval.0), 0), |range| {
                         (range.step_ms, range.span_ms)
                     });
-                let (longest_span_ms_by_step_ms, members) =
-                    by_schedule.entry((interval.0, phase_ms)).or_default();
-                let longest_span_ms = longest_span_ms_by_step_ms.entry(step_ms).or_default();
+                let schedule = by_schedule.entry((interval.0, phase_ms)).or_default();
+                // A node read by queries requested at different fractions of
+                // one schedule's times is computed at the largest: the
+                // others' requests (a dependent query's, below its upstream
+                // requested every time) fall on times it is computed anyway.
+                // Exclusive alternatives are asked at different times, so
+                // their fractions add; the readers of one alternative
+                // (one `alternative_index`) are asked together.
+                let requested = requested_fraction.unwrap_or(1.0);
+                match exclusive_choice {
+                    Some(choice) => schedule
+                        .readers_by_exclusive_choice
+                        .entry(choice.as_str())
+                        .or_default()
+                        .push((*alternative_index, requested)),
+                    None => {
+                        schedule.largest_requested_fraction =
+                            schedule.largest_requested_fraction.max(requested)
+                    }
+                }
+                let longest_span_ms = schedule
+                    .longest_span_ms_by_step_ms
+                    .entry(step_ms)
+                    .or_default();
                 *longest_span_ms = (*longest_span_ms).max(span_ms);
-                members.push(query);
+                schedule.queries.push(query);
             }
             QueryRecurrence::Repeated(RepeatedDemand::EstimatedRate(estimate)) => {
                 let rate = estimate.expected_rate.0;
@@ -129,14 +170,21 @@ pub fn schedule_groups<'r>(
     }
     let mut groups: Vec<ScheduleGroup> = by_schedule
         .into_iter()
-        .map(
-            |((interval_ms, _), (longest_span_ms_by_step_ms, queries))| ScheduleGroup {
-                queries,
+        .map(|((interval_ms, _), schedule)| {
+            let fraction = schedule
+                .readers_by_exclusive_choice
+                .values()
+                .fold(schedule.largest_requested_fraction, |largest, readers| {
+                    largest.max(exclusive_choice_fraction(readers).min(1.0))
+                });
+            ScheduleGroup {
+                queries: schedule.queries,
                 evaluations_per_second: 1_000.0 / f64::from(interval_ms)
-                    * distinct_instants_per_request(&longest_span_ms_by_step_ms),
+                    * fraction
+                    * distinct_instants_per_request(&schedule.longest_span_ms_by_step_ms),
                 schedule: Schedule::FixedInterval,
-            },
-        )
+            }
+        })
         .collect();
     groups.extend(estimated);
     if !non_repeating.is_empty() {
@@ -294,9 +342,10 @@ pub fn executions_per_second<'e>(
 pub enum Consumer {
     /// Query `.0` (an operator or scalar root), at its own rate.
     Query(usize),
-    /// Query `query` below a `TimeShift` anchored with `at` (`@ end()` or
-    /// `@ start()`): once per request ([`context_executions_per_second`]).
-    QueryRequest { query: usize, at: AtModifier },
+    /// Query `query` below `shift`, a `TimeShift` anchored with `@ end()`
+    /// (and its offset back from the request's end): once per request
+    /// ([`context_executions_per_second`]).
+    QueryRequest { query: usize, shift: TimeShift },
     /// A node materialized across evaluations, at that node's rate.
     Materialized(PhysicalASAPNodeId),
 }
@@ -348,7 +397,7 @@ pub fn consumers(
             .or_default()
             .extend(reads.into_iter().map(|read| match read {
                 (query, None) => Consumer::Query(query),
-                (query, Some(at)) => Consumer::QueryRequest { query, at },
+                (query, Some(shift)) => Consumer::QueryRequest { query, shift },
             }));
     }
     // Each node materialized across evaluations, over the nodes it reads
@@ -378,51 +427,25 @@ pub fn consumers(
 /// queries `queries` (a node not materialized across evaluations, run once
 /// per execution of the context; Stage 3 and [`computations`] both cost it
 /// so): with no `anchor`, at every evaluation of theirs, a range query's
-/// steps each one ([`evaluation_rate`]); below a `TimeShift` anchored with
-/// `anchor`, once per request: below `@ end()` once per distinct request
-/// end ([`evaluation_rate`] of their request schedules); below
-/// `@ start()` that per span, summed over the distinct spans, as two
-/// queries requested together with different spans need the input at two
-/// start times, and a result not kept across evaluations serves only the
-/// request it is computed for.
+/// steps each one ([`evaluation_rate`]); below `anchor`, a `TimeShift`
+/// anchored with `@ end()`, once per distinct request end
+/// ([`evaluation_rate`] of their request schedules). Front ends lower
+/// `@ start()` as `@ end() offset <span>`, so queries of different spans
+/// read different shifts, each a context of its own.
 ///
-/// Example: two range queries every 60 s at phase 0 with steps of 30 s,
-/// spans 1 h and 2 m: below `@ start()` 2/60 per second (one run per
-/// request of each); below `@ end()` both end at `k · 60 s`, 1/60 per
-/// second.
+/// Example: two range queries every 60 s at phase 0 with steps of 30 s:
+/// below `@ end()` both end at `k · 60 s`, 1/60 per second.
 ///
 /// With an `answer_cache`, a range request's steps are those it computes
 /// ([`computed_range`]).
 pub fn context_executions_per_second<'e>(
-    anchor: Option<AtModifier>,
+    anchor: Option<TimeShift>,
     queries: impl IntoIterator<Item = &'e QueryWorkloadEntry>,
     answer_cache: Option<AnswerCache>,
     non_repeating_query_horizon_seconds: f64,
 ) -> Result<f64, AnalyticalCostError> {
     let queries = queries.into_iter();
     match anchor {
-        // Requests of one span need the input at one start time each;
-        // different spans need it at different times of one request.
-        Some(AtModifier::Start) => {
-            // An instant query anchors `@ start()` where a span-0 range
-            // query does.
-            let mut by_span: BTreeMap<u64, Vec<&QueryRecurrence>> = BTreeMap::new();
-            for entry in queries {
-                by_span
-                    .entry(entry.range_span_ms())
-                    .or_default()
-                    .push(&entry.recurrence);
-            }
-            by_span
-                .values()
-                .map(|recurrences| {
-                    evaluation_rate(
-                        recurrences.iter().map(|&recurrence| (recurrence, None)),
-                        non_repeating_query_horizon_seconds,
-                    )
-                })
-                .sum()
-        }
         // Once per request end, however many steps the request evaluates.
         Some(_) => evaluation_rate(
             queries.map(|entry| (&entry.recurrence, None)),
@@ -449,8 +472,8 @@ pub fn context_executions_per_second<'e>(
 /// first such node it meets, and a node read several times within one
 /// consumer's walk counts once for it. The queries on one evaluation grid
 /// ([`QueryWorkloadEntry::evaluation_grid_ms`]) are one context, and the requests of the
-/// queries on one grid below a `TimeShift` anchored with `@ end()` (or
-/// `@ start()`) another, each at [`context_executions_per_second`]; a
+/// queries on one grid below one `TimeShift` anchored with `@ end()`
+/// (one offset) another, each at [`context_executions_per_second`]; a
 /// materialized node is a context of its own, at its rate. Its
 /// `multiplier` is that number of contexts. A node computed at ingestion
 /// time, materialized or not, computes each arriving row once: once per
@@ -510,11 +533,11 @@ pub fn computations(
     for (id, of_node) in consumers(dag, entries) {
         let entry = count.entry(id).or_default();
         // The queries reaching it, per anchor.
-        let mut queries_by_anchor: BTreeMap<Option<AtModifier>, BTreeSet<usize>> = BTreeMap::new();
+        let mut queries_by_anchor: BTreeMap<Option<TimeShift>, BTreeSet<usize>> = BTreeMap::new();
         for consumer in of_node {
             let (query, anchor) = match consumer {
                 Consumer::Query(query) => (query, None),
-                Consumer::QueryRequest { query, at } => (query, Some(at)),
+                Consumer::QueryRequest { query, shift } => (query, Some(shift)),
                 Consumer::Materialized(node) => {
                     entry.0 += 1;
                     entry.1 += rate_of_materialized[&node];

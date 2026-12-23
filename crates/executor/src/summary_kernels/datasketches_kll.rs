@@ -31,16 +31,40 @@ impl DatasketchesKLLAccumulator {
         Ok(Self { inner: sketch })
     }
 
+    /// Adds `value`. The sketch orders its items by `total_cmp`, so a NaN
+    /// ranks by its sign: with the sign bit set below every number (PromQL's
+    /// order), clear above every number (SQL's). The build that feeds it
+    /// sets the sign its language ranks ([`ranked_nan`]).
     pub fn update(&mut self, value: f64) {
         self.inner.update(&value);
     }
 
-    /// The value at `quantile`; 0 for an empty sketch.
+    /// The value at `quantile`, a NaN read back as `f64::NAN` whatever the
+    /// sign it was ranked by; 0 for an empty sketch.
     pub fn get_quantile(&self, quantile: f64) -> f64 {
         if self.is_empty() {
             return 0.0;
         }
-        self.inner.quantile(quantile)
+        unsigned_nan(self.inner.quantile(quantile))
+    }
+}
+
+/// The NaN a KLL ranks where a language ranks a NaN sample: below every
+/// number (PromQL's `quantile_over_time` and `quantile`), or, with
+/// `ranked_last`, above every number (SQL's `percentile_cont`).
+pub(crate) fn ranked_nan(ranked_last: bool) -> f64 {
+    match ranked_last {
+        true => f64::NAN,
+        false => -f64::NAN,
+    }
+}
+
+/// `value`, or `f64::NAN` for any NaN: a NaN a KLL ranked by its sign is
+/// read back without it, so no comparison downstream sees the sign.
+pub(crate) fn unsigned_nan(value: f64) -> f64 {
+    match value.is_nan() {
+        true => f64::NAN,
+        false => value,
     }
 }
 
@@ -80,6 +104,10 @@ impl AggregateCore for DatasketchesKLLAccumulator {
             }
             SketchStatistic::Quantile { q } if (0.0..=1.0).contains(q) => Ok(self.get_quantile(*q)),
             SketchStatistic::Quantile { .. } => Err("quantile must be in [0, 1]".into()),
+            // The values at most `value`.
+            SketchStatistic::Rank { value } => Ok(self.inner.rank(*value) as f64),
+            // The values counted.
+            SketchStatistic::PointCount { value: None, .. } => Ok(self.inner.count() as f64),
             other => Err(format!("KLL does not answer {other:?}").into()),
         }
     }
@@ -92,6 +120,10 @@ impl AggregateCore for DatasketchesKLLAccumulator {
     /// included); the item buffer grows with the stream.
     fn approx_memory_bytes(&self) -> usize {
         self.inner.memory_bytes()
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.inner.shrink_to_fit();
     }
 }
 
@@ -118,6 +150,29 @@ mod tests {
         let merged = a.merge_with(&b).unwrap();
         let q = SketchStatistic::Quantile { q: 0.5 };
         assert_eq!(merged.estimate(&q).unwrap(), all.estimate(&q).unwrap());
+    }
+
+    // A KLL's rank at x counts the values at most x, and its bare point
+    // count every value: over 1..=10 (exact below k), rank 5 is 5 and the
+    // count 10, so 10 - 5 = 5 values lie above the stored value 5.
+    #[test]
+    fn rank_counts_values_at_most_x_and_point_count_counts_all() {
+        let mut kll = DatasketchesKLLAccumulator::new(200);
+        for v in 1..=10 {
+            kll.update(f64::from(v));
+        }
+        let rank = kll.estimate(&SketchStatistic::Rank { value: 5.0 }).unwrap();
+        let count = kll
+            .estimate(&SketchStatistic::PointCount {
+                key: planner_types::ir::scalar::ColumnRef::SampleValue,
+                value: None,
+            })
+            .unwrap();
+        assert_eq!((rank, count), (5.0, 10.0));
+        assert_eq!(
+            kll.estimate(&SketchStatistic::Rank { value: 0.5 }).unwrap(),
+            0.0
+        );
     }
 
     // KLL answers only quantiles in [0, 1].

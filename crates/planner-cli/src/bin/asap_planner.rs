@@ -73,9 +73,14 @@
 //     `InstallablePlan::from_json`. When Stage 3 selects no plan, no file is
 //     written (a file already at the path is left as it is) and the run
 //     exits 1 after writing the stage output.
+//   - `--search-space-pruning <rule>=on|off` (repeatable): switches one
+//     exact search-space pruning rule (`asap_types::stages::SearchSpacePruning`),
+//     or `all` of them; every rule is on by default. A plan selected with
+//     a rule off costs what it costs with it on; the switch is for
+//     verifying that and measuring what the rule saves.
 //
 // With a selected plan, the run also compiles it on the Planner's executor
-// (`InstallablePlan::check_compiles`) and reports the result: the document's
+// (`asap_planner::check_plan_compiles`) and reports the result: the document's
 // `planner_executor_can_run`, and when the executor cannot run the plan a
 // line `note: the Planner's executor cannot run this plan: <reason>` on
 // standard error. The result never blocks the plan file or the exit status:
@@ -83,7 +88,10 @@
 //
 // The document (`--format json`):
 //   - workload: the queries (`id`, `language`, `text`, `requirements`,
-//     `recurrence`, `predictability`) and the `data_workload` planned with;
+//     with `exact_bounds` when a SQL query sets it, `recurrence`,
+//     `predictability`, and `accuracy_note` when the lowering leaves rows
+//     outside the accuracy target, e.g. a SQL trailing window's boundary
+//     rows) and the `data_workload` planned with;
 //   - stage0_query_language_frontends: the frontends' DAG, one root per query;
 //   - stage1_logical_asap_optimization (from `stage1_pass1`): from
 //     `stage1_pass2`, `pruned_candidates`, the candidates Pass 2 eliminated
@@ -104,9 +112,13 @@
 //     `PhysicalASAPDAG`), its `cost` (`asap_cost::plan_cost`:
 //     `cost_per_second`, `source`, `usage` and each node's charge), and its
 //     `Selection`: `accepted_accuracy_per_query`, `pruned_candidates` (as
-//     Stage 2's), `milp_variables`, `milp_constraints` and
+//     Stage 2's), `milp_variables`, `milp_constraints`,
 //     `milp_objective_cost_per_second` (the selected plan's cost per
-//     second); `error` when no plan was selected. `sharing_summary`: each
+//     second), `milp_upper_bound_cost_per_second` (the greedy feasible
+//     plan's, which bounds it from above) and, with
+//     `ASAP_STAGE3_ROOT_LP=1`, `milp_lp_bound_cost_per_second` (the LP
+//     relaxation's, which bounds it from below); `error` when no plan was
+//     selected. `sharing_summary`: each
 //     plan node two or more queries read, by what it computes (`operator`,
 //     `parameters`, `timing`, `lifetime`) and the `queries` reading it.
 //     `materialized_views` are the plan's materialized views as
@@ -141,7 +153,8 @@
 //     `satisfies_logical_requirement` and `rejection`, why
 //     $\alpha^{\log} = 0$ as Pass 2 recorded it). With a selected plan, `selected_candidates`
 //     maps each group the plan uses to the indices of its candidates there;
-//   - `search`, `accuracy_guarantees` (`"enforced"` or `"ignored"`),
+//   - `search`, `search_space_pruning_off` (the pruning rules switched
+//     off; absent when none is), `accuracy_guarantees` (`"enforced"` or `"ignored"`),
 //     `deployment_capabilities` (as planned with) and `run_until`.
 // A section of a stage after `--run-until` is null.
 //
@@ -162,7 +175,7 @@ use asap_frontend_sql::SqlCatalog;
 use asap_planner::{assumed_data_facts, InstallablePlan, PlanningModels, SelectionError};
 use asap_planner_cli::candidate_labels::operator_label;
 use asap_planner_cli::planning_stages::{
-    lower_metricsql_roots, lower_promql_roots, lower_sql_roots, run_stages_until, sql_catalog,
+    lower_metricsql_roots, lower_promql_roots, lower_sql_queries, run_stages_until, sql_catalog,
     PlanningStagesError, PlanningStagesRun, RunUntil,
 };
 use asap_planner_cli::planning_stages_text::{
@@ -183,16 +196,18 @@ use asap_types::plan::physical_asap_dag::PhysicalASAPNodeId;
 use asap_types::stages::{
     CandidateForMemoGroup, CandidateForMemoGroupId, LogicalASAPMemoCandidates, Memo, MemoGroupId,
     PhysicalASAPMemoCandidates, PhysicalCandidate, PhysicalCandidateId, PrunedCandidate,
+    SearchSpacePruning,
 };
 use asap_types::workload::{
-    DataArrival, DataWorkload, PlanningWorkload, QueryLanguage, QueryWorkloadEntry,
+    DataArrival, DataWorkload, FreeVariable, PlanningWorkload, QueryLanguage, QueryWorkloadEntry,
 };
 use serde_json::{json, Value};
 
 const USAGE: &str = "usage: asap_planner (--workload <file>)... \
 --run-until stage0|stage1_pass1|stage1_pass2|stage2|stage3 [--format text|json] [--verbose] [--out <file>] \
 [--sql-catalog-table <json>]... [--cost-inputs <file>] [--deployment-capabilities <file>] \
-[--ignore-accuracy-guarantees] [--check-invariants] [--plan-file <file>] [--report-file <file>] [--price-plan <file>]";
+[--ignore-accuracy-guarantees] [--check-invariants] [--plan-file <file>] [--report-file <file>] [--price-plan <file>] \
+[--search-space-pruning <rule>=on|off]...";
 
 fn main() {
     match run(std::env::args().skip(1).collect()) {
@@ -241,6 +256,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     let mut plan_file = None;
     let mut report_file = None;
     let mut price_plan = None;
+    let mut search_space_pruning = SearchSpacePruning::default();
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let mut value = || {
@@ -274,6 +290,21 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             "--plan-file" => plan_file = Some(value()?),
             "--report-file" => report_file = Some(value()?),
             "--price-plan" => price_plan = Some(value()?),
+            "--search-space-pruning" => {
+                let setting = value()?;
+                let (rule, on) = match setting.split_once('=') {
+                    Some((rule, "on")) => (rule, true),
+                    Some((rule, "off")) => (rule, false),
+                    _ => {
+                        return Err(Failure::Usage(format!(
+                            "--search-space-pruning {setting}: expected <rule>=on or <rule>=off"
+                        )))
+                    }
+                };
+                search_space_pruning
+                    .set(rule, on)
+                    .map_err(|e| Failure::Usage(format!("--search-space-pruning: {e}")))?;
+            }
             other => return Err(Failure::Usage(format!("unknown argument {other}"))),
         }
     }
@@ -296,6 +327,10 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     }
     let (catalog, table_names) = sql_catalog(&tables)?;
     let (described, roots, entries, data) = lowered_together(&workloads, &catalog, &table_names)?;
+    let free_variables: Vec<FreeVariable> = workloads
+        .iter()
+        .flat_map(|(_, workload)| workload.query_workload.free_variables.iter().cloned())
+        .collect();
     // Plan with the executor's summary families when the deployment declares
     // none.
     if deployment_capabilities.supported_summaries.is_none() {
@@ -307,7 +342,8 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     // crates read none): `ASAP_STAGE3_THETA_DOMINANCE=off`,
     // `ASAP_STAGE3_FEASIBLE_PLAN_BOUND=off`, `ASAP_STAGE3_TIE_BREAKS=full`
     // and `ASAP_STAGE3_PATH_READS=off` turn a speed-up off;
-    // `ASAP_STAGE3_ROOT_LP=1` reports the LP bound;
+    // `ASAP_STAGE3_THETA_DOMINANCE=off` applies to cost model 1 too;
+    // `ASAP_STAGE3_ROOT_LP=1` reports the LP bound (cost models 1 and 3);
     // `ASAP_STAGE3_SOLVER_LOG=1` prints the solver's log;
     // `ASAP_STAGE3_NODE_LIMIT=<n>` sets the default stop rule's node limit.
     // `ASAP_STAGE3_EXACT=1` sets the cost inputs' `latency_selection.exact_solve`.
@@ -348,8 +384,9 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             .map_err(|e| format!("--cost-inputs: {e}"))?;
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
         let plan = InstallablePlan::from_json(&text).map_err(|e| format!("{path}: {e}"))?;
-        let (cost, _) = asap_cost::plan_cost(&plan.dag, &entries, &data, &cost_inputs)
-            .map_err(|(node, e)| format!("--price-plan {path}: node {node}: {e}"))?;
+        let (cost, _) =
+            asap_cost::plan_cost(&plan.dag, &entries, &data, &cost_inputs, &free_variables)
+                .map_err(|(node, e)| format!("--price-plan {path}: node {node}: {e}"))?;
         let facts = assumed_data_facts(&plan.dag, &cost, &data);
         let report = asap_planner::selected_plan_report(&cost, facts);
         let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
@@ -366,6 +403,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         &entries,
         &data,
         models,
+        search_space_pruning,
         run_until,
         check_invariants,
     );
@@ -374,7 +412,9 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         .as_ref()
         .ok()
         .and_then(|run| run.run.selection.as_ref().ok())
-        .and_then(|(plan, _)| asap_cost::plan_cost(plan, &entries, &data, &cost_inputs).ok())
+        .and_then(|(plan, _)| {
+            asap_cost::plan_cost(plan, &entries, &data, &cost_inputs, &free_variables).ok()
+        })
         .map(|(cost, _)| cost);
     // The plan report `plan_installable` returns beside the plan.
     let selected_plan_report = result
@@ -386,8 +426,22 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             let facts = asap_planner::assumed_data_facts(plan, cost, &data);
             let mut report = asap_planner::selected_plan_report(cost, facts);
             report.optimality_gap = selection.optimality_gap;
+            // Without group latency bounds, which this tool does not plan
+            // with.
+            report.exceeded_latency_targets = asap_cost::exceeded_latency_targets(
+                plan,
+                cost,
+                &entries,
+                &[],
+                &[],
+                &data,
+                &cost_inputs,
+            );
             report
         });
+    let exceeded_latency_targets = selected_plan_report
+        .as_ref()
+        .map_or(&[][..], |report| &report.exceeded_latency_targets);
     // The selected plan as a runtime installs it, validated.
     let installable = result
         .as_ref()
@@ -395,13 +449,14 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         .and_then(|run| run.run.selection.as_ref().ok())
         .map(|(plan, _)| {
             let query_texts = entries.iter().map(|entry| entry.query.0.clone()).collect();
-            InstallablePlan::of_dag(plan.clone(), query_texts).map_err(|e| e.to_string())
+            InstallablePlan::of_dag(plan.clone(), query_texts, &free_variables)
+                .map_err(|e| e.to_string())
         });
     // Whether the Planner's executor compiles it: reported, never blocking.
     let executor_can_run = installable
         .as_ref()
         .and_then(|installable| installable.as_ref().ok())
-        .map(InstallablePlan::check_compiles);
+        .map(asap_planner::check_plan_compiles);
     // Its materialized views, as `plan_installable` derives them.
     let materialized_views = installable.as_ref().map(|installable| {
         let plan = installable.as_ref().map_err(Clone::clone)?;
@@ -454,6 +509,16 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             if !warnings.is_empty() {
                 stage3.insert("warnings".into(), json!(warnings));
             }
+            if !exceeded_latency_targets.is_empty() {
+                stage3.insert(
+                    "exceeded_latency_targets".into(),
+                    json!(exceeded_latency_targets),
+                );
+                stage3.insert(
+                    "allowed_above_least_latency".into(),
+                    json!(asap_cost::ALLOWED_ABOVE_LEAST_LATENCY),
+                );
+            }
             // The same assumed facts as records, for a machine reader.
             if !assumed_facts.is_empty() {
                 stage3.insert(
@@ -467,6 +532,12 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         document["workload"]["data_workload"] =
             serde_json::to_value(&data).map_err(|e| e.to_string())?;
         document["search"] = json!("candidate-connections");
+        // Only when some rule is off, so documents of default runs (the
+        // goldens) keep their shape.
+        let rules_off = search_space_pruning.rules_off();
+        if !rules_off.is_empty() {
+            document["search_space_pruning_off"] = json!(rules_off);
+        }
         document["accuracy_guarantees"] = json!(if ignore_accuracy_guarantees {
             "ignored"
         } else {
@@ -490,6 +561,18 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             }
             Err(error) => return Err(error.to_string().into()),
         };
+        for exceeded in exceeded_latency_targets {
+            // This tool plans without group latency bounds: every target is a
+            // query's.
+            let name = match exceeded.target {
+                asap_cost::LatencyTarget::Query(query) => format!("query {query}"),
+                asap_cost::LatencyTarget::Group(group) => format!("group {group}"),
+            };
+            text.push_str(&format!(
+                "latency target exceeded: {name}: target {} ms, predicted {:.6} ms\n",
+                exceeded.max_latency_ms, exceeded.predicted_latency_ms
+            ));
+        }
         for warning in &warnings {
             text.push_str(&format!("warning: {warning}\n"));
         }
@@ -741,14 +824,25 @@ type Lowered = (
 /// `workload` lowered by its language's frontend (SQL over `catalog`); its
 /// data workload is empty when it declares none.
 fn lowered(workload: &PlanningWorkload, catalog: &SqlCatalog) -> Result<Lowered, String> {
+    let mut queries = workload_queries(workload);
     let roots = match workload.query_workload.language {
         QueryLanguage::PromQL => lower_promql_roots(workload)?,
         QueryLanguage::MetricsQL => lower_metricsql_roots(workload)?,
-        _ => lower_sql_roots(workload, catalog)?,
+        _ => {
+            let lowered = lower_sql_queries(workload, catalog)?;
+            // What the lowering treats as within each query's accuracy
+            // target (a trailing window's boundary rows).
+            for (query, lowered) in queries.iter_mut().zip(&lowered) {
+                if let Some(note) = lowered.accuracy_note {
+                    query["accuracy_note"] = json!(note.text());
+                }
+            }
+            lowered.into_iter().map(|lowered| lowered.root).collect()
+        }
     };
     let entries = workload.query_workload.entries().collect();
     let data = workload.data_workload.clone().unwrap_or_default();
-    Ok((workload_queries(workload), roots, entries, data))
+    Ok((queries, roots, entries, data))
 }
 
 /// `workloads` (each `--workload` file's path and workload, in order),
@@ -1112,6 +1206,8 @@ fn selection_json(
         "milp_objective_mean_latency_ms": selection.selected_plan_mean_latency_ms,
         "milp_latency_ms_per_query": selection.selected_plan_latency_ms_per_query,
         "milp_root_lp_mean_latency_ms": selection.milp_root_lp_mean_latency_ms,
+        "milp_upper_bound_cost_per_second": selection.milp_upper_bound_cost_per_second,
+        "milp_lp_bound_cost_per_second": selection.milp_lp_bound_cost_per_second,
         "milp_optimality_gap": selection.optimality_gap,
         "executions_pruned_by_latency_bound": selection.executions_pruned_by_latency_bound,
     })
@@ -1154,6 +1250,9 @@ fn workload_queries(workload: &PlanningWorkload) -> Vec<Value> {
             let mut requirements = json!({ "accuracy": accuracy });
             if let Some(ms) = entry.requirements.max_latency_ms {
                 requirements["max_latency_ms"] = json!(ms);
+            }
+            if entry.requirements.exact_bounds {
+                requirements["exact_bounds"] = json!(true);
             }
             if let Some(interval_ms) = entry.recurrence.fixed_interval_ms() {
                 requirements["repeat_interval_ms"] = json!(interval_ms);
@@ -1425,6 +1524,56 @@ fn origin_name(candidate: &CandidateForMemoGroup) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asap_types::workload::AccuracyNote;
+
+    /// A SQL query's described entry carries its accuracy note when its
+    /// trailing window is read as `(T - w, T]` (the default), and its
+    /// `exact_bounds` when it declares it: `>=` without `exact_bounds` notes
+    /// the boundary row; with it, or with `>`, there is no note.
+    #[test]
+    fn a_sql_query_describes_its_boundary_accuracy_note_and_exact_bounds() {
+        let entry = |query: &str, exact_bounds: bool| {
+            json!({
+                "query": query,
+                "demand": {"fixed_interval_at": {"interval": 60000, "evaluation_phase": 0}},
+                "requirements": {"accuracy": {"max_error": 0.0}, "exact_bounds": exact_bounds},
+                "predictability": {"predictable": {"known_at": null}},
+            })
+        };
+        let at_least = "SELECT COUNT(*) FROM t WHERE ts >= now() - INTERVAL '5 minutes'";
+        let after = "SELECT COUNT(*) FROM t WHERE ts > now() - INTERVAL '5 minutes'";
+        let workload: PlanningWorkload = serde_json::from_value(json!({
+            "query_workload": {"language": {"sql": "datafusion_sql"}, "repeating_queries": [
+                entry(at_least, false), entry(at_least, true), entry(after, false),
+            ]},
+        }))
+        .unwrap();
+        let (catalog, _) = sql_catalog(&[json!({
+            "name": "t",
+            "columns": [{"name": "ts", "type": "timestamp"}, {"name": "v", "type": "float64"}],
+            "time_index": 0,
+        })
+        .to_string()])
+        .unwrap();
+        let (queries, ..) = lowered(&workload, &catalog).unwrap();
+        let notes: Vec<_> = queries
+            .iter()
+            .map(|q| q.get("accuracy_note").cloned())
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                Some(json!(AccuracyNote::TrailingWindowBoundaryRows.text())),
+                None,
+                None
+            ]
+        );
+        let exact_bounds: Vec<_> = queries
+            .iter()
+            .map(|q| q["requirements"].get("exact_bounds").cloned())
+            .collect();
+        assert_eq!(exact_bounds, [None, Some(json!(true)), None]);
+    }
 
     /// When Pass 1 fails, the document still carries the Stage 0 DAG, with
     /// the error under Stage 1 and no Stage 2 or Stage 3 section, so the

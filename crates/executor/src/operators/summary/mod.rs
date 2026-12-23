@@ -8,6 +8,9 @@ use arrow::array::{Array, BooleanArray, UInt32Array};
 use planner_types::summary_type::{MergeInputRule, SummaryTypeCapability};
 use std::num::NonZeroU32;
 
+mod join;
+pub(super) use join::execute as execute_join;
+
 /// What each input row adds to its item's count in a keyed summary build
 /// ([`Operator::per_group_keyed_summary_build`] or
 /// [`Operator::all_groups_summary_build`]). Produced by the physical planner
@@ -30,9 +33,9 @@ pub enum SummaryEvaluation {
 }
 
 impl Operator {
-    /// One keyed summary state per group (a CMS or Count Sketch with heap)
-    /// of θ `parameters`: each row adds its `row_weight` to the tuple of its
-    /// `items` values, in its group's state. A weight column must be Float64
+    /// One keyed summary state per group (a CMS or Count Sketch with heap,
+    /// or a plain CMS) of θ `parameters`: each row adds its `row_weight` to
+    /// the tuple of its `items` values, in its group's state. A weight column must be Float64
     /// or Int64, the types the kernel's `f64` weights hold; a NULL weight
     /// adds nothing.
     pub fn per_group_keyed_summary_build(
@@ -46,15 +49,30 @@ impl Operator {
         use crate::summary_kernels::weighted_frequency::WeightedFrequency;
         use planner_types::summary_type::SketchAlgorithm as A;
         crate::values::validate_family(&family)?;
-        let SummaryFamilyType::Sketch(algorithm @ (A::CmsWithHeap | A::CountSketchWithHeap)) =
-            &family
+        let SummaryFamilyType::Sketch(
+            algorithm @ (A::CountMinSketchWithHeap | A::CountSketchWithHeap | A::CountMinSketch),
+        ) = &family
         else {
             return Err(invalid("keyed sketch required"));
         };
         let Some(theta) = &parameters else {
             return Err(invalid("a keyed sketch needs its parameters θ"));
         };
-        WeightedFrequency::configuration(algorithm, theta)?;
+        // A plain Count-Min counts its items by their text, through its own
+        // kernel; the heap families through the weighted-frequency kernel.
+        match algorithm {
+            A::CountMinSketch => {
+                crate::summary_kernels::factory::create_planner_accumulator(
+                    &family,
+                    Some(theta),
+                    &crate::summary_kernels::state_column_updater::sketch_update(&family),
+                )
+                .map_err(Error::Invalid)?;
+            }
+            _ => {
+                WeightedFrequency::configuration(algorithm, theta)?;
+            }
+        }
         validate_groups(&input, &groups)?;
         if items.is_empty() {
             return Err(invalid("keyed summary requires item columns"));
@@ -198,7 +216,7 @@ impl Operator {
         crate::values::validate_family(family)?;
         if !matches!(
             family,
-            SummaryFamilyType::Sketch(A::CmsWithHeap | A::CountSketchWithHeap)
+            SummaryFamilyType::Sketch(A::CountMinSketchWithHeap | A::CountSketchWithHeap)
         ) {
             return Err(invalid("keyed evaluation requires a keyed summary state"));
         }
@@ -275,10 +293,25 @@ impl Operator {
                 groups,
                 filter: None,
                 emit_empty_global: false,
+                nan_ranked_last: false,
             },
             inputs: vec![input],
             output: schema(fields),
         })
+    }
+    /// With `nan_ranked_last`, a per-group build ranks a NaN value above
+    /// every number in a quantile sketch, as SQL's `percentile_cont` ranks
+    /// it over a relation's rows; otherwise below every number, as PromQL
+    /// does. Any other operator is returned as it is.
+    pub fn with_nan_ranked_last(mut self, nan_ranked_last: bool) -> Self {
+        if let Kind::PerGroupSummaryBuild {
+            nan_ranked_last: slot,
+            ..
+        } = &mut self.kind
+        {
+            *slot = nan_ranked_last;
+        }
+        self
     }
     pub fn summary_merge(
         input: SchemaRef,
@@ -352,22 +385,26 @@ impl Operator {
     }
 }
 /// Whether a per-group build of `family` takes values of `dtype`: every
-/// family takes Float64; an exact count any type (it counts values); a
-/// sketch also takes Int64 (a numeric sketch as its exact Float64, a
+/// family takes Float64; an exact count any type (it counts values); an
+/// exact sum, min or max also Int64 (SQL integer columns; each value as its
+/// exact Float64, refused beyond ±2^53); a sketch also takes Int64 (a numeric sketch as its exact Float64, a
 /// distinct count as an integer item); a distinct count (KMV, HLL) also
 /// takes Utf8, and UnivMon Utf8 and Bool.
 fn accepts_update_type(family: &SummaryFamilyType, dtype: &DataType) -> bool {
     use planner_types::summary_type::{ExactKind, SketchAlgorithm as A};
     let SummaryFamilyType::Sketch(kind) = family else {
-        return *dtype == DataType::Float64
-            || matches!(
-                family,
-                SummaryFamilyType::ExactAggregate(ExactKind::Count, _)
-            );
+        return match family {
+            SummaryFamilyType::ExactAggregate(ExactKind::Count, _) => true,
+            SummaryFamilyType::ExactAggregate(
+                ExactKind::Sum | ExactKind::Min | ExactKind::Max,
+                _,
+            ) => matches!(dtype, DataType::Float64 | DataType::Int64),
+            _ => *dtype == DataType::Float64,
+        };
     };
     match dtype {
         DataType::Float64 | DataType::Int64 => true,
-        DataType::Utf8 => matches!(kind, A::Kmv | A::Hll | A::UnivMon),
+        DataType::Utf8 => matches!(kind, A::KMV | A::HLL | A::UnivMon),
         DataType::Bool => kind == &A::UnivMon,
         _ => false,
     }
@@ -397,12 +434,41 @@ impl Operator {
     }
 }
 
+impl Operator {
+    /// This exact SUM, MIN or MAX evaluation ([`Self::evaluation`] of an
+    /// exact family) with an Int64 value, as SQL types the aggregate of an
+    /// Int64 column. Execution refuses a sum outside Int64, and a min or max
+    /// that is not a whole number within ±2^53 (beyond it the state's
+    /// Float64 is not exact).
+    pub fn with_whole_exact_value(mut self) -> Result<Self, Error> {
+        use planner_types::summary_type::ExactKind;
+        let Kind::Evaluation {
+            state,
+            query: SummaryEvaluation::Exact(evaluation),
+        } = &self.kind
+        else {
+            return Err(invalid("a whole exact value requires an exact evaluation"));
+        };
+        if !matches!(
+            evaluation.statistic,
+            ExactKind::Sum | ExactKind::Min | ExactKind::Max
+        ) {
+            return Err(invalid("a whole exact value requires a sum, min or max"));
+        }
+        let mut fields = self.output.fields.clone();
+        let nullable = fields[*state].nullable;
+        fields[*state] = result_field("value", DataType::Int64, nullable);
+        self.output = schema(fields);
+        Ok(self)
+    }
+}
+
 /// The Planner reads a Count-Min bare count only for count intents, whose
 /// output is Int64 and whose updates have unit weight; execution rejects a
 /// non-integral total rather than rounding it.
 fn integral_count(family: &SummaryFamilyType, query: &SummaryEvaluation) -> bool {
     matches!(family, SummaryFamilyType::Sketch(kind)
-        if kind == &planner_types::summary_type::SketchAlgorithm::Cms)
+        if kind == &planner_types::summary_type::SketchAlgorithm::CountMinSketch)
         && matches!(
             query,
             SummaryEvaluation::Sketch(planner_types::summary_type::SketchStatistic::PointCount {
@@ -429,6 +495,7 @@ pub(super) fn execute<'a>(
             groups,
             filter,
             emit_empty_global,
+            nan_ranked_last,
         } => Ok(futures::stream::once(async move {
             build_per_group_summary(
                 input,
@@ -440,6 +507,7 @@ pub(super) fn execute<'a>(
                     groups,
                     filter: filter.as_deref(),
                     emit_empty_global: *emit_empty_global,
+                    nan_ranked_last: *nan_ranked_last,
                 },
                 &input_schema,
                 &output,
@@ -590,6 +658,8 @@ struct PerGroupBuild<'a> {
     /// Whether an empty input still has the global group (SQL; not PromQL):
     /// the kind's `emit_empty_global`.
     emit_empty_global: bool,
+    /// The kind's `nan_ranked_last`.
+    nan_ranked_last: bool,
 }
 
 /// One state per group, updated row by row through the family's
@@ -606,7 +676,8 @@ async fn build_per_group_summary(
         .filter
         .map(|filter| filter.at_evaluation_time(context));
     let mut table = GroupTable::new(build.groups.to_vec());
-    let mut updater = StateColumnUpdater::new(build.family, build.parameters)?;
+    let mut updater = StateColumnUpdater::new(build.family, build.parameters)?
+        .with_nan_ranked_last(build.nan_ranked_last);
     if let Some(max_out_of_order_ms) = context.max_out_of_order_ms() {
         updater = updater.with_max_out_of_order_ms(max_out_of_order_ms);
     }
@@ -948,12 +1019,8 @@ async fn merge_summary(
                 .map(|(row, group)| (index, row, group)),
         );
     }
-    // A global SQL aggregate's one row over no input rows: one empty state.
     if let (true, Some(parameters)) = (entries.is_empty(), shape.empty_global) {
-        table.add_empty_group()?;
-        let mut updater = StateColumnUpdater::new(family, parameters)?;
-        updater.add_group()?;
-        return grouped_states(&table, updater.seal(), input_schema, output);
+        return empty_global_state(&mut table, family, parameters, input_schema, output);
     }
     let columns = batches
         .iter()
@@ -993,13 +1060,7 @@ async fn merge_summary(
                 let StateStorage::Exact(records) = states.storage() else {
                     unreachable!("all exact")
                 };
-                let slot = &mut merged[entry.2 as usize];
-                *slot = Some(match slot.take() {
-                    None => records.get(index),
-                    Some(existing) => existing
-                        .merge(&records.get(index))
-                        .map_err(|e| Error::Operator(e.to_string()))?,
-                });
+                fold_record(&mut merged[entry.2 as usize], records.get(index))?;
             }
             work.checkpoint_rows(chunk.len()).await?;
         }
@@ -1014,46 +1075,53 @@ async fn merge_summary(
             output,
         );
     }
-    let merged = merge_objects(
-        &entries,
-        &state_of,
-        table.len(),
-        table.memory_bytes(),
-        context,
-        &mut work,
-    )
-    .await?;
+    // Kernel-object states merged per group, in `entries` order. A state
+    // passed through unchanged keeps its input's held-outside-the-run bit
+    // (a stored state is shared by pointer, not charged again); a merged
+    // state is new.
+    let mut merger = ObjectMerger::new(table.memory_bytes(), context)?;
+    for &entry in &entries {
+        work.checkpoint().await?;
+        let (states, index) = state_of(entry);
+        // Counter states are records or objects, never mapped sketches: no
+        // KLL accumulator is seeded here.
+        merger.add(states, index, entry.2 as usize, table.len(), &|| Ok(0))?;
+    }
     grouped_states(
         &table,
-        StateColumn::from_objects_of(family.clone(), merged),
+        StateColumn::from_objects_of(family.clone(), merger.finish()),
         input_schema,
         output,
     )
 }
 
-/// Merge kernel-object states per group, in `entries` order. Each distinct
-/// pair of Hydra grids merges once, and every group of the pair reads the
-/// one merged grid. Each output state comes with whether something outside
-/// the run holds it: a state passed through unchanged keeps its input's
-/// bit (a stored state is shared by pointer, not charged again); a merged
-/// state is new.
-async fn merge_objects<'b>(
-    entries: &[(usize, usize, u32)],
-    state_of: &dyn Fn((usize, usize, u32)) -> (&'b StateColumn, usize),
-    group_count: usize,
-    table_memory_bytes: usize,
-    context: &RunContext,
-    work: &mut Cooperative,
-) -> Result<Vec<(Arc<dyn crate::AggregateCore>, bool)>, Error> {
-    let mut merger = ObjectMerger::new(table_memory_bytes, context)?;
-    for &entry in entries {
-        work.checkpoint().await?;
-        let (states, index) = state_of(entry);
-        // Counter states are records or objects, never mapped sketches: no
-        // KLL accumulator is seeded here.
-        merger.add(states, index, entry.2 as usize, group_count, &|| 0)?;
-    }
-    Ok(merger.finish())
+/// Folds exact `record` into a group's merged record `slot`.
+fn fold_record(
+    slot: &mut Option<crate::summary_kernels::exact::ScalarState>,
+    record: crate::summary_kernels::exact::ScalarState,
+) -> Result<(), Error> {
+    *slot = Some(match slot.take() {
+        None => record,
+        Some(existing) => existing
+            .merge(&record)
+            .map_err(|e| Error::Operator(e.to_string()))?,
+    });
+    Ok(())
+}
+
+/// A global SQL aggregate's one row over no input rows: one empty state of
+/// `family` with θ `parameters`, the only group of `table`.
+fn empty_global_state(
+    table: &mut GroupTable,
+    family: &SummaryFamilyType,
+    parameters: Option<&SketchParams>,
+    input_schema: &SchemaRef,
+    output: &SchemaRef,
+) -> Result<Batch, Error> {
+    table.add_empty_group()?;
+    let mut updater = StateColumnUpdater::new(family, parameters)?;
+    updater.add_group()?;
+    grouped_states(table, updater.seal(), input_schema, output)
 }
 
 /// The input pair of a merged Hydra grid, kept so their addresses stay
@@ -1105,7 +1173,7 @@ impl ObjectMerger {
         index: usize,
         group: usize,
         group_count: usize,
-        seed: &dyn Fn() -> u64,
+        seed: &dyn Fn() -> Result<u64, Error>,
     ) -> Result<(), Error> {
         use crate::summary_kernels::HydraCmsGroup;
         use crate::values::StateStorage;
@@ -1117,7 +1185,7 @@ impl ObjectMerger {
         if let StateStorage::Mapped(mapped) = states.storage() {
             let slot = &mut self.merged[group];
             let Some((existing, existing_held_outside_run)) = slot else {
-                let accumulator = mapped.accumulator(index, seed());
+                let accumulator = mapped.accumulator(index, seed()?);
                 self.retained = self
                     .retained
                     .checked_add(accumulator.approx_memory_bytes() + 64)
@@ -1251,11 +1319,19 @@ impl ObjectMerger {
     }
 
     /// Each group's merged state, with whether something outside the run
-    /// holds it.
+    /// holds it. A state the merge built (held by it alone) is shrunk: no
+    /// further state merges into it, so it drops the room merges grew
+    /// (a KLL's doubled item buffer and level slots).
     fn finish(self) -> Vec<(Arc<dyn crate::AggregateCore>, bool)> {
         self.merged
             .into_iter()
-            .map(|state| state.expect("every group has a row"))
+            .map(|state| {
+                let (mut state, held_outside_run) = state.expect("every group has a row");
+                if let Some(owned) = Arc::get_mut(&mut state) {
+                    owned.shrink_to_fit();
+                }
+                (state, held_outside_run)
+            })
             .collect()
     }
 }
@@ -1314,15 +1390,7 @@ async fn merge_summary_streaming(
                     .cloned(),
             };
             match (record, as_objects[group]) {
-                (Some(record), false) => {
-                    let slot = &mut exact[group];
-                    *slot = Some(match slot.take() {
-                        None => record,
-                        Some(existing) => existing
-                            .merge(&record)
-                            .map_err(|e| Error::Operator(e.to_string()))?,
-                    });
-                }
+                (Some(record), false) => fold_record(&mut exact[group], record)?,
                 _ => {
                     // A keyed state: this group merges as objects from now
                     // on, starting from the records merged so far.
@@ -1341,11 +1409,7 @@ async fn merge_summary_streaming(
     }
     if table.len() == 0 {
         if let Some(parameters) = shape.empty_global {
-            // A global SQL aggregate's one row over no input rows: one empty state.
-            table.add_empty_group()?;
-            let mut updater = StateColumnUpdater::new(family, parameters)?;
-            updater.add_group()?;
-            return grouped_states(&table, updater.seal(), input_schema, output);
+            return empty_global_state(&mut table, family, parameters, input_schema, output);
         }
     }
     let states = if exact_family && !as_objects.contains(&true) {
@@ -1377,35 +1441,40 @@ async fn merge_summary_streaming(
                 .collect(),
         )
     } else if shape.seal {
-        // A stored level's windows, sealed as a chain seals its own.
+        // A stored level's windows, sealed as a chain seals its own (which
+        // shrinks only states it keeps as objects).
         let merged: Vec<_> = objects
-            .finish()
+            .finish_partial()
             .into_iter()
-            .map(|(state, _)| state)
+            .map(|state| state.expect("every group has a row").0)
             .collect();
-        StateColumn::from_sealed_views(family.clone(), merged.iter().cloned())
-            .unwrap_or_else(|| StateColumn::from_objects(family.clone(), merged))
+        StateColumn::sealed(family.clone(), merged)
     } else {
         StateColumn::from_objects_of(family.clone(), objects.finish())
     };
     grouped_states(&table, states, input_schema, output)
 }
 
-/// The seed of group `group`'s KLL accumulator: a hash of its key values,
-/// so the same group merges the same way on every run.
-fn group_seed(table: &GroupTable, group: u32, key_columns: usize) -> u64 {
-    (0..key_columns).fold(0xcbf2_9ce4_8422_2325u64, |hash, column| {
-        format!("{:?}", table.label(group, column))
-            .bytes()
-            .fold(hash, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-            })
+/// The seed of group `group`'s KLL accumulator: FNV-1a over each key
+/// column's [`Value::key`] bytes, each after its length (so bytes moving
+/// between columns change it), so the same group merges the same way on
+/// every run and machine, whichever of its rows came first.
+fn group_seed(table: &GroupTable, group: u32, key_columns: usize) -> Result<u64, Error> {
+    let fnv = |hash: u64, bytes: &[u8]| {
+        bytes.iter().fold(hash, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    };
+    (0..key_columns).try_fold(0xcbf2_9ce4_8422_2325u64, |hash, column| {
+        let key = table.label(group, column).key()?;
+        Ok(fnv(fnv(hash, &(key.len() as u64).to_le_bytes()), &key))
     })
 }
 
 /// `SummaryEstimate` / `FinalizeExactAccumulator`: each row's state read
 /// as one number, in place of the state column. A counter with fewer than
-/// two samples drops its row (PromQL omits the series).
+/// two samples, and a latest sample that is a stale marker, drop their row
+/// (PromQL omits the series).
 fn evaluate_states(
     batch: &Batch,
     state: usize,
@@ -1426,7 +1495,12 @@ fn evaluate_states(
         if nullable && record.is_empty_sum() {
             return Ok(None);
         }
-        if integral {
+        if integral
+            && matches!(
+                states.family(),
+                SummaryFamilyType::ExactAggregate(planner_types::summary_type::ExactKind::Count, _)
+            )
+        {
             let count = record.count().ok_or_else(|| {
                 Error::Operator("exact count state lacks an integer count".into())
             })?;
@@ -1439,20 +1513,49 @@ fn evaluate_states(
                 "evaluation differs from Planner exact family".into(),
             ));
         }
+        // An Int64 sum (`with_whole_exact_value`): its exact integer sum.
+        if let Some(sum) = record.whole_sum().filter(|_| integral) {
+            return sum
+                .map(|sum| Some(Value::Int64(sum)))
+                .map_err(Error::Operator);
+        }
         match record
             .evaluation(evaluation.counter_readout, range_ms)
             .map_err(|e| Error::Operator(e.to_string()))?
         {
+            // An Int64 min or max (`with_whole_exact_value`): its Float64
+            // is exact only as a whole number within ±2^53.
+            Some(value) if integral => {
+                if value.fract() != 0.0 || value.abs() > 9.007_199_254_740_992e15 {
+                    return Err(Error::Operator(format!(
+                        "exact value {value} is not an Int64 within ±2^53"
+                    )));
+                }
+                Ok(Some(Value::Int64(value as i64)))
+            }
             Some(value) => Ok(Some(Value::Float64(value))),
             None if nullable => Ok(None),
             None => Err(Error::Operator("empty exact population".into())),
         }
     };
-    // A counter with too few samples drops its row.
+    // A counter with too few samples, or a latest sample that is a stale
+    // marker, drops its row.
     let insufficient = |index: usize| -> bool {
         let SummaryEvaluation::Exact(evaluation) = query else {
             return false;
         };
+        let ended = match states.storage() {
+            StateStorage::Exact(records) => records.get(index).ended_by_stale_marker(),
+            StateStorage::Objects(objects) => objects[index]
+                .as_any()
+                .downcast_ref::<ExactAccumulator>()
+                .and_then(ExactAccumulator::scalar)
+                .is_some_and(ScalarState::ended_by_stale_marker),
+            StateStorage::Mapped(_) => false,
+        };
+        if ended {
+            return true;
+        }
         if !evaluation.statistic.tracks_counter_increase() {
             return false;
         }
@@ -1494,40 +1597,27 @@ fn evaluate_states(
                     .ok_or_else(|| invalid("exact evaluation requires an unkeyed state"))?;
                 exact_value(record, evaluation)?
             }
-            // A mapped DDSketch's quantile, read on its view: no owned
-            // sketch is built.
-            (
-                SummaryEvaluation::Sketch(planner_types::summary_type::SketchStatistic::Quantile {
-                    q,
-                }),
-                StateStorage::Mapped(mapped),
-            ) if !integral && mapped.kernel() == crate::values::MappedSketchKernel::DDSketch => {
-                match mapped
-                    .ddsketch_quantile(index, *q)
-                    .map_err(Error::Operator)?
-                {
-                    Some(value) => Some(Value::Float64(value)),
-                    // A filtered or NULL-only group's quantile is SQL NULL.
-                    None if nullable => None,
-                    None => {
-                        return Err(Error::Operator(
-                            "DDSketch quantile of an empty population".into(),
-                        ))
-                    }
-                }
-            }
             (SummaryEvaluation::Sketch(query), storage) => {
-                let summary = match storage {
-                    StateStorage::Objects(objects) => objects[index].clone(),
-                    StateStorage::Exact(_) | StateStorage::Mapped(_) => states.state(index),
+                // A state in its view layout is read on its view: no owned
+                // sketch is built. `None`: an empty state's quantile.
+                let value = match storage {
+                    StateStorage::Mapped(mapped) => {
+                        mapped.estimate(index, query).map_err(Error::Operator)?
+                    }
+                    _ => {
+                        let summary = states.state(index);
+                        match nullable && summary.is_empty() {
+                            true => None,
+                            false => Some(
+                                summary
+                                    .estimate(query)
+                                    .map_err(|e| Error::Operator(e.to_string()))?,
+                            ),
+                        }
+                    }
                 };
                 // A filtered or NULL-only group's quantile is SQL NULL.
-                if nullable && summary.is_empty() {
-                    None
-                } else {
-                    let value = summary
-                        .estimate(query)
-                        .map_err(|e| Error::Operator(e.to_string()))?;
+                if let Some(value) = value {
                     if integral
                         && *query == planner_types::summary_type::SketchStatistic::Cardinality
                     {
@@ -1552,6 +1642,16 @@ fn evaluate_states(
                     } else {
                         Some(Value::Float64(value))
                     }
+                } else if nullable {
+                    None
+                } else {
+                    let family = match states.family() {
+                        SummaryFamilyType::Sketch(algorithm) => format!("{algorithm:?}"),
+                        other => format!("{other:?}"),
+                    };
+                    return Err(Error::Operator(format!(
+                        "{family} quantile of an empty population"
+                    )));
                 }
             }
         });
@@ -1655,5 +1755,56 @@ fn keyed_weight(value: &Value) -> Result<f64, Error> {
             "keyed summary weight {v} has no exact Float64"
         ))),
         _ => Err(Error::Operator("keyed summary weight type".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use planner_types::ir::schema::{Field, FieldDataType, Schema};
+
+    fn table_of(rows: Vec<Vec<Value>>, dtypes: &[DataType]) -> GroupTable {
+        let schema = Arc::new(Schema {
+            fields: dtypes
+                .iter()
+                .enumerate()
+                .map(|(index, dtype)| Field {
+                    name: format!("c{index}"),
+                    dtype: FieldDataType::Plain(dtype.clone()),
+                    nullable: true,
+                })
+                .collect(),
+            time_index: None,
+            unique_keys: vec![],
+            closed: false,
+        });
+        let mut table = GroupTable::new((0..dtypes.len()).collect());
+        table
+            .group_ids(&Batch::try_new(schema, rows).unwrap())
+            .unwrap();
+        table
+    }
+
+    // The seed is the same on every machine and run: FNV-1a over each key
+    // column's length and `Value::key` bytes (a series identity's text as
+    // it is, not its `Debug` rendering), pinned here.
+    #[test]
+    fn group_seed_is_pinned_fnv1a_of_the_key_bytes() {
+        let identity = r#"{"instance":"host-1","job":"node"}"#;
+        let table = table_of(
+            vec![vec![Value::Utf8(identity.into()), Value::Int64(7)]],
+            &[DataType::Utf8, DataType::Int64],
+        );
+        let mut expected = 0xcbf2_9ce4_8422_2325u64;
+        for key in [
+            Value::Utf8(identity.into()).key().unwrap(),
+            Value::Int64(7).key().unwrap(),
+        ] {
+            for byte in (key.len() as u64).to_le_bytes().into_iter().chain(key) {
+                expected = (expected ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        assert_eq!(group_seed(&table, 0, 2).unwrap(), expected);
+        assert_eq!(expected, 0xb45a_db8f_fc85_ac3e);
     }
 }

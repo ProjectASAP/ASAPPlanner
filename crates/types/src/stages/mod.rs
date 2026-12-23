@@ -9,17 +9,21 @@
 //! - `pruning` — what each stage removed and why ([`PrunedCandidate`],
 //!   [`PruneReason`]), one shape for every stage.
 
+mod free_variable_serving;
 mod logical;
 mod physical;
 mod pruning;
+mod search_space_pruning;
 
+pub use free_variable_serving::FreeVariableServing;
 pub use logical::{
     listed_build_parameters, ranked_column_of_group, AggregateCoverage, AggregateDefinition,
-    CandidateError, CandidateExpression, CandidateForMemoGroup, CandidateForMemoGroupId,
-    ColumnLineage, CoverageError, EvaluationGrid, GroupProperties, InvariantCheck, InvariantOrigin,
-    InvariantViolation, LogicalASAPMemoCandidates, LogicalEdge, LogicalProperties,
-    LogicalPropertiesError, LogicalRequirements, Memo, MemoContents, MemoGroup, MemoGroupError,
-    MemoGroupId, MemoQuery, OriginOfCandidateForMemoGroup, RequiredAccuracy, ValueSign,
+    BindingTime, CandidateError, CandidateExpression, CandidateForMemoGroup,
+    CandidateForMemoGroupId, ColumnLineage, CoverageError, EvaluationGrid, GroupProperties,
+    InvariantCheck, InvariantOrigin, InvariantViolation, LogicalASAPMemoCandidates, LogicalEdge,
+    LogicalProperties, LogicalPropertiesError, LogicalRequirements, Memo, MemoContents, MemoGroup,
+    MemoGroupError, MemoGroupId, MemoQuery, OriginOfCandidateForMemoGroup, RequiredAccuracy,
+    ValueSign,
 };
 pub use physical::{
     anchor_is_evaluation_time, producer_satisfies_physical_requirements, queries_of_context,
@@ -30,3 +34,4 @@ pub use physical::{
 pub use pruning::{
     PruneCause, PruneReason, PrunedCandidate, PrunedLogicalCandidate, RootPruneReason,
 };
+pub use search_space_pruning::SearchSpacePruning;

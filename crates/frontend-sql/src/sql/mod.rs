@@ -24,6 +24,8 @@
 //! `topk(...)` converge without either front end special-casing the other's
 //! syntax.
 
+use asap_types::ir::Slot;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,8 +62,8 @@ use asap_frontend_common::{
 use asap_sql_function_catalog::{AggSemantic, Arity, RewriteKind};
 use asap_types::ir::operator::agg_intent::AggIntent;
 use asap_types::ir::operator::arguments::{
-    GroupKeys, Reduction, Source, WindowFrame, WindowFrameBound, WindowFrameOffset,
-    WindowFrameUnits,
+    AtModifier, GroupKeys, Reduction, Source, TimeShift, WindowFrame, WindowFrameBound,
+    WindowFrameOffset, WindowFrameUnits,
 };
 use asap_types::ir::schema::{DataType, FieldDataType, Schema};
 use asap_types::ir::TimeRangeKind;
@@ -90,6 +92,14 @@ use self::types::{arrow_to_dtype, scalar_value_to_asap, schema_to_arrow};
 pub(crate) struct SqlLowerer<'a> {
     catalog: &'a SqlCatalog,
     dialect: SqlDialect,
+    /// Whether a trailing window keeps each bound's openness exactly
+    /// (`QueryRequirements::exact_bounds`); otherwise it is read as
+    /// `(T - w, T]` ([`trailing_window_of_scan`]).
+    exact_bounds: bool,
+    /// Set by the lowering when a trailing window was read as `(T - w, T]`
+    /// although SQL's bounds select other rows on a boundary (a closed
+    /// start, an open end).
+    boundary_rows_approximated: Cell<bool>,
 }
 
 impl<'a> SqlLowerer<'a> {
@@ -107,7 +117,26 @@ impl<'a> SqlLowerer<'a> {
     /// still unknown to DataFusion's planner and still fails there, and
     /// `ElasticSQL` has no vendored parser at all.
     pub(crate) fn with_dialect(catalog: &'a SqlCatalog, dialect: SqlDialect) -> Self {
-        Self { catalog, dialect }
+        Self {
+            catalog,
+            dialect,
+            exact_bounds: false,
+            boundary_rows_approximated: Cell::new(false),
+        }
+    }
+
+    /// The lowerer keeping each trailing-window bound's openness exactly
+    /// when `exact_bounds` holds ([`trailing_window_of_scan`]).
+    pub(crate) fn with_exact_bounds(mut self, exact_bounds: bool) -> Self {
+        self.exact_bounds = exact_bounds;
+        self
+    }
+
+    /// Whether a lowering so far read a trailing window as `(T - w, T]`
+    /// where SQL's bounds select other rows on a boundary: the rows exactly
+    /// on it are then not covered by the query's accuracy target.
+    pub(crate) fn boundary_rows_approximated(&self) -> bool {
+        self.boundary_rows_approximated.get()
     }
 
     /// Parse + lower a SQL query to the name-based tree.
@@ -139,7 +168,7 @@ impl<'a> SqlLowerer<'a> {
             let mut statement =
                 state.sql_to_statement(sql, &datafusion::config::Dialect::ClickHouse)?;
             if let datafusion::sql::parser::Statement::Statement(ast) = &mut statement {
-                clickhouse_ast::normalize(ast);
+                clickhouse_ast::normalize(ast)?;
             }
             statement
         } else {
@@ -154,6 +183,34 @@ impl<'a> SqlLowerer<'a> {
         let plan = state.statement_to_plan(statement).await?;
         let rewriter = ApplyFunctionRewrites::new(vec![Arc::new(ClickHouseBuiltinRewrite)]);
         let plan = rewriter.analyze(plan, &ctx.state().options())?;
+        // DataFusion types a query parameter (`$1`) from the expression it is
+        // compared with, but not in HAVING: type the rest over each node's
+        // inputs (`count(*) > $1` as Int64). A plan without one is unchanged.
+        let mut holds_a_placeholder = false;
+        plan.apply_with_subqueries(|node| {
+            node.apply_expressions(|expr| {
+                expr.apply(|nested| {
+                    holds_a_placeholder |= matches!(nested, Expr::Placeholder(_));
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })?;
+        let plan = match holds_a_placeholder {
+            false => plan,
+            true => {
+                plan.transform_up_with_subqueries(|node| {
+                    let mut schema = DFSchema::empty();
+                    for input in node.inputs() {
+                        schema.merge(input.schema());
+                    }
+                    node.map_expressions(|expr| {
+                        let (expr, _) = expr.infer_placeholder_types(&schema)?;
+                        Ok(Transformed::yes(expr))
+                    })
+                })?
+                .data
+            }
+        };
         // Output schemas omit predicate and nested-expression types. Check the
         // typed SQL plan before lowering erases fixed-duration units.
         plan.apply_with_subqueries(|node| {
@@ -388,6 +445,8 @@ impl<'a> SqlLowerer<'a> {
     ///
     /// A trailing window on a bare table `Scan`'s time index
     /// ([`trailing_window_of_scan`]) becomes a range `TimeRange` over that
+    /// `Scan`; a fixed range on it ([`fixed_range_of_scan`]) a range
+    /// `TimeRange` over a `TimeShift` anchored at the range's end, over that
     /// `Scan`. The other ordinary conjuncts stay one predicate, folded onto a
     /// bare `Scan` (`filter_or_fold`). A subquery conjunct — `c IN (SELECT …)`, `EXISTS
     /// (…)`, `x > (SELECT …)` — is a row filter whose predicate reads another
@@ -413,24 +472,55 @@ impl<'a> SqlLowerer<'a> {
         // Only when no other conjunct reads `now()`: such a condition would
         // be evaluated per tumbling window and at ingestion time once the window is a
         // `TimeRange`, and would select other rows there.
-        let other_reads_now = |window: usize| {
+        let other_reads_now = |window: &[usize]| {
             residual
                 .iter()
                 .enumerate()
-                .any(|(i, e)| i != window && reads_now(e))
+                .any(|(i, e)| !window.contains(&i) && reads_now(e))
                 || subqueries.iter().any(|e| reads_now(e))
         };
-        let window = trailing_window_of_scan(&input, &residual)
-            .filter(|(index, _)| !other_reads_now(*index))
-            .map(|(index, width_ms)| {
+        // Two constant bounds on it are a fixed range `(start, end]`: the
+        // same window under `@ end`, as PromQL's `m[w] @ T`, whose result
+        // does not depend on the evaluation time. A trailing window ending
+        // before `now()` is shifted back, as PromQL's `m[w] offset d`.
+        let window = match trailing_window_of_scan(&input, &residual, self.exact_bounds) {
+            Some((indices, window)) => Some((
+                indices,
+                window.range_ms,
+                TimeShift {
+                    offset_ms: window.end_offset_ms as i64,
+                    at: None,
+                },
+                window.boundary_rows_approximated,
+            )),
+            None => fixed_range_of_scan(&input, &residual).map(|(indices, (start_ms, end_ms))| {
+                let width_ms = end_ms.abs_diff(start_ms);
+                let at = Some(AtModifier::Timestamp(end_ms));
+                (indices, width_ms, TimeShift { offset_ms: 0, at }, false)
+            }),
+        }
+        .filter(|(indices, ..)| !other_reads_now(indices))
+        .map(|(mut indices, width_ms, shift, approximated)| {
+            if approximated {
+                self.boundary_rows_approximated.set(true);
+            }
+            indices.sort_unstable();
+            for index in indices.into_iter().rev() {
                 residual.remove(index);
-                Duration::from_millis(width_ms)
-            });
+            }
+            (Duration::from_millis(width_ms), shift)
+        });
         let mut node = match conjunction(residual.into_iter().cloned()) {
             Some(pred) => filter_or_fold(self.lower_expr(&pred)?, input),
             None => input,
         };
-        if let Some(range) = window {
+        if let Some((range, shift)) = window {
+            if !shift.is_identity() {
+                node = Unresolved::TimeShift {
+                    shift,
+                    child: Rc::new(node),
+                };
+            }
             node = Unresolved::TimeRange {
                 range,
                 kind: TimeRangeKind::Range,
@@ -1353,10 +1443,17 @@ fn float_literal(expr: &Expr) -> Option<f64> {
 /// parsing — before physical planning could ever ask this UDAF for an
 /// `Accumulator`, so `accumulator` is unreachable for every catalog entry.
 fn clickhouse_builtin_stub_udaf(name: &'static str, arity: Arity) -> AggregateUDF {
+    // `entropy` is in bits; the other builtins' results are counts or a
+    // selected value DataFusion never types further.
+    let return_type = if name == "entropy" {
+        ArrowDataType::Float64
+    } else {
+        ArrowDataType::Int64
+    };
     AggregateUDF::from(SimpleAggregateUDF::new_with_signature(
         name,
         arity_to_signature(arity),
-        ArrowDataType::Int64,
+        return_type,
         Arc::new(move |_| {
             // ponytail: dead code by construction (see doc comment above) —
             // a real accumulator would just reimplement whatever native
@@ -1707,6 +1804,18 @@ fn lower_agg_intent(expr: &Expr) -> Result<AggIntent<ColumnRef>, LoweringError> 
             if let Some(intent) = lower_arg_selector(&name, &agg_fn.params.args)? {
                 return Ok(intent);
             }
+            // `entropy(col)`: a `PassThrough` builtin too. DISTINCT would make
+            // every frequency 1, so it is refused like any other reducer's.
+            if name == "entropy" {
+                if agg_fn.params.distinct {
+                    return Err(LoweringError::UnsupportedAggregate(
+                        "DISTINCT entropy".into(),
+                    ));
+                }
+                return Ok(AggIntent::FrequencyEntropy {
+                    col: Some(reducer_col(&name, &agg_fn.params.args)?),
+                });
+            }
             let semantic = asap_sql_function_catalog::lookup_native(&name)
                 .ok_or_else(|| LoweringError::UnsupportedAggregate(name.clone()))?;
             // The canonical intent algebra has no DISTINCT modifier for the
@@ -1792,14 +1901,14 @@ fn lower_agg_intent(expr: &Expr) -> Result<AggIntent<ColumnRef>, LoweringError> 
                 AggSemantic::Quantile { fixed_q } => AggIntent::Quantile {
                     col: col(&agg_fn.params.args)?,
                     q: match fixed_q {
-                        Some(q) => q,
+                        Some(q) => Slot::Value(q),
                         // `WITHIN GROUP (ORDER BY x DESC)` reads the
                         // percentile from the top, as DataFusion does.
                         None => match agg_fn.params.order_by.first() {
                             Some(sort) if !sort.asc => {
-                                1.0 - extract_percentile_q(&agg_fn.params.args)?
+                                Slot::Value(1.0 - extract_percentile_q(&agg_fn.params.args)?)
                             }
-                            _ => extract_percentile_q(&agg_fn.params.args)?,
+                            _ => Slot::Value(extract_percentile_q(&agg_fn.params.args)?),
                         },
                     },
                 },
@@ -1942,45 +2051,308 @@ fn filter_or_fold(pred: Scalar, child: Unresolved) -> Unresolved {
     }
 }
 
+/// The rows a trailing window selects at evaluation time `T`, as a
+/// `TimeRange` reads them: `(T - end_offset_ms - range_ms, T -
+/// end_offset_ms]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrailingWindow {
+    range_ms: u64,
+    end_offset_ms: u64,
+    /// Whether SQL's bounds select other rows than these on a boundary:
+    /// read as `(T - w, T]` without `exact_bounds`, a closed start (`>=`,
+    /// `BETWEEN`) leaves out the row at `T - w` and an open end (`<
+    /// now()`) takes in the row at `T`.
+    boundary_rows_approximated: bool,
+}
+
 /// The one conjunct of `conjuncts` that is a trailing window on the time
-/// column of `input`, a bare table `Scan` with a time index, as `(its
-/// position, the window width in ms)`. The caller also requires that no
-/// other conjunct reads `now()`. `None` when `input` is not such a
-/// `Scan`, or when no conjunct or more than one is a trailing window.
+/// column of `input`, a bare table `Scan` with a time index, as `(the
+/// positions of it and of every `time < now()` or `time <= now()` bound,
+/// the window)`. The caller also requires that no other conjunct reads
+/// `now()`. `None` when `input` is not such a `Scan`, when no conjunct or
+/// more than one is a trailing window, or when the bounds select no row.
 ///
 /// A trailing window is `time >= now() - INTERVAL 'w'` (or `>`, or the
 /// mirrored `now() - INTERVAL 'w' <= time`), or `time BETWEEN now() -
-/// INTERVAL 'w' AND now()`. It reads the rows of the last `w` before the
-/// evaluation time, with PromQL's range-selector timing `(T - w, T]`: the
-/// window's start is exclusive, so `>=` and `>` lower alike, and rows later
-/// than `T` have not arrived when the query is evaluated.
-fn trailing_window_of_scan(input: &Unresolved, conjuncts: &[&Expr]) -> Option<(usize, u64)> {
+/// INTERVAL 'w' AND now()`, optionally with an upper bound `time < now()`
+/// or `time <= now()`. Without an upper bound the window ends at `T`: rows
+/// later than `T` have not arrived when the query is evaluated.
+///
+/// By default the window is `(T - w, T]`, PromQL's range-selector timing,
+/// whatever the bounds' openness, so every form reads the same `w`-wide
+/// window and reuses its views: a closed start leaves out the row exactly
+/// at `T - w`, and an open end takes in the row exactly at `T`. Those rows
+/// are not covered by the query's accuracy target
+/// ([`TrailingWindow::boundary_rows_approximated`]).
+///
+/// With `exact_bounds` its rows are those SQL selects, bound by bound:
+/// times are whole milliseconds, so a closed start `T - w` is the open
+/// start `T - w - 1 ms` (`BETWEEN` and `>=` read `w + 1 ms`), and an open
+/// end `T` is the closed end `T - 1 ms` (`< now()` shifts the window back
+/// 1 ms). Neither lines up with views: a `w + 1 ms` window is not tiled
+/// by tumbling windows that divide `w`, and a window shifted by 1 ms ends
+/// between their boundaries, so both are read from raw rows. Only an open
+/// start with no open end (`>`, with an optional `<= now()`) is still `(T
+/// - w, T]`.
+fn trailing_window_of_scan(
+    input: &Unresolved,
+    conjuncts: &[&Expr],
+    exact_bounds: bool,
+) -> Option<(Vec<usize>, TrailingWindow)> {
+    let time_column = time_column_of_scan(input)?;
+    let mut windows = conjuncts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| Some((i, trailing_window_start(e, time_column)?)));
+    let (window, start) = windows.next()?;
+    if windows.next().is_some() {
+        return None;
+    }
+    let width_ms = start.width_ms;
+    let start_closed = start.bound == TimeBound::Closed;
+    let mut positions = vec![window];
+    let mut end_open = false;
+    for (i, conjunct) in conjuncts.iter().enumerate() {
+        if let Some(end) = upper_bound_at_now(conjunct, time_column) {
+            positions.push(i);
+            end_open |= end == TimeBound::Open;
+        }
+    }
+    if !exact_bounds {
+        return Some((
+            positions,
+            TrailingWindow {
+                range_ms: width_ms,
+                end_offset_ms: 0,
+                boundary_rows_approximated: start_closed || end_open,
+            },
+        ));
+    }
+    let range_ms = width_ms + u64::from(start_closed) - u64::from(end_open);
+    (range_ms > 0).then_some((
+        positions,
+        TrailingWindow {
+            range_ms,
+            end_offset_ms: u64::from(end_open),
+            boundary_rows_approximated: false,
+        },
+    ))
+}
+
+/// The name of the time column of `input` when it is a bare table `Scan`
+/// with a time index.
+fn time_column_of_scan(input: &Unresolved) -> Option<&str> {
     let Unresolved::Scan { schema, .. } = input else {
         return None;
     };
     let schema = schema.as_ref()?;
-    let time_column = &schema.fields.get(schema.time_index?)?.name;
-    let mut windows = conjuncts
-        .iter()
-        .enumerate()
-        .filter_map(|(i, e)| Some((i, trailing_window_ms(e, time_column)?)));
-    let window = windows.next()?;
-    windows.next().is_none().then_some(window)
+    Some(&schema.fields.get(schema.time_index?)?.name)
 }
 
-/// The width in ms of the trailing window `conjunct` states on
-/// `time_column` (see [`trailing_window_of_scan`]), or `None`.
-fn trailing_window_ms(conjunct: &Expr, time_column: &str) -> Option<u64> {
+/// The fixed range two constant bounds in `conjuncts` state on the time
+/// column of `input`, a bare table `Scan` with a time index, as `(the
+/// positions of the bounding conjuncts, (start_ms, end_ms))`: the rows with
+/// time in `(start_ms, end_ms]`, in ms since the epoch. `None` when `input`
+/// is not such a `Scan`, when the conjuncts hold no lower or no upper
+/// constant bound on the time column or more than one of either, or when
+/// the range is empty.
+///
+/// The bounds are `time BETWEEN a AND b`, or one lower bound (`time >= a`,
+/// `time > a`) and one upper bound (`time <= b`, `time < b`), each possibly
+/// mirrored (`a <= time`), with `a` and `b` constant timestamps
+/// ([`constant_timestamp_ms`]). Each bound keeps its openness on the ms
+/// grid timestamps are stored on ([`constant_time_bounds`]), so the range
+/// selects exactly the rows SQL does: `BETWEEN a AND b` is `(a - 1 ms, b]`,
+/// `time >= a AND time < b` is `(a - 1 ms, b - 1 ms]`.
+///
+/// Time is UTC: a datetime string without an offset is read as UTC (one
+/// with an offset, `+02:00`, is converted), and a day of `INTERVAL` or
+/// `DATEADD` is a fixed 86,400,000 ms, with no time-zone or daylight-saving
+/// shift.
+fn fixed_range_of_scan(
+    input: &Unresolved,
+    conjuncts: &[&Expr],
+) -> Option<(Vec<usize>, (i64, i64))> {
+    let time_column = time_column_of_scan(input)?;
+    let (mut lower, mut upper) = (None, None);
+    for (position, conjunct) in conjuncts.iter().enumerate() {
+        let (start_ms, end_ms) = constant_time_bounds(conjunct, time_column)?;
+        for (bound, ms) in [(&mut lower, start_ms), (&mut upper, end_ms)] {
+            if let Some(ms) = ms {
+                if bound.replace((position, ms)).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    let ((lower_position, start_ms), (upper_position, end_ms)) = (lower?, upper?);
+    if start_ms >= end_ms {
+        return None;
+    }
+    let mut positions = vec![lower_position, upper_position];
+    positions.dedup();
+    Some((positions, (start_ms, end_ms)))
+}
+
+/// The constant bounds `conjunct` puts on `time_column` on the `(start,
+/// end]` grid of a range, in ms since the epoch: `time > a` starts the range
+/// at `a`, `time >= a` at `a - 1 ms`; `time <= b` ends it at `b`, `time < b`
+/// at `b - 1 ms` (timestamps are whole ms). `BETWEEN a AND b` is inclusive
+/// on both ends. `Some((None, None))` for a conjunct that bounds neither,
+/// `None` for one that compares the time column with an expression that is
+/// not a constant timestamp, so the range is not fixed.
+fn constant_time_bounds(conjunct: &Expr, time_column: &str) -> Option<(Option<i64>, Option<i64>)> {
     use logical_expr::Operator as Op;
-    let is_time = |e: &Expr| matches!(without_casts(e), Expr::Column(c) if c.name == time_column);
+    let is_time = |e: &Expr| is_column_named(e, time_column);
+    let neither = Some((None, None));
+    // Where an inclusive or exclusive bound at `ms` starts or ends `(start, end]`.
+    let start = |ms: i64, inclusive: bool| ms.checked_sub(i64::from(inclusive));
+    let end = |ms: i64, inclusive: bool| ms.checked_sub(i64::from(!inclusive));
+    match conjunct {
+        Expr::BinaryExpr(b) => {
+            // (the bound, whether it is the lower one, whether it is inclusive)
+            let (bound, lower, inclusive) = match b.op {
+                Op::GtEq | Op::Gt if is_time(&b.left) => (&b.right, true, b.op == Op::GtEq),
+                Op::LtEq | Op::Lt if is_time(&b.left) => (&b.right, false, b.op == Op::LtEq),
+                Op::LtEq | Op::Lt if is_time(&b.right) => (&b.left, true, b.op == Op::LtEq),
+                Op::GtEq | Op::Gt if is_time(&b.right) => (&b.left, false, b.op == Op::GtEq),
+                _ => return neither,
+            };
+            let ms = constant_timestamp_ms(bound)?;
+            Some(match lower {
+                true => (Some(start(ms, inclusive)?), None),
+                false => (None, Some(end(ms, inclusive)?)),
+            })
+        }
+        Expr::Between(b) if !b.negated && is_time(&b.expr) => Some((
+            Some(start(constant_timestamp_ms(&b.low)?, true)?),
+            Some(end(constant_timestamp_ms(&b.high)?, true)?),
+        )),
+        _ => neither,
+    }
+}
+
+/// `expr` as ms since the epoch when it is a constant timestamp on the ms
+/// grid: a timestamp literal, a constant cast to a timestamp (a datetime
+/// string), or one of them plus or minus a fixed-length interval
+/// ([`fixed_interval_ms`]), as `DATEADD(s, -10, '…')` lowers. A literal
+/// with a part of a ms is `None`: truncated, it would move the bound.
+fn constant_timestamp_ms(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Literal(value, _) => whole_ms(value),
+        Expr::Cast(cast) if matches!(cast.field.data_type(), ArrowDataType::Timestamp(..)) => {
+            match cast.expr.as_ref() {
+                Expr::Literal(value, _) => whole_ms(
+                    &value
+                        .cast_to(&ArrowDataType::Timestamp(
+                            datafusion::arrow::datatypes::TimeUnit::Nanosecond,
+                            None,
+                        ))
+                        .ok()?,
+                ),
+                other => constant_timestamp_ms(other),
+            }
+        }
+        Expr::BinaryExpr(b) => {
+            let (time, interval_ms) = match (
+                constant_timestamp_ms(&b.left),
+                constant_timestamp_ms(&b.right),
+            ) {
+                (Some(time), None) => (time, fixed_interval_ms(&b.right)?),
+                (None, Some(time)) if b.op == logical_expr::Operator::Plus => {
+                    (time, fixed_interval_ms(&b.left)?)
+                }
+                _ => return None,
+            };
+            match b.op {
+                logical_expr::Operator::Plus => time.checked_add(interval_ms),
+                logical_expr::Operator::Minus => time.checked_sub(interval_ms),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A timestamp scalar as ms since the epoch, when it is a whole number of
+/// ms; `None` for any other scalar.
+fn whole_ms(value: &DfScalarValue) -> Option<i64> {
+    match value {
+        DfScalarValue::TimestampSecond(Some(s), _) => s.checked_mul(1_000),
+        DfScalarValue::TimestampMillisecond(Some(ms), _) => Some(*ms),
+        DfScalarValue::TimestampMicrosecond(Some(us), _) => (us % 1_000 == 0).then(|| us / 1_000),
+        DfScalarValue::TimestampNanosecond(Some(ns), _) => {
+            (ns % 1_000_000 == 0).then(|| ns / 1_000_000)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a time bound includes the instant it names: `ts >= t` and `ts
+/// <= t` are closed, `ts > t` and `ts < t` open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeBound {
+    Open,
+    Closed,
+}
+
+/// The start of a trailing window: `now() - INTERVAL 'width_ms'`, open
+/// (`>`) or closed (`>=`, `BETWEEN`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrailingWindowStart {
+    width_ms: u64,
+    bound: TimeBound,
+}
+
+/// The bound `conjunct` puts on `time_column` at `now()`: open for `time <
+/// now()` (or the mirrored `now() > time`), closed for `time <= now()`;
+/// `None` when it is no such bound.
+fn upper_bound_at_now(conjunct: &Expr, time_column: &str) -> Option<TimeBound> {
+    use logical_expr::Operator as Op;
+    let Expr::BinaryExpr(b) = conjunct else {
+        return None;
+    };
+    let bounds = match b.op {
+        Op::Lt | Op::LtEq => is_column_named(&b.left, time_column) && is_now(&b.right),
+        Op::Gt | Op::GtEq => is_now(&b.left) && is_column_named(&b.right, time_column),
+        _ => false,
+    };
+    bounds.then_some(match b.op {
+        Op::Lt | Op::Gt => TimeBound::Open,
+        _ => TimeBound::Closed,
+    })
+}
+
+/// Whether `expr` is the column `name`, under any casts.
+fn is_column_named(expr: &Expr, name: &str) -> bool {
+    matches!(without_casts(expr), Expr::Column(c) if c.name == name)
+}
+
+/// The start of the trailing window `conjunct` states on `time_column`
+/// (see [`trailing_window_of_scan`]); `None` when it states none.
+fn trailing_window_start(conjunct: &Expr, time_column: &str) -> Option<TrailingWindowStart> {
+    use logical_expr::Operator as Op;
+    let is_time = |e: &Expr| is_column_named(e, time_column);
+    let start = |width_ms, closed: bool| TrailingWindowStart {
+        width_ms,
+        bound: if closed {
+            TimeBound::Closed
+        } else {
+            TimeBound::Open
+        },
+    };
     match conjunct {
         Expr::BinaryExpr(b) => match b.op {
-            Op::GtEq | Op::Gt if is_time(&b.left) => now_minus_interval_ms(&b.right),
-            Op::LtEq | Op::Lt if is_time(&b.right) => now_minus_interval_ms(&b.left),
+            Op::GtEq | Op::Gt if is_time(&b.left) => {
+                Some(start(now_minus_interval_ms(&b.right)?, b.op == Op::GtEq))
+            }
+            Op::LtEq | Op::Lt if is_time(&b.right) => {
+                Some(start(now_minus_interval_ms(&b.left)?, b.op == Op::LtEq))
+            }
             _ => None,
         },
         Expr::Between(b) if !b.negated && is_time(&b.expr) && is_now(&b.high) => {
-            now_minus_interval_ms(&b.low)
+            Some(start(now_minus_interval_ms(&b.low)?, true))
         }
         _ => None,
     }
@@ -1995,7 +2367,15 @@ fn now_minus_interval_ms(expr: &Expr) -> Option<u64> {
     if b.op != logical_expr::Operator::Minus || !is_now(&b.left) {
         return None;
     }
-    let Expr::Literal(interval, _) = without_casts(&b.right) else {
+    u64::try_from(fixed_interval_ms(&b.right)?)
+        .ok()
+        .filter(|&ms| ms > 0)
+}
+
+/// An interval literal's length in ms, when it is fixed: a month or year
+/// has no fixed length, so it is `None`, as is a fraction of a ms.
+fn fixed_interval_ms(expr: &Expr) -> Option<i64> {
+    let Expr::Literal(interval, _) = without_casts(expr) else {
         return None;
     };
     const DAY_MS: i64 = 86_400_000;
@@ -2012,7 +2392,7 @@ fn now_minus_interval_ms(expr: &Expr) -> Option<u64> {
             .checked_add(i64::from(v.milliseconds))?,
         _ => return None,
     };
-    u64::try_from(ms).ok().filter(|&ms| ms > 0)
+    Some(ms)
 }
 
 /// Whether `now()` / `CURRENT_TIMESTAMP` appears anywhere in `expr`.

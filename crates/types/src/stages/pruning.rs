@@ -70,11 +70,21 @@ pub enum RootPruneReason {
     /// evaluable at the required failure probability (an HLL distinct
     /// count, whose failure probability is unknown), or with no guarantee
     /// at all (UnivMon's distinct count), read by a query with an accuracy
-    /// target: its error has no bound. Two more cases: a DDSketch quantile
-    /// over values of unknown sign (its relative guarantee holds only over
-    /// values of one sign), and any sketch readout under an exact target
-    /// (δ 0), which no probabilistic guarantee meets.
+    /// target: its error has no bound. One more case: any sketch readout
+    /// under an exact target (δ 0), which no probabilistic guarantee meets.
     NoGuarantee {
+        consumer: CandidateForMemoGroupId,
+        input: usize,
+    },
+    /// The producer is a readout whose guarantee holds only over values of
+    /// one sign, read by a query with an accuracy target, over a state
+    /// whose values' sign is unknown: a DDSketch quantile over a gauge
+    /// that declares no `column_signs` (its relative error has no bound
+    /// near zero). When the state is built from a source column copied
+    /// unchanged, declaring that column's sign gives it one; a computed
+    /// value's sign (`a - b` of two non-negative sources) no source fact
+    /// declares.
+    ValuesOfUnknownSign {
         consumer: CandidateForMemoGroupId,
         input: usize,
     },
@@ -96,6 +106,22 @@ pub enum RootPruneReason {
         input: usize,
         tumbling_window_width_ms: u64,
         evaluation_period_ms: Option<u64>,
+    },
+    /// The consumer's input has no producer edge: its group has no
+    /// candidate (e.g. a Count-Min state over weights not proven
+    /// non-negative, for which `listed_build_parameters` lists no build),
+    /// or none with the θ the consumer reads.
+    InputHasNoProducer {
+        consumer: CandidateForMemoGroupId,
+        input: usize,
+    },
+    /// Search-space pruning rule 1 (`SearchSpacePruning::threshold_theta`):
+    /// another θ of the producer's θ set, no larger in every size field,
+    /// meets every reader the producer's θ meets, in every place it has a
+    /// candidate, so this edge out of the producer is cut.
+    AboveReaderThreshold {
+        consumer: CandidateForMemoGroupId,
+        input: usize,
     },
     /// The candidate never had a consumer and is not a query output. A
     /// candidate whose consumers were eliminated is traced to their causes.
@@ -129,9 +155,11 @@ pub enum PruneReason {
     /// Stage 2: no query output can read it, directly or through other
     /// candidates, once each candidate's allowed consumers are applied.
     ReachesNoQueryOutput,
-    /// Stage 2: a Count-Min build (`Cms`, `CmsWithHeap`, `HydraCms`) whose
+    /// Stage 2: a Count-Min build (`CountMinSketch`, `CountMinSketchWithHeap`, `HydraCountMinSketch`) whose
     /// weight column's `column_signs` is not `NonNegative`: its estimates are
-    /// bounds only for non-negative weights.
+    /// bounds only for non-negative weights. `listed_build_parameters`
+    /// lists no such build, so Stage 2 prunes one only if a later rule adds
+    /// it.
     CountMinWeightsNotProvenNonNegative,
     /// Stage 2: the deployment's capabilities exclude it
     /// (`DeploymentCapabilities::exclusions`): the executor cannot run it,

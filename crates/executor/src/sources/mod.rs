@@ -21,6 +21,8 @@ use std::sync::Arc;
 
 mod data_store;
 pub use data_store::{DataStore, MaterializedViewRequest, RawDataRequest};
+mod free_variable_relations;
+pub use free_variable_relations::BoundFreeVariableRelations;
 mod memory;
 pub use memory::InMemoryDataStore;
 
@@ -50,12 +52,21 @@ enum ScanInput {
         /// evaluates it at; `None` when one reads every row.
         read_window: Option<TimeWindow>,
     },
+    /// A free variable relation slot: the rows the run binds to the free variable, as they
+    /// are.
+    FreeVariableRelation {
+        free_variable: planner_types::ir::FreeVariableId,
+    },
     /// A materialized view slot: exact, never re-filtered; its states are
     /// the store's.
     MaterializedView {
         view: MaterializedView,
-        /// The rows a read selects, back from the evaluation time.
+        /// The rows a read selects, back from the evaluation time, or from
+        /// `read_at_ms`.
         read_window: TimeWindow,
+        /// For a view refreshed once over an absolute window, that
+        /// window's end: every run reads `read_window` back from it.
+        read_at_ms: Option<i64>,
         /// A chain read only as a level of `TimeRangeCover`s: a query run
         /// reads only the union of the windows they take from it.
         cover_reads: Option<Vec<CoverLevel>>,
@@ -101,6 +112,7 @@ impl Scan {
         view: MaterializedView,
         output: SchemaRef,
         read_window: TimeWindow,
+        read_at_ms: Option<i64>,
         cover_reads: Option<Vec<CoverLevel>>,
     ) -> Self {
         Self {
@@ -109,8 +121,21 @@ impl Scan {
             input: ScanInput::MaterializedView {
                 view,
                 read_window,
+                read_at_ms,
                 cover_reads,
             },
+        }
+    }
+    /// A free variable relation slot reading the rows bound to `free_variable`.
+    pub(crate) fn free_variable_relation(
+        store: Arc<dyn DataStore>,
+        free_variable: planner_types::ir::FreeVariableId,
+        output: SchemaRef,
+    ) -> Self {
+        Self {
+            store,
+            output,
+            input: ScanInput::FreeVariableRelation { free_variable },
         }
     }
     /// `batch` in the slot's schema; bad input when its columns differ.
@@ -177,8 +202,23 @@ impl PhysicalOperator<Batch, SchemaRef> for Scan {
             ScanInput::MaterializedView {
                 view,
                 read_window,
+                read_at_ms,
                 cover_reads,
-            } => self.start_materialized_view(view, *read_window, cover_reads.as_deref(), context),
+            } => self.start_materialized_view(
+                view,
+                *read_window,
+                *read_at_ms,
+                cover_reads.as_deref(),
+                context,
+            ),
+            ScanInput::FreeVariableRelation { free_variable } => {
+                let rows =
+                    self.store
+                        .read_free_variable_relation(free_variable, &self.output, context)?;
+                Ok(rows
+                    .map(move |batch| batch.and_then(|batch| self.to_output(batch)))
+                    .boxed_local())
+            }
         }
     }
 }
@@ -187,15 +227,17 @@ impl Scan {
         &'a self,
         view: &'a MaterializedView,
         read_window: TimeWindow,
+        read_at_ms: Option<i64>,
         cover_reads: Option<&[CoverLevel]>,
         context: RunContext,
     ) -> Result<OutputStream<'a, Batch>, Error> {
         // A query run reads the window back from its evaluation time; an
         // ingestion run reads the window ending at its end, whatever the
-        // offset.
-        let at_ms = match context.scope {
-            Scope::Query { evaluation_time_ms } => evaluation_time_ms,
-            Scope::Ingestion { window_end_ms, .. } => window_end_ms.saturating_add(
+        // offset; any run reads a view refreshed once at its one window.
+        let at_ms = match (read_at_ms, &context.scope) {
+            (Some(at_ms), _) => at_ms,
+            (None, Scope::Query { evaluation_time_ms }) => *evaluation_time_ms,
+            (None, Scope::Ingestion { window_end_ms, .. }) => window_end_ms.saturating_add(
                 i64::try_from(read_window.ends_before_evaluation_ms).unwrap_or(i64::MAX),
             ),
         };
@@ -214,22 +256,15 @@ impl Scan {
                     width = i64::try_from(read.level_widths_ms[read.level]).map_err(|_| {
                         Error::Invalid("a cover level's width exceeds Int64".into())
                     })?;
-                    let range = i64::try_from(read.range_ms)
+                    // Only checks: a range or offset past Int64 is refused
+                    // as before (`window_ends_at` would saturate instead).
+                    i64::try_from(read.range_ms)
                         .map_err(|_| Error::Invalid("a cover's range exceeds Int64".into()))?;
-                    let offset = i64::try_from(read.offset_ms)
+                    i64::try_from(read.offset_ms)
                         .map_err(|_| Error::Invalid("a cover's offset exceeds Int64".into()))?;
-                    let windows =
-                        planner_types::ir::operator::tumbling_window_chain::cover_windows(
-                            evaluation_time_ms - offset - range,
-                            evaluation_time_ms - offset,
-                            &read.level_widths_ms,
-                        )
-                        .map_err(|error| Error::Invalid(error.to_string()))?;
                     window_ends.extend(
-                        windows
-                            .into_iter()
-                            .filter(|(level, _)| *level == read.level)
-                            .map(|(_, window_end)| window_end),
+                        read.window_ends_at(*evaluation_time_ms)
+                            .map_err(|error| Error::Invalid(error.to_string()))?,
                     );
                 }
                 let mut ranges: Vec<(i64, i64)> = Vec::new();
@@ -266,10 +301,9 @@ impl Scan {
                 if context.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                let batch = self.to_output(batch?)?;
-                // A materialized view's states are the store's, read by this run.
-                batch.mark_states_held_outside_run();
-                Ok(batch)
+                // A materialized view's states and texts are the store's,
+                // read by this run.
+                Ok(self.to_output(batch?)?.held_outside_run())
             })
             .boxed_local())
     }

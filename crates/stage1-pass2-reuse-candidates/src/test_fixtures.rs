@@ -22,6 +22,7 @@ use asap_types::workload::{
 };
 
 use crate::generate_logical_asap_memo_candidates;
+use asap_types::stages::SearchSpacePruning;
 
 /// An exact accumulator state of `kind` over `window` grouped by
 /// `reduction`, read by a `FinalizeExactAccumulator` group (the query
@@ -56,6 +57,9 @@ pub fn entry(interval_ms: u32) -> QueryWorkloadEntry {
         recurrence: QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
             interval: RepetitionInterval(interval_ms),
             evaluation_phase: TimestampMs(0),
+            requested_fraction: None,
+            exclusive_choice: None,
+            alternative_index: None,
         }),
         range_evaluation: None,
     }
@@ -72,7 +76,20 @@ pub fn pass2_with_evidence(
     entries: &[QueryWorkloadEntry],
     evidence: &dyn AccuracyEvidence,
 ) -> LogicalASAPMemoCandidates {
-    generate_logical_asap_memo_candidates(memo, entries, evidence).unwrap()
+    // The unit tests check every θ's edges and chains: rule 1 off.
+    let mut every_theta = SearchSpacePruning::default();
+    every_theta
+        .set("threshold_theta", false)
+        .expect("a pruning rule");
+    generate_logical_asap_memo_candidates(
+        memo,
+        entries,
+        evidence,
+        &[],
+        every_theta,
+        asap_types::stages::FreeVariableServing::default(),
+    )
+    .unwrap()
 }
 
 /// The edges into input `input` of `consumer`: each producer and α^log.

@@ -1,4 +1,5 @@
 //! Step 5: chain groups.
+use asap_types::ir::Slot;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use asap_types::test_support::memo_fixtures::{range, shift};
 #[test]
 fn a_mergeable_state_reads_a_chain_with_one_build_per_surviving_parameters() {
     let mut memo = Memo::new(&DataWorkload::default());
-    let (_, state, readout) = quantile_over_time(&mut memo, SketchAlgorithm::Kll, 0.9, 300);
+    let (_, state, readout) = quantile_over_time(&mut memo, SketchAlgorithm::KLL, 0.9, 300);
     query(&mut memo, readout, None);
     let logical = pass2(memo, &[entry(120_000)]);
     let memo = &logical.memo;
@@ -32,7 +33,7 @@ fn a_mergeable_state_reads_a_chain_with_one_build_per_surviving_parameters() {
     let chains = groups_where(memo, |e| {
         matches!(e, Operator::ASAP(ASAPOp::SummaryTumblingWindowChain { .. }))
     });
-    let listed = parameter_list(SketchAlgorithm::Kll).len();
+    let listed = parameter_list(SketchAlgorithm::KLL).len();
     assert_eq!(candidates_of(memo, chains[0]).len(), listed);
     // The builds and one merge per θ.
     assert_eq!(
@@ -101,7 +102,7 @@ fn no_chain_without_a_merge_an_anchor_or_a_grid() {
 #[test]
 fn a_chain_whose_width_does_not_divide_the_readers_grid_fails_its_edge() {
     let mut memo = Memo::new(&DataWorkload::default());
-    let (_, state, readout) = quantile_over_time(&mut memo, SketchAlgorithm::Kll, 0.9, 30);
+    let (_, state, readout) = quantile_over_time(&mut memo, SketchAlgorithm::KLL, 0.9, 30);
     query(&mut memo, readout, None);
     query(&mut memo, readout, None);
     let logical = pass2(memo, &[entry(15_000), entry(10_000)]);
@@ -142,10 +143,12 @@ fn a_chain_whose_width_does_not_divide_the_readers_grid_fails_its_edge() {
     assert_eq!(live_widths, BTreeSet::from([5_000]));
 }
 
-/// A state under `@ T` adds no width; it reads a chain another query's
-/// width created when that width divides T.
+/// A state under `@ T` reads no chain, whether or not its window lies on
+/// another query's chain grid: its window is fixed, one state built once
+/// (or read from raw data), not chain windows kept for the plan's life. The
+/// unanchored state keeps its own chain.
 #[test]
-fn an_absolute_anchor_reuses_only_existing_chains() {
+fn an_absolute_anchor_reads_no_chain() {
     let mut memo = Memo::new(&DataWorkload::default());
     let input = scan_group(&mut memo, "m", &["job"], vec![]);
     let window = group(&mut memo, range(300_000, input));
@@ -166,33 +169,9 @@ fn an_absolute_anchor_reuses_only_existing_chains() {
     let logical = pass2(memo, &vec![entry(60_000); 3]);
     let widths = |state| chain_widths_serving(&logical.memo, state);
     assert_eq!(widths(state), BTreeSet::from([60_000]));
-    assert_eq!(widths(pinned[0]), BTreeSet::from([60_000]));
-    assert!(widths(pinned[1]).is_empty());
-}
-
-/// A state under `@ T` reads the chains the other states create whatever
-/// the memo order: listed before the query whose 60 s grid creates the
-/// chain, the state pinned at T = …040 s still reads it.
-#[test]
-fn an_absolute_anchor_reuses_a_chain_a_later_group_creates() {
-    let mut memo = Memo::new(&DataWorkload::default());
-    let input = scan_group(&mut memo, "m", &["job"], vec![]);
-    let at = group(
-        &mut memo,
-        shift(0, Some(AtModifier::Timestamp(1_700_000_040_000)), input),
-    );
-    let at_window = group(&mut memo, range(300_000, at));
-    let (pinned, pinned_root) =
-        exact_state(&mut memo, at_window, ExactKind::Sum, Reduction::PerEntity);
-    query(&mut memo, pinned_root, None);
-    let window = group(&mut memo, range(300_000, input));
-    let (state, root) = exact_state(&mut memo, window, ExactKind::Sum, Reduction::PerEntity);
-    query(&mut memo, root, None);
-    assert!(pinned.0 < state.0, "the pinned state comes first");
-    let logical = pass2(memo, &vec![entry(60_000); 2]);
-    let widths = |state| chain_widths_serving(&logical.memo, state);
-    assert_eq!(widths(state), BTreeSet::from([60_000]));
-    assert_eq!(widths(pinned), BTreeSet::from([60_000]));
+    for pinned in pinned {
+        assert!(widths(pinned).is_empty());
+    }
 }
 
 /// Chain groups come after the rollup
@@ -257,6 +236,71 @@ fn an_offset_enters_the_gcd_of_the_widths() {
     );
 }
 
+/// No chain narrower than a second below a reader's own period:
+/// `max_over_time(m[10m])` every 61,001 ms has the gcd 1 ms (61,001 and
+/// 600,000 are coprime), and a 1 ms chain closes 60,000 windows per group
+/// for each minute of data. Read every 60 s too, of the gcd closure
+/// {1 ms, 60 s} only 60 s stays.
+#[test]
+fn no_chain_is_narrower_than_a_second() {
+    let (mut memo, state, root) = max_state(600_000);
+    let logical = pass2(memo.clone(), &[entry(61_001)]);
+    assert!(chain_widths_serving(&logical.memo, state).is_empty());
+    query(&mut memo, root, Some(AccuracyTarget::exact()));
+    let logical = pass2(memo, &[entry(61_001), entry(60_000)]);
+    assert_eq!(
+        chain_widths_serving(&logical.memo, state),
+        BTreeSet::from([60_000])
+    );
+}
+
+/// The bound is inclusive and applies to widths, not periods: a 10 s range
+/// every 3 s keeps its 1,000 ms chain; a 9,990 ms range every 2,997 ms
+/// drops its 999 ms one.
+#[test]
+fn a_one_second_chain_stays_and_a_narrower_one_goes() {
+    let (memo, state, _) = max_state(10_000);
+    let logical = pass2(memo, &[entry(3_000)]);
+    assert_eq!(
+        chain_widths_serving(&logical.memo, state),
+        BTreeSet::from([1_000])
+    );
+    let (memo, state, _) = max_state(9_990);
+    let logical = pass2(memo, &[entry(2_997)]);
+    assert!(chain_widths_serving(&logical.memo, state).is_empty());
+}
+
+/// A reader every 500 ms keeps its 500 ms chain: `max_over_time(m[5s])`.
+/// A width the gcd closure alone makes below a second (500 ms from 1,500
+/// and 1,000 ms periods over a 3 s range) goes.
+#[test]
+fn a_sub_second_grid_keeps_its_own_width() {
+    let (memo, state, _) = max_state(5_000);
+    let logical = pass2(memo, &[entry(500)]);
+    assert_eq!(
+        chain_widths_serving(&logical.memo, state),
+        BTreeSet::from([500])
+    );
+    let (mut memo, state, root) = max_state(3_000);
+    query(&mut memo, root, Some(AccuracyTarget::exact()));
+    let logical = pass2(memo, &[entry(1_500), entry(1_000)]);
+    assert_eq!(
+        chain_widths_serving(&logical.memo, state),
+        BTreeSet::from([1_000, 1_500])
+    );
+}
+
+/// An exact `max` state over `m[range_ms]`, read by one query: the memo,
+/// the state and its root.
+fn max_state(range_ms: i64) -> (Memo, MemoGroupId, MemoGroupId) {
+    let mut memo = Memo::new(&DataWorkload::default());
+    let input = scan_group(&mut memo, "m", &["job"], vec![]);
+    let window = group(&mut memo, range(range_ms, input));
+    let (state, root) = exact_state(&mut memo, window, ExactKind::Max, Reduction::PerEntity);
+    query(&mut memo, root, Some(AccuracyTarget::exact()));
+    (memo, state, root)
+}
+
 /// A tumbling-window chain is a group
 /// of its own, `SummaryTumblingWindowChain` over the rows with a width and
 /// no range, offset or window count, so every range and offset of one rows
@@ -316,7 +360,7 @@ fn one_range_free_chain_group_serves_every_range_and_offset() {
         group_of(
             memo,
             &Operator::NonASAP(NonASAPOp::TimeRange {
-                range: Duration::from_secs(range_s),
+                range: Slot::Value(Duration::from_secs(range_s)),
                 kind: TimeRangeKind::Range,
                 child,
             }),

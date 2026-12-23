@@ -7,6 +7,7 @@ use super::*;
 use crate::ir::operator::arguments::Reduction;
 use crate::ir::schema::FieldDataType;
 use crate::ir::NonASAPOp;
+use crate::ir::Slot;
 use crate::stages::logical::group::MemoGroupAsInput;
 use crate::stages::LogicalPropertiesError;
 use crate::summary_type::{SketchAlgorithm, SketchParams, SketchStatistic};
@@ -37,9 +38,9 @@ fn find_or_add_group_lists_the_new_group_among_its_inputs_parents() {
         .find_or_add_group(scan("latency", &[], vec![]))
         .unwrap();
     let g2 = memo
-        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::Kll), g1))
+        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::KLL), g1))
         .unwrap();
-    memo.find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::Kll), g1))
+    memo.find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::KLL), g1))
         .unwrap();
     assert_eq!(memo.groups()[g1.0 as usize].parent_groups(), &[g2]);
     assert!(memo.groups()[g2.0 as usize].parent_groups().is_empty());
@@ -55,7 +56,7 @@ fn add_candidate_maintains_parents_and_queries() {
         .find_or_add_group(scan("latency", &[], vec![]))
         .unwrap();
     let g2 = memo
-        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::Kll), g1))
+        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::KLL), g1))
         .unwrap();
     let g3 = memo
         .find_or_add_group(readout(SketchStatistic::Quantile { q: 0.95 }, g2))
@@ -67,7 +68,7 @@ fn add_candidate_maintains_parents_and_queries() {
         .find_or_add_group(scan("latency_copy", &[], vec![]))
         .unwrap();
     let g5 = memo
-        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::Kll), g4))
+        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::KLL), g4))
         .unwrap();
     assert!(memo.groups()[g5.0 as usize].reached_by_queries().is_empty());
     // G3 gains a candidate reading G5: G5 and G4 now serve query 0.
@@ -105,7 +106,7 @@ fn add_candidate_rejects_a_candidate_whose_output_differs_from_its_group() {
         .find_or_add_group(scan("latency", &[], vec![]))
         .unwrap();
     let g2 = memo
-        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::Kll), g1))
+        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::KLL), g1))
         .unwrap();
     let before = format!("{memo:?}");
     assert!(matches!(
@@ -128,7 +129,7 @@ fn add_candidate_rejects_a_candidate_whose_inputs_fail_validation() {
         .find_or_add_group(scan("latency", &[], vec![]))
         .unwrap();
     let g2 = memo
-        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::Kll), g1))
+        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::KLL), g1))
         .unwrap();
     let g3 = memo
         .find_or_add_group(readout(SketchStatistic::Quantile { q: 0.95 }, g2))
@@ -173,8 +174,10 @@ fn find_or_add_group_returns_an_error_for_an_expression_with_no_schema() {
         .find_or_add_group(scan("latency", &[], vec![]))
         .unwrap();
     let out_of_range = Operator::NonASAP(NonASAPOp::Aggregate {
-        reduction: Reduction::by(vec![9]),
-        measures: vec![crate::ir::operator::agg_intent::AggIntent::Sum { col: Some(1) }],
+        reduction: Slot::Value(Reduction::by(vec![9])),
+        measures: vec![Slot::Value(
+            crate::ir::operator::agg_intent::AggIntent::Sum { col: Some(1) },
+        )],
         output_names: vec![String::new()],
         filters: vec![],
         having: None,
@@ -194,7 +197,7 @@ fn output_schema_of_a_pending_expression_is_its_groups_schema() {
     let latency = memo
         .find_or_add_group(scan("latency", &[], vec![]))
         .unwrap();
-    let state_expression = state(FieldDataType::Sketch(SketchAlgorithm::Kll), latency);
+    let state_expression = state(FieldDataType::Sketch(SketchAlgorithm::KLL), latency);
     let pending_state = MemoGroupId(memo.groups().len() as u32);
     let readout_expression = readout(SketchStatistic::Quantile { q: 0.99 }, pending_state);
     let before = format!("{memo:?}");
@@ -251,7 +254,7 @@ fn set_candidate_input_requirements_replaces_only_the_named_candidate() {
         .find_or_add_group(scan("latency", &[], vec![]))
         .unwrap();
     let g2 = memo
-        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::Kll), g1))
+        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::KLL), g1))
         .unwrap();
     let p90 = || readout(SketchStatistic::Quantile { q: 0.9 }, g2);
     let g3 = memo.find_or_add_group(p90()).unwrap();
@@ -277,7 +280,7 @@ fn a_merge_carries_the_parameters_of_the_states_it_reads() {
     let g1 = memo
         .find_or_add_group(scan("latency", &[], vec![]))
         .unwrap();
-    let kll_state = || state(FieldDataType::Sketch(SketchAlgorithm::Kll), g1);
+    let kll_state = || state(FieldDataType::Sketch(SketchAlgorithm::KLL), g1);
     let g2 = memo.find_or_add_group(kll_state()).unwrap();
     for k in [269, 547] {
         try_candidate(&mut memo, g2, kll_state(), kll_k(k)).unwrap();
@@ -310,7 +313,7 @@ fn set_candidate_input_requirements_panics_on_a_length_mismatch() {
     let g1 = memo
         .find_or_add_group(scan("latency", &[], vec![]))
         .unwrap();
-    let kll_state = || state(FieldDataType::Sketch(SketchAlgorithm::Kll), g1);
+    let kll_state = || state(FieldDataType::Sketch(SketchAlgorithm::KLL), g1);
     let g2 = memo.find_or_add_group(kll_state()).unwrap();
     let build = try_candidate(&mut memo, g2, kll_state(), kll_k(269)).unwrap();
     memo.set_candidate_input_requirements(build, Vec::new());
@@ -331,7 +334,7 @@ fn add_candidate_checks_parameters_against_the_groups_output() {
     let g1 = memo
         .find_or_add_group(scan("latency", &[], vec![]))
         .unwrap();
-    let kll = FieldDataType::Sketch(SketchAlgorithm::Kll);
+    let kll = FieldDataType::Sketch(SketchAlgorithm::KLL);
     let kll_state = memo.find_or_add_group(state(kll.clone(), g1)).unwrap();
     let kll_chain = Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
         child: g1,
@@ -383,7 +386,10 @@ fn add_candidate_checks_parameters_against_the_groups_output() {
     let table = [
         (state(kll, g1), kll_state_output),
         (
-            state(FieldDataType::Sketch(SketchAlgorithm::HydraCms), g1),
+            state(
+                FieldDataType::Sketch(SketchAlgorithm::HydraCountMinSketch),
+                g1,
+            ),
             [
                 needs_parameters,
                 not_in_list,
@@ -459,7 +465,7 @@ fn max_values_per_evaluation_bounds_a_readout_by_its_states_keys() {
     ] {
         let state = memo
             .find_or_add_group(state_grouped_by(
-                FieldDataType::Sketch(SketchAlgorithm::Kll),
+                FieldDataType::Sketch(SketchAlgorithm::KLL),
                 reduction,
                 input,
             ))
@@ -525,7 +531,7 @@ fn max_estimates_per_evaluation_counts_every_item_a_top_k_ranks() {
             ))
             .unwrap()
         };
-        let heap = state_of(&mut memo, SketchAlgorithm::CmsWithHeap);
+        let heap = state_of(&mut memo, SketchAlgorithm::CountMinSketchWithHeap);
         let top_k = memo
             .find_or_add_group(readout(SketchStatistic::TopK { k: 5 }, heap))
             .unwrap();
@@ -534,7 +540,7 @@ fn max_estimates_per_evaluation_counts_every_item_a_top_k_ranks() {
             Some(estimates),
             "{max_distinct:?} {reduction_is_by_job}"
         );
-        let kll = state_of(&mut memo, SketchAlgorithm::Kll);
+        let kll = state_of(&mut memo, SketchAlgorithm::KLL);
         let quantile = memo
             .find_or_add_group(readout(SketchStatistic::Quantile { q: 0.9 }, kll))
             .unwrap();
@@ -568,7 +574,7 @@ fn max_distinct_per_evaluation_sums_the_scanned_sources_bounds() {
     let mut scan_of = |source: &str| memo.find_or_add_group(scan(source, &[], vec![])).unwrap();
     let (events, clicks, logs) = (scan_of("events"), scan_of("clicks"), scan_of("logs"));
     let state = memo
-        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::Hll), events))
+        .find_or_add_group(state(FieldDataType::Sketch(SketchAlgorithm::HLL), events))
         .unwrap();
     assert_eq!(memo.max_distinct_per_evaluation(events), Some(9_636));
     assert_eq!(memo.max_distinct_per_evaluation(state), Some(9_636));
@@ -644,7 +650,7 @@ fn max_values_per_evaluation_is_unbounded_for_a_computed_or_time_key() {
     ] {
         let state = memo
             .find_or_add_group(state_grouped_by(
-                FieldDataType::Sketch(SketchAlgorithm::Kll),
+                FieldDataType::Sketch(SketchAlgorithm::KLL),
                 Reduction::by(keys.clone()),
                 bucketed,
             ))
@@ -714,7 +720,7 @@ fn max_values_per_evaluation_multiplies_the_keys_of_different_scans() {
     for (keys, values) in [(vec![2, 5], 400), (vec![2], 20)] {
         let state = memo
             .find_or_add_group(state_grouped_by(
-                FieldDataType::Sketch(SketchAlgorithm::Kll),
+                FieldDataType::Sketch(SketchAlgorithm::KLL),
                 Reduction::by(keys.clone()),
                 joined,
             ))
@@ -728,4 +734,167 @@ fn max_values_per_evaluation_multiplies_the_keys_of_different_scans() {
             "by {keys:?}"
         );
     }
+}
+
+/// The one-column relation of `job`s.
+fn job_schema() -> crate::ir::schema::Schema {
+    use crate::ir::schema::{DataType, Field, Schema};
+    Schema::new(vec![Field::plain("job", DataType::Utf8, false)])
+}
+
+/// A memo declaring 20 `job`s on `latency` and free variable `i.J`, a relation of
+/// at most 3 jobs, with `input` and the free variable relation added; gives the memo
+/// and the two groups.
+fn memo_with_job_free_variable(input: Operator<MemoGroupId>) -> (Memo, MemoGroupId, MemoGroupId) {
+    use crate::ir::FreeVariableId;
+    use crate::workload::{FreeVariable, FreeVariableDomain, FreeVariableSource};
+    let data = DataWorkload {
+        sources: [(
+            "latency".to_string(),
+            crate::workload::SourceFacts {
+                series_count: Some(1000),
+                distinct_values_per_label: [("job".to_string(), 20)].into(),
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let free_variable = FreeVariable {
+        id: FreeVariableId::new("i.J"),
+        domain: FreeVariableDomain::Relation {
+            schema: job_schema(),
+            max_rows: 3,
+            expected_rows: None,
+            holds_heaviest_values: false,
+        },
+        bound_by: FreeVariableSource::Upstream {
+            query_index: 0,
+            output_positions: vec![0],
+        },
+    };
+    let mut memo = Memo::with_free_variables(&data, std::slice::from_ref(&free_variable));
+    let input = memo.find_or_add_group(input).unwrap();
+    let relation = memo
+        .find_or_add_group(Operator::NonASAP(NonASAPOp::FreeVariableRelation {
+            id: free_variable.id,
+            schema: job_schema(),
+        }))
+        .unwrap();
+    (memo, input, relation)
+}
+
+/// `left` `kind`-joined with `right` on `job` (column 2 of `latency`)
+/// `op` `right`'s first column.
+fn join_on_job(
+    memo: &mut Memo,
+    kind: crate::ir::operator::arguments::JoinKind,
+    op: crate::ir::scalar::expr_ir::CompareOpKind,
+    left: MemoGroupId,
+    right: MemoGroupId,
+) -> MemoGroupId {
+    use crate::ir::{ExprSemantics, Predicate, ScalarExpr};
+    let width = memo.groups()[left.0 as usize]
+        .group_properties
+        .schema
+        .fields
+        .len();
+    memo.find_or_add_group(Operator::NonASAP(NonASAPOp::Join {
+        kind,
+        pred: Predicate(ScalarExpr::Compare {
+            left: Box::new(ScalarExpr::Column(2)),
+            op,
+            right: Box::new(ScalarExpr::Column(width)),
+            semantics: ExprSemantics::Sql,
+        }),
+        left,
+        right,
+    }))
+    .unwrap()
+}
+
+/// The most values the 0.9-quantile of a KLL per `job` over `input` reads
+/// per evaluation.
+fn max_values_of_a_quantile_per_job(memo: &mut Memo, input: MemoGroupId) -> Option<u64> {
+    let state = memo
+        .find_or_add_group(state_grouped_by(
+            FieldDataType::Sketch(SketchAlgorithm::KLL),
+            Reduction::by(vec![2]),
+            input,
+        ))
+        .unwrap();
+    let quantile = memo
+        .find_or_add_group(readout(SketchStatistic::Quantile { q: 0.9 }, state))
+        .unwrap();
+    memo.max_values_per_evaluation(quantile)
+}
+
+/// A semi-join with a free variable relation on `job = $J` keeps at most the free variable's
+/// rows of `job`'s values: a KLL per job above `Semi(latency, $J)` with
+/// `$J` of at most 3 rows reads at most 3 values (a query's δ splits over
+/// 3, not 20); an anti-join, or a comparison other than equality, keeps
+/// the 20.
+#[test]
+fn max_values_per_evaluation_bounds_a_key_selected_by_a_free_variable() {
+    use crate::ir::operator::arguments::JoinKind;
+    use crate::ir::scalar::expr_ir::CompareOpKind;
+    use crate::ir::schema::DataType;
+    let (mut memo, input, relation) =
+        memo_with_job_free_variable(scan("latency", &[("job", DataType::Utf8)], vec![]));
+    for (kind, op, values) in [
+        (JoinKind::Semi, CompareOpKind::Eq, 3),
+        (JoinKind::Anti, CompareOpKind::Eq, 20),
+        (JoinKind::Semi, CompareOpKind::Gt, 20),
+    ] {
+        let selected = join_on_job(&mut memo, kind.clone(), op.clone(), input, relation);
+        assert_eq!(
+            max_values_of_a_quantile_per_job(&mut memo, selected),
+            Some(values),
+            "{kind:?} {op:?}"
+        );
+    }
+}
+
+/// A free variable's key restriction holds through a semi-join that is not a free variable
+/// join (a SQL `job IN (SELECT job FROM jobs)` subquery) above it: it keeps
+/// some of its left input's rows, so a KLL per job over
+/// `Semi(Semi(latency, $J), jobs)` still reads at most `$J`'s 3 values.
+#[test]
+fn a_free_variable_restriction_holds_through_a_subquery_semi_join_above_it() {
+    use crate::ir::operator::arguments::{JoinKind, Source};
+    use crate::ir::scalar::expr_ir::CompareOpKind;
+    use crate::ir::schema::DataType;
+    // The table `latency`: a SQL subquery joins relations.
+    let Operator::NonASAP(NonASAPOp::Scan { schema, .. }) =
+        scan("latency", &[("job", DataType::Utf8)], vec![])
+    else {
+        unreachable!("a scan")
+    };
+    let (mut memo, input, relation) =
+        memo_with_job_free_variable(Operator::NonASAP(NonASAPOp::Scan {
+            source: Source::Table {
+                table_ref: "latency".into(),
+            },
+            predicates: vec![],
+            schema,
+        }));
+    // The subquery's rows: a relation of jobs.
+    let jobs = memo
+        .find_or_add_group(Operator::NonASAP(NonASAPOp::Values {
+            rows: vec![],
+            schema: job_schema(),
+        }))
+        .unwrap();
+    let selected = join_on_job(
+        &mut memo,
+        JoinKind::Semi,
+        CompareOpKind::Eq,
+        input,
+        relation,
+    );
+    let in_subquery = join_on_job(&mut memo, JoinKind::Semi, CompareOpKind::Eq, selected, jobs);
+    assert_eq!(
+        max_values_of_a_quantile_per_job(&mut memo, in_subquery),
+        Some(3)
+    );
 }

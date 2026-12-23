@@ -52,9 +52,30 @@ Implemented:
   schemas (same family, parameters and grouping) into the state of their
   union; its coverage check rejects inputs whose selections overlap. With
   `group_by` (a rollup) the output is keyed by those input group columns, and
-  each output state merges the input states of its key. Over a `TimeRange`
+  each output state merges the input states of its key. With `group_by: []`
+  over states built from a relation (a SQL global aggregate), it returns one
+  row even over no input state: the empty state, read as SQL's global
+  aggregate over no row (a count of 0), as when a key selection selects no
+  state. Over a `TimeRange`
   over a tumbling-window chain it merges the windows that range selects. The timing pass does
   not place it yet (`ExecutionDataStateError::UnimplementedOperator`).
+- `SummaryJoin { outer, inner, partition_keys, query, parameter }`: the
+  per-binding readout of a query with a free variable (free variables rule R3). For each row of
+  `outer` (the binding rows, a free variable relation), it reads one count from the
+  state of `inner` that the row selects (`partition_keys`, pairs of an `outer`
+  column and a state partition column; empty for one state), at the readout
+  parameter in the row's `parameter` column: `ItemFrequency`, the count of the
+  row's item, or `Rank`, the count of values above the row's threshold (a
+  KLL's exact count minus its rank at it). Output: the binding row's columns,
+  then the count. Example: `count(*) … WHERE host IN $Y` is the sum of
+  `SummaryJoin { inner: Count-Min over host, outer: Dedup(Y by host),
+  partition_keys: [], query: ItemFrequency, parameter: 0 }`. A relation
+  free variable holds distinct rows (the binder dedupes them, as SQL's `IN` reads a
+  set), but a `$Y` of `(host, user)` may still bind a host twice: the
+  readout reads `$Y` deduplicated by the bound key, so its sum counts each
+  bound key once, as the semi-join counts a row once. A threshold is read
+  from a one-row free variable only, or per value of the equal columns at the
+  lowest threshold (`min(thresh)` by host).
 
 Reserved (migrated but unimplemented; schema derivation rejects them with
 `UNIMPLEMENTED_ASAP_OP` and the timing pass with `UnimplementedOperator`):
@@ -63,8 +84,6 @@ Reserved (migrated but unimplemented; schema derivation rejects them with
   the selected representation.
 - `SummaryDelete`: delete a key from summary state when the representation supports
   deletion.
-- `SummaryJoin`: combine summary states for join estimation; this is distinct
-  from joining ordinary rows.
 - `Extension`: a deployment-defined operator.
 
 The earlier draft listed `SummaryCreate` and `SummaryInsert`. These are not
@@ -72,6 +91,16 @@ separate variants. `SummaryAgg` describes the state-producing
 computation and its update input. Stage 2 (physical ASAP-aware optimization) decides
 whether and when that state is maintained. Physical binding and runtime
 execution implement the actual build and update operations. Not every summary family supports incremental maintenance.
+
+A semi- or anti-join of summary states with a free variable relation (a query's
+bound rows, such as `$Y`), on the states' key columns only, selects whole
+states: its output is still state, keeps the states' unique keys, and a
+`SummaryMerge` may read it. This is how a state kept without the free variable serves
+a query that reads it (the key selection of the free variables design): the exact
+counts kept by `(user, host)` semi-joined with `$Y` on `host`, merged by
+`user`, answer `count(*) … WHERE host IN $Y GROUP BY user`. A join with
+anything else, or on a state column, still requires its inputs read out
+first.
 
 ## Exact work and composition
 
@@ -109,7 +138,7 @@ for the corresponding correctness and realization requirements.
 
 An operator defines what computation happens. The plan decides when it
 happens: **ingestion time** or **query time**. Operator identity must not imply
-one of these phases. Backend capability restrictions are implementation gaps,
+one of these phases. Runtime capability restrictions are implementation gaps,
 not definitions of the operator.
 
 Operator nodes carry no physical properties: the logical DAG has no timing
@@ -183,8 +212,10 @@ computed, not which physical operators execute it. Planning builds and shares
 converts a selected, timed tree into a `PhysicalASAPDAG` with stable node IDs
 and typed edges (`compile_physical_asap_workload` does the same for a batch,
 with one root per query). The plan file a runtime installs,
-`asap_planner::InstallablePlan`, carries the selected DAG with the query
-texts, versioned as a whole by `wire_version` (`INSTALLABLE_PLAN_WIRE_VERSION`).
+`asap_types::plan::installable_plan::InstallablePlan` (re-exported as
+`asap_planner::InstallablePlan`), carries the selected DAG with the query
+texts and the free variables they read (each free variable's domain, binder and reader nodes),
+versioned as a whole by `wire_version` (`INSTALLABLE_PLAN_WIRE_VERSION`).
 Physical compilation consumes `PhysicalASAPDAG` and produces a separate
 physical DAG.
 
@@ -256,7 +287,7 @@ of the same computation, not separate summary semantics.
 
 This follows the evidence-dependent candidate contract from #455. Missing
 population or margin evidence is exported as symbolic unknown terms, rather than
-erasing a constructible summary. Backend/runtime/deployment inspects these
+erasing a constructible summary. The deployment runtime inspects these
 requirements and supplies applicable evidence before selection and installation.
 Re-running planning with that provider resolves guarantees and may resize the
 candidate. Known-invalid evidence or known bounds that already miss the target
