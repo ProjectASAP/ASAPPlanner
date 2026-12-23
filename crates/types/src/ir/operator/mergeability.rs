@@ -51,7 +51,7 @@ use super::node::Operator;
 use super::non_asap::{NonASAPOp, TimeRangeKind};
 use crate::ir::schema::{FieldDataType, Schema};
 use crate::ir::Slot;
-use crate::summary_type::{MergeInputRule, SummaryTypeCapability};
+use crate::summary_type::{ExactKind, MergeInputRule, SummaryTypeCapability};
 
 /// How data parallelism splits an operator's input rows across copies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,19 +85,22 @@ pub enum Mergeability {
     NotMergeable { reason: NotMergeableReason },
 }
 
-/// What a copy's partial result is (Gray et al.'s classes).
+/// The semantics of the merged function, by Gray et al.'s classes,
+/// whichever operator runs the final step: an exact sum state merged by a
+/// `SummaryMerge` is as distributive as a re-aggregated `sum`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MergeClass {
     /// The partials combine with the same or a similar function: sums add,
-    /// counts add, minima and maxima compare, sorted runs merge.
+    /// counts add, minima and maxima compare, the latest (or earliest)
+    /// sample wins, sorted runs merge.
     Distributive,
     /// Each partial is a fixed-size tuple of distributive values: a mean
     /// from (sum, count), a variance from (count, sum, sum of squares), the
-    /// top `k` from `k` values, the latest sample from (timestamp, value).
+    /// top `k` from `k` values.
     Algebraic,
-    /// Each partial is a summary state whose merge keeps its guarantee
-    /// (the capability table's `merge_inputs`): exact for an exact
-    /// accumulator, within the sketch's error for a sketch.
+    /// Each partial is a sketch (KLL, DDSketch, HLL, Count-Min, …) of a
+    /// statistic that is holistic when exact; its merge keeps the sketch's
+    /// error bound (the capability table's `merge_inputs`).
     MergeableSummary,
 }
 
@@ -293,7 +296,7 @@ pub fn mergeability<C>(
                     (Some(_), BySeries | ByTime) => {
                         match SummaryTypeCapability::of(state).merge_inputs {
                             _ if SummaryTypeCapability::merges_groups(state) => {
-                                merge(MergeClass::MergeableSummary, FinalStep::SummaryMerge)
+                                merge(state_class(state), FinalStep::SummaryMerge)
                             }
                             Some(MergeInputRule::DisjointInTime) => not(Why::OneSeriesOnly),
                             // No merge, or a Hydra: one state for every group.
@@ -322,11 +325,34 @@ pub fn mergeability<C>(
     }
 }
 
+/// The class of a merge of `summary_type`'s states: an exact accumulator's
+/// by its function, a sketch's (or any other summary's) `MergeableSummary`.
+fn state_class(summary_type: &FieldDataType) -> MergeClass {
+    match summary_type {
+        FieldDataType::ExactAggregate(kind, _) => match kind {
+            ExactKind::Sum
+            | ExactKind::Count
+            | ExactKind::Min
+            | ExactKind::Max
+            | ExactKind::Last
+            | ExactKind::LastOrStaleMarker => MergeClass::Distributive,
+            // A mean from (sum, count); a counter or instant rate from its
+            // first and last samples (merged only where order allows).
+            ExactKind::Avg | ExactKind::Counter | ExactKind::IRate => MergeClass::Algebraic,
+        },
+        FieldDataType::Plain(_)
+        | FieldDataType::Sketch(_)
+        | FieldDataType::SummarySample(..)
+        | FieldDataType::Wavelet(..)
+        | FieldDataType::StatModel(..) => MergeClass::MergeableSummary,
+    }
+}
+
 /// How one group's states held by copies of different series merge.
 fn states_across_series(summary_type: &FieldDataType) -> Mergeability {
     match SummaryTypeCapability::of(summary_type).merge_inputs {
         Some(MergeInputRule::Disjoint | MergeInputRule::MayOverlap) => Mergeability::Merge {
-            class: MergeClass::MergeableSummary,
+            class: state_class(summary_type),
             final_step: FinalStep::SummaryMerge,
         },
         Some(MergeInputRule::DisjointInTime) => Mergeability::NotMergeable {
@@ -348,7 +374,7 @@ fn states_across_time(summary_type: &FieldDataType) -> Mergeability {
     }
     match SummaryTypeCapability::of(summary_type).merge_inputs {
         Some(_) => Mergeability::Merge {
-            class: MergeClass::MergeableSummary,
+            class: state_class(summary_type),
             final_step: FinalStep::SummaryMerge,
         },
         None => Mergeability::NotMergeable {
@@ -443,7 +469,7 @@ fn measure_merge(measure: &Slot<AggIntent>) -> MeasureMerge {
         | AggIntent::TsOfMinOverTime
         | AggIntent::TsOfMaxOverTime
         | AggIntent::TsOfFirstOverTime
-        | AggIntent::TsOfLastOverTime => Final(Algebraic, F::WinningSample),
+        | AggIntent::TsOfLastOverTime => Final(Distributive, F::WinningSample),
         AggIntent::Quantile { .. }
         | AggIntent::MadOverTime
         | AggIntent::Cardinality { .. }
@@ -852,12 +878,12 @@ mod tests {
             },
             Row {
                 example: "`last_over_time(x[5m])`",
-                why: "PARTIAL (timestamp, value), FINAL latest",
+                why: "each copy's latest sample; the latest of them wins",
                 operator: aggregate(Reduction::PerEntity, vec![AggIntent::LastOverTime]),
                 output_schema: series.clone(),
                 by_series: C,
                 by_time: M(
-                    Class::Algebraic,
+                    Class::Distributive,
                     F::Aggregate {
                         per_measure: vec![A::WinningSample],
                     },
@@ -1161,7 +1187,7 @@ mod tests {
                 ),
                 output_schema: state_schema(exact(ExactKind::Last, ExactParams::Last)),
                 by_series: C,
-                by_time: M(Class::MergeableSummary, F::SummaryMerge),
+                by_time: M(Class::Distributive, F::SummaryMerge),
             },
             Row {
                 example: "counter state by (job)",
@@ -1173,11 +1199,19 @@ mod tests {
             },
             Row {
                 example: "sum state by (job)",
-                why: "exact accumulator: sums add",
+                why: "exact sum state: sums add",
                 operator: summary_agg(exact(ExactKind::Sum, ExactParams::Sum), by_job()),
                 output_schema: state_schema(exact(ExactKind::Sum, ExactParams::Sum)),
-                by_series: M(Class::MergeableSummary, F::SummaryMerge),
-                by_time: M(Class::MergeableSummary, F::SummaryMerge),
+                by_series: M(Class::Distributive, F::SummaryMerge),
+                by_time: M(Class::Distributive, F::SummaryMerge),
+            },
+            Row {
+                example: "mean state by (job)",
+                why: "exact mean state: (sum, count) tuples add",
+                operator: summary_agg(exact(ExactKind::Avg, ExactParams::Avg), by_job()),
+                output_schema: state_schema(exact(ExactKind::Avg, ExactParams::Avg)),
+                by_series: M(Class::Algebraic, F::SummaryMerge),
+                by_time: M(Class::Algebraic, F::SummaryMerge),
             },
             Row {
                 example: "p99 of a KLL state",
