@@ -57,8 +57,8 @@ mod scalar_refs;
 mod time_window;
 use time_window::{
     anchored_range_window, below_time_shifts, counter_window, first_input, node_below_shifts,
-    offset_ms_of_shifts_below, time_range_window, time_window_operator, window_below,
-    window_read_above, CompileGraph,
+    shift_ms_below_chain, time_range_window, time_window_operator, window_below, window_read_above,
+    CompileGraph,
 };
 
 mod row_values;
@@ -218,8 +218,12 @@ fn compile_internal(
             // which select its windows; any other view's state is read for
             // the window of data it summarizes. Either is exact, so bounded.
             // A view refreshed once is read at its one absolute window.
+            // A store keeps each window with the span of data it
+            // summarizes, so a chain over `TimeShift(s)` is read `s`
+            // further back than its readers read it: its windows are
+            // stamped `s` later (#1704).
             let (read_window, read_at_ms) = match node.payload.chain_tumbling_window_width_ms() {
-                Some(_) => (window_read_above(id, &graph), None),
+                Some(_) => (stored_chain_read_window(id, &graph)?, None),
                 None => match window_below(id, &graph) {
                     Some(window) => (Some(window), None),
                     None => match absolute_window_computed_from(&graph, id) {
@@ -844,24 +848,22 @@ fn compile_internal(
                 // s - length_ms, T - o - s]` and stamps each window `s`
                 // later, at an end in `(T - o - length_ms, T - o]`, where the
                 // `TimeRange`s above select it. Refreshed, the ingestion
-                // run's window is the one it builds, whatever the shifts.
+                // run's window is the one it builds, whatever the shifts,
+                // stamped `s` later too (#1704).
                 let (read_end_offset_ms, length_ms, built_for_readers) =
                     chain_input_window(id, &graph, "a tumbling-window chain", Some(width_ms))?;
-                let shift_ms = match built_for_readers {
-                    true => offset_ms_of_shifts_below(
-                        first_input(id, &dependencies),
-                        &nodes,
-                        &dependencies,
-                    )
-                    .unwrap_or(0),
-                    false => 0,
+                let shift_ms = shift_ms_below_chain(id, &graph)
+                    .ok_or_else(|| invalid("a chain's shifts overflow Int64"))?;
+                let filter_end_offset_ms = match built_for_readers {
+                    true => read_end_offset_ms
+                        .checked_add(shift_ms)
+                        .ok_or_else(|| invalid("a chain's read overflows Int64"))?,
+                    false => read_end_offset_ms,
                 };
                 let window = Operator::time_range(
                     input.clone(),
                     time,
-                    read_end_offset_ms
-                        .checked_add(shift_ms)
-                        .ok_or_else(|| invalid("a chain's read overflows Int64"))?,
+                    filter_end_offset_ms,
                     length_ms,
                     sample_value,
                     None,
@@ -938,7 +940,11 @@ fn compile_internal(
                 physical_dag.add(
                     id,
                     vec![helper_id(id, 1)?],
-                    Operator::window_end_timestamp(compact, output, window_end)?,
+                    match built_for_readers {
+                        true => Operator::window_end_timestamp(compact, output, window_end)?,
+                        false => Operator::scope_timestamp(compact, output)?
+                            .stamped_later_by(shift_ms)?,
+                    },
                 )?;
                 continue;
             }
@@ -2439,6 +2445,48 @@ fn chain_input_window(
         }
     }
     Ok((end_offset_ms, length_ms, true))
+}
+
+/// The window of data a stored chain `id` is read for: the window its
+/// readers read ([`window_read_above`]), further back by the `TimeShift`s
+/// below it, whose rows each window summarizes. `None` when it is read
+/// unbounded. An error when the shifts move the window after the
+/// evaluation time, or when covers read it over shifts (a cover takes
+/// windows by their ends, `TimeRangeCover` over shifted windows is not
+/// supported).
+///
+/// Example: `TimeRange(5m)` over a chain over `TimeShift(2m)`: 2 minutes
+/// back, 5 minutes long.
+fn stored_chain_read_window(
+    id: NodeId,
+    graph: &CompileGraph<'_>,
+) -> Result<Option<TimeWindow>, Error> {
+    let Some(read) = window_read_above(id, graph) else {
+        return Ok(None);
+    };
+    let shift_ms = shift_ms_below_chain(id, graph)
+        .ok_or_else(|| invalid(format!("materialized view {id}: its shifts overflow Int64")))?;
+    if shift_ms == 0 {
+        return Ok(Some(read));
+    }
+    if cover_reads_of(id, graph).is_some() {
+        return Err(invalid(format!(
+            "materialized view {id}: a time-range cover over a chain over a time shift"
+        )));
+    }
+    let ends_before_evaluation_ms = i64::try_from(read.ends_before_evaluation_ms)
+        .ok()
+        .and_then(|ms| ms.checked_add(shift_ms))
+        .and_then(|ms| u64::try_from(ms).ok())
+        .ok_or_else(|| {
+            invalid(format!(
+                "materialized view {id}: a chain over a time shift is read after the evaluation time"
+            ))
+        })?;
+    Ok(Some(TimeWindow {
+        ends_before_evaluation_ms,
+        ..read
+    }))
 }
 
 /// How the covers reading `id` read it, when every compiled reader of it
