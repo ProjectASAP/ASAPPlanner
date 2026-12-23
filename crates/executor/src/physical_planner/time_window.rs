@@ -348,36 +348,6 @@ pub(super) fn node_below_shifts(
     }
 }
 
-/// How much earlier than its readers a tumbling-window chain `id` reads
-/// its input: the sum of the offsets of the `TimeShift`s below it, walking
-/// down its first input through every node that passes its input rows on
-/// with their times: a query-time `TimeShift`, or any node that reads what
-/// its readers read ([`InputRows::WhatItsReadersRead`], a key-selecting
-/// semi-join), and a `Filter`. 0 when none is below it, or below an
-/// `@`-anchored shift (it evaluates its input at its own time). `None`
-/// when the sum overflows.
-///
-/// Example: a chain over `Filter` over `TimeShift(30s)` over
-/// `TimeShift(1m)` over a `Scan`: 90,000.
-pub(super) fn shift_ms_below_chain(id: NodeId, graph: &CompileGraph<'_>) -> Option<i64> {
-    let mut shift_ms = 0_i64;
-    let mut below = first_input(id, graph.dependencies);
-    while let Some(node) = below {
-        let access = graph.input_time_access(node);
-        let passes_rows = access.reads == InputRows::WhatItsReadersRead
-            || matches!(
-                graph.nodes[&node].payload,
-                Payload::NonASAP(NonASAPOp::Filter { .. })
-            );
-        if !passes_rows {
-            break;
-        }
-        shift_ms = shift_ms.checked_add(access.shifts_back_ms)?;
-        below = first_input(node, graph.dependencies);
-    }
-    Some(shift_ms)
-}
-
 /// The first node at or below `start` that is not a `TimeShift`, the sum
 /// of the offsets of the shifts passed, and the one of them anchored at `@
 /// <t>`, if any, as `t`: a range over them ends that sum before the

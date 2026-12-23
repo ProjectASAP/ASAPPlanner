@@ -24,7 +24,9 @@ use planner_types::plan::physical_asap_dag::{
     PhysicalASAPDAG, PhysicalASAPDAGNode, PhysicalASAPNodeId,
     PhysicalASAPOperatorPayload as Payload,
 };
-use planner_types::plan::time_window::{absolute_window_computed_from, InputRows, TimeIndexedPlan};
+use planner_types::plan::time_window::{
+    absolute_window_computed_from, shift_ms_below_chain, InputRows, TimeIndexedPlan,
+};
 use planner_types::plan::TimeWindow;
 use planner_types::summary_type::{
     ExactKind, SketchParams, SketchStatistic, SummaryInputExpr, SummaryTypeCapability,
@@ -57,8 +59,7 @@ mod scalar_refs;
 mod time_window;
 use time_window::{
     anchored_range_window, below_time_shifts, counter_window, first_input, node_below_shifts,
-    shift_ms_below_chain, time_range_window, time_window_operator, window_below, window_read_above,
-    CompileGraph,
+    time_range_window, time_window_operator, window_below, window_read_above, CompileGraph,
 };
 
 mod row_values;
@@ -701,6 +702,7 @@ fn compile_internal(
                 // Built for its readers: those inside what they read; the
                 // wider windows reaching past it are partial, and a cover
                 // takes none of them (so no whole-windows check).
+                refuse_merged_windows_over_a_shift(id, &graph)?;
                 let (end_offset_ms, length_ms, _) =
                     chain_input_window(id, &graph, "SummaryMergeWindows", None)?;
                 let window = Operator::time_range(
@@ -852,7 +854,7 @@ fn compile_internal(
                 // stamped `s` later too (#1704).
                 let (read_end_offset_ms, length_ms, built_for_readers) =
                     chain_input_window(id, &graph, "a tumbling-window chain", Some(width_ms))?;
-                let shift_ms = shift_ms_below_chain(id, &graph)
+                let shift_ms = shift_ms_below_chain(&graph, id)
                     .ok_or_else(|| invalid("a chain's shifts overflow Int64"))?;
                 let filter_end_offset_ms = match built_for_readers {
                     true => read_end_offset_ms
@@ -2461,10 +2463,11 @@ fn stored_chain_read_window(
     id: NodeId,
     graph: &CompileGraph<'_>,
 ) -> Result<Option<TimeWindow>, Error> {
+    refuse_merged_windows_over_a_shift(id, graph)?;
     let Some(read) = window_read_above(id, graph) else {
         return Ok(None);
     };
-    let shift_ms = shift_ms_below_chain(id, graph)
+    let shift_ms = shift_ms_below_chain(graph, id)
         .ok_or_else(|| invalid(format!("materialized view {id}: its shifts overflow Int64")))?;
     if shift_ms == 0 {
         return Ok(Some(read));
@@ -2487,6 +2490,29 @@ fn stored_chain_read_window(
         ends_before_evaluation_ms,
         ..read
     }))
+}
+
+/// Refuses `id` when it is a `SummaryMergeWindows` whose narrowest chain
+/// reads its input through `TimeShift`s ([`shift_ms_below_chain`]): its
+/// wider windows are refreshed at their own phase and grouped from the
+/// epoch, which the narrower windows' shifted stamps do not line up with,
+/// so it is refused rather than answered from the wrong windows (#1704).
+/// Example: 5-minute windows merged from a 1-minute chain over
+/// `TimeShift(5m)`.
+fn refuse_merged_windows_over_a_shift(id: NodeId, graph: &CompileGraph<'_>) -> Result<(), Error> {
+    let mut narrowest = id;
+    while let Payload::ASAP(ASAPOp::SummaryMergeWindows { .. }) = &graph.nodes[&narrowest].payload {
+        match first_input(narrowest, graph.dependencies) {
+            Some(input) => narrowest = input,
+            None => return Ok(()),
+        }
+    }
+    if narrowest != id && shift_ms_below_chain(graph, narrowest) != Some(0) {
+        return Err(invalid(format!(
+            "node {id}: wider windows merged from a chain over a time shift"
+        )));
+    }
+    Ok(())
 }
 
 /// How the covers reading `id` read it, when every compiled reader of it
