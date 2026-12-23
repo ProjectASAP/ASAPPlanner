@@ -12,7 +12,7 @@
 //! - [`kind`] — an operator's kind without its arguments ([`OperatorKind`]).
 //! - [`maintained_population`] — maintained populations and their evaluations.
 //! - [`mergeability`](mod@mergeability) — how the outputs of an operator's data-parallel copies
-//!   join ([`Mergeability`](mergeability::Mergeability)).
+//!   join ([`Mergeability`]).
 //! - [`tumbling_window_chain`] — what a tumbling-window chain computes.
 //! - [`query`] — a query root: an operator result or a standalone scalar.
 pub mod agg_intent;

@@ -210,8 +210,8 @@ pub enum NotMergeableReason {
     /// sees only its partition of it. Example: `x > scalar(y)` drops every
     /// `x` in a copy that holds no `y` (its `scalar(y)` is NaN).
     ReadsWholeSubplan,
-    /// Moves rows in time (`offset`, `@`): a row lands in another copy's
-    /// time range. Example: `x offset 1h` at 10:30 reads the 09:30 sample,
+    /// Moves rows in time (`offset`, `@`, as a `TimeShift` or an offset
+    /// `TimeRangeCover`): a row lands in another copy's time range. Example: `x offset 1h` at 10:30 reads the 09:30 sample,
     /// which a copy owning 10:00–11:00 does not hold.
     MovesRowsInTime,
     /// No merge is defined: an extension, a free-variable aggregate
@@ -253,12 +253,18 @@ pub fn mergeability<C>(
             // own timestamp.
             NonASAPOp::Filter { .. }
             | NonASAPOp::Project { .. }
-            | NonASAPOp::TimeRangeCover { .. }
             | NonASAPOp::Concat { .. }
             | NonASAPOp::PromqlSubquery { .. } => Concatenate,
             NonASAPOp::TimeShift { .. } => match key {
                 BySeries => Concatenate,
                 ByTime => not(Why::MovesRowsInTime),
+            },
+            // A cover selects windows by their own end; with an offset (the
+            // frontend folds `[1h] offset 1h` into it), it reads windows
+            // before the copy's own time range.
+            NonASAPOp::TimeRangeCover { offset_ms, .. } => match key {
+                ByTime if *offset_ms > 0 => not(Why::MovesRowsInTime),
+                BySeries | ByTime => Concatenate,
             },
             // Prometheus refuses two output series with one label set; by
             // series, two copies may each emit it, and no copy sees both.
@@ -281,8 +287,9 @@ pub fn mergeability<C>(
             } => aggregate_mergeability(reduction, measures, key),
             NonASAPOp::Join { .. } => not(Why::CrossPartitionMatch),
             // A PromQL binary operator matches rows of one evaluation time;
-            // `x - x @ end()` moves rows in time only through a `TimeShift`
-            // below, which does not merge by time.
+            // in `x - x @ end()` or `x - x offset 1h` the time moves below it,
+            // in a `TimeShift` or an offset `TimeRangeCover`, neither of which
+            // merges by time.
             NonASAPOp::BinaryOp { .. } => match key {
                 BySeries => not(Why::CrossPartitionMatch),
                 ByTime => Concatenate,
