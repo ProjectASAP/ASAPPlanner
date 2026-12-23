@@ -183,6 +183,15 @@ pub enum NotMergeableReason {
     /// Needs the whole input at once: `absent` (no row anywhere) or a
     /// population maintained across windows and series.
     WholeInput,
+    /// Reads another operator's whole output from a scalar expression
+    /// (`scalar(v)`, a scalar subquery, `IN (subquery)`, `EXISTS`): a copy
+    /// sees only its partition of it. Example: `x > scalar(y)` drops every
+    /// `x` in a copy that holds no `y` (its `scalar(y)` is NaN).
+    ReadsWholeSubplan,
+    /// Moves rows in time (`offset`, `@`): a row lands in another copy's
+    /// time range. Example: `x offset 1h` at 10:30 reads the 09:30 sample,
+    /// which a copy owning 10:00–11:00 does not hold.
+    MovesRowsInTime,
     /// No merge is defined: an extension, a free-variable aggregate
     /// function, a reserved operator, a summary type without a merge.
     NoMergeDefined,
@@ -561,6 +570,17 @@ mod tests {
         ScalarExpr::Literal(ScalarValue::Float64(value))
     }
 
+    /// `column(0) > scalar(node 1)`: a predicate that reads another
+    /// operator's whole output.
+    fn greater_than_scalar_of_node_1() -> Predicate<usize> {
+        Predicate(ScalarExpr::Compare {
+            left: Box::new(ScalarExpr::Column(0)),
+            op: crate::ir::scalar::CompareOpKind::Gt,
+            right: Box::new(ScalarExpr::PromqlScalarFromVector(1)),
+            semantics: crate::ir::ExprSemantics::Promql,
+        })
+    }
+
     fn truth() -> Predicate<usize> {
         Predicate(ScalarExpr::Literal(ScalarValue::Boolean(true)))
     }
@@ -890,6 +910,68 @@ mod tests {
                 ),
             },
             Row {
+                example: "`absent_over_time(up{job=\"a\"}[5m])`",
+                why: "a copy without samples would emit {job=\"a\"} 1",
+                operator: aggregate(Reduction::PerEntity, vec![AggIntent::AbsentOverTime]),
+                output_schema: series.clone(),
+                by_series: N(Why::WholeInput),
+                by_time: N(Why::WholeInput),
+            },
+            Row {
+                example: "`x > scalar(y)`",
+                why: "a copy without y reads scalar(y) as NaN and drops every x",
+                operator: Operator::NonASAP(NonASAPOp::Filter {
+                    pred: greater_than_scalar_of_node_1(),
+                    child: 0,
+                }),
+                output_schema: series.clone(),
+                by_series: N(Why::ReadsWholeSubplan),
+                by_time: N(Why::ReadsWholeSubplan),
+            },
+            Row {
+                example: "`WHERE host IN (SELECT host FROM hot WHERE cpu > 90)`",
+                why: "a copy sees only its part of the subquery's hosts",
+                operator: Operator::NonASAP(NonASAPOp::Filter {
+                    pred: Predicate(ScalarExpr::InSubquery {
+                        expr: Box::new(ScalarExpr::Column(0)),
+                        subquery: 1,
+                        negated: false,
+                    }),
+                    child: 0,
+                }),
+                output_schema: rows_schema(),
+                by_series: N(Why::ReadsWholeSubplan),
+                by_time: N(Why::ReadsWholeSubplan),
+            },
+            Row {
+                example: "`x * scalar(y)`",
+                why: "a copy without y multiplies by NaN",
+                operator: Operator::NonASAP(NonASAPOp::Project {
+                    cols: vec![ProjectItem {
+                        alias: None,
+                        expr: ScalarExpr::PromqlScalarFromVector(1),
+                    }],
+                    child: 0,
+                }),
+                output_schema: series.clone(),
+                by_series: N(Why::ReadsWholeSubplan),
+                by_time: N(Why::ReadsWholeSubplan),
+            },
+            Row {
+                example: "KLL per series of the samples above `scalar(y)`",
+                why: "the build's filter reads y's whole output",
+                operator: Operator::ASAP(ASAPOp::SummaryAgg {
+                    child: 0,
+                    summary_type: kll(),
+                    input: SummaryUpdate::column(ColumnRef::Named("value".into())),
+                    reduction: Reduction::PerEntity,
+                    filter: Some(greater_than_scalar_of_node_1()),
+                }),
+                output_schema: state_schema(kll()),
+                by_series: N(Why::ReadsWholeSubplan),
+                by_time: N(Why::ReadsWholeSubplan),
+            },
+            Row {
                 example: "`abs(x)`",
                 why: "one value per sample",
                 operator: aggregate(
@@ -1052,7 +1134,7 @@ mod tests {
             },
             Row {
                 example: "`x offset 1h`",
-                why: "moves each row in time",
+                why: "by time, an offset moves rows into another copy's range",
                 operator: Operator::NonASAP(NonASAPOp::TimeShift {
                     shift: TimeShift {
                         offset_ms: 3_600_000,
@@ -1062,7 +1144,7 @@ mod tests {
                 }),
                 output_schema: series.clone(),
                 by_series: C,
-                by_time: C,
+                by_time: N(Why::MovesRowsInTime),
             },
             Row {
                 example: "cover of `[1h]` over 5m and 15s chains",
@@ -1086,14 +1168,14 @@ mod tests {
             },
             Row {
                 example: "`label_replace(x, \"dst\", …)`",
-                why: "row at a time",
+                why: "by series, two copies may emit one label set, which only a single copy detects as an error",
                 operator: Operator::NonASAP(NonASAPOp::PromqlRelabel {
                     dst: "dst".into(),
                     value: ScalarExpr::Literal(ScalarValue::Utf8("v".into())),
                     child: 0,
                 }),
                 output_schema: series.clone(),
-                by_series: C,
+                by_series: N(Why::CrossPartitionMatch),
                 by_time: C,
             },
             Row {
