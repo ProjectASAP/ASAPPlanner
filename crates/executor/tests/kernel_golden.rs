@@ -310,11 +310,11 @@ fn exact(kind: ExactKind, params: ExactParams) -> ExactAccumulator {
 #[test]
 fn exact_golden() {
     let cases = [
-        (ExactKind::Sum, ExactParams::Sum, "151:5a22b8f399a9c644|151:85f5c88294794eb9|170.5|215.60000000000002"),
+        (ExactKind::Sum, ExactParams::Sum, "167:88393408b3a15fa4|167:a1c19bc1c47babb1|170.5|215.60000000000002"),
         (ExactKind::Count, ExactParams::Count, "82:8f97e5b70f890c54|82:74359917095504fd|10.0|20.0"),
         (ExactKind::Min, ExactParams::Min, "92:fac457bff4e34518|77:4069e2c6939fa72f|5.8000000000000025|0.1"),
         (ExactKind::Max, ExactParams::Max, "92:e8d0a8dd05b4fc58|92:e8d0a8dd05b4fc58|24.700000000000003|24.700000000000003"),
-        (ExactKind::Counter, ExactParams::Counter, "237:def25127240be691|223:a11bd9fd92eb4f15|0.05137037037037037|15.411111111111111|0.08561403508771928|25.684210526315788"),
+        (ExactKind::Counter, ExactParams::Counter, "253:62e0db8c17eddaf7|239:1d2da5d07636a47c|0.05137037037037037|15.411111111111111|0.08561403508771931|25.684210526315795"),
         (ExactKind::IRate, ExactParams::IRate, "130:1b237be55af201f5|merge refused|0.0733333333333332"),
     ];
     for (kind, params, expected) in cases {
@@ -366,8 +366,8 @@ fn increase_golden() {
         filled(0, 10.0),
         filled(60_000, 9.0),
         |s| serde_json::to_vec(s).unwrap(),
-        |s| vec![format!("{} {}", s.total_increase, s.sample_count)],
-        "136:e56e3638ec32cb73|138:cb45b831a0e34407|9.75 4|21.25 8",
+        |s| vec![format!("{} {}", s.reset_correction, s.sample_count)],
+        "138:20f0743020154129|139:2bef5e9df028d960|12.5 4|24 8",
     );
 }
 
