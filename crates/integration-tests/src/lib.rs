@@ -368,6 +368,7 @@ pub mod planning {
             ExactKind::Counter,
             ExactKind::IRate,
             ExactKind::Last,
+            ExactKind::LastOrStaleMarker,
             ExactKind::Avg,
         ];
         for kind in &exact {
@@ -379,6 +380,7 @@ pub mod planning {
                 | ExactKind::Counter
                 | ExactKind::IRate
                 | ExactKind::Last
+                | ExactKind::LastOrStaleMarker
                 | ExactKind::Avg => {}
             }
         }

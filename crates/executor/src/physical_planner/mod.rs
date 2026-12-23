@@ -823,13 +823,16 @@ fn compile_internal(
                 // `Project` it keeps them, and an exact accumulator then
                 // rejects a stale marker passed on unchanged by a `Filter`
                 // or a value-copying `Project` (`factory::not_a_stale_marker`).
+                // A latest sample that a stale marker ends keeps them.
                 let below =
                     node_below_shifts(first_input(id, &dependencies), &nodes, &dependencies);
                 let sample_value = match below.map(|below| &nodes[&below].payload) {
                     Some(Payload::NonASAP(NonASAPOp::Scan {
                         source: planner_types::ir::operator::Source::TimeSeries { .. },
                         ..
-                    })) => Some(named_column(input, &ColumnRef::SampleValue)?),
+                    })) if !keeps_stale_markers(summary_type) => {
+                        Some(named_column(input, &ColumnRef::SampleValue)?)
+                    }
                     _ => None,
                 };
                 // Refreshed: its newest window, `(T - length_ms, T]`. Built
@@ -966,6 +969,35 @@ fn compile_internal(
                         "per-entity summary requires a resolved raw time range",
                     ));
                 };
+                // A latest sample that a stale marker ends reads its range
+                // with stale markers: a `TimeRange` of its own over the
+                // range's input.
+                if keeps_stale_markers(family) {
+                    let range_inputs = dependencies.get(input_id).cloned().unwrap_or_default();
+                    let range_schemas = range_inputs
+                        .iter()
+                        .map(|input| Arc::new(nodes[input].output_schema.clone()))
+                        .collect::<Vec<_>>();
+                    let window = match &nodes[input_id].payload {
+                        Payload::NonASAP(NonASAPOp::TimeRange { .. }) => {
+                            time_window_operator(*input_id, &graph, &range_schemas)
+                                .map_err(|error| invalid(format!("node {id}: {error}")))?
+                        }
+                        _ => None,
+                    }
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "node {id}: a latest sample that a stale marker ends reads a \
+                             time range over a scan"
+                        ))
+                    })?;
+                    physical_dag.add(
+                        helper_id(id, 1)?,
+                        range_inputs,
+                        window.keeping_stale_markers()?,
+                    )?;
+                    inputs = vec![helper_id(id, 1)?];
+                }
                 // A tumbling window reads its window through `TimeShift`s; the
                 // deployment supplies the shifted raw rows.
                 let source = below_free_variable_selections(below_time_shifts(
@@ -1165,6 +1197,17 @@ fn input_rows_kind(node: &OperatorNode) -> OperatorResultKind {
         .map_or(node.result_kind, |input| evaluated_rows_kind(*input))
 }
 
+/// Whether a build of `family` reads a time series' stale markers: a
+/// latest sample that a stale marker ends (`ExactKind::LastOrStaleMarker`),
+/// as an instant selector reads it. Every other state reads its range
+/// without them.
+fn keeps_stale_markers(family: &FieldDataType) -> bool {
+    matches!(
+        family,
+        FieldDataType::ExactAggregate(ExactKind::LastOrStaleMarker, _)
+    )
+}
+
 // Temporal summary evaluations produce PromQL vectors, whose range functions drop
 // the metric name before matching/filtering. Stored state retains its full identity.
 // A series' latest sample (`last_over_time`, an instant selector) keeps it.
@@ -1173,7 +1216,7 @@ fn temporal_evaluation_drops_name(node: &PhysicalASAPDAGNode, inputs: &[SchemaRe
         input.fields.iter().any(|field| {
             matches!(
                 field.dtype,
-                FieldDataType::ExactAggregate(ExactKind::Last, _)
+                FieldDataType::ExactAggregate(ExactKind::Last | ExactKind::LastOrStaleMarker, _)
             )
         })
     });
