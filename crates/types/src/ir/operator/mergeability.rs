@@ -117,12 +117,20 @@ pub enum FinalStep {
     MergeSorted,
     /// Deduplicate the union of the copies' outputs again.
     Dedup,
-    /// Merge the copies' first `n + offset` rows in input order, then apply
-    /// the same limit: each copy's first rows hold the whole input's.
+    /// Merge the copies' first `n + offset` rows of each `partition_by`
+    /// group in input order, then apply the same limit per group: each
+    /// copy's first rows hold the whole input's. The order is the one the
+    /// `Sort` merge point below defines (`MergeSorted`); with no `Sort`
+    /// below, any `n` rows are a valid answer.
     Limit,
     /// Keep up to `k` of the copies' kept series per group (`limitk`).
     LimitK,
-    /// Keep each series' latest row of the copies' (an instant selector).
+    /// Keep the latest row per (series, evaluation time) of the copies'
+    /// (an instant selector by time). Each copy's partial carries its latest
+    /// sample or stale marker in the lookback, as `LastOrStaleMarker` does;
+    /// when the latest of them is a stale marker, the series is absent at
+    /// that evaluation time. Example: a sample at 100 s in one copy and a
+    /// stale marker at 200 s in another give no sample at 250 s.
     LatestSample,
 }
 
@@ -132,6 +140,9 @@ pub enum FinalStep {
 pub enum FinalAggregate {
     /// Sums add; counts add.
     Sum,
+    /// The minimum (maximum) of the copies' minima (maxima), with NaN
+    /// handled as the single-copy function does (PromQL: a NaN loses
+    /// unless every value is NaN), applied to the partials.
     Min,
     /// Also a presence (`group`, `present_over_time`): the max of 1s.
     Max,
@@ -140,12 +151,19 @@ pub enum FinalAggregate {
     TopK,
     /// Sum of sums over sum of counts.
     Mean,
-    /// From summed (count, sum, sum of squares); `StdDev` takes the root.
+    /// Each partial is (count, mean, M2: the sum of squared deviations from
+    /// the mean), combined pairwise by Chan et al.'s update; not from a raw
+    /// sum of squares, which cancels catastrophically. `StdDev` takes the
+    /// root.
     Variance,
     StdDev,
-    /// From summed (count, Σx, Σy, Σxy, Σx², Σy²).
+    /// From (count, the two means, the co-moment and both M2s), combined
+    /// pairwise as `Variance` is.
     Correlation,
-    /// From summed (count, Σt, Σv, Σtv, Σt²): `deriv`, `predict_linear`.
+    /// From (count, Σt, Σv, Σtv, Σt²) with each `t` taken relative to one
+    /// reference time shared by every copy (the evaluation time, as
+    /// Prometheus does), so that the sums do not cancel: `deriv`,
+    /// `predict_linear`.
     LinearRegression,
     /// Per-bucket counts summed by `le`, then interpolated.
     HistogramQuantile,
@@ -153,10 +171,14 @@ pub enum FinalAggregate {
     SumPerValue,
     /// The copies' (timestamp, value) pair that wins: the latest, the
     /// earliest, the minimum's or the maximum's (`last_over_time`,
-    /// `ts_of_max_over_time`, …).
+    /// `ts_of_max_over_time`, …). Each partial is its copy's winner under
+    /// the single-copy function's own rule, and the final step applies the
+    /// same rule to the partials, so equal values break by timestamp and
+    /// NaN is handled exactly as a single copy would.
     WinningSample,
-    /// The latest copy's last value minus the earliest copy's first
-    /// (`delta`).
+    /// From (first timestamp, first value, last timestamp, last value,
+    /// count): the last value minus the first, extrapolated to the window's
+    /// edges as Prometheus does from those five (`delta`).
     Delta,
 }
 
@@ -217,6 +239,9 @@ pub fn mergeability<C>(
     use PartitionKey::{BySeries, ByTime};
     let merge = |class, final_step| Mergeability::Merge { class, final_step };
     let not = |reason| Mergeability::NotMergeable { reason };
+    if reads_operator_from_scalar_expression(operator) {
+        return not(Why::ReadsWholeSubplan);
+    }
     match operator {
         Operator::NonASAP(op) => match op {
             // Reads each row once: the copies' rows are the partition.
@@ -224,15 +249,24 @@ pub fn mergeability<C>(
             NonASAPOp::FreeVariableRelation { .. }
             | NonASAPOp::Values { .. }
             | NonASAPOp::PromqlVectorFromScalar(_) => not(Why::NotPartitioned),
-            // One row in, at most one row out, or rows selected or moved by
-            // their own timestamp.
+            // One row in, at most one row out, or rows selected by their
+            // own timestamp.
             NonASAPOp::Filter { .. }
             | NonASAPOp::Project { .. }
-            | NonASAPOp::PromqlRelabel { .. }
-            | NonASAPOp::TimeShift { .. }
             | NonASAPOp::TimeRangeCover { .. }
             | NonASAPOp::Concat { .. }
             | NonASAPOp::PromqlSubquery { .. } => Concatenate,
+            NonASAPOp::TimeShift { .. } => match key {
+                BySeries => Concatenate,
+                ByTime => not(Why::MovesRowsInTime),
+            },
+            // Prometheus refuses two output series with one label set; by
+            // series, two copies may each emit it, and no copy sees both.
+            // By time, the label sets of one evaluation time lie in one copy.
+            NonASAPOp::PromqlRelabel { .. } => match key {
+                BySeries => not(Why::CrossPartitionMatch),
+                ByTime => Concatenate,
+            },
             NonASAPOp::TimeRange { kind, .. } => match (kind, key) {
                 (TimeRangeKind::Range, BySeries | ByTime) | (TimeRangeKind::Instant, BySeries) => {
                     Concatenate
@@ -246,7 +280,9 @@ pub fn mergeability<C>(
                 ..
             } => aggregate_mergeability(reduction, measures, key),
             NonASAPOp::Join { .. } => not(Why::CrossPartitionMatch),
-            // A PromQL binary operator matches rows of one evaluation time.
+            // A PromQL binary operator matches rows of one evaluation time;
+            // `x - x @ end()` moves rows in time only through a `TimeShift`
+            // below, which does not merge by time.
             NonASAPOp::BinaryOp { .. } => match key {
                 BySeries => not(Why::CrossPartitionMatch),
                 ByTime => Concatenate,
@@ -303,15 +339,15 @@ pub fn mergeability<C>(
                     // A rollup: the copies hold partial states of each
                     // coarser group.
                     (Some(_), BySeries | ByTime) => {
-                        match SummaryTypeCapability::of(state).merge_inputs {
-                            _ if SummaryTypeCapability::merges_groups(state) => {
-                                merge(state_class(state), FinalStep::SummaryMerge)
-                            }
-                            Some(MergeInputRule::DisjointInTime) => not(Why::OneSeriesOnly),
+                        if SummaryTypeCapability::merges_groups(state) {
+                            merge(state_class(state), FinalStep::SummaryMerge)
+                        } else if SummaryTypeCapability::of(state).merge_inputs
+                            == Some(MergeInputRule::DisjointInTime)
+                        {
+                            not(Why::OneSeriesOnly)
+                        } else {
                             // No merge, or a Hydra: one state for every group.
-                            Some(MergeInputRule::Disjoint | MergeInputRule::MayOverlap) | None => {
-                                not(Why::NoMergeDefined)
-                            }
+                            not(Why::NoMergeDefined)
                         }
                     }
                     // A group's states of one input lie in one copy; of
@@ -331,6 +367,31 @@ pub fn mergeability<C>(
             | ASAPOp::SummaryDelete { .. }
             | ASAPOp::Extension { .. } => not(Why::NoMergeDefined),
         },
+    }
+}
+
+/// Whether `operator` reads another operator's whole output from one of its
+/// scalar expressions (`scalar(v)`, a scalar subquery, `IN (subquery)`,
+/// `EXISTS`): its predicates, projections, keys, arguments or filter.
+fn reads_operator_from_scalar_expression<C>(operator: &Operator<C>) -> bool {
+    let reads = |expr: &crate::ir::ScalarExpr<C>| !expr.operator_refs().is_empty();
+    match operator {
+        Operator::NonASAP(op) => op.scalar_exprs().into_iter().any(reads),
+        Operator::ASAP(
+            ASAPOp::SummaryAgg { filter, .. } | ASAPOp::SummaryTumblingWindowChain { filter, .. },
+        ) => filter.as_ref().is_some_and(|predicate| reads(&predicate.0)),
+        Operator::ASAP(
+            ASAPOp::SummaryEstimate { .. }
+            | ASAPOp::FinalizeExactAccumulator { .. }
+            | ASAPOp::MaintainPopulation { .. }
+            | ASAPOp::EvaluatePopulation { .. }
+            | ASAPOp::SummaryMerge { .. }
+            | ASAPOp::SummaryMergeWindows { .. }
+            | ASAPOp::SummarySubtract { .. }
+            | ASAPOp::SummaryDelete { .. }
+            | ASAPOp::SummaryJoin { .. }
+            | ASAPOp::Extension { .. },
+        ) => false,
     }
 }
 
@@ -409,10 +470,23 @@ fn aggregate_mergeability(
     key: PartitionKey,
 ) -> Mergeability {
     let per_series = matches!(reduction, Slot::Value(Reduction::PerEntity));
-    if per_series && key == PartitionKey::BySeries {
-        return Mergeability::Concatenate;
-    }
     let merges: Vec<MeasureMerge> = measures.iter().map(measure_merge).collect();
+    if per_series && key == PartitionKey::BySeries {
+        // Each series' rows lie in one copy, so only a measure that answers
+        // for the whole input (`absent_over_time`) or whose merge is unknown
+        // stops the concatenation.
+        return match merges.iter().find_map(|merge| match merge {
+            MeasureMerge::NotMergeable(
+                reason @ (NotMergeableReason::WholeInput | NotMergeableReason::NoMergeDefined),
+            ) => Some(*reason),
+            MeasureMerge::NotMergeable(_) | MeasureMerge::PerSample | MeasureMerge::Final(..) => {
+                None
+            }
+        }) {
+            Some(reason) => Mergeability::NotMergeable { reason },
+            None => Mergeability::Concatenate,
+        };
+    }
     if let Some(reason) = merges.iter().find_map(|merge| match merge {
         MeasureMerge::NotMergeable(reason) => Some(*reason),
         MeasureMerge::PerSample | MeasureMerge::Final(..) => None,

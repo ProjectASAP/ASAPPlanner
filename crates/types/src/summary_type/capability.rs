@@ -416,16 +416,12 @@ impl SummaryTypeCapability {
     /// means, minima, maxima and sketches commute. Such a state does not
     /// merge across a time partition
     /// ([`NotMergeableReason::OrderSensitive`](crate::ir::operator::mergeability::NotMergeableReason::OrderSensitive)),
-    /// while its per-series states concatenate across a by-series one.
+    /// while its per-series states concatenate across a by-series one. The
+    /// exact accumulators that do are those that track a counter's increase
+    /// ([`ExactKind::tracks_counter_increase`]).
     pub fn needs_inputs_consecutive_in_time(summary_type: &FieldDataType) -> bool {
-        use ExactKind as E;
         match summary_type {
-            FieldDataType::ExactAggregate(kind, _) => match kind {
-                E::Counter | E::IRate => true,
-                E::Sum | E::Count | E::Min | E::Max | E::Last | E::LastOrStaleMarker | E::Avg => {
-                    false
-                }
-            },
+            FieldDataType::ExactAggregate(kind, _) => kind.tracks_counter_increase(),
             FieldDataType::Plain(_)
             | FieldDataType::Sketch(_)
             | FieldDataType::SummarySample(..)
