@@ -1,31 +1,85 @@
 #!/usr/bin/env bash
-# usage: cluster.sh deploy|launch|status|collect|stop <bench_dir> [probe_dir]
+# usage: cluster.sh <command> --hosts <h0,h1,...> --remote-dir <dir> [options]
 #
-# Nodes 0..NODES-1. Node i runs shard i % SHARDS, with search-space pruning
-# on for i < SHARDS and off otherwise: with NODES = 2 * SHARDS every job
-# runs once per setting. Settings come from the environment (defaults below).
+# commands and the options each needs besides --hosts and --remote-dir:
+#   deploy  --bench-dir <dir> --shards <n> [--probe-dir <dir>]
+#           copy planner_bench, the capabilities file, runner.py and each
+#           node's shard (with only its workloads) to <remote-dir> on every
+#           host. With --probe-dir, the nodes running shard 0 get the probe
+#           jobs too.
+#   launch  --shards <n> --runner-args "<runner.py limits>"
+#           start the runner detached (setsid nohup) on every host; it keeps
+#           running after this shell and SSH session end. A node deployed with
+#           probe jobs runs them first.
+#   status  results so far per node, by outcome.
+#   collect --bench-dir <dir> --shards <n>
+#           pull every node's results.jsonl, probe_results.jsonl and
+#           runner.log into <bench-dir>/results/node<i>_*, and its plans into
+#           <bench-dir>/plans/pruning_{on,off}/.
+#   stop    kill the runner and any planner_bench on every host.
 #
-# deploy:  copy planner_bench, the capabilities file, runner.py and each
-#          node's shard (with only its workloads) to $REMOTE on node<i>.
-# launch:  start the runner detached (setsid nohup) on every node; it keeps
-#          running after this shell and SSH session end. Node 0 runs the
-#          probe jobs first when deployed with a probe_dir (as does node SHARDS).
-# status:  results so far per node, by outcome.
-# collect: pull every node's results.jsonl and runner.log into <bench_dir>/results/.
-# stop:    kill the runner and any planner_bench on every node.
+# Node i is the i-th host of --hosts (an ssh target, e.g. user@host). It runs
+# shard i % shards, with search-space pruning on for i < shards and off
+# otherwise: with 2 * shards hosts every job runs once per setting. The
+# number of hosts must be a multiple of --shards.
+#
+# --runner-args is passed to runner.py as is, e.g. "--workers 3 --mem-gb 3
+# --solo-mem-gb 10" for 8-core, 11 GB nodes; see runner.py for the limits.
+#
+# PLANNER_BENCH_BIN overrides the binary (default: this repo's release build).
 set -euo pipefail
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
+die() { echo "cluster.sh: $*" >&2; exit 2; }
+
+[[ $# -ge 1 ]] || usage
 cmd=$1
-bench=$2
-probe=${3:-}
+shift
+hosts_csv="" remote="" shards="" bench="" probe="" runner_args=""
+while [[ $# -gt 0 ]]; do
+  [[ $# -ge 2 ]] || die "$1 needs a value"
+  case $1 in
+    --hosts) hosts_csv=$2 ;;
+    --remote-dir) remote=$2 ;;
+    --shards) shards=$2 ;;
+    --bench-dir) bench=$2 ;;
+    --probe-dir) probe=$2 ;;
+    --runner-args) runner_args=$2 ;;
+    *) die "unknown option $1" ;;
+  esac
+  shift 2
+done
+
+# need <flag>...: fail unless each flag was given.
+need() {
+  local f v
+  for f in "$@"; do
+    case $f in
+      hosts) v=$hosts_csv ;; remote-dir) v=$remote ;; shards) v=$shards ;;
+      bench-dir) v=$bench ;; runner-args) v=$runner_args ;;
+    esac
+    [[ -n $v ]] || die "$cmd needs --$f"
+  done
+}
+need hosts remote-dir
+IFS=, read -r -a hosts <<< "$hosts_csv"
+nodes=${#hosts[@]}
+case $cmd in
+  deploy) need bench-dir shards ;;
+  launch) need shards runner-args ;;
+  collect) need bench-dir shards ;;
+  status | stop) ;;
+  *) die "unknown command $cmd" ;;
+esac
+if [[ -n $shards ]]; then
+  [[ $shards =~ ^[1-9][0-9]*$ ]] || die "--shards must be a positive integer"
+  (( nodes % shards == 0 )) || die "$nodes hosts is not a multiple of --shards $shards"
+fi
+
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 bin=${PLANNER_BENCH_BIN:-$repo/target/release/planner_bench}
-remote=${REMOTE:-/scratch/sketch_db_for_prometheus/bench}
-nodes=${NODES:-8}
-shards=${SHARDS:-4}
-# Runner limits for 8-core, 11 GB nodes.
-runner_args=${RUNNER_ARGS:---workers 3 --mem-gb 3 --solo-mem-gb 10}
-host() { echo "milindsr@node$1.${CLUSTER:-scratch1.CloudMigration.emulab.net}"; }
+host() { echo "${hosts[$1]}"; }
 pruning() { if (( $1 < shards )); then echo on; else echo off; fi; }
 ssh_() { ssh -o StrictHostKeyChecking=no -o BatchMode=yes "$@"; }
 
@@ -51,7 +105,7 @@ EOF
     fi
     ssh_ "$(host $i)" "mkdir -p $remote && python3 --version"
     tar -C "$stage" -czf - . | ssh_ "$(host $i)" "tar -C $remote -xzf -"
-    echo "node$i deployed: shard $((i % shards)), pruning $(pruning $i), $(wc -l < "$stage/shard.jsonl") jobs"
+    echo "node$i ($(host $i)) deployed: shard $((i % shards)), pruning $(pruning $i), $(wc -l < "$stage/shard.jsonl") jobs"
     rm -rf "$stage"
   done
   ;;
@@ -64,7 +118,7 @@ launch)
   ;;
 status)
   for ((i = 0; i < nodes; i++)); do
-    echo "== node$i"
+    echo "== node$i ($(host $i))"
     ssh_ "$(host $i)" "cd $remote && uptime && free -g | sed -n 2p && wc -l < shard.jsonl && \
       for f in probe_results.jsonl results.jsonl; do [ -f \$f ] && echo \$f && python3 -c \"
 import json,collections,sys
@@ -87,5 +141,4 @@ stop)
     ssh_ "$(host $i)" "pkill -f '^python3 runner.py'; pkill -f '^$remote/planner_bench'; echo node$i stopped" || true
   done
   ;;
-*) echo "unknown command $cmd" >&2; exit 2 ;;
 esac
