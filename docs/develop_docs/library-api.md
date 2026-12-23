@@ -244,6 +244,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 requirements: QueryRequirements {
                     accuracy: AccuracyTarget::max_error(0.01).failure_probability(0.001),
                     max_latency_ms: Some(100.0),
+                    exact_bounds: false,
                 },
                 predictability: Default::default(),
                 invocations: 1,

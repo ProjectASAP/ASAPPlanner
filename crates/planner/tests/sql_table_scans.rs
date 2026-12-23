@@ -161,7 +161,7 @@ fn shown(value: &Value) -> String {
 }
 
 const DISTINCT_USERS_LAST_5_MINUTES: &str = "SELECT service, COUNT(DISTINCT user_id) AS value \
-     FROM http WHERE ts > now() - INTERVAL '5 minutes' GROUP BY service";
+     FROM http WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
 
 /// The distinct count of each service's users in the last 5 minutes: 7
 /// ids per service (`1000 + i % 7` over every third `i`), none of the
@@ -431,11 +431,14 @@ async fn a_distinct_count_top_k_is_ranked_from_sketches_without_raw_data() {
 }
 
 /// Exact row counts over 5 and 15 minutes from ingestion-time state: each
-/// window's table rows are read once, 100 and 300 per service.
+/// window's table rows are read once, 100 and 300 per service. Without
+/// `exact_bounds`, `ts >= now() - INTERVAL '5 minutes'` is read as `(T -
+/// 5 min, T]`, the window any 5-minute view serves: the row exactly at `T -
+/// 5 min` (service `s2`'s) is left out, within the accuracy target.
 #[tokio::test]
 async fn ingestion_time_row_counts_read_each_table_row_once() {
     let five = "SELECT service, COUNT(*) AS value FROM http \
-                WHERE ts > now() - INTERVAL '5 minutes' GROUP BY service";
+                WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
     let fifteen = five.replace("5 minutes", "15 minutes");
     let plan = plan_without_raw_data(&[five, &fifteen], EXACT).await;
     assert!(
@@ -484,7 +487,7 @@ async fn a_window_equal_to_its_interval_is_built_at_ingestion_time_from_table_ro
     );
 
     let row_count = "SELECT service, COUNT(*) AS value FROM http \
-                     WHERE ts > now() - INTERVAL '5 minutes' GROUP BY service";
+                     WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
     let plan = plan_without_raw_data_every(&[row_count], EXACT, five_minutes_ms).await;
     assert!(
         plan.raw_data_retention().unwrap().is_empty(),
@@ -507,9 +510,9 @@ async fn a_window_equal_to_its_interval_is_built_at_ingestion_time_from_table_ro
 #[tokio::test]
 async fn filtered_aggregates_are_built_at_ingestion_time_from_table_rows() {
     let count = "SELECT service, COUNT(*) FILTER (WHERE latency >= 1000) AS value FROM http \
-                 WHERE ts > now() - INTERVAL '5 minutes' GROUP BY service";
+                 WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
     let sum = "SELECT service, SUM(latency) FILTER (WHERE latency >= 1000) AS value FROM http \
-               WHERE ts > now() - INTERVAL '5 minutes' GROUP BY service";
+               WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
     let plan = plan_without_raw_data(&[count, sum], EXACT).await;
     assert!(
         plan.dag.nodes.iter().any(|node| {
@@ -561,7 +564,7 @@ async fn filtered_aggregates_are_built_at_ingestion_time_from_table_rows() {
 /// 900, 901, …, 1199) they are 300 and 314,850.
 #[tokio::test]
 async fn a_global_sql_aggregate_over_no_row_answers_one_row() {
-    let last_5_minutes = "FROM http WHERE ts > now() - INTERVAL '5 minutes'";
+    let last_5_minutes = "FROM http WHERE ts >= now() - INTERVAL '5 minutes'";
     let queries = [
         format!("SELECT count(*) {last_5_minutes} AND false"),
         format!("SELECT sum(latency) {last_5_minutes} AND false"),
@@ -606,7 +609,7 @@ async fn a_global_sql_aggregate_over_no_row_answers_one_row() {
 /// computed from [`rows`].
 #[tokio::test]
 async fn exact_aggregates_of_an_int64_column_are_built_at_ingestion_time() {
-    let last_5_minutes = "FROM http WHERE ts > now() - INTERVAL '5 minutes' GROUP BY service";
+    let last_5_minutes = "FROM http WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
     let queries = ["sum", "min", "max"]
         .map(|f| format!("SELECT service, {f}(user_id) AS value {last_5_minutes}"));
     let plan = plan_without_raw_data(&queries.each_ref().map(String::as_str), EXACT).await;
@@ -844,4 +847,93 @@ fn chain_retention_ms(view: &asap_planner::MaterializedView) -> u64 {
             panic!("a chain is refreshed periodically")
         }
     }
+}
+
+/// [`workload`] with each query's `exact_bounds` (the second of each pair),
+/// every query exact and every minute.
+fn workload_with_bounds(queries: &[(&str, bool)]) -> PlanningWorkload {
+    let mut workload = workload(
+        &queries.iter().map(|(query, _)| *query).collect::<Vec<_>>(),
+        EXACT,
+        MINUTE_MS as u64,
+    );
+    for (entry, (_, exact_bounds)) in workload
+        .query_workload
+        .repeating_queries
+        .iter_mut()
+        .flatten()
+        .zip(queries)
+    {
+        entry.requirements.exact_bounds = *exact_bounds;
+    }
+    workload
+}
+
+/// `ts >= now() - INTERVAL '5 minutes'` is `[T - 5 min, T]` in SQL, and
+/// [`rows`] has one row exactly at `T - 5 min` (service `s2`'s). With
+/// `exact_bounds` the closed start is kept: the window is `5 min + 1 ms`
+/// wide, read from the raw rows, and counts that row, as an exact count over
+/// the rows does (`s2`: 101). The same query without `exact_bounds` reads
+/// `(T - 5 min, T]` and counts 100: the boundary row is within its accuracy
+/// target. A deployment that keeps no raw data has no plan for the exact
+/// window, and planning says why.
+#[tokio::test]
+async fn exact_bounds_keep_a_closed_start_and_read_the_raw_rows() {
+    let at_least = "SELECT service, COUNT(*) AS value FROM http \
+                    WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
+    let catalog = SqlCatalog::new().with_table("http", http_schema());
+    let workload = workload_with_bounds(&[(at_least, true), (at_least, false)]);
+    let plan = plan_installable(UserInput::new(
+        &workload,
+        FrontendInput::Sql { catalog: &catalog },
+        PlanningModels::builtin(),
+    ))
+    .await
+    .expect("a deployment that keeps raw data plans an exact-bounds window")
+    .0;
+    assert!(
+        !plan.raw_data_retention().unwrap().is_empty(),
+        "the exact window reads raw rows"
+    );
+    let answers = run_data_plane(&plan);
+    // The exact count over the rows: those with `T - 5 min <= ts <= T`.
+    let mut exact: BTreeMap<String, i64> = BTreeMap::new();
+    for row in rows() {
+        let (Value::Timestamp(ts), Value::Utf8(service)) = (&row[0], &row[1]) else {
+            unreachable!()
+        };
+        if EVALUATION_MS - 5 * MINUTE_MS <= *ts && *ts <= EVALUATION_MS {
+            *exact.entry(service.to_string()).or_default() += 1;
+        }
+    }
+    let exact: BTreeMap<String, String> = exact
+        .into_iter()
+        .map(|(service, count)| (service, shown(&Value::Int64(count))))
+        .collect();
+    assert_eq!(exact["s2"], shown(&Value::Int64(101)));
+    assert_eq!(by_key(answers[0].clone()), exact, "with exact_bounds");
+    let half_open: BTreeMap<String, String> = (0..3)
+        .map(|s| (format!("s{s}"), shown(&Value::Int64(100))))
+        .collect();
+    assert_eq!(by_key(answers[1].clone()), half_open, "by default");
+
+    let without_raw_data = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let exact_only = workload_with_bounds(&[(at_least, true)]);
+    let refused = plan_installable(UserInput::new(
+        &exact_only,
+        FrontendInput::Sql { catalog: &catalog },
+        PlanningModels::builtin().with_deployment_capabilities(&without_raw_data),
+    ))
+    .await
+    .expect_err("no plan for an exact-bounds window without raw data");
+    assert!(
+        refused.to_string().contains("raw_data_not_retained"),
+        "{refused}"
+    );
+    // By default the same query is served from views without raw data.
+    let by_default = plan_without_raw_data(&[at_least], EXACT).await;
+    assert!(by_default.raw_data_retention().unwrap().is_empty());
 }

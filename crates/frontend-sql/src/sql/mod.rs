@@ -25,6 +25,7 @@
 //! syntax.
 
 use asap_types::ir::Slot;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,6 +92,14 @@ use self::types::{arrow_to_dtype, scalar_value_to_asap, schema_to_arrow};
 pub(crate) struct SqlLowerer<'a> {
     catalog: &'a SqlCatalog,
     dialect: SqlDialect,
+    /// Whether a trailing window keeps each bound's openness exactly
+    /// (`QueryRequirements::exact_bounds`); otherwise it is read as
+    /// `(T - w, T]` ([`trailing_window_of_scan`]).
+    exact_bounds: bool,
+    /// Set by the lowering when a trailing window was read as `(T - w, T]`
+    /// although SQL's bounds select other rows on a boundary (a closed
+    /// start, an open end).
+    boundary_rows_approximated: Cell<bool>,
 }
 
 impl<'a> SqlLowerer<'a> {
@@ -108,7 +117,26 @@ impl<'a> SqlLowerer<'a> {
     /// still unknown to DataFusion's planner and still fails there, and
     /// `ElasticSQL` has no vendored parser at all.
     pub(crate) fn with_dialect(catalog: &'a SqlCatalog, dialect: SqlDialect) -> Self {
-        Self { catalog, dialect }
+        Self {
+            catalog,
+            dialect,
+            exact_bounds: false,
+            boundary_rows_approximated: Cell::new(false),
+        }
+    }
+
+    /// The lowerer keeping each trailing-window bound's openness exactly
+    /// when `exact_bounds` holds ([`trailing_window_of_scan`]).
+    pub(crate) fn with_exact_bounds(mut self, exact_bounds: bool) -> Self {
+        self.exact_bounds = exact_bounds;
+        self
+    }
+
+    /// Whether a lowering so far read a trailing window as `(T - w, T]`
+    /// where SQL's bounds select other rows on a boundary: the rows exactly
+    /// on it are then treated as within the query's accuracy target.
+    pub(crate) fn boundary_rows_approximated(&self) -> bool {
+        self.boundary_rows_approximated.get()
     }
 
     /// Parse + lower a SQL query to the name-based tree.
@@ -455,7 +483,7 @@ impl<'a> SqlLowerer<'a> {
         // same window under `@ end`, as PromQL's `m[w] @ T`, whose result
         // does not depend on the evaluation time. A trailing window ending
         // before `now()` is shifted back, as PromQL's `m[w] offset d`.
-        let window = match trailing_window_of_scan(&input, &residual) {
+        let window = match trailing_window_of_scan(&input, &residual, self.exact_bounds) {
             Some((indices, window)) => Some((
                 indices,
                 window.range_ms,
@@ -463,15 +491,19 @@ impl<'a> SqlLowerer<'a> {
                     offset_ms: window.end_offset_ms as i64,
                     at: None,
                 },
+                window.boundary_rows_approximated,
             )),
             None => fixed_range_of_scan(&input, &residual).map(|(indices, (start_ms, end_ms))| {
                 let width_ms = end_ms.abs_diff(start_ms);
                 let at = Some(AtModifier::Timestamp(end_ms));
-                (indices, width_ms, TimeShift { offset_ms: 0, at })
+                (indices, width_ms, TimeShift { offset_ms: 0, at }, false)
             }),
         }
-        .filter(|(indices, _, _)| !other_reads_now(indices))
-        .map(|(mut indices, width_ms, shift)| {
+        .filter(|(indices, ..)| !other_reads_now(indices))
+        .map(|(mut indices, width_ms, shift, approximated)| {
+            if approximated {
+                self.boundary_rows_approximated.set(true);
+            }
             indices.sort_unstable();
             for index in indices.into_iter().rev() {
                 residual.remove(index);
@@ -2026,6 +2058,11 @@ fn filter_or_fold(pred: Scalar, child: Unresolved) -> Unresolved {
 struct TrailingWindow {
     range_ms: u64,
     end_offset_ms: u64,
+    /// Whether SQL's bounds select other rows than these on a boundary:
+    /// read as `(T - w, T]` without `exact_bounds`, a closed start (`>=`,
+    /// `BETWEEN`) leaves out the row at `T - w` and an open end (`<
+    /// now()`) takes in the row at `T`.
+    boundary_rows_approximated: bool,
 }
 
 /// The one conjunct of `conjuncts` that is a trailing window on the time
@@ -2038,15 +2075,26 @@ struct TrailingWindow {
 /// A trailing window is `time >= now() - INTERVAL 'w'` (or `>`, or the
 /// mirrored `now() - INTERVAL 'w' <= time`), or `time BETWEEN now() -
 /// INTERVAL 'w' AND now()`, optionally with an upper bound `time < now()`
-/// or `time <= now()`. Its rows are those SQL selects, bound by bound:
+/// or `time <= now()`. Without an upper bound the window ends at `T`: rows
+/// later than `T` have not arrived when the query is evaluated.
+///
+/// By default the window is `(T - w, T]`, PromQL's range-selector timing,
+/// whatever the bounds' openness, so every form reads the same `w`-wide
+/// window and reuses its views: a closed start leaves out the row exactly
+/// at `T - w`, and an open end takes in the row exactly at `T`. Those rows
+/// are treated as within the query's accuracy target
+/// ([`TrailingWindow::boundary_rows_approximated`]).
+///
+/// With `exact_bounds` its rows are those SQL selects, bound by bound:
 /// times are whole milliseconds, so a closed start `T - w` is the open
 /// start `T - w - 1 ms` (`BETWEEN` and `>=` read `w + 1 ms`), and an open
 /// end `T` is the closed end `T - 1 ms` (`< now()` shifts the window back
-/// 1 ms). Without an upper bound the window ends at `T`: rows later than
-/// `T` have not arrived when the query is evaluated.
+/// 1 ms). A `w + 1 ms` window is not tiled by tumbling windows that divide
+/// `w`, so it is read from raw rows.
 fn trailing_window_of_scan(
     input: &Unresolved,
     conjuncts: &[&Expr],
+    exact_bounds: bool,
 ) -> Option<(Vec<usize>, TrailingWindow)> {
     let time_column = time_column_of_scan(input)?;
     let mut windows = conjuncts
@@ -2065,12 +2113,23 @@ fn trailing_window_of_scan(
             end_open |= open;
         }
     }
+    if !exact_bounds {
+        return Some((
+            positions,
+            TrailingWindow {
+                range_ms: width_ms,
+                end_offset_ms: 0,
+                boundary_rows_approximated: start_closed || end_open,
+            },
+        ));
+    }
     let range_ms = width_ms + u64::from(start_closed) - u64::from(end_open);
     (range_ms > 0).then_some((
         positions,
         TrailingWindow {
             range_ms,
             end_offset_ms: u64::from(end_open),
+            boundary_rows_approximated: false,
         },
     ))
 }

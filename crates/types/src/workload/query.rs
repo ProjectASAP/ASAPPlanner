@@ -77,8 +77,9 @@ impl QueryLanguage {
 /// query in the workload.
 ///
 /// JSON: `{"accuracy": {"max_error": 0.01, "accuracy_metric": "rank"}, "max_latency_ms":
-/// 200.0}`. An omitted `accuracy` is [`AccuracyTarget::exact`] and an
-/// omitted `max_latency_ms` imposes no bound.
+/// 200.0, "exact_bounds": true}`. An omitted `accuracy` is
+/// [`AccuracyTarget::exact`], an omitted `max_latency_ms` imposes no bound
+/// and an omitted `exact_bounds` is `false`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryRequirements {
@@ -89,6 +90,15 @@ pub struct QueryRequirements {
     /// bound.
     #[serde(default)]
     pub max_latency_ms: Option<f64>,
+    /// Whether a SQL trailing window keeps each time bound's openness
+    /// exactly. `false` (the default): `ts >= now() - INTERVAL '5 minutes'`
+    /// is read as `(T - 5 min, T]`, so the window is served from the views
+    /// of any 5-minute window, and the row exactly at `T - 5 min` is
+    /// treated as within the accuracy target. `true`: it is `[T - 5 min,
+    /// T]`, `5 min + 1 ms` wide, read from raw rows (a deployment that
+    /// keeps none gets no plan for it). Other languages ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_bounds: bool,
 }
 
 impl Default for QueryRequirements {
@@ -96,6 +106,7 @@ impl Default for QueryRequirements {
         Self {
             accuracy: AccuracyTarget::exact(),
             max_latency_ms: None,
+            exact_bounds: false,
         }
     }
 }

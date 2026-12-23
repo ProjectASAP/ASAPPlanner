@@ -63,11 +63,25 @@ pub fn lower_sql_roots(
     workload: &PlanningWorkload,
     catalog: &asap_frontend_sql::SqlCatalog,
 ) -> Result<Vec<QueryRoot>, String> {
+    Ok(lower_sql_queries(workload, catalog)?
+        .into_iter()
+        .map(|lowered| lowered.root)
+        .collect())
+}
+
+/// [`lower_sql_roots`], each root with its accuracy note
+/// ([`asap_frontend_sql::LoweredSqlQuery`]).
+pub fn lower_sql_queries(
+    workload: &PlanningWorkload,
+    catalog: &asap_frontend_sql::SqlCatalog,
+) -> Result<Vec<asap_frontend_sql::LoweredSqlQuery>, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .map_err(|e| e.to_string())?;
     runtime
-        .block_on(asap_frontend_sql::lower_sql_workload(workload, catalog))
+        .block_on(asap_frontend_sql::lower_sql_workload_with_notes(
+            workload, catalog,
+        ))
         .map_err(|(_, e)| format!("lowering: {e}"))
 }
 

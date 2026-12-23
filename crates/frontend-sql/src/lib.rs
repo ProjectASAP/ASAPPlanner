@@ -37,24 +37,65 @@ pub async fn lower_sql(query: &str, catalog: &SqlCatalog) -> Result<Rc<OperatorN
 /// Lower every entry of a SQL `workload` over the tables of `catalog`, batch
 /// and repeating, in `QueryWorkload::entries()` order, under the workload's
 /// dialect (`SqlDialect::DataFusionSQL` when the language is not SQL: the
-/// legacy `DataFusion` alias). The first entry that fails stops the
+/// legacy `DataFusion` alias), each with its own
+/// `QueryRequirements::exact_bounds`. The first entry that fails stops the
 /// lowering: its index and its error.
 pub async fn lower_sql_workload(
     workload: &PlanningWorkload,
     catalog: &SqlCatalog,
 ) -> Result<Vec<QueryRoot>, (usize, SqlError)> {
+    Ok(lower_sql_workload_with_notes(workload, catalog)
+        .await?
+        .into_iter()
+        .map(|lowered| lowered.root)
+        .collect())
+}
+
+/// One SQL workload entry lowered ([`lower_sql_workload_with_notes`]).
+#[derive(Debug, Clone)]
+pub struct LoweredSqlQuery {
+    /// The entry's root.
+    pub root: QueryRoot,
+    /// What the lowering treats as within the query's accuracy target:
+    /// [`TRAILING_WINDOW_BOUNDARY_NOTE`] when a trailing window's rows
+    /// exactly on a bound are; `None` when the lowering keeps every row SQL
+    /// selects.
+    pub accuracy_note: Option<&'static str>,
+}
+
+/// The accuracy note of a query whose trailing window (`ts >= now() -
+/// INTERVAL w`, `BETWEEN … AND now()`, `ts < now()`) is read as `(T - w,
+/// T]` without `exact_bounds`: the rows exactly on a bound are within its
+/// accuracy target.
+pub const TRAILING_WINDOW_BOUNDARY_NOTE: &str = "trailing window read as (T - w, T]: \
+     a row exactly at T - w (>=, BETWEEN) is left out and a row exactly at T (< now()) \
+     is counted, within the accuracy target; set exact_bounds to keep each bound";
+
+/// [`lower_sql_workload`], each entry with its accuracy note.
+pub async fn lower_sql_workload_with_notes(
+    workload: &PlanningWorkload,
+    catalog: &SqlCatalog,
+) -> Result<Vec<LoweredSqlQuery>, (usize, SqlError)> {
     let dialect = match &workload.query_workload.language {
         QueryLanguage::SQL(dialect) => dialect.clone(),
         _ => SqlDialect::DataFusionSQL,
     };
-    let mut roots = Vec::new();
+    let mut lowered = Vec::new();
     for (entry_index, entry) in workload.query_workload.entries().enumerate() {
-        let root = lower_sql_dialect(&entry.query.0, catalog, dialect.clone())
-            .await
-            .map_err(|error| (entry_index, error))?;
-        roots.push(QueryRoot::Operator(root));
+        let (root, boundary_rows_approximated) = lower_sql_with_bounds(
+            &entry.query.0,
+            catalog,
+            dialect.clone(),
+            entry.requirements.exact_bounds,
+        )
+        .await
+        .map_err(|error| (entry_index, error))?;
+        lowered.push(LoweredSqlQuery {
+            root: QueryRoot::Operator(root),
+            accuracy_note: boundary_rows_approximated.then_some(TRAILING_WINDOW_BOUNDARY_NOTE),
+        });
     }
-    Ok(roots)
+    Ok(lowered)
 }
 
 /// Lower a single SQL query string under an explicit [`SqlDialect`].
@@ -70,13 +111,27 @@ pub async fn lower_sql_dialect(
     catalog: &SqlCatalog,
     dialect: SqlDialect,
 ) -> Result<Rc<OperatorNode>, SqlError> {
-    let unresolved = SqlLowerer::with_dialect(catalog, dialect)
-        .lower(query)
-        .await?;
+    Ok(lower_sql_with_bounds(query, catalog, dialect, false)
+        .await?
+        .0)
+}
+
+/// [`lower_sql_dialect`], keeping each trailing-window bound's openness
+/// exactly when `exact_bounds` holds; with whether a trailing window's
+/// boundary rows were approximated (read as `(T - w, T]`).
+pub(crate) async fn lower_sql_with_bounds(
+    query: &str,
+    catalog: &SqlCatalog,
+    dialect: SqlDialect,
+    exact_bounds: bool,
+) -> Result<(Rc<OperatorNode>, bool), SqlError> {
+    let lowerer = SqlLowerer::with_dialect(catalog, dialect).with_exact_bounds(exact_bounds);
+    let unresolved = lowerer.lower(query).await?;
     // Binding resolves names and derives every node's schema; result-type
     // checks (such as temporal subtraction, whose duration unit the IR cannot
     // represent) surface here as `ResolveDAGError::Schema`.
     let root = resolve_root(&unresolved)?;
     // #509 Example 2: the L2 and entropy idioms become frequency intents.
-    Ok(frequency::recognize_frequency_idioms(&root).unwrap_or(root))
+    let root = frequency::recognize_frequency_idioms(&root).unwrap_or(root);
+    Ok((root, lowerer.boundary_rows_approximated()))
 }
