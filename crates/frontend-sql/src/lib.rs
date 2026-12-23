@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use asap_frontend_common::resolve_root;
 use asap_types::ir::{OperatorNode, QueryRoot};
-use asap_types::workload::{PlanningWorkload, QueryLanguage, SqlDialect};
+use asap_types::workload::{AccuracyNote, PlanningWorkload, QueryLanguage, SqlDialect};
 
 pub use error::SqlError;
 pub use sql::SqlCatalog;
@@ -34,45 +34,25 @@ pub async fn lower_sql(query: &str, catalog: &SqlCatalog) -> Result<Rc<OperatorN
     lower_sql_dialect(query, catalog, SqlDialect::DataFusionSQL).await
 }
 
-/// Lower every entry of a SQL `workload` over the tables of `catalog`, batch
-/// and repeating, in `QueryWorkload::entries()` order, under the workload's
-/// dialect (`SqlDialect::DataFusionSQL` when the language is not SQL: the
-/// legacy `DataFusion` alias), each with its own
-/// `QueryRequirements::exact_bounds`. The first entry that fails stops the
-/// lowering: its index and its error.
-pub async fn lower_sql_workload(
-    workload: &PlanningWorkload,
-    catalog: &SqlCatalog,
-) -> Result<Vec<QueryRoot>, (usize, SqlError)> {
-    Ok(lower_sql_workload_with_notes(workload, catalog)
-        .await?
-        .into_iter()
-        .map(|lowered| lowered.root)
-        .collect())
-}
-
-/// One SQL workload entry lowered ([`lower_sql_workload_with_notes`]).
+/// One SQL workload entry lowered ([`lower_sql_workload`]).
 #[derive(Debug, Clone)]
 pub struct LoweredSqlQuery {
     /// The entry's root.
     pub root: QueryRoot,
-    /// What the lowering treats as within the query's accuracy target:
-    /// [`TRAILING_WINDOW_BOUNDARY_NOTE`] when a trailing window's rows
-    /// exactly on a bound are; `None` when the lowering keeps every row SQL
+    /// What the lowering leaves outside the entry's accuracy target
+    /// ([`AccuracyNote::TrailingWindowBoundaryRows`] when a trailing
+    /// window's boundary rows are); `None` when it keeps every row SQL
     /// selects.
-    pub accuracy_note: Option<&'static str>,
+    pub accuracy_note: Option<AccuracyNote>,
 }
 
-/// The accuracy note of a query whose trailing window (`ts >= now() -
-/// INTERVAL w`, `BETWEEN … AND now()`, `ts < now()`) is read as `(T - w,
-/// T]` without `exact_bounds`: the rows exactly on a bound are within its
-/// accuracy target.
-pub const TRAILING_WINDOW_BOUNDARY_NOTE: &str = "trailing window read as (T - w, T]: \
-     a row exactly at T - w (>=, BETWEEN) is left out and a row exactly at T (< now()) \
-     is counted, within the accuracy target; set exact_bounds to keep each bound";
-
-/// [`lower_sql_workload`], each entry with its accuracy note.
-pub async fn lower_sql_workload_with_notes(
+/// Lower every entry of a SQL `workload` over the tables of `catalog`, batch
+/// and repeating, in `QueryWorkload::entries()` order, under the workload's
+/// dialect (`SqlDialect::DataFusionSQL` when the language is not SQL: the
+/// legacy `DataFusion` alias), each with its own
+/// `QueryRequirements::exact_bounds`, and each with its accuracy note. The
+/// first entry that fails stops the lowering: its index and its error.
+pub async fn lower_sql_workload(
     workload: &PlanningWorkload,
     catalog: &SqlCatalog,
 ) -> Result<Vec<LoweredSqlQuery>, (usize, SqlError)> {
@@ -92,7 +72,8 @@ pub async fn lower_sql_workload_with_notes(
         .map_err(|error| (entry_index, error))?;
         lowered.push(LoweredSqlQuery {
             root: QueryRoot::Operator(root),
-            accuracy_note: boundary_rows_approximated.then_some(TRAILING_WINDOW_BOUNDARY_NOTE),
+            accuracy_note: boundary_rows_approximated
+                .then_some(AccuracyNote::TrailingWindowBoundaryRows),
         });
     }
     Ok(lowered)

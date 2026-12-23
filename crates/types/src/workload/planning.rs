@@ -107,6 +107,11 @@ pub enum WorkloadError {
     /// finite.
     #[error("response latency must be finite and non-negative, got {0} ms")]
     InvalidLatency(f64),
+    /// Bad input: a PromQL or MetricsQL query sets `exact_bounds`, which
+    /// only a SQL trailing window reads (a range selector's `(T - w, T]` is
+    /// already exact).
+    #[error("exact_bounds applies only to SQL queries, not to PromQL or MetricsQL")]
+    ExactBoundsOnTimeSeriesQuery,
     /// Bad input: group latency bound `group_index` names no query, a
     /// query twice, or a position past the workload's `query_count`.
     #[error(

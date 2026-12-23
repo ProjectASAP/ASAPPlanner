@@ -69,8 +69,8 @@ pub fn lower_sql_roots(
         .collect())
 }
 
-/// [`lower_sql_roots`], each root with its accuracy note
-/// ([`asap_frontend_sql::LoweredSqlQuery`]).
+/// Lower a SQL workload as [`lower_sql_roots`] does, each root with its
+/// accuracy note ([`asap_frontend_sql::LoweredSqlQuery`]).
 pub fn lower_sql_queries(
     workload: &PlanningWorkload,
     catalog: &asap_frontend_sql::SqlCatalog,
@@ -79,9 +79,7 @@ pub fn lower_sql_queries(
         .build()
         .map_err(|e| e.to_string())?;
     runtime
-        .block_on(asap_frontend_sql::lower_sql_workload_with_notes(
-            workload, catalog,
-        ))
+        .block_on(asap_frontend_sql::lower_sql_workload(workload, catalog))
         .map_err(|(_, e)| format!("lowering: {e}"))
 }
 

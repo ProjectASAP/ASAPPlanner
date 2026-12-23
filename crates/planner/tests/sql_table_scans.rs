@@ -434,7 +434,8 @@ async fn a_distinct_count_top_k_is_ranked_from_sketches_without_raw_data() {
 /// window's table rows are read once, 100 and 300 per service. Without
 /// `exact_bounds`, `ts >= now() - INTERVAL '5 minutes'` is read as `(T -
 /// 5 min, T]`, the window any 5-minute view serves: the row exactly at `T -
-/// 5 min` (service `s2`'s) is left out, within the accuracy target.
+/// 5 min` (service `s2`'s) is left out: boundary rows are not covered by
+/// the accuracy target.
 #[tokio::test]
 async fn ingestion_time_row_counts_read_each_table_row_once() {
     let five = "SELECT service, COUNT(*) AS value FROM http \
@@ -869,71 +870,120 @@ fn workload_with_bounds(queries: &[(&str, bool)]) -> PlanningWorkload {
     workload
 }
 
-/// `ts >= now() - INTERVAL '5 minutes'` is `[T - 5 min, T]` in SQL, and
-/// [`rows`] has one row exactly at `T - 5 min` (service `s2`'s). With
-/// `exact_bounds` the closed start is kept: the window is `5 min + 1 ms`
-/// wide, read from the raw rows, and counts that row, as an exact count over
-/// the rows does (`s2`: 101). The same query without `exact_bounds` reads
-/// `(T - 5 min, T]` and counts 100: the boundary row is within its accuracy
-/// target. A deployment that keeps no raw data has no plan for the exact
-/// window, and planning says why.
+/// Each `exact_bounds` form of a 5-minute trailing window over [`rows`],
+/// which has rows exactly at `T - 5 min` (service `s2`'s) and at `T`
+/// (`s2`'s): with raw data kept, every form answers the exact count of the
+/// rows SQL selects. A closed start (`[T - 5 min, …`, `5 min + 1 ms` wide)
+/// or an open end (`…, T)`, a 1 ms shift) does not line up with the views,
+/// so it reads raw rows and, on a deployment that keeps none, has no plan
+/// (planning says why). `(T - 5 min, T]` is served from views either way.
 #[tokio::test]
-async fn exact_bounds_keep_a_closed_start_and_read_the_raw_rows() {
+async fn exact_bounds_forms_answer_the_rows_sql_selects_from_raw_rows() {
+    let catalog = SqlCatalog::new().with_table("http", http_schema());
+    let without_raw_data = DeploymentCapabilities {
+        raw_data_retained: false,
+        ..DeploymentCapabilities::default()
+    };
+    let (start, end) = (EVALUATION_MS - 5 * MINUTE_MS, EVALUATION_MS);
+    // (bounds, whether a row's time is in them, served from raw rows only)
+    let forms: [(&str, InRange, bool); 4] = [
+        (
+            "ts >= now() - INTERVAL '5 minutes'",
+            |ts, start, end| start <= ts && ts <= end,
+            true,
+        ),
+        (
+            "ts >= now() - INTERVAL '5 minutes' AND ts < now()",
+            |ts, start, end| start <= ts && ts < end,
+            true,
+        ),
+        (
+            "ts > now() - INTERVAL '5 minutes' AND ts < now()",
+            |ts, start, end| start < ts && ts < end,
+            true,
+        ),
+        (
+            "ts > now() - INTERVAL '5 minutes'",
+            |ts, start, end| start < ts && ts <= end,
+            false,
+        ),
+    ];
+    for (bounds, in_range, raw_only) in forms {
+        let query =
+            format!("SELECT service, COUNT(*) AS value FROM http WHERE {bounds} GROUP BY service");
+        let workload = workload_with_bounds(&[(&query, true)]);
+        let (plan, report) = plan_installable(UserInput::new(
+            &workload,
+            FrontendInput::Sql { catalog: &catalog },
+            PlanningModels::builtin(),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{bounds}: a deployment that keeps raw data plans it: {e}"));
+        assert!(report.accuracy_notes.is_empty(), "{bounds}: no note");
+        let mut exact: BTreeMap<String, i64> = BTreeMap::new();
+        for row in rows() {
+            let (Value::Timestamp(ts), Value::Utf8(service)) = (&row[0], &row[1]) else {
+                unreachable!()
+            };
+            if in_range(*ts, start, end) {
+                *exact.entry(service.to_string()).or_default() += 1;
+            }
+        }
+        let exact: BTreeMap<String, String> = exact
+            .into_iter()
+            .map(|(service, count)| (service, shown(&Value::Int64(count))))
+            .collect();
+        assert_eq!(by_key(run_data_plane(&plan)[0].clone()), exact, "{bounds}");
+
+        let without_raw = plan_installable(UserInput::new(
+            &workload,
+            FrontendInput::Sql { catalog: &catalog },
+            PlanningModels::builtin().with_deployment_capabilities(&without_raw_data),
+        ))
+        .await;
+        match (raw_only, without_raw) {
+            (true, Err(refused)) => assert!(
+                refused.to_string().contains("raw_data_not_retained"),
+                "{bounds}: {refused}"
+            ),
+            (false, Ok((plan, _))) => assert!(
+                plan.raw_data_retention().unwrap().is_empty(),
+                "{bounds}: served from views"
+            ),
+            (raw_only, result) => panic!(
+                "{bounds}: raw rows only {raw_only}, without raw data {:?}",
+                result.map(|_| ())
+            ),
+        }
+    }
+}
+
+/// `ts >= now() - INTERVAL '5 minutes'` without `exact_bounds` reads `(T -
+/// 5 min, T]` and counts 100 for `s2`, where SQL (and the `exact_bounds`
+/// form above) counts 101; `plan_installable` reports that the boundary
+/// rows are not covered by its accuracy target.
+#[tokio::test]
+async fn a_default_trailing_window_reports_its_boundary_rows() {
     let at_least = "SELECT service, COUNT(*) AS value FROM http \
                     WHERE ts >= now() - INTERVAL '5 minutes' GROUP BY service";
     let catalog = SqlCatalog::new().with_table("http", http_schema());
-    let workload = workload_with_bounds(&[(at_least, true), (at_least, false)]);
-    let plan = plan_installable(UserInput::new(
+    let workload = workload_with_bounds(&[(at_least, false)]);
+    let (plan, report) = plan_installable(UserInput::new(
         &workload,
         FrontendInput::Sql { catalog: &catalog },
         PlanningModels::builtin(),
     ))
     .await
-    .expect("a deployment that keeps raw data plans an exact-bounds window")
-    .0;
-    assert!(
-        !plan.raw_data_retention().unwrap().is_empty(),
-        "the exact window reads raw rows"
+    .unwrap();
+    assert_eq!(
+        report.accuracy_notes,
+        [asap_planner::QueryAccuracyNote {
+            query_index: 0,
+            note: asap_planner::AccuracyNote::TrailingWindowBoundaryRows,
+        }]
     );
-    let answers = run_data_plane(&plan);
-    // The exact count over the rows: those with `T - 5 min <= ts <= T`.
-    let mut exact: BTreeMap<String, i64> = BTreeMap::new();
-    for row in rows() {
-        let (Value::Timestamp(ts), Value::Utf8(service)) = (&row[0], &row[1]) else {
-            unreachable!()
-        };
-        if EVALUATION_MS - 5 * MINUTE_MS <= *ts && *ts <= EVALUATION_MS {
-            *exact.entry(service.to_string()).or_default() += 1;
-        }
-    }
-    let exact: BTreeMap<String, String> = exact
-        .into_iter()
-        .map(|(service, count)| (service, shown(&Value::Int64(count))))
-        .collect();
-    assert_eq!(exact["s2"], shown(&Value::Int64(101)));
-    assert_eq!(by_key(answers[0].clone()), exact, "with exact_bounds");
     let half_open: BTreeMap<String, String> = (0..3)
         .map(|s| (format!("s{s}"), shown(&Value::Int64(100))))
         .collect();
-    assert_eq!(by_key(answers[1].clone()), half_open, "by default");
-
-    let without_raw_data = DeploymentCapabilities {
-        raw_data_retained: false,
-        ..DeploymentCapabilities::default()
-    };
-    let exact_only = workload_with_bounds(&[(at_least, true)]);
-    let refused = plan_installable(UserInput::new(
-        &exact_only,
-        FrontendInput::Sql { catalog: &catalog },
-        PlanningModels::builtin().with_deployment_capabilities(&without_raw_data),
-    ))
-    .await
-    .expect_err("no plan for an exact-bounds window without raw data");
-    assert!(
-        refused.to_string().contains("raw_data_not_retained"),
-        "{refused}"
-    );
-    // By default the same query is served from views without raw data.
-    let by_default = plan_without_raw_data(&[at_least], EXACT).await;
-    assert!(by_default.raw_data_retention().unwrap().is_empty());
+    assert_eq!(by_key(run_data_plane(&plan)[0].clone()), half_open);
 }

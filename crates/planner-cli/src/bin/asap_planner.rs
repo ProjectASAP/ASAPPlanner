@@ -85,7 +85,10 @@
 //
 // The document (`--format json`):
 //   - workload: the queries (`id`, `language`, `text`, `requirements`,
-//     `recurrence`, `predictability`) and the `data_workload` planned with;
+//     with `exact_bounds` when a SQL query sets it, `recurrence`,
+//     `predictability`, and `accuracy_note` when the lowering leaves rows
+//     outside the accuracy target, e.g. a SQL trailing window's boundary
+//     rows) and the `data_workload` planned with;
 //   - stage0_query_language_frontends: the frontends' DAG, one root per query;
 //   - stage1_logical_asap_optimization (from `stage1_pass1`): from
 //     `stage1_pass2`, `pruned_candidates`, the candidates Pass 2 eliminated
@@ -819,7 +822,7 @@ fn lowered(workload: &PlanningWorkload, catalog: &SqlCatalog) -> Result<Lowered,
             // target (a trailing window's boundary rows).
             for (query, lowered) in queries.iter_mut().zip(&lowered) {
                 if let Some(note) = lowered.accuracy_note {
-                    query["accuracy_note"] = json!(note);
+                    query["accuracy_note"] = json!(note.text());
                 }
             }
             lowered.into_iter().map(|lowered| lowered.root).collect()
@@ -1509,6 +1512,7 @@ fn origin_name(candidate: &CandidateForMemoGroup) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asap_types::workload::AccuracyNote;
 
     /// A SQL query's described entry carries its accuracy note when its
     /// trailing window is read as `(T - w, T]` (the default), and its
@@ -1547,7 +1551,7 @@ mod tests {
         assert_eq!(
             notes,
             [
-                Some(json!(asap_frontend_sql::TRAILING_WINDOW_BOUNDARY_NOTE)),
+                Some(json!(AccuracyNote::TrailingWindowBoundaryRows.text())),
                 None,
                 None
             ]

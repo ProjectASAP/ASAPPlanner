@@ -451,18 +451,29 @@ How the bounds' openness is kept depends on the query's `requirements.exact_boun
 
 - **Default (`exact_bounds` absent or `false`).** Every form reads `(T - w, T]`, PromQL's range
   timing, so it is the same `w`-wide window as `m[w]` and is served from the views (tumbling
-  windows, ingestion-time builds) of any `w`-wide window. The rows exactly on a bound are treated
-  as within the query's accuracy target: `>=` and `BETWEEN` leave out the row stamped exactly
+  windows, ingestion-time builds) of any `w`-wide window. The rows exactly on a bound are not
+  covered by the query's accuracy target: `>=` and `BETWEEN` leave out the row stamped exactly
   `T - w`, and `< now()` counts the row stamped exactly `T`. The planned query records this as
-  its accuracy note (`queries[i].accuracy_note` in the `asap_planner` document). With one row per
-  second, `COUNT(*) … WHERE ts >= now() - INTERVAL '10 seconds'` counts 10 rows, not SQL's 11.
+  its accuracy note (`AccuracyNote::TrailingWindowBoundaryRows`: `queries[i].accuracy_note` in
+  the `asap_planner` document, `SelectedPlanReport::accuracy_notes` from `plan_installable`).
+  With one row per second, `COUNT(*) … WHERE ts >= now() - INTERVAL '10 seconds'` counts 10
+  rows, not SQL's 11.
 - **`exact_bounds: true`.** Each bound keeps its openness. Times are whole milliseconds, so a
   closed start `T - w` is the open start `T - w - 1 ms` (`>=` and `BETWEEN` read `w + 1 ms`),
   and an open end `T` is the closed end `T - 1 ms` (`< now()` adds a 1 ms `TimeShift` under the
-  range, as PromQL's `m[w] offset 1ms`). A `w + 1 ms` window is not tiled by tumbling windows
-  that divide `w`, so it is answered from raw rows; a deployment that keeps no raw data gets no
-  plan for it. `>`, with or without `<= now()`, is still exactly `(T - w, T]` and is still built
-  from views.
+  range, as PromQL's `m[w] offset 1ms`). Neither lines up with the views: a `w + 1 ms` window is
+  not tiled by tumbling windows that divide `w`, and a window shifted by 1 ms ends between their
+  boundaries. So a closed start or an open end is answered from raw rows, and a deployment that
+  keeps no raw data gets no plan for it. Only `>`, with or without `<= now()`, is still exactly
+  `(T - w, T]` and is still served from views. A PromQL or MetricsQL workload that sets
+  `exact_bounds` is rejected.
+
+| Bounds (`exact_bounds: true`) | Rows | Window read | Served from |
+|---|---|---|---|
+| `ts >= now() - w` / `BETWEEN now() - w AND now()` | `[T - w, T]` | `w + 1 ms`, no shift | raw rows |
+| `ts >= now() - w AND ts < now()` | `[T - w, T)` | `w`, 1 ms shift | raw rows |
+| `ts > now() - w AND ts < now()` | `(T - w, T)` | `w - 1 ms`, 1 ms shift | raw rows |
+| `ts > now() - w` (optionally `AND ts <= now()`) | `(T - w, T]` | `w`, no shift | views |
 
 ```json
 {"query": "SELECT COUNT(*) FROM flows WHERE ts >= now() - INTERVAL '10 seconds'",

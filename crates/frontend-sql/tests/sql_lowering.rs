@@ -14,8 +14,7 @@ use std::rc::Rc;
 use asap_frontend_common::{UnresolvedOp, UnresolvedScalar};
 use asap_frontend_sql::test_support::lower_with_bounds;
 use asap_frontend_sql::{
-    lower_sql, lower_sql_dialect, lower_sql_workload_with_notes, SqlCatalog,
-    SqlError as LoweringError, TRAILING_WINDOW_BOUNDARY_NOTE,
+    lower_sql, lower_sql_dialect, lower_sql_workload, SqlCatalog, SqlError as LoweringError,
 };
 use asap_types::ir::operator::{
     AggIntent, GroupKeys, JoinKind, Reduction, Source, WindowFrameBound, WindowFrameOffset,
@@ -25,8 +24,8 @@ use asap_types::ir::scalar::{ColumnRef, CompareOpKind, ScalarValue};
 use asap_types::ir::schema::{DataType, Field, FieldDataType, Schema};
 use asap_types::ir::QueryRoot;
 use asap_types::ir::{ExprSemantics, NonASAPOp, OperatorNode, ScalarExpr};
-use asap_types::workload::PlanningWorkload;
 use asap_types::workload::SqlDialect;
+use asap_types::workload::{AccuracyNote, PlanningWorkload};
 
 fn col(name: &str, dtype: DataType) -> Field {
     Field::plain(name, dtype, false)
@@ -3446,9 +3445,7 @@ async fn a_workload_entry_chooses_exact_bounds_and_carries_its_accuracy_note() {
         entry(after, false)
     ))
     .unwrap();
-    let lowered = lower_sql_workload_with_notes(&workload, &catalog())
-        .await
-        .unwrap();
+    let lowered = lower_sql_workload(&workload, &catalog()).await.unwrap();
     let windows: Vec<_> = lowered
         .iter()
         .map(|lowered| {
@@ -3462,7 +3459,7 @@ async fn a_workload_entry_chooses_exact_bounds_and_carries_its_accuracy_note() {
     assert_eq!(
         windows,
         [
-            (300_000, Some(TRAILING_WINDOW_BOUNDARY_NOTE)),
+            (300_000, Some(AccuracyNote::TrailingWindowBoundaryRows)),
             (300_001, None),
             (300_000, None),
         ]

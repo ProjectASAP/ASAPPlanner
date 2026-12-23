@@ -91,12 +91,17 @@ pub struct QueryRequirements {
     #[serde(default)]
     pub max_latency_ms: Option<f64>,
     /// Whether a SQL trailing window keeps each time bound's openness
-    /// exactly. `false` (the default): `ts >= now() - INTERVAL '5 minutes'`
-    /// is read as `(T - 5 min, T]`, so the window is served from the views
-    /// of any 5-minute window, and the row exactly at `T - 5 min` is
-    /// treated as within the accuracy target. `true`: it is `[T - 5 min,
-    /// T]`, `5 min + 1 ms` wide, read from raw rows (a deployment that
-    /// keeps none gets no plan for it). Other languages ignore it.
+    /// exactly. `false` (the default): every form is read as `(T - w, T]`,
+    /// so `ts >= now() - INTERVAL '5 minutes'` is served from the views of
+    /// any 5-minute window; the rows exactly on a bound (`T - 5 min` here)
+    /// are not covered by the accuracy target, and the planned query carries
+    /// that note. `true`: SQL's rows exactly. A closed start (`>=`,
+    /// `BETWEEN`) reads `w + 1 ms` and an open end (`< now()`) shifts the
+    /// window back 1 ms, so neither lines up with the views and both are
+    /// read from raw rows (a deployment that keeps none gets no plan for
+    /// them); only `>` with an optional `<= now()`, already `(T - w, T]`,
+    /// is still served from views. SQL only: a PromQL or MetricsQL workload
+    /// that sets it is rejected.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact_bounds: bool,
 }
@@ -108,6 +113,43 @@ impl Default for QueryRequirements {
             max_latency_ms: None,
             exact_bounds: false,
         }
+    }
+}
+
+/// What a query's lowering leaves outside its accuracy target, reported on
+/// the planned query so that a reader of its answer knows.
+///
+/// Example: `SELECT COUNT(*) FROM t WHERE ts >= now() - INTERVAL '10
+/// seconds'` without `exact_bounds` is read as `(T - 10 s, T]`; with a row on
+/// every whole second it counts 10 where SQL counts 11, and its note is
+/// [`AccuracyNote::TrailingWindowBoundaryRows`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccuracyNote {
+    /// A SQL trailing window read as `(T - w, T]` (no
+    /// [`QueryRequirements::exact_bounds`]) although its bounds select other
+    /// rows on a boundary: a closed start (`>=`, `BETWEEN`) leaves out the
+    /// row exactly at `T - w`, an open end (`< now()`) counts the row
+    /// exactly at `T`.
+    TrailingWindowBoundaryRows,
+}
+
+impl AccuracyNote {
+    /// The note as one line for a person reading the plan.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::TrailingWindowBoundaryRows => {
+                "trailing window read as (T - w, T]: boundary rows are not covered by the \
+                 accuracy target (a row exactly at T - w is left out for >= and BETWEEN, a row \
+                 exactly at T is counted for < now()); set exact_bounds to keep each bound"
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for AccuracyNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
     }
 }
 
@@ -709,6 +751,9 @@ impl QueryWorkload {
         let mut exclusive_choices: BTreeMap<String, ((u32, u64), Readers)> = BTreeMap::new();
         for entry in self.entries() {
             validate_entry(&entry)?;
+            if entry.requirements.exact_bounds && self.language.reads_time_series() {
+                return Err(WorkloadError::ExactBoundsOnTimeSeriesQuery);
+            }
             if let QueryRecurrence::Repeated(RepeatedDemand::FixedIntervalAt {
                 exclusive_choice: None,
                 alternative_index: Some(index),

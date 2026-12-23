@@ -134,7 +134,7 @@ impl<'a> SqlLowerer<'a> {
 
     /// Whether a lowering so far read a trailing window as `(T - w, T]`
     /// where SQL's bounds select other rows on a boundary: the rows exactly
-    /// on it are then treated as within the query's accuracy target.
+    /// on it are then not covered by the query's accuracy target.
     pub(crate) fn boundary_rows_approximated(&self) -> bool {
         self.boundary_rows_approximated.get()
     }
@@ -2082,15 +2082,18 @@ struct TrailingWindow {
 /// whatever the bounds' openness, so every form reads the same `w`-wide
 /// window and reuses its views: a closed start leaves out the row exactly
 /// at `T - w`, and an open end takes in the row exactly at `T`. Those rows
-/// are treated as within the query's accuracy target
+/// are not covered by the query's accuracy target
 /// ([`TrailingWindow::boundary_rows_approximated`]).
 ///
 /// With `exact_bounds` its rows are those SQL selects, bound by bound:
 /// times are whole milliseconds, so a closed start `T - w` is the open
 /// start `T - w - 1 ms` (`BETWEEN` and `>=` read `w + 1 ms`), and an open
 /// end `T` is the closed end `T - 1 ms` (`< now()` shifts the window back
-/// 1 ms). A `w + 1 ms` window is not tiled by tumbling windows that divide
-/// `w`, so it is read from raw rows.
+/// 1 ms). Neither lines up with views: a `w + 1 ms` window is not tiled
+/// by tumbling windows that divide `w`, and a window shifted by 1 ms ends
+/// between their boundaries, so both are read from raw rows. Only an open
+/// start with no open end (`>`, with an optional `<= now()`) is still `(T
+/// - w, T]`.
 fn trailing_window_of_scan(
     input: &Unresolved,
     conjuncts: &[&Expr],
@@ -2101,16 +2104,18 @@ fn trailing_window_of_scan(
         .iter()
         .enumerate()
         .filter_map(|(i, e)| Some((i, trailing_window_start(e, time_column)?)));
-    let (window, (width_ms, start_closed)) = windows.next()?;
+    let (window, start) = windows.next()?;
     if windows.next().is_some() {
         return None;
     }
+    let width_ms = start.width_ms;
+    let start_closed = start.bound == TimeBound::Closed;
     let mut positions = vec![window];
     let mut end_open = false;
     for (i, conjunct) in conjuncts.iter().enumerate() {
-        if let Some(open) = upper_bound_at_now(conjunct, time_column) {
+        if let Some(end) = upper_bound_at_now(conjunct, time_column) {
             positions.push(i);
-            end_open |= open;
+            end_open |= end == TimeBound::Open;
         }
     }
     if !exact_bounds {
@@ -2283,9 +2288,26 @@ fn whole_ms(value: &DfScalarValue) -> Option<i64> {
     }
 }
 
-/// For `time < now()` (or the mirrored `now() > time`), `Some(true)`: the
-/// bound is open; for `time <= now()`, `Some(false)`; otherwise `None`.
-fn upper_bound_at_now(conjunct: &Expr, time_column: &str) -> Option<bool> {
+/// Whether a time bound includes the instant it names: `ts >= t` and `ts
+/// <= t` are closed, `ts > t` and `ts < t` open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeBound {
+    Open,
+    Closed,
+}
+
+/// The start of a trailing window: `now() - INTERVAL 'width_ms'`, open
+/// (`>`) or closed (`>=`, `BETWEEN`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrailingWindowStart {
+    width_ms: u64,
+    bound: TimeBound,
+}
+
+/// The bound `conjunct` puts on `time_column` at `now()`: open for `time <
+/// now()` (or the mirrored `now() > time`), closed for `time <= now()`;
+/// `None` when it is no such bound.
+fn upper_bound_at_now(conjunct: &Expr, time_column: &str) -> Option<TimeBound> {
     use logical_expr::Operator as Op;
     let Expr::BinaryExpr(b) = conjunct else {
         return None;
@@ -2295,7 +2317,10 @@ fn upper_bound_at_now(conjunct: &Expr, time_column: &str) -> Option<bool> {
         Op::Gt | Op::GtEq => is_now(&b.left) && is_column_named(&b.right, time_column),
         _ => false,
     };
-    bounds.then_some(matches!(b.op, Op::Lt | Op::Gt))
+    bounds.then_some(match b.op {
+        Op::Lt | Op::Gt => TimeBound::Open,
+        _ => TimeBound::Closed,
+    })
 }
 
 /// Whether `expr` is the column `name`, under any casts.
@@ -2303,24 +2328,31 @@ fn is_column_named(expr: &Expr, name: &str) -> bool {
     matches!(without_casts(expr), Expr::Column(c) if c.name == name)
 }
 
-/// The width in ms of the trailing window `conjunct` starts on
-/// `time_column` (see [`trailing_window_of_scan`]), and whether its start
-/// is closed (`>=`, `BETWEEN`); `None` when it is not one.
-fn trailing_window_start(conjunct: &Expr, time_column: &str) -> Option<(u64, bool)> {
+/// The start of the trailing window `conjunct` states on `time_column`
+/// (see [`trailing_window_of_scan`]); `None` when it states none.
+fn trailing_window_start(conjunct: &Expr, time_column: &str) -> Option<TrailingWindowStart> {
     use logical_expr::Operator as Op;
     let is_time = |e: &Expr| is_column_named(e, time_column);
+    let start = |width_ms, closed: bool| TrailingWindowStart {
+        width_ms,
+        bound: if closed {
+            TimeBound::Closed
+        } else {
+            TimeBound::Open
+        },
+    };
     match conjunct {
         Expr::BinaryExpr(b) => match b.op {
             Op::GtEq | Op::Gt if is_time(&b.left) => {
-                Some((now_minus_interval_ms(&b.right)?, b.op == Op::GtEq))
+                Some(start(now_minus_interval_ms(&b.right)?, b.op == Op::GtEq))
             }
             Op::LtEq | Op::Lt if is_time(&b.right) => {
-                Some((now_minus_interval_ms(&b.left)?, b.op == Op::LtEq))
+                Some(start(now_minus_interval_ms(&b.left)?, b.op == Op::LtEq))
             }
             _ => None,
         },
         Expr::Between(b) if !b.negated && is_time(&b.expr) && is_now(&b.high) => {
-            Some((now_minus_interval_ms(&b.low)?, true))
+            Some(start(now_minus_interval_ms(&b.low)?, true))
         }
         _ => None,
     }
