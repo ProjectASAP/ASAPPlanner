@@ -11,6 +11,7 @@ mod memo_group_properties;
 mod multi_level_window_chains;
 mod physical_asap_dag;
 mod planner_vocabulary;
+mod runtime_view_api;
 mod schema_rebuilding;
 mod structure_contract;
 mod summary_merge_structure;

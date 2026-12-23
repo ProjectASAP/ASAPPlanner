@@ -373,7 +373,75 @@ pub enum HydraParams {
     },
 }
 
+impl SketchParams {
+    /// The parameter `name` (as θ's plan-file form names it: `"depth"`,
+    /// `"alpha"`, `"shared_rows"`, ...) as a number; `None` when the
+    /// algorithm has no parameter of that name.
+    pub fn parameter(&self, name: &str) -> Option<f64> {
+        let value = match (self, name) {
+            (
+                SketchParams::UnivMon { heap_size, .. }
+                | SketchParams::CmsWithHeap { heap_size, .. }
+                | SketchParams::CountSketchWithHeap { heap_size, .. },
+                "heap_size",
+            ) => f64::from(*heap_size),
+            (SketchParams::UnivMon { sketch_rows, .. }, "sketch_rows") => f64::from(*sketch_rows),
+            (SketchParams::UnivMon { sketch_cols, .. }, "sketch_cols") => f64::from(*sketch_cols),
+            (SketchParams::UnivMon { layers, .. }, "layers") => f64::from(*layers),
+            (SketchParams::Kll { k } | SketchParams::Kmv { k }, "k") => f64::from(*k),
+            (
+                SketchParams::Cms { width, .. }
+                | SketchParams::CmsWithHeap { width, .. }
+                | SketchParams::CountSketch { width, .. }
+                | SketchParams::CountSketchWithHeap { width, .. },
+                "width",
+            ) => f64::from(*width),
+            (
+                SketchParams::Cms { depth, .. }
+                | SketchParams::CmsWithHeap { depth, .. }
+                | SketchParams::CountSketch { depth, .. }
+                | SketchParams::CountSketchWithHeap { depth, .. },
+                "depth",
+            ) => f64::from(*depth),
+            (SketchParams::Hll { precision }, "precision") => f64::from(*precision),
+            (SketchParams::DDSketch { alpha }, "alpha") => *alpha,
+            (SketchParams::Hydra(hydra), _) => return hydra.parameter(name),
+            _ => return None,
+        };
+        Some(value)
+    }
+}
+
 impl HydraParams {
+    /// The parameter `name` (as θ's plan-file form names it) as a number;
+    /// `None` when the variant has no parameter of that name.
+    fn parameter(&self, name: &str) -> Option<f64> {
+        let value = match (self, name) {
+            (HydraParams::HydraKll { k, .. }, "k") => *k,
+            (HydraParams::HydraKll { shared_buckets, .. }, "shared_buckets") => *shared_buckets,
+            (
+                HydraParams::HydraCms { width, .. } | HydraParams::HydraCountSketch { width, .. },
+                "width",
+            ) => *width,
+            (
+                HydraParams::HydraCms { depth, .. } | HydraParams::HydraCountSketch { depth, .. },
+                "depth",
+            ) => *depth,
+            (
+                HydraParams::HydraCms { shared_rows, .. }
+                | HydraParams::HydraCountSketch { shared_rows, .. },
+                "shared_rows",
+            ) => *shared_rows,
+            (
+                HydraParams::HydraCms { shared_columns, .. }
+                | HydraParams::HydraCountSketch { shared_columns, .. },
+                "shared_columns",
+            ) => *shared_columns,
+            _ => return None,
+        };
+        Some(f64::from(value))
+    }
+
     /// The parameters of the per-subpopulation sketch this shared structure
     /// emulates, which its error bound and per-group state follow.
     pub fn per_subpopulation(&self) -> SketchParams {
