@@ -14,7 +14,7 @@ use crate::node::operator_statistics::EdgeStatistics;
 use crate::node::state_bytes::{sketch_state_bytes, state_bytes_per_row, StateInputRows};
 use crate::node::usage::{cost_source, reads_one_batch_of};
 use crate::plan::execution_demand::{
-    computations, consumers, evaluation_rate, query_starts, Consumer,
+    computations, consumers, evaluation_rate, query_starts, refreshed_once, Consumer,
 };
 use crate::plan::kept_results::{answers_kept, computed_range, held_by_bounded_cache};
 use crate::plan::resident_windows::{
@@ -310,10 +310,16 @@ pub fn plan_cost(
             ExecutionTiming::IngestionTime => ingestion_window_ms(dag, node.id),
             ExecutionTiming::QueryTime => raw_read_ms(dag, node),
         };
+        // An ingestion-time view refreshed once: its one build is not a
+        // cost per second ([`computations`]).
+        let view_refreshed_once = node.output_state.timing == ExecutionTiming::IngestionTime
+            && matches!(node.lifetime, Lifetime::AcrossEvaluations(_))
+            && refreshed_once(dag, node.id);
         let node_costed = node_resource_usage_and_cost(
             node,
             &views,
             multipliers[&node.id],
+            view_refreshed_once,
             window_ms,
             evaluation_grid_of(node.id),
             data,
@@ -327,6 +333,7 @@ pub fn plan_cost(
                 unstored,
                 &views,
                 multipliers[&node.id],
+                view_refreshed_once,
                 window_ms,
                 evaluation_grid_of(node.id),
                 data,

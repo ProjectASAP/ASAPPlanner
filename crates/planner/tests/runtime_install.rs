@@ -2149,7 +2149,8 @@ fn chain_retention_ms(view: &asap_planner::MaterializedView) -> u64 {
 /// ingestion run over `(3300 s, 3420 s]` (`IngestionRefresh::Once`), so
 /// after that run its ingestion-time nodes use no CPU per second, and the
 /// plan's cost per second is its view's one stored output, not also one
-/// being built. Its one build is reported apart, once. (Costed as a
+/// being built; its peak memory, which its one build reaches, is both. Its
+/// one build is reported apart, once. (Costed as a
 /// periodic view of 120 s, the scan, range and sum used 62.8 us of CPU per
 /// second, the view kept 80,000 bytes for its 40,000-byte output, and the
 /// plan cost 0.1145 per second.)
@@ -2187,6 +2188,13 @@ async fn a_view_refreshed_once_costs_no_ingestion_cpu_per_second_and_keeps_one_o
         .unwrap();
     assert!(view.bytes_per_window > 0);
     assert_eq!(view.average_memory_bytes, view.bytes_per_window as f64);
+    // Its one build still holds the output being built beside the one it
+    // keeps, so its peak memory does too: only the average drops it.
+    assert_eq!(
+        view.peak_memory_bytes,
+        2 * view.bytes_per_window,
+        "{view:?}"
+    );
     // The plan's cost per second is that output's memory alone, at the
     // illustrative 1.25e-7 per byte-second.
     let cost = report.cost_per_second.unwrap();

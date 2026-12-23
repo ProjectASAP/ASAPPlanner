@@ -1479,10 +1479,15 @@ fn cost_node<'a>(
         ExecutionTiming::QueryTime => scan_read_ms,
         ExecutionTiming::IngestionTime => ingestion_window_ms(physical, v),
     };
+    // An ingestion-time view refreshed once, as `plan_cost` decides it.
+    let view_refreshed_once = node.output_state.timing == ExecutionTiming::IngestionTime
+        && matches!(node.lifetime, Lifetime::AcrossEvaluations(_))
+        && refreshed_once(physical, v);
     node_resource_usage_and_cost(
         node,
         inputs,
         (1, per_second),
+        view_refreshed_once,
         window_ms,
         evaluation_grid,
         data,

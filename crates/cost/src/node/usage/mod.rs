@@ -932,7 +932,10 @@ pub fn output_interval_ms<C>(payload: &Operator<C>, window_ms: Option<u64>) -> u
 /// [`plan_cost`]; Stage 3 calls it per candidate): `producers` are its
 /// producers in its payload's input order (`Operator::children`), `rate`
 /// its `(multiplier, per_second)` ([`computations`],
-/// [`executions_per_second`]), and `window_ms` the time
+/// [`executions_per_second`]), `refreshed_once` whether it is an
+/// ingestion-time view refreshed once (`IngestionRefresh::Once`,
+/// [`refreshed_once`](crate::plan::execution_demand::refreshed_once)),
+/// and `window_ms` the time
 /// window one execution covers: an ingestion-time node's refresh window
 /// width (`RefreshWindow::computed_from`, the rule the installed plan
 /// refreshes it on), or a query-time `Scan`'s read, the
@@ -967,6 +970,7 @@ pub fn node_resource_usage_and_cost<'a>(
     node: &'a asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode,
     producers: &[ProducerOutput<'a>],
     rate: (u64, f64),
+    refreshed_once: bool,
     window_ms: Option<u64>,
     evaluation_grid: Option<EvaluationGrid>,
     data: &DataWorkload,
@@ -978,6 +982,7 @@ pub fn node_resource_usage_and_cost<'a>(
         node,
         producers,
         rate,
+        refreshed_once,
         window_ms,
         evaluation_grid,
         data,
@@ -997,6 +1002,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     node: &'a asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode,
     producers: &[ProducerOutput<'a>],
     rate: (u64, f64),
+    refreshed_once: bool,
     window_ms: Option<u64>,
     evaluation_grid: Option<EvaluationGrid>,
     data: &DataWorkload,
@@ -3582,12 +3588,13 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
     // build holds while it runs, and the newest window an ingestion-time
     // view keeps besides its sealed ones.
     let open_state = open_output_bytes.map_or(state, |open| state.max(reached(open)));
-    // An ingestion-time view run no time per second is refreshed once
-    // (`IngestionRefresh::Once`, [`executions_per_second`]): once built it
+    // A view refreshed once (`IngestionRefresh::Once`): once built it
     // keeps its one output, with none being built and none written per
-    // second; its build is a one-time cost.
-    let refreshed_once = ingestion && per_second == 0.0;
+    // second, so its average holds no open state. Its one build still
+    // holds the open state, so its peak does (`build_peak_extra_bytes`).
+    let refreshed_once = refreshed_once && ingestion;
     let building_state = if refreshed_once { 0 } else { open_state };
+    let build_peak_extra_bytes = open_state - building_state;
     // One output's bytes in a stored view's files: the states its rows
     // reach at the measured file bytes per state's row, else its decoded
     // bytes (`state`). Only an output of states has them; raw rows kept at
@@ -3730,7 +3737,7 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                         .max(retained_output_count as f64),
             );
             average_memory_bytes = building_state as f64;
-            peak_memory_bytes = building_state;
+            peak_memory_bytes = open_state;
             detail += &format!(
                 "; keeps {windows_on_disk} windows of {stored_output_bytes} bytes on disk \
                  ({retained_output_count} retained), {building_state} bytes building in memory"
@@ -3785,12 +3792,20 @@ pub(crate) fn node_usage_and_cost_terms<'a>(
                 average_memory_bytes = exact_bytes.unwrap_or(materialized_bytes as f64);
                 peak_memory_bytes = match exact_bytes {
                     Some(bytes) if reading_kept_rows_is_measured => bytes.ceil() as u64,
-                    _ => materialized_bytes,
+                    _ => materialized_bytes.saturating_add(build_peak_extra_bytes),
                 };
             }
+            // A view refreshed once holds its open state on disk only
+            // while its one build runs: in its peak bytes, not in the
+            // bytes it is charged for.
             StorageMedium::Disk => {
-                disk_bytes = decoded_to_stored_bytes(materialized_bytes);
-                disk_bytes_charged = exact_bytes;
+                disk_bytes = decoded_to_stored_bytes(
+                    materialized_bytes.saturating_add(build_peak_extra_bytes),
+                );
+                disk_bytes_charged = match build_peak_extra_bytes {
+                    0 => exact_bytes,
+                    _ => Some(decoded_to_stored_bytes(materialized_bytes) as f64),
+                };
             }
         }
         detail += &format!(
