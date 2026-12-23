@@ -413,12 +413,25 @@ impl SummaryTypeCapability {
     /// `IncreaseAccumulator::merge_pair`); an instant rate reads the
     /// window's last two samples. Every other state merges its inputs in
     /// any order: a latest sample keeps the later one, and sums, counts,
-    /// means, minima, maxima and sketches commute. Data parallelism by time
-    /// merges such states in time order
-    /// ([`MergeFunction::SummaryMerge`](crate::ir::operator::mergeability::MergeFunction::SummaryMerge)).
+    /// means, minima, maxima and sketches commute. Such a state does not
+    /// merge across a time partition
+    /// ([`NotMergeableReason::OrderSensitive`](crate::ir::operator::mergeability::NotMergeableReason::OrderSensitive)),
+    /// while its per-series states concatenate across a by-series one.
     pub fn needs_inputs_consecutive_in_time(summary_type: &FieldDataType) -> bool {
-        let _ = summary_type;
-        todo!("not defined yet")
+        use ExactKind as E;
+        match summary_type {
+            FieldDataType::ExactAggregate(kind, _) => match kind {
+                E::Counter | E::IRate => true,
+                E::Sum | E::Count | E::Min | E::Max | E::Last | E::LastOrStaleMarker | E::Avg => {
+                    false
+                }
+            },
+            FieldDataType::Plain(_)
+            | FieldDataType::Sketch(_)
+            | FieldDataType::SummarySample(..)
+            | FieldDataType::Wavelet(..)
+            | FieldDataType::StatModel(..) => false,
+        }
     }
 
     /// Whether a point count or top-k read from a state of `summary_type`

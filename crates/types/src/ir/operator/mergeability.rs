@@ -199,8 +199,274 @@ pub fn mergeability<C>(
     output_schema: &Schema,
     key: PartitionKey,
 ) -> Mergeability {
-    let _ = (operator, output_schema, key);
-    todo!("mergeability is not defined yet")
+    use MergeClass::{Algebraic, Distributive};
+    use Mergeability::Concatenate;
+    use NotMergeableReason as Why;
+    use PartitionKey::{BySeries, ByTime};
+    let merge = |class, final_step| Mergeability::Merge { class, final_step };
+    let not = |reason| Mergeability::NotMergeable { reason };
+    match operator {
+        Operator::NonASAP(op) => match op {
+            // Reads each row once: the copies' rows are the partition.
+            NonASAPOp::Scan { .. } => Concatenate,
+            NonASAPOp::FreeVariableRelation { .. }
+            | NonASAPOp::Values { .. }
+            | NonASAPOp::PromqlVectorFromScalar(_) => not(Why::NotPartitioned),
+            // One row in, at most one row out, or rows selected or moved by
+            // their own timestamp.
+            NonASAPOp::Filter { .. }
+            | NonASAPOp::Project { .. }
+            | NonASAPOp::PromqlRelabel { .. }
+            | NonASAPOp::TimeShift { .. }
+            | NonASAPOp::TimeRangeCover { .. }
+            | NonASAPOp::Concat { .. }
+            | NonASAPOp::PromqlSubquery { .. } => Concatenate,
+            NonASAPOp::TimeRange { kind, .. } => match (kind, key) {
+                (TimeRangeKind::Range, BySeries | ByTime) | (TimeRangeKind::Instant, BySeries) => {
+                    Concatenate
+                }
+                // Each copy's latest sample; the latest of them wins.
+                (TimeRangeKind::Instant, ByTime) => merge(Distributive, FinalStep::LatestSample),
+            },
+            NonASAPOp::Aggregate {
+                reduction,
+                measures,
+                ..
+            } => aggregate_mergeability(reduction, measures, key),
+            NonASAPOp::Join { .. } => not(Why::CrossPartitionMatch),
+            // A PromQL binary operator matches rows of one evaluation time.
+            NonASAPOp::BinaryOp { .. } => match key {
+                BySeries => not(Why::CrossPartitionMatch),
+                ByTime => Concatenate,
+            },
+            NonASAPOp::SetOp { kind, all, .. } => match (kind, all) {
+                (RelationalSetOpKind::Union, true) => Concatenate,
+                (RelationalSetOpKind::Union, false) => merge(Distributive, FinalStep::Dedup),
+                (RelationalSetOpKind::Intersect | RelationalSetOpKind::Except, _) => {
+                    not(Why::CrossPartitionMatch)
+                }
+            },
+            NonASAPOp::Dedup { .. } => merge(Distributive, FinalStep::Dedup),
+            NonASAPOp::Sort { .. } => merge(Distributive, FinalStep::MergeSorted),
+            // A copy's first `n + offset` rows: the top `n` of a fixed size.
+            NonASAPOp::Limit { .. } => merge(Algebraic, FinalStep::Limit),
+            NonASAPOp::SQLWindowFunc { .. } | NonASAPOp::PromqlInfoEnrich { .. } => {
+                not(Why::CrossPartitionMatch)
+            }
+            NonASAPOp::PromqlSeriesSample { kind, .. } => match kind {
+                // Keeps a series by its own hash.
+                SampleKind::LimitRatio(_) => Concatenate,
+                // Which `k` survive is unspecified: any `k` of the copies'.
+                SampleKind::LimitK(_) => merge(Algebraic, FinalStep::LimitK),
+            },
+        },
+        Operator::ASAP(op) => match op {
+            ASAPOp::SummaryAgg {
+                summary_type,
+                reduction,
+                ..
+            }
+            | ASAPOp::SummaryTumblingWindowChain {
+                summary_type,
+                reduction,
+                ..
+            } => match (reduction, key) {
+                (Reduction::PerEntity, BySeries) => Concatenate,
+                (Reduction::Reduce(_), BySeries) => states_across_series(summary_type),
+                (Reduction::PerEntity | Reduction::Reduce(_), ByTime) => {
+                    states_across_time(summary_type)
+                }
+            },
+            // A wider window from the narrower windows of the same key.
+            ASAPOp::SummaryMergeWindows { .. } => match (key, output_schema.summary_state_type()) {
+                (BySeries, _) => Concatenate,
+                (ByTime, Some(state)) => states_across_time(state),
+                (ByTime, None) => not(Why::NoMergeDefined),
+            },
+            ASAPOp::SummaryMerge { children, group_by } => {
+                let Some(state) = output_schema.summary_state_type() else {
+                    return not(Why::NoMergeDefined);
+                };
+                match (group_by, key) {
+                    // A rollup: the copies hold partial states of each
+                    // coarser group.
+                    (Some(_), BySeries | ByTime) => {
+                        match SummaryTypeCapability::of(state).merge_inputs {
+                            _ if SummaryTypeCapability::merges_groups(state) => {
+                                merge(MergeClass::MergeableSummary, FinalStep::SummaryMerge)
+                            }
+                            Some(MergeInputRule::DisjointInTime) => not(Why::OneSeriesOnly),
+                            // No merge, or a Hydra: one state for every group.
+                            Some(MergeInputRule::Disjoint | MergeInputRule::MayOverlap) | None => {
+                                not(Why::NoMergeDefined)
+                            }
+                        }
+                    }
+                    // A group's states of one input lie in one copy; of
+                    // several inputs, in several.
+                    (None, BySeries) if children.len() == 1 => Concatenate,
+                    (None, BySeries) => states_across_series(state),
+                    (None, ByTime) => states_across_time(state),
+                }
+            }
+            // One readout per state row.
+            ASAPOp::SummaryEstimate { .. } | ASAPOp::FinalizeExactAccumulator { .. } => Concatenate,
+            ASAPOp::MaintainPopulation { .. } | ASAPOp::EvaluatePopulation { .. } => {
+                not(Why::WholeInput)
+            }
+            ASAPOp::SummaryJoin { .. } => not(Why::CrossPartitionMatch),
+            ASAPOp::SummarySubtract { .. }
+            | ASAPOp::SummaryDelete { .. }
+            | ASAPOp::Extension { .. } => not(Why::NoMergeDefined),
+        },
+    }
+}
+
+/// How one group's states held by copies of different series merge.
+fn states_across_series(summary_type: &FieldDataType) -> Mergeability {
+    match SummaryTypeCapability::of(summary_type).merge_inputs {
+        Some(MergeInputRule::Disjoint | MergeInputRule::MayOverlap) => Mergeability::Merge {
+            class: MergeClass::MergeableSummary,
+            final_step: FinalStep::SummaryMerge,
+        },
+        Some(MergeInputRule::DisjointInTime) => Mergeability::NotMergeable {
+            reason: NotMergeableReason::OneSeriesOnly,
+        },
+        None => Mergeability::NotMergeable {
+            reason: NotMergeableReason::NoMergeDefined,
+        },
+    }
+}
+
+/// How one group's states of disjoint time ranges merge: any merge takes
+/// them, unless the state needs its inputs consecutive in time.
+fn states_across_time(summary_type: &FieldDataType) -> Mergeability {
+    if SummaryTypeCapability::needs_inputs_consecutive_in_time(summary_type) {
+        return Mergeability::NotMergeable {
+            reason: NotMergeableReason::OrderSensitive,
+        };
+    }
+    match SummaryTypeCapability::of(summary_type).merge_inputs {
+        Some(_) => Mergeability::Merge {
+            class: MergeClass::MergeableSummary,
+            final_step: FinalStep::SummaryMerge,
+        },
+        None => Mergeability::NotMergeable {
+            reason: NotMergeableReason::NoMergeDefined,
+        },
+    }
+}
+
+/// How one measure's results of two copies combine.
+enum MeasureMerge {
+    /// One value per input sample: nothing to combine.
+    PerSample,
+    Final(MergeClass, FinalAggregate),
+    NotMergeable(NotMergeableReason),
+}
+
+/// A plain `Aggregate`'s: a per-series one concatenates by series; by time,
+/// and across series, each measure splits into a PARTIAL and a FINAL step,
+/// and the operator's class is its measures' highest.
+fn aggregate_mergeability(
+    reduction: &Slot<Reduction>,
+    measures: &[Slot<AggIntent>],
+    key: PartitionKey,
+) -> Mergeability {
+    let per_series = matches!(reduction, Slot::Value(Reduction::PerEntity));
+    if per_series && key == PartitionKey::BySeries {
+        return Mergeability::Concatenate;
+    }
+    let merges: Vec<MeasureMerge> = measures.iter().map(measure_merge).collect();
+    if let Some(reason) = merges.iter().find_map(|merge| match merge {
+        MeasureMerge::NotMergeable(reason) => Some(*reason),
+        MeasureMerge::PerSample | MeasureMerge::Final(..) => None,
+    }) {
+        return Mergeability::NotMergeable { reason };
+    }
+    let per_sample = |merge: &MeasureMerge| matches!(merge, MeasureMerge::PerSample);
+    if per_series && merges.iter().all(per_sample) {
+        return Mergeability::Concatenate;
+    }
+    let finals: Option<Vec<(MergeClass, FinalAggregate)>> = merges
+        .into_iter()
+        .map(|merge| match merge {
+            MeasureMerge::Final(class, function) => Some((class, function)),
+            // A per-sample transform inside a reduction, or beside a window
+            // reduction: no final step is defined.
+            MeasureMerge::PerSample | MeasureMerge::NotMergeable(_) => None,
+        })
+        .collect();
+    let Some(finals) = finals else {
+        return Mergeability::NotMergeable {
+            reason: NotMergeableReason::NoMergeDefined,
+        };
+    };
+    Mergeability::Merge {
+        class: finals
+            .iter()
+            .map(|(class, _)| *class)
+            .max()
+            .unwrap_or(MergeClass::Distributive),
+        final_step: FinalStep::Aggregate {
+            per_measure: finals.into_iter().map(|(_, function)| function).collect(),
+        },
+    }
+}
+
+/// How `measure`'s results over two disjoint parts of a group combine.
+fn measure_merge(measure: &Slot<AggIntent>) -> MeasureMerge {
+    use FinalAggregate as F;
+    use MeasureMerge::{Final, NotMergeable, PerSample};
+    use MergeClass::{Algebraic, Distributive};
+    use NotMergeableReason as Why;
+    let Slot::Value(intent) = measure else {
+        return NotMergeable(Why::NoMergeDefined);
+    };
+    match intent {
+        AggIntent::Count | AggIntent::Sum { .. } => Final(Distributive, F::Sum),
+        AggIntent::Min { .. } => Final(Distributive, F::Min),
+        AggIntent::Max { .. } | AggIntent::Group | AggIntent::PresentOverTime => {
+            Final(Distributive, F::Max)
+        }
+        AggIntent::CountValues { .. } => Final(Distributive, F::SumPerValue),
+        AggIntent::TopK { .. } => Final(Algebraic, F::TopK),
+        AggIntent::Avg { .. } => Final(Algebraic, F::Mean),
+        AggIntent::Variance { .. } => Final(Algebraic, F::Variance),
+        AggIntent::StdDev { .. } => Final(Algebraic, F::StdDev),
+        AggIntent::PearsonCorr { .. } => Final(Algebraic, F::Correlation),
+        AggIntent::Deriv | AggIntent::PredictLinear { .. } => Final(Algebraic, F::LinearRegression),
+        AggIntent::HistogramQuantile { .. } => Final(Algebraic, F::HistogramQuantile),
+        AggIntent::Delta => Final(Algebraic, F::Delta),
+        AggIntent::LastOverTime
+        | AggIntent::FirstOverTime
+        | AggIntent::TsOfMinOverTime
+        | AggIntent::TsOfMaxOverTime
+        | AggIntent::TsOfFirstOverTime
+        | AggIntent::TsOfLastOverTime => Final(Algebraic, F::WinningSample),
+        AggIntent::Quantile { .. }
+        | AggIntent::MadOverTime
+        | AggIntent::Cardinality { .. }
+        | AggIntent::FrequencyL2 { .. }
+        | AggIntent::FrequencyEntropy { .. } => NotMergeable(Why::Holistic),
+        AggIntent::Rate
+        | AggIntent::IRate
+        | AggIntent::Increase
+        | AggIntent::Changes
+        | AggIntent::IDelta
+        | AggIntent::Resets
+        | AggIntent::DoubleExpSmoothing { .. } => NotMergeable(Why::OrderSensitive),
+        AggIntent::Absent { .. } | AggIntent::AbsentOverTime => NotMergeable(Why::WholeInput),
+        AggIntent::HistogramCount
+        | AggIntent::HistogramSum
+        | AggIntent::HistogramAvg
+        | AggIntent::HistogramStdDev
+        | AggIntent::HistogramStdVar
+        | AggIntent::HistogramFraction { .. }
+        | AggIntent::Math(_)
+        | AggIntent::TimeFn(_) => PerSample,
+        AggIntent::Extension { .. } => NotMergeable(Why::NoMergeDefined),
+    }
 }
 
 #[cfg(test)]
