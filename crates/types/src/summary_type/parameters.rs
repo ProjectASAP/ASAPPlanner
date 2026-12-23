@@ -33,9 +33,9 @@ pub enum ExactKind {
     /// Instant-rate accumulator retaining the final two timestamped samples.
     IRate,
     /// A series' latest sample in the window, its time and value; windows
-    /// merge by keeping the later one. It answers PromQL `last_over_time`,
-    /// Read through a time range that drops stale markers, so it never
-    /// holds one.
+    /// merge by keeping the later one. It answers PromQL `last_over_time`.
+    /// It is read through a time range that drops stale markers, so it
+    /// never holds one.
     Last,
     /// [`Last`](Self::Last) with a Prometheus stale marker kept as a
     /// sample: it answers an instant selector, which drops a series whose

@@ -971,32 +971,15 @@ fn compile_internal(
                 };
                 // A latest sample that a stale marker ends reads its range
                 // with stale markers: a `TimeRange` of its own over the
-                // range's input.
+                // range's input, and a copy of each free variable semi- or
+                // anti-join above the range over it.
                 if keeps_stale_markers(family) {
-                    let range_inputs = dependencies.get(input_id).cloned().unwrap_or_default();
-                    let range_schemas = range_inputs
-                        .iter()
-                        .map(|input| Arc::new(nodes[input].output_schema.clone()))
-                        .collect::<Vec<_>>();
-                    let window = match &nodes[input_id].payload {
-                        Payload::NonASAP(NonASAPOp::TimeRange { .. }) => {
-                            time_window_operator(*input_id, &graph, &range_schemas)
-                                .map_err(|error| invalid(format!("node {id}: {error}")))?
-                        }
-                        _ => None,
-                    }
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "node {id}: a latest sample that a stale marker ends reads a \
-                             time range over a scan"
-                        ))
-                    })?;
-                    physical_dag.add(
-                        helper_id(id, 1)?,
-                        range_inputs,
-                        window.keeping_stale_markers()?,
-                    )?;
-                    inputs = vec![helper_id(id, 1)?];
+                    inputs = vec![stale_marker_keeping_range(
+                        id,
+                        *input_id,
+                        &graph,
+                        &mut physical_dag,
+                    )?];
                 }
                 // A tumbling window reads its window through `TimeShift`s; the
                 // deployment supplies the shifted raw rows.
@@ -1195,6 +1178,83 @@ fn input_rows_kind(node: &OperatorNode) -> OperatorResultKind {
         .children()
         .first()
         .map_or(node.result_kind, |input| evaluated_rows_kind(*input))
+}
+
+/// Adds to `physical_dag` the rows a per-series `LastOrStaleMarker` build
+/// `id` reads from `input` with stale markers kept, and returns the node
+/// that holds them: `input` is a `TimeRange` over a scan, or free variable
+/// semi- or anti-joins over one (`Semi(TimeRange(Scan), Y)`). The range is
+/// compiled again keeping stale markers (helper 1), then each join, bottom
+/// up, again over it (helpers 2, 3, ...). The plan's own nodes stay as they
+/// are, since another build (`last_over_time`) may read them.
+fn stale_marker_keeping_range(
+    id: NodeId,
+    input: NodeId,
+    graph: &CompileGraph<'_>,
+    physical_dag: &mut CompiledPhysicalDAG,
+) -> Result<NodeId, Error> {
+    let (nodes, dependencies) = (graph.nodes, graph.dependencies);
+    let schemas_of = |inputs: &[NodeId]| {
+        inputs
+            .iter()
+            .map(|input| Arc::new(nodes[input].output_schema.clone()))
+            .collect::<Vec<_>>()
+    };
+    // The joins above the range, top first, and the range.
+    let mut joins = Vec::new();
+    let mut range = input;
+    while let Payload::NonASAP(op) = &nodes[&range].payload {
+        let Some(join) = op.free_variable_join_where(|right| {
+            nodes
+                .get(&(*right as NodeId))
+                .is_some_and(|node| node.payload.is_free_variable_relation())
+        }) else {
+            break;
+        };
+        joins.push(range);
+        range = *join.left as NodeId;
+    }
+    let range_inputs = dependencies.get(&range).cloned().unwrap_or_default();
+    let window = match &nodes[&range].payload {
+        Payload::NonASAP(NonASAPOp::TimeRange { .. }) => {
+            time_window_operator(range, graph, &schemas_of(&range_inputs))
+                .map_err(|error| invalid(format!("node {id}: {error}")))?
+        }
+        _ => None,
+    }
+    .ok_or_else(|| {
+        invalid(format!(
+            "node {id}: a latest sample that a stale marker ends reads a time range over a scan"
+        ))
+    })?;
+    let mut helper = 1;
+    physical_dag.add(
+        helper_id(id, helper)?,
+        range_inputs,
+        window.keeping_stale_markers()?,
+    )?;
+    let mut below = range;
+    for join in joins.into_iter().rev() {
+        // The join's inputs, its left input replaced by the copy below,
+        // whose rows have the left input's schema.
+        let copy_below = helper_id(id, helper)?;
+        let (join_inputs, schemas): (Vec<NodeId>, Vec<SchemaRef>) = dependencies
+            .get(&join)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|input| {
+                let schema = Arc::new(nodes[&input].output_schema.clone());
+                (if input == below { copy_below } else { input }, schema)
+            })
+            .unzip();
+        let operator = compile_node(nodes[&join], &schemas, false)
+            .map_err(|error| invalid(format!("node {id}: {error}")))?;
+        helper += 1;
+        physical_dag.add(helper_id(id, helper)?, join_inputs, operator)?;
+        below = join;
+    }
+    helper_id(id, helper)
 }
 
 /// Whether a build of `family` reads a time series' stale markers: a
@@ -1675,6 +1735,14 @@ fn bind_operation(
             filter,
             ..
         }) => {
+            // Only an unfiltered per-series build reads its range with stale
+            // markers (`stale_marker_keeping_range`): refused elsewhere, not
+            // answered without them.
+            if keeps_stale_markers(family) {
+                return Err(invalid(
+                    "a latest sample that a stale marker ends is built per series, unfiltered",
+                ));
+            }
             let build = summary_agg_build(
                 input,
                 family,
