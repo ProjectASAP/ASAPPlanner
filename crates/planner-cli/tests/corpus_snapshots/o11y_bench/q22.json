@@ -41,6 +41,7 @@
         "logical_properties": {
           "parameters": null
         },
+        "sketches_read": [],
         "state_format_version": 3,
         "window": {
           "tumbling": {

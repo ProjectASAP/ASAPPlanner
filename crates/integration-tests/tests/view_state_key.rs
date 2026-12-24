@@ -1,7 +1,8 @@
 //! What a materialized view's stored state is, in any plan
 //! (`MaterializedView::view_state_key`): the view's definition, the state
-//! format, its own window and its θ. Refresh mode, retention and storage
-//! medium do not enter, and neither do the nodes below the view. The plan id
+//! format, its own window, its θ and the sketches its values are read from.
+//! Refresh mode, retention and storage medium do not enter, and neither does
+//! how else the nodes below the view compute it. The plan id
 //! (`PhysicalASAPDAG::plan_id`) names one installed plan.
 use asap_types::ir::Slot;
 use std::rc::Rc;
@@ -11,7 +12,7 @@ use asap_planner::{
     plan_installable, CostInputs, DeploymentCapabilities, FrontendInput, InstallablePlan,
     PlanningModels, PlanningWorkload, UserInput,
 };
-use asap_types::ir::operator::{GroupKeys, Reduction, Source};
+use asap_types::ir::operator::{AggIntent, GroupKeys, Reduction, Source};
 use asap_types::ir::scalar::ColumnRef;
 use asap_types::ir::schema::{DataType, Field, FieldDataType, Schema};
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator, OperatorNode, TimeRangeKind};
@@ -261,6 +262,144 @@ fn merges_of_one_range_over_chains_of_different_widths_share_a_view_state_key() 
     );
 }
 
+/// The key of `max(p50)` when `of_max`, else of `p50`, over the last 5
+/// minutes of `t.value`, as a view of one coverage however computed: read
+/// from KLL states of `k` merged from windows of `width_ms`, or computed
+/// exactly from the rows when `sketch` is `None`.
+fn p50_view_key(sketch: Option<(u32, u64)>, of_max: bool) -> ViewStateKey {
+    let new = |operator| OperatorNode::new_shared(operator).unwrap();
+    let aggregate = |measure, child| {
+        new(Operator::NonASAP(NonASAPOp::Aggregate {
+            reduction: Slot::Value(Reduction::Reduce(GroupKeys::default())),
+            measures: vec![Slot::Value(measure)],
+            output_names: vec![String::new()],
+            filters: vec![],
+            having: None,
+            child,
+        }))
+    };
+    let scan = new(Operator::NonASAP(NonASAPOp::Scan {
+        source: Source::Table {
+            table_ref: "t".into(),
+        },
+        predicates: vec![],
+        schema: Schema::with_time_index(
+            vec![
+                Field::plain("ts", DataType::Timestamp, false),
+                Field::plain("value", DataType::Float64, false),
+            ],
+            0,
+            vec![],
+        ),
+    }));
+    let last_5m = |child| {
+        new(Operator::NonASAP(NonASAPOp::TimeRange {
+            range: Slot::Value(std::time::Duration::from_millis(5 * MINUTE_MS)),
+            kind: TimeRangeKind::Range,
+            child,
+        }))
+    };
+    let p50 = match sketch {
+        None => aggregate(
+            AggIntent::Quantile {
+                col: Some(1),
+                q: Slot::Value(0.5),
+            },
+            last_5m(scan),
+        ),
+        Some((_, width_ms)) => {
+            let chain = new(Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
+                child: scan,
+                summary_type: FieldDataType::Sketch(SketchAlgorithm::KLL),
+                input: SummaryUpdate::column(ColumnRef::Named("value".into())),
+                reduction: Reduction::Reduce(GroupKeys::default()),
+                filter: None,
+                tumbling_window_width_ms: width_ms,
+            }));
+            let merge = new(Operator::ASAP(ASAPOp::SummaryMerge {
+                children: vec![last_5m(chain)],
+                group_by: None,
+            }));
+            new(Operator::ASAP(ASAPOp::SummaryEstimate {
+                summary_input: merge,
+                query: SketchStatistic::Quantile { q: 0.5 },
+            }))
+        }
+    };
+    let root = match of_max {
+        true => aggregate(AggIntent::Max { col: Some(0) }, p50),
+        false => p50,
+    };
+    let mut dag =
+        asap_types::test_support::forwarders::physical_asap_dag_at_query_time(&root).unwrap();
+    // As in a planned DAG, every node that outputs KLL states carries θ.
+    for node in &mut dag.nodes {
+        if node
+            .output_schema
+            .fields
+            .iter()
+            .any(|field| matches!(field.dtype, FieldDataType::Sketch(_)))
+        {
+            node.parameters = sketch.map(|(k, _)| SketchParams::Kll { k });
+        }
+    }
+    let read: Vec<usize> = dag.nodes.iter().flat_map(|node| node.producers()).collect();
+    let view = dag
+        .nodes
+        .iter()
+        .find(|node| !read.contains(&node.id))
+        .unwrap()
+        .id;
+    // Refreshed on first read, over the chain (if any) kept at ingestion.
+    let node = node_mut(&mut dag, view);
+    node.lifetime = Lifetime::AcrossEvaluations(StorageMedium::Memory);
+    node.retention_ms = Some(5 * MINUTE_MS);
+    node.view_coverage = Some(ViewCoverage::new("p50 of t.value".into(), vec![]));
+    let mut views: Vec<u64> = dag
+        .nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.payload,
+                Operator::ASAP(ASAPOp::SummaryTumblingWindowChain { .. })
+            )
+        })
+        .map(|node| node.id as u64)
+        .collect();
+    views.push(view as u64);
+    let views = views_at(&mut dag, &views).unwrap();
+    let view = views.iter().find(|stored| stored.node_id == view).unwrap();
+    view.view_state_key().clone()
+}
+
+/// A stored `p50` computed exactly, from KLL `k = 200` and from KLL
+/// `k = 400` has one coverage but three values, so three keys. So has a
+/// `max` over it: the `max` is exact, what it reads is not.
+#[test]
+fn values_read_from_different_sketches_have_different_view_state_keys() {
+    for of_max in [false, true] {
+        let exact = p50_view_key(None, of_max);
+        let k200 = p50_view_key(Some((200, MINUTE_MS)), of_max);
+        let k400 = p50_view_key(Some((400, MINUTE_MS)), of_max);
+        assert_eq!(exact.definition_id, k200.definition_id);
+        assert_ne!(exact, k200, "of_max: {of_max}");
+        assert_ne!(exact, k400, "of_max: {of_max}");
+        assert_ne!(k200, k400, "of_max: {of_max}");
+    }
+}
+
+/// A `p50` read from one KLL state merged from 1-minute or from 5-minute
+/// windows is one value, computed two ways: one key.
+#[test]
+fn values_read_from_equal_sketches_built_two_ways_share_a_view_state_key() {
+    for of_max in [false, true] {
+        assert_eq!(
+            p50_view_key(Some((200, MINUTE_MS)), of_max),
+            p50_view_key(Some((200, 5 * MINUTE_MS)), of_max)
+        );
+    }
+}
+
 /// One chain view refreshed at ingestion and kept in memory for ever, and
 /// the same view refreshed on first read and kept on disk for an hour:
 /// one stored state, so one key; two plans, so two plan ids.
@@ -389,7 +528,8 @@ async fn the_view_state_key_of_a_planned_chain_is_pinned_and_round_trips_through
             "definition_id": "2d963bc6757b98ad80934456821cc040",
             "state_format_version": STATE_FORMAT_VERSION,
             "window": {"tumbling": {"width_ms": 300000}},
-            "logical_properties": {"parameters": {"Kll": {"k": k}}}
+            "logical_properties": {"parameters": {"Kll": {"k": k}}},
+            "sketches_read": []
         })
     );
     let json = serde_json::to_string(key).unwrap();
@@ -440,6 +580,19 @@ fn a_view_state_key_without_a_state_format_is_refused() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("state_format_version"), "{error}");
+}
+
+/// A key written before keys listed the sketches read may name an
+/// approximate value: refused, not read as an exact one.
+#[test]
+fn a_view_state_key_without_the_sketches_read_is_refused() {
+    let unlisted = stored_key_json(|key| {
+        key.remove("sketches_read");
+    });
+    let error = serde_json::from_str::<ViewStateKey>(&unlisted)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("sketches_read"), "{error}");
 }
 
 /// `quantile_over_time(0.99, data[5m])` every minute, alone and next to a

@@ -151,7 +151,7 @@ whole document):
   `pruned_candidates` (as Stage 2's), `milp_variables`,
   `milp_constraints`, `materialized_views` (`node_id`, a plan node, `refresh`,
   `plan_id`, `view_state_key` (`definition_id`, `window`,
-  `logical_properties`), `coverage.definition_id`, `inputs` and
+  `logical_properties`, `sketches_read`), `coverage.definition_id`, `inputs` and
   `retention_ms`),
   `materialized_views_error` (the plan is invalid: its views cannot be
   derived), `planner_executor_can_run` (whether the

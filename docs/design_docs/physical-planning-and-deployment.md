@@ -514,6 +514,7 @@ pub struct ViewStateKey {
     pub state_format_version: u32,            // the format its state is written in (STATE_FORMAT_VERSION)
     pub window: Option<ViewWindow>,           // the view node's own windows
     pub logical_properties: LogicalProperties, // the view node's candidate's θ
+    pub sketches_read: Vec<SketchParams>,     // θ of each state a SummaryEstimate at or below the view reads
 }
 pub enum ViewWindow {                         // non_exhaustive
     Tumbling { width_ms: u64 },               // a chain's or SummaryMergeWindows' rows, also through TimeRange / TimeShift
@@ -590,7 +591,8 @@ A view has two identities, in two scopes:
   versions, so its views are rebuilt instead of misread.
 
 `ViewStateKey` is logical-layer information carried on the physical node,
-like `view_coverage`, and it is taken from the view node alone:
+like `view_coverage`. It is taken from the view node, except
+`sketches_read`, which also looks below it:
 
 | Layer | What | On the node | In the key |
 | --- | --- | --- | --- |
@@ -599,15 +601,19 @@ like `view_coverage`, and it is taken from the view node alone:
 | Logical, candidate | θ | `parameters` (the candidate's `LogicalProperties::parameters`) | `logical_properties` |
 | The view node's operator | the windows its rows are | a `SummaryTumblingWindowChain`'s or `SummaryMergeWindows`' `tumbling_window_width_ms`, also through a `TimeRange` or `TimeShift` over one; a `TimeRangeCover`'s levels' widths | `window` (`None` for one state per group, whose window is in its selection) |
 | Physical | refresh (timing), lifetime (medium), retention | node fields | no |
-| Below the view node | how the state is computed | the sub-DAG | no |
+| At or below the view node | the sketches its values are read from | θ of each `SummaryEstimate`'s input | `sketches_read` |
+| Below the view node | how else the state is computed | the sub-DAG | no |
 
 `definition_id` alone is not a store key: coverage leaves out θ and the
 tumbling-window width. Two KLL views of one minute of `t.value` with
 `k = 200` and `k = 400` have one coverage, and so do the three views of
 the planned `chains-10m-5m-3m-10s` workload (a 5-minute chain, a 10-second
 chain and 60-second windows merged from it); their keys differ in
-`logical_properties` and in `window`. Equivalent implementations in one
-memo group with equal θ share a key:
+`logical_properties` and in `window`. An exact p90, one read
+from a KLL state of `k = 200` and one of `k = 400` also have one coverage,
+and a view of the value has no θ of its own: their keys differ in
+`sketches_read`, as do those of a `max` over each. Equivalent
+implementations in one memo group with equal θ share a key:
 `SummaryMerge(TimeRange(5m, Chain[1m]))` and
 `SummaryMerge(TimeRange(5m, Chain[5m]))` hold one state. This relies on the
 planner's rule that a chain serves only readers evaluated on its grid (a

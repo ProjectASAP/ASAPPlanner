@@ -26,6 +26,7 @@
             }
           }
         },
+        "sketches_read": [],
         "state_format_version": 3,
         "window": {
           "tumbling": {

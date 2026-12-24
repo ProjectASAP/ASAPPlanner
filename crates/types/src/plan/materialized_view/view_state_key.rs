@@ -2,7 +2,7 @@
 //! ([`ViewStateKey`]): logical-layer information carried on the view's
 //! physical node, like its coverage.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -11,6 +11,7 @@ use crate::ir::operator::node::Operator;
 use crate::ir::operator::non_asap::NonASAPOp;
 use crate::plan::physical_asap_dag::{PhysicalASAPDAGNode, PhysicalASAPNodeId, ViewCoverage};
 use crate::stages::LogicalProperties;
+use crate::summary_type::SketchParams;
 
 /// The format the executor writes stored states in: each family's view
 /// bytes and the JSON of its state objects. A [`ViewStateKey`] carries it,
@@ -29,21 +30,24 @@ use crate::stages::LogicalProperties;
 pub const STATE_FORMAT_VERSION: u32 = 3;
 
 /// What a view's stored state is, in any plan and process, from the view
-/// node alone: what it computes (`definition_id`), the format its state is
-/// written in (`state_format_version`), the windows its rows are (`window`)
-/// and its candidate's logical properties (θ). Two views with
-/// equal keys and one concrete selection hold interchangeable states, so a
-/// store keys states by `(ViewStateKey, concrete selection)`. The nodes
-/// below the view say how the state is computed, not what it is, and do not
-/// enter: equivalent implementations in one memo group with equal θ share a
-/// key. Physical properties (timing, lifetime, retention, storage medium)
-/// do not enter either.
+/// node and the sketches read at or below it: what it computes
+/// (`definition_id`), the format its state is written in
+/// (`state_format_version`), the windows its rows are (`window`), its
+/// candidate's logical properties (θ) and the sketches its values are read
+/// from (`sketches_read`). Two views with equal keys and one concrete
+/// selection hold interchangeable states, so a store keys states by
+/// `(ViewStateKey, concrete selection)`. Otherwise the
+/// nodes below the view say how the state is computed, not what it is, and
+/// do not enter: equivalent implementations in one memo group with equal θ
+/// share a key. Physical properties (timing, lifetime, retention, storage
+/// medium) do not enter either.
 ///
 /// Example: a KLL chain view of 1-minute windows with `k = 200` is
 /// `{ definition_id: "…", state_format_version: 2,
 /// window: Some(Tumbling { width_ms: 60000 }),
-/// logical_properties: { parameters: Kll { k: 200 } } }`; the same chain
-/// with `k = 400` or 5-minute windows has another key.
+/// logical_properties: { parameters: Kll { k: 200 } },
+/// sketches_read: [] }`; the same chain with `k = 400` or 5-minute windows
+/// has another key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewStateKey {
@@ -61,12 +65,20 @@ pub struct ViewStateKey {
     pub window: Option<ViewWindow>,
     /// The view node's candidate's logical properties (θ).
     pub logical_properties: LogicalProperties,
+    /// θ of the state each `SummaryEstimate` at or below the view reads:
+    /// how approximate its values are, which its definition leaves out. A
+    /// p90 read from a KLL state of `k = 200`, and a `max` over such p90s,
+    /// have `[Kll { k: 200 }]`; the exact p90 has `[]`. Required when a key
+    /// is read back: one written without it may name an approximate value
+    /// as an exact one.
+    pub sketches_read: Vec<SketchParams>,
 }
 
 impl ViewStateKey {
-    /// The key of the view at `node` with `coverage`, from the node alone:
-    /// its definition, the windows its rows are ([`ViewWindow::of_node`]
-    /// over `nodes`, the DAG's nodes by id) and its θ.
+    /// The key of the view at `node` with `coverage`: its definition, the
+    /// windows its rows are ([`ViewWindow::of_node`] over `nodes`, the DAG's
+    /// nodes by id), its θ and the sketches read at or below it
+    /// ([`sketches_read`]).
     pub(super) fn of_view(
         node: &PhysicalASAPDAGNode,
         coverage: &ViewCoverage,
@@ -77,8 +89,32 @@ impl ViewStateKey {
             state_format_version: STATE_FORMAT_VERSION,
             window: ViewWindow::of_node(node, nodes),
             logical_properties: LogicalProperties::of_parameters(node.parameters.clone()),
+            sketches_read: sketches_read(node, nodes),
         }
     }
+}
+
+/// θ of the state each `SummaryEstimate` at or below `node` reads, one per
+/// node in depth-first input order, through the views below too. The order
+/// tells which readout reads which θ: a p50 from `k = 200` beside a p99
+/// from `k = 400` is not the reverse.
+fn sketches_read(
+    node: &PhysicalASAPDAGNode,
+    nodes: &HashMap<PhysicalASAPNodeId, &PhysicalASAPDAGNode>,
+) -> Vec<SketchParams> {
+    let mut read = Vec::new();
+    let mut visited = HashSet::new();
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if !visited.insert(node.id) {
+            continue;
+        }
+        if let Operator::ASAP(ASAPOp::SummaryEstimate { summary_input, .. }) = &node.payload {
+            read.extend(nodes[summary_input].parameters.clone());
+        }
+        pending.extend(node.producers().iter().rev().map(|input| nodes[input]));
+    }
+    read
 }
 
 /// A stored key's `state_format_version`, refused unless it is
