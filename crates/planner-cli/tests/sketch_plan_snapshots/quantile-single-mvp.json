@@ -26,6 +26,7 @@
             }
           }
         },
+        "sketches_read": [],
         "state_format_version": 3,
         "window": {
           "tumbling": {
@@ -61,6 +62,7 @@
             }
           }
         },
+        "sketches_read": [],
         "state_format_version": 3,
         "window": {
           "tumbling": {

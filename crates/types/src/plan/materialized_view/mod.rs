@@ -70,8 +70,9 @@
 //! ([`MaterializedView::plan_id`]). What its stored state is, in any plan,
 //! is its [`ViewStateKey`] ([`MaterializedView::view_state_key`]): what it
 //! computes, the format its state is written in ([`STATE_FORMAT_VERSION`]),
-//! the view node's own window and its θ. Its `coverage` adds which rows
-//! went in (the selection, with time relative to the evaluation time).
+//! the view node's own window, its θ and the sketches its values are read
+//! from. Its `coverage` adds which rows went in (the selection, with time
+//! relative to the evaluation time).
 //! Two views with the same key and the same concrete selection (relative
 //! time made absolute at an evaluation) hold the same state, so a runtime
 //! may store it once.
