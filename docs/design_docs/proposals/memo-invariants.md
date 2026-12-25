@@ -60,6 +60,7 @@ These re-derive per candidate, so they are costly (D12). The golden runner,
 
 13. Every candidate has its group's output schema.
 14. Every candidate has its group's `aggregate_coverage` (which rows of
-    which data it summarizes), compared exactly. It fails today on #1493
-    (a finalized exact aggregate has no coverage) and #1494 (coverage
-    depends on where a filter sits).
+    which data it summarizes), compared exactly. Off for now: it fails on
+    #1538 (a readout candidate such as `SummaryEstimate` has no coverage)
+    and #1494 (coverage depends on where a filter sits). It is turned back
+    on once both are fixed (#1719).

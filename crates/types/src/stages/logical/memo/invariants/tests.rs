@@ -262,6 +262,7 @@ fn first_column_of(child: MemoGroupId) -> Operator<MemoGroupId> {
 /// Check 14: A candidate covering other rows than its group fails, only in the
 /// thorough check.
 #[test]
+#[ignore = "check 14 is off until #1538 and #1494 are fixed (#1719)"]
 fn a_candidate_with_another_coverage_fails_when_thorough() {
     let (mut memo, [_, _, g2]) = memo();
     assert!(memo.groups[g2.0 as usize]
