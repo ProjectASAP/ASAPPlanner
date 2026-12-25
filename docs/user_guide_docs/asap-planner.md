@@ -36,7 +36,7 @@ minutes in a debug build.
 asap_planner (--workload <file>)... --run-until stage0|stage1_pass1|stage1_pass2|stage2|stage3
   [--format text|json] [--verbose] [--out <file>] [--sql-catalog-table <json>]...
   [--cost-inputs <file>] [--deployment-capabilities <file>]
-  [--ignore-accuracy-guarantees] [--plan-file <file>]
+  [--ignore-accuracy-guarantees] [--summary] [--plan-file <file>]
 ```
 
 | Option | Meaning |
@@ -50,6 +50,7 @@ asap_planner (--workload <file>)... --run-until stage0|stage1_pass1|stage1_pass2
 | `--cost-inputs <file>` | The cost model and its costs (`CostInputs` JSON). The files in `tools/dag-viewer/cost-inputs/` are ready to use. Without it, the built-in usage-over-time model is used. Stage 3 costs only usage-over-time models (`aws-fargate-us-east-1.json` is one); a provisioned- or cluster-capacity model ends Stage 3 with an `UnsupportedCostModel` error. |
 | `--deployment-capabilities <file>` | What the deployment can do, e.g. `{"raw_data_retained": true, "query_time_results_retained": false}`. Set it to match your deployment; see [Deployment capabilities](#deployment-capabilities). |
 | `--ignore-accuracy-guarantees` | Accept candidates without an accuracy guarantee. By default each query's accuracy requirement is enforced. |
+| `--summary` | Print only the selected plan's cost, whether a plan is feasible, and what the queries share; needs `--run-until stage3`. See [Inspect the result](#inspect-the-result). |
 | `--plan-file <file>` | Also write the plan Stage 3 selects to this file, as `InstallablePlan` JSON; needs `--run-until stage3`. See [Write a plan file](#write-a-plan-file). |
 
 Any other option, or a missing required one, is a usage error (exit
@@ -206,6 +207,15 @@ Sections of stages that were not run are `null`. In
 `stage3_plan_selection`, check `plan`, `cost` and any `error`: a written
 document alone does not mean planning succeeded. Costs are model predictions, not measured execution times or a
 cloud bill.
+
+Non-integer numbers in the JSON document are rounded to 5 significant
+digits. A `--plan-file` keeps them in full.
+
+With `--summary`, `stage3_plan_selection` is the document's only section. It
+holds `feasible` (whether Stage 3 selected a plan; `error` says why when it
+did not), the plan's `cost.cost_per_second`, or its
+`milp_objective_mean_latency_ms` when the cost model has no prices, and
+`sharing_summary`: each plan node that two or more queries read.
 
 The JSON document numbers memo groups and candidates canonically (depth
 first from the query roots, in query order), while `--format text` prints
