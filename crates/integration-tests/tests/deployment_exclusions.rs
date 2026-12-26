@@ -130,6 +130,7 @@ fn planned(workload: &PlanningWorkload, capabilities: &DeploymentCapabilities) -
         models,
         every_alternative,
         RunUntil::Stage3,
+        true,
     )
     .unwrap()
     .run

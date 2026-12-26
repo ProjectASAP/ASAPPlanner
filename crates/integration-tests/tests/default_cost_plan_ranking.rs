@@ -131,6 +131,7 @@ fn planning_run_with(
     let roots = lower_promql_roots(workload).unwrap();
     let settings = PlanSearchSettings {
         inspect: true,
+        check_invariants: true,
         search_space_pruning,
     };
     run_search_over(roots, &entries, &data, models, settings).unwrap()

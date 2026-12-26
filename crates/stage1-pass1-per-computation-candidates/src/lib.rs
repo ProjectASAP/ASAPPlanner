@@ -37,7 +37,7 @@ use asap_types::deployment_capabilities::DeploymentExclusion;
 use asap_types::ir::operator::AggIntent;
 use asap_types::ir::schema::Schema;
 use asap_types::ir::{FreeVariableId, Operator, SchemaDerivationError, Slot};
-use asap_types::stages::{CandidateError, Memo, MemoGroupError, MemoGroupId};
+use asap_types::stages::{CandidateError, InvariantViolation, Memo, MemoGroupError, MemoGroupId};
 use asap_types::workload::{FreeVariableDomain, FreeVariableValue};
 use thiserror::Error;
 
@@ -63,6 +63,23 @@ pub enum PerComputationCandidateError {
     Candidate(#[from] CandidateError),
     #[error("unsupported substitution in logical ASAP-aware optimization: {0}")]
     Unsupported(&'static str),
+    /// Stage 0's or Pass 1's memo breaks an invariant, found after the
+    /// stage (`Memo::check_consistency`): a planner bug.
+    #[error(transparent)]
+    Invariant(#[from] InvariantViolation),
+}
+
+impl PerComputationCandidateError {
+    /// The invariant it breaks, found after the stage or when a group or
+    /// candidate was added.
+    pub fn invariant_violation(&self) -> Option<&InvariantViolation> {
+        match self {
+            Self::Invariant(violation) => Some(violation),
+            Self::MemoGroup(error) => error.invariant_violation(),
+            Self::Candidate(error) => error.invariant_violation(),
+            Self::Structure(_) | Self::ContainsAsap | Self::Unsupported(_) => None,
+        }
+    }
 }
 
 /// Stage 1, Pass 1: the initial candidates of the memo groups of `memo`

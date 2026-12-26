@@ -142,6 +142,7 @@ fn main() {
         models,
         PlanSearchSettings {
             inspect: false,
+            check_invariants: false,
             search_space_pruning,
         },
         RunUntil::Stage3,

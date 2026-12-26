@@ -71,6 +71,7 @@ fn write_plan_file_with(
         models,
         Default::default(),
         RunUntil::Stage3,
+        true,
     )
     .unwrap();
     let (plan, _) = run.run.selection.unwrap();
